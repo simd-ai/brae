@@ -1166,6 +1166,7 @@ int runSimpleFoamV2(const std::string& caseDir)
     // cannot disagree about what the case asked for.
     NutWall v2NutWall = NutWall::Nutk;
     scalar relaxK = 0.7, relaxEps = 0.7;
+    scalar relaxReThetat = 0.0, relaxGammaInt = 0.0;   // kOmegaSSTLM's, each under its own name; 0 is unrelaxed
     // k/epsilon linear-solver settings, read from fvSolution below. Declared here because the turbulence
     // hook is a lambda defined above that point and captures them by reference; it does not run until the
     // outer loop, by which time they are set.
@@ -1763,6 +1764,27 @@ int runSimpleFoamV2(const std::string& caseDir)
                     + "` alone and takes 0.7 where it is absent. The default simpleFoam path (BRAE_SIMPLEFOAM_V2 "
                       "unset) runs it. Refusing rather than relaxing by another factor.");
             }
+            // ReThetat and gammaInt each under its own name (kOmegaSSTLM.C:544, :581), readRelaxationFactors's lookup.
+            // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: both with omega's factor, named or not, as before
+            if (lmModel)
+            {
+                const auto own = [&](const std::string& name)
+                {
+                    scalar f = 1.0;
+                    relaxLookup(src, name, f);
+                    return (relaxEquationNamed(src, name, f) && f > 0) ? f : scalar(0);
+                };
+                relaxReThetat = own("ReThetat");
+                relaxGammaInt = own("gammaInt");
+                if (std::getenv("BRAE_CONTROL_LM_RELAX_OMEGA") != nullptr)
+                {
+                    std::printf("CONTROL BRAE_CONTROL_LM_RELAX_OMEGA INJECTED: ReThetat and gammaInt are relaxed with "
+                                "omega's factor; this run's numbers are deliberately wrong\n");
+                    relaxReThetat = relaxGammaInt = relaxEps;
+                }
+                std::printf("  kOmegaSSTLM relaxation: ReThetat %g, gammaInt %g (0: unrelaxed)\n",
+                            (double)relaxReThetat, (double)relaxGammaInt);
+            }
         }
 
         // div(phi,k) and div(phi,<second>) carry their own scheme; the envelope above has already
@@ -2044,11 +2066,10 @@ int runSimpleFoamV2(const std::string& caseDir)
             if (lmModel)
             {
                 // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574).
-                // Known gap: both take omega's relaxation; OpenFOAM relaxes each under its own name (kOmegaSSTLM.C:544, :581)
                 refreshBoundaryNut();
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
-                                         gf.phiInt, gf.phiBnd, nu, relaxEps, relaxEps, tolKE, relTolKE,
+                                         gf.phiInt, gf.phiBnd, nu, relaxReThetat, relaxGammaInt, tolKE, relTolKE,
                                          /*keCheckEvery*/1, boundedEps, nonOrthLaplacian, gsKE,
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,
