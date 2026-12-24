@@ -734,8 +734,8 @@ inline DeviceDriverLeastSquares deviceDriverLeastSquares(
             d.fields = {"k", ctl.sst ? "omega" : "epsilon"};
         }
     }
-    // grad(U) where no limiter follows it: the LES models' nut, kOmegaSSTLM's transition terms, the generalized-
-    // Newtonian strain rate
+    // grad(U) where no limiter follows it (the LES models' nut, the generalized-Newtonian strain rate), and kOmegaSSTLM's
+    // transition terms, whose cellLimited least-squares grad(U) no gate has run
     if (ctl.les || ctl.lm || ctl.gnPowerLaw)
     {
         d.unlimited.push_back("grad(U)");
