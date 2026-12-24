@@ -1672,6 +1672,12 @@ int runSimpleFoamV2(const std::string& caseDir)
             // kOmegaSSTLM's SST constants and its own from one coeffDict, kOmegaSSTLMCoeffs (RASModel.C:72).
             // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: the SST constants from kOmegaSSTCoeffs
             static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+            if (lmModel && lmCoeffsSstName)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME INJECTED: kOmegaSSTLM's SST constants come from "
+                            "kOmegaSSTCoeffs; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
             readKOmegaSSTCoeffs(turbProps.subDict("RAS"), sstCoeffs,
                                 (lmModel && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs");
             if (lmModel) readKOmegaSSTLMCoeffs(turbProps.subDict("RAS"), lmCoeffs);

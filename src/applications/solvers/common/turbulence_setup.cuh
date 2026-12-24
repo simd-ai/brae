@@ -1045,6 +1045,12 @@ inline void readTurbulenceModel(
                 // `kOmegaSSTLMCoeffs { a1 ...; }` was never read and a `kOmegaSSTCoeffs` OpenFOAM ignores ran.
                 // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: kOmegaSSTCoeffs for kOmegaSSTLM, as before.
                 static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+                if (ctl.lm && lmCoeffsSstName)
+                {
+                    std::printf("CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME INJECTED: kOmegaSSTLM's SST constants come from "
+                                "kOmegaSSTCoeffs; this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
                 const std::string sstCoeffsName = (ctl.lm && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs";
                 readKOmegaSSTCoeffs(ras, ctl.ksstCoeffs, sstCoeffsName);
                 refuseUncarriedSSTSwitches(ras, sstCoeffsName, ctl.lm ? "kOmegaSSTLM" : "kOmegaSST");
