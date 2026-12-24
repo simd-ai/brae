@@ -2621,8 +2621,8 @@ SimplecSnGrad simplecSnGrad(
             // of inletOutlet (inletOutletFvPatchField.C:77-79), outletInlet (outletInletFvPatchField.C:77-79) and
             // pressureInletOutletVelocity (pressureInletOutletVelocityFvPatchVectorField.C:95-96) leave valueFraction 0 and
             // refGrad 0, so the snGrad is 0 until the first updateCoeffs whatever value was read: the cell's value here. Every
-            // other face keeps its value as read (fixedValue's snGrad is value-based, fvPatchField.C; atmBoundaryLayerInlet's
-            // valueFraction 1 with value = refValue under initABL). MEASURED on the bc_rows simpleFoam/uniformTotalPressure
+            // other face but atmBoundaryLayerInlet's (below) keeps its value as read (fixedValue's snGrad is value-based,
+            // fvPatchField.C). MEASURED on the bc_rows simpleFoam/uniformTotalPressure
             // restart from iteration 10: OpenFOAM's own restart left its continuous run by p 3.1e-06 at iteration 11 (a local
             // v2412 run), brae's restart equalled brae's continuous one exactly, 2.3e-08 off OpenFOAM's restart at step 20
             // (Arrhenius 6700032). CONTROL BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1: the value as read, as before.
@@ -2654,9 +2654,32 @@ SimplecSnGrad simplecSnGrad(
                 const std::vector<scalar>* fsVf =
                     (cat == 5 && pf.freestreamValueFraction() && !fsSnAsRead) ? pf.valueFractionPtr() : nullptr;
                 const std::vector<vector> fsRef = fsVf ? pf.refValues() : std::vector<vector>();
+                // ...and an atmBoundaryLayerInlet face, valueFraction 1: the refValue, which initABL false leaves
+                // apart from the value. CONTROL BRAE_CONTROL_ABL_SNGRAD_AS_READ=1: the value as read, as before
+                static const bool ablSnAsRead = std::getenv("BRAE_CONTROL_ABL_SNGRAD_AS_READ") != nullptr;
+                const bool ctorFixed = (cat == 3 || cat == 4) && pf.constructedFullyFixed() && !ablSnAsRead;
+                const std::vector<vector> fixedRef = ctorFixed ? pf.refValues() : std::vector<vector>();
+                if (ablSnAsRead && (cat == 3 || cat == 4) && pf.constructedFullyFixed())
+                {
+                    static bool said = false;
+                    if (!said)
+                    {
+                        said = true;
+                        std::printf("CONTROL BRAE_CONTROL_ABL_SNGRAD_AS_READ INJECTED: the atmospheric inlets' snGrad in "
+                                    "validate() is the value as read; this run's numbers are deliberately wrong\n");
+                        std::fflush(stdout);
+                    }
+                }
                 for (label i = 0; i < fvp[pi].size; ++i, ++bi)
                 {
-                    if (zeroCoeffs && !snAsRead)
+                    if (ctorFixed && !snAsRead)
+                    {
+                        const vector& r = fixedRef[static_cast<std::size_t>(i)];
+                        sn[0][bi] = r.x;
+                        sn[1][bi] = r.y;
+                        sn[2][bi] = r.z;
+                    }
+                    else if (zeroCoeffs && !snAsRead)
                     {
                         const vector& uc = U.internal[fvp[pi].faceCells[i]];
                         sn[0][bi] = uc.x;
@@ -10347,11 +10370,25 @@ SimplecSnGrad simplecSnGrad(
 
     // 1 on an inletOutlet or outletInlet face of f (uncoupled layout) whose constructor leaves valueFraction 0
     // (outletInletFvPatchField.C:71-84). CONTROL BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED=1 leaves outletInlet out
+    // 2 where it sets valueFraction 1: the file's value under initABL false, the refValue's snGrad
+    // (atmBoundaryLayerInletKFvPatchScalarField.C:67-79). CONTROL BRAE_CONTROL_ABL_START_PROFILE=1: 0 there, as before
     std::vector<label> DeviceSimpleSolver::ioFreshAtConstruction(
         const GeometricField<scalar>& f,
         const std::vector<FvPatch>& fvp)
     {
         static const bool oiSeeded = std::getenv("BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED") != nullptr;
+        static const bool ablProfile = std::getenv("BRAE_CONTROL_ABL_START_PROFILE") != nullptr;
+        if (ablProfile)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("CONTROL BRAE_CONTROL_ABL_START_PROFILE INJECTED: the atmospheric inlets' k and epsilon|omega "
+                            "start at the profile; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+        }
         std::vector<label> fresh;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
@@ -10360,10 +10397,12 @@ SimplecSnGrad simplecSnGrad(
                 continue;
             }
             const int cat = f.boundary[pi]->bcCategory();
-            const bool isFresh = (cat == 3 || (cat == 4 && !oiSeeded)) && !f.boundary[pi]->constructedFullyFixed();
+            const bool io = cat == 3 || (cat == 4 && !oiSeeded);
+            const bool fixed = f.boundary[pi]->constructedFullyFixed();
+            const label v = !io ? 0 : !fixed ? 1 : ablProfile ? 0 : 2;
             for (label i = 0; i < fvp[pi].size; ++i)
             {
-                fresh.push_back(isFresh ? 1 : 0);
+                fresh.push_back(v);
             }
         }
         return fresh;
@@ -10386,7 +10425,7 @@ SimplecSnGrad simplecSnGrad(
         static const bool turbSwitchAtMomentum = std::getenv("BRAE_CONTROL_TURB_SWITCH_AT_MOMENTUM") != nullptr;
         if (!turbSwitchAtMomentum && switchesAtTurbulenceCorrection(ctl_) && ioStoredEnabled())
         {
-            // ...but not a face whose constructor fixed it (valueFraction 1, atmBoundaryLayerInletK and Omega): its snGrad() is
+            // ...but a face whose constructor fixed it (valueFraction 1, atmBoundaryLayerInletK and Omega) is 2: its snGrad() is
             // (refValue - cell)*deltaCoeffs from the start, which a fresh face's 0 replaced in F1's CDkOmega at the first
             // turbulence correction. MEASURED on the bc_rows atmBoundaryLayerInlet rows (k and omega ABL inlets, kOmegaSST):
             // simpleFoam p 1.8e-05, pimpleFoam k 3.1e-04, the pimpleFoam error a pulse leaving the inlet at the first step;
