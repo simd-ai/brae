@@ -27,9 +27,23 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       (fvMatrix.C:1250-1263); relax(1) would not, the inflow face's convective coefficient being negative
                       (fvMatrix.C:1150, :1238, :1245). gammaInt's cells start at half its inlet value: from that value
                       the fixture cannot tell its two forms apart. Wrong: fixed at the inlet value
+  kOmegaSSTLM-solverEntries  ReThetat and gammaInt on entries of their own, looser than k's and omega's: each solves on
+                      the entry fvMatrix::solve() looks up, the Final one in PIMPLE's final iteration (kOmegaSSTLM.C:546,
+                      :583; fvMatrix.C:1536-1541). Arms: T3A's 1e-8, relTol 0.1, maxIter 10 on both; on each alone;
+                      GaussSeidel with nSweeps 2; PBiCGStab with the diagonal k and omega's solves take; and (pimpleFoam)
+                      the Final entry loose, the base one tight. Wrong: both on the fixture's tight entry. gammaInt starts
+                      at 0.5 (at 1 its solve has nothing to do) and the row runs 3 steps (by 20 the steady solution has
+                      washed the solves' differences out to 3e-07)
+  kOmegaSSTLM-solverEntryMissing  no entry for ReThetat (simpleFoam) or ReThetatFinal (pimpleFoam): OpenFOAM stops,
+                      solution.C:474-478's lookup being mandatory
+  kOmegaSSTLM-solverRefused  ReThetat on PBiCG, which OpenFOAM runs on an asymmetric matrix (PBiCG.C) and this driver
+                      does not: refused by name
+  kOmegaSSTLM-limitedGradU  grad(U) cellLimited from a start that varies along the channel: the transition sources take
+                      fvc::grad(U) under that scheme (kOmegaSSTLM.C:517). Wrong: grad(U) unlimited
 
 rows.py reads TYPES here (unit_types).
 """
+import math
 import re
 
 import fixtures
@@ -124,10 +138,110 @@ def b_inflow_zero_gradient_lm(fx, base):
     return arms
 
 
+TIGHT = fixtures.TIGHT
+LOOSE = 'tolerance 1e-8; relTol 0.1; maxIter 10;'
+SMOOTH = 'solver smoothSolver; smoother symGaussSeidel; nSweeps 1;'
+FIXTURE_KEY = '"(U|k|omega|epsilon)(|Final)"'
+
+
+def lm_solution(fx, entries):
+    """the fixture's fvSolution with the transition scalars on `entries`, (key, entry) each, beside k's and omega's"""
+    v = fixtures.solution(fx, None)
+    line = [l for l in v.splitlines() if l.strip().startswith(FIXTURE_KEY)]
+    if len(line) != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSolution has %d `%s` entries, not 1' % (len(line), FIXTURE_KEY))
+    return v.replace(line[0] + '\n', line[0] + '\n' + ''.join('    %s { %s }\n' % e for e in entries))
+
+
+def solve_arm(name, entries, fx):
+    a = rows.arm(name, 'ReThetat', None, [], [])
+    a['internal'] = {'gammaInt': 'uniform 0.5'}
+    a['system'] = {'fvSolution': lm_solution(fx, entries)}
+    a['wrong_system'] = {'fvSolution': lm_system(fx)['fvSolution']}
+    return a
+
+
+def b_solver_entries(fx, base):
+    """ReThetat and gammaInt on entries of their own. Wrong: both on the fixture's tight entry"""
+    both = '"(ReThetat|gammaInt)(|Final)"'
+    re, gi = '"(ReThetat|ReThetatFinal)"', '"(gammaInt|gammaIntFinal)"'
+    arms = [solve_arm('own', [(both, SMOOTH + ' ' + LOOSE)], fx),
+            solve_arm('ReThetat_only', [(re, SMOOTH + ' ' + LOOSE), (gi, SMOOTH + ' ' + TIGHT)], fx),
+            solve_arm('gammaInt_only', [(gi, SMOOTH + ' ' + LOOSE), (re, SMOOTH + ' ' + TIGHT)], fx),
+            solve_arm('sweeps', [(both, 'solver smoothSolver; smoother GaussSeidel; nSweeps 2; ' + LOOSE)], fx),
+            solve_arm('PBiCGStab', [(both, 'solver PBiCGStab; preconditioner diagonal; ' + LOOSE)], fx)]
+    if fx['transient']:
+        arms.append(solve_arm('final', [('"(ReThetat|gammaInt)"', SMOOTH + ' ' + TIGHT),
+                                        ('"(ReThetat|gammaInt)Final"', SMOOTH + ' ' + LOOSE)], fx))
+    return arms
+
+
+def steps(builder, n):
+    def b(fx, base):
+        arms, extra = builder(fx, base)
+        extra['steps'] = n
+        return arms, extra
+    b.__doc__ = builder.__doc__
+    return b
+
+
+def b_solver_entry_missing(fx, base):
+    """no entry for the name ReThetat is solved on: OpenFOAM stops"""
+    name = 'ReThetatFinal' if fx['transient'] else 'ReThetat'
+    entries = [('"(gammaInt|gammaIntFinal)"', SMOOTH + ' ' + TIGHT)]
+    if fx['transient']:
+        entries.append(('ReThetat', SMOOTH + ' ' + TIGHT))
+    a = rows.arm('ReThetat_entry', 'ReThetat', None, [], [])
+    a['system'] = {'fvSolution': lm_solution(fx, entries)}
+    a['stop'] = (r"Entry '%s' not found in dictionary" % name, 'solution::solverDict finds no entry for ' + name)
+    return [a]
+
+
+def b_solver_refused(fx, base):
+    """ReThetat on PBiCG: refused by name"""
+    a = rows.arm('ReThetat_PBiCG', 'ReThetat', None, [], [])
+    a['system'] = {'fvSolution': lm_solution(fx, [('"(ReThetat|ReThetatFinal)"', 'solver PBiCG; preconditioner DILU; ' + TIGHT),
+                                                  ('"(gammaInt|gammaIntFinal)"', SMOOTH + ' ' + TIGHT)])}
+    a['refused'] = r"solvers/ReThetat(Final)? asks `solver PBiCG; preconditioner DILU`"
+    return [a]
+
+
+GRAD = 'gradSchemes { default Gauss linear; }'
+GRAD_LIMITED = 'gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }'
+
+
+def developing(fx):
+    """Ux = U0 (1 + 0.15 sin(2 pi x/L + 1) sin(pi y/H) + 0.1 (y/H)^2) in every cell, in blockMesh's cell order"""
+    u = rows.u_speed(fx)
+    vals = []
+    for c in range(fixtures.NX * fixtures.NY):
+        x = (c % fixtures.NX + 0.5) * fixtures.L / fixtures.NX
+        eta = (c // fixtures.NX + 0.5) / fixtures.NY
+        vals.append((u * (1.0 + 0.15 * math.sin(2 * math.pi * x / fixtures.L + 1.0) * math.sin(math.pi * eta)
+                          + 0.1 * eta * eta), 0.0, 0.0))
+    return fixtures.nonuniform(vals)
+
+
+def b_limited_grad_u(fx, base):
+    """grad(U) cellLimited from a start that varies along the channel. Wrong: grad(U) unlimited"""
+    s = lm_system(fx)['fvSchemes']
+    if s.count(GRAD) != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSchemes has %d `%s` blocks, not 1' % (s.count(GRAD), GRAD))
+    a = rows.arm('gradU_limited', 'gammaInt', None, [], [])
+    a['internal'] = {'U': developing(fx)}
+    a['system'] = {'fvSchemes': s.replace(GRAD, GRAD_LIMITED)}
+    a['wrong_system'] = {'fvSchemes': s}
+    return [a]
+
+
 TYPES = {
     'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
     'turbulentIntensityKineticEnergyInlet-LM': ('ras', under_lm(b_k_intensity_lm), 'simpleFoam pimpleFoam', False),
     'outletInlet-omegaSnGradLM': ('ras', under_lm(b_omega_sngrad_lm), 'simpleFoam pimpleFoam', False),
     'zeroGradient-inflowLM': ('ras', under_lm(b_inflow_zero_gradient_lm), 'pimpleFoam', False),
+    'kOmegaSSTLM-solverEntries': ('ras', steps(under_lm(b_solver_entries), 3), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-solverEntryMissing': ('ras', under_lm(b_solver_entry_missing), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-solverRefused': ('ras', under_lm(b_solver_refused), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-limitedGradU': ('ras', under_lm(b_limited_grad_u), 'simpleFoam pimpleFoam', False),
 }
