@@ -521,7 +521,8 @@ void readerLegs()
         {
             const FoamDict d = readDict(lumped + "/system/fvSolution");
             const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
-            return eq->scalarOr("k", -1) == (std::string(app) == "simpleFoam" ? 0.7 : 0.9) && !d.subDict("_simpleFoam");
+            return eq && eq->scalarOr("k", -1) == (std::string(app) == "simpleFoam" ? 0.7 : 0.9)
+                && !d.subDict("_simpleFoam");
         });
         unsetenv("FOAM_EXECUTABLE");
     }
@@ -529,8 +530,9 @@ void readerLegs()
         + "relaxU 0.5;\nrelaxationFactors { relaxU 0.7; equations { U ${/relaxU}; k $:relaxU; } }\n"}});
     guarded("p29 `${/relaxU}` and `$:relaxU` take the top level's relaxU", false, [&]()
     {
-        const FoamDict* eq = readDict(rooted + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations");
-        return eq->scalarOr("U", -1) == 0.5 && eq->scalarOr("k", -1) == 0.5;
+        const FoamDict d = readDict(rooted + "/system/fvSolution");
+        const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
+        return eq && eq->scalarOr("U", -1) == 0.5 && eq->scalarOr("k", -1) == 0.5;
     });
     const std::string removed = caseWith("p30", {{"fvSolution", SOLUTION
         + "_defaults { equations { U 0.5; } }\n#remove _defaults\nrelaxationFactors { $_defaults; }\n"}});
@@ -545,20 +547,22 @@ void readerLegs()
         + "_defaults { equations { k 0.5; } #remove equations }\nrelaxationFactors { $_defaults; }\n"}});
     guarded("p32b `$_defaults` holding `#remove`, first in a repeated block", false, [&]()
     {
-        const FoamDict* eq = readDict(first + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations");
+        const FoamDict d = readDict(first + "/system/fvSolution");
+        const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
         return eq && eq->scalarOr("k", -1) == 0.9 && eq->scalarOr("U", -1) == 0.9;
     });
-    const std::string over = caseWith("p33", {{"fvSolution", SOLUTION
+    const std::string merged = caseWith("p33", {{"fvSolution", SOLUTION
         + "#inputMode overwrite\n_defaults { equations { k 0.5; } }\n"
           "relaxationFactors { equations { U 0.5; } $_defaults; }\n"}});
     refused("p33 `$_defaults` merging a dictionary the target writes, under #inputMode overwrite",
-            [&]() { readDict(over + "/system/fvSolution"); }, "whose dictionary equations the dictionary it is copied");
+            [&]() { readDict(merged + "/system/fvSolution"); }, "whose dictionary equations the dictionary it is copied");
     const std::string after = caseWith("p31", {{"fvSolution", "#inputMode merge\n_defaults { equations { k 0.5; } }\n"
         + SOLUTION + "relaxationFactors { $_defaults; }\n"}});
     guarded("p31 `$_defaults` naming the entry after an #inputMode line", false, [&]()
     {
-        return readDict(after + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
-            ->scalarOr("k", -1) == 0.5;
+        const FoamDict d = readDict(after + "/system/fvSolution");
+        const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
+        return eq && eq->scalarOr("k", -1) == 0.5;
     });
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
