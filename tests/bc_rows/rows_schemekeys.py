@@ -29,9 +29,10 @@ form is the scheme a lookup that missed the key would take.
   divDefaultU        interFoam's momentum entry left out, the block's default gives it; wrong: the default upwind
   divDefaultTurb     the closure entries left out, a default limitedLinear 1 gives them; wrong: the default upwind
   divQuotedTurb      the closure keys quoted, limitedLinear 1; wrong: upwind
-  lapQuotedDefault   laplacianSchemes' default written "default" (skew mesh); wrong: uncorrected
-  lapRegexNone       laplacianSchemes `default none` and one pattern for every laplacian (skew mesh); wrong: the pattern
-                     uncorrected
+  lapQuotedDefault   laplacianSchemes' default written "default"; wrong: uncorrected on the skew mesh, harmonic for
+                     interFoam
+  lapRegexNone       laplacianSchemes `default none` and one pattern for every laplacian; wrong: the pattern as
+                     lapQuotedDefault's
   snGradQuoted       snGradSchemes default uncorrected beside a quoted "snGrad(U)" corrected (skew mesh); wrong: snGrad(U)
                      uncorrected
 """
@@ -268,20 +269,29 @@ def b_div_quoted_turb(fx, base):
 LAP = 'laplacianSchemes { default Gauss linear corrected; }'
 
 
+def lap_wrong(fx):
+    """the wrong form's laplacian and the mesh it shows on: uncorrected on the skew mesh; for interFoam, whose loops are
+    held on the orthogonal mesh, the diffusivity interpolated harmonic"""
+    if fx['fluid'] == 'twoPhase':
+        return 'Gauss harmonic corrected', {}
+    return 'Gauss linear uncorrected', {'geometry': 'skew'}
+
+
 def b_lap_quoted_default(fx, base):
-    """laplacianSchemes' default written "default", found by its text (skew mesh). Wrong: uncorrected"""
+    """laplacianSchemes' default written "default", found by its text. Wrong: lap_wrong's"""
     s = schemes(fx)
+    w, extra = lap_wrong(fx)
     return [arm('lap_quotedDefault', sub(s, LAP, 'laplacianSchemes { "default" Gauss linear corrected; }'),
-                sub(s, LAP, 'laplacianSchemes { "default" Gauss linear uncorrected; }'))], {'geometry': 'skew'}
+                sub(s, LAP, 'laplacianSchemes { "default" %s; }' % w))], extra
 
 
 def b_lap_regex_none(fx, base):
-    """laplacianSchemes `default none` and one pattern for every laplacian (skew mesh). Wrong: the pattern uncorrected"""
+    """laplacianSchemes `default none` and one pattern for every laplacian. Wrong: the pattern lap_wrong's"""
     s = schemes(fx)
+    w, extra = lap_wrong(fx)
     return [arm('lap_regexNone',
                 sub(s, LAP, 'laplacianSchemes { default none; "laplacian\\(.*\\)" Gauss linear corrected; }'),
-                sub(s, LAP, 'laplacianSchemes { default none; "laplacian\\(.*\\)" Gauss linear uncorrected; }'))], \
-        {'geometry': 'skew'}
+                sub(s, LAP, 'laplacianSchemes { default none; "laplacian\\(.*\\)" %s; }' % w))], extra
 
 
 def b_sngrad_quoted(fx, base):
