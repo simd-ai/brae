@@ -80,7 +80,8 @@ jobs:
     name: gpu-smoke   # the check a branch rule requires (docs/ci/branch-rules.md)
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted", "ARM64"]') }}
+    # brae-gpu: the GB10, or a cloud H100 runner (x86-64, one job each) when the GB10 is busy
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted", "brae-gpu"]') }}
     env:
       FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
