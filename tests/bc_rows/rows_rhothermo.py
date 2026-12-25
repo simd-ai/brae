@@ -34,11 +34,12 @@
   outletInlet-TInflowLiquid
                         gate: the same, outletInlet at 330 with no `value`: on inflow T_b is the pre-solve cell
                         (mixedEnergyFvPatchScalarField.C:118), not the outletValue. Wrong: zeroGradient
-  fixedGradient-TLiquid, mixed-TLiquid
+  fixedGradient-TLiquid, mixed-TLiquid, uniformFixedGradient-TLiquid, uniformMixed-TLiquid
                         gate: squareBendLiq's thermo, T's outlet fixedGradient 20 (the flow forward and reversed) or
-                        mixed (valueFraction 0.3, refValue 350). he's gradientEnergy and mixedEnergy take T's evaluate,
-                        in T, and Cpv(p_b, Tw) and he(p_b, Tref) from it at every EEqn
-                        (mixedEnergyFvPatchScalarField.C:118-128), and the thermo starts on the constructor's evaluate.
+                        mixed (valueFraction 0.3, refValue 350, refGradient 0 or 20), or their uniform forms. he's
+                        gradientEnergy and mixedEnergy take T's evaluate, in T, and Cpv(p_b, Tw) and he(p_b, Tref) from it
+                        at every EEqn (mixedEnergyFvPatchScalarField.C:118-128); the thermo starts on the constructor's
+                        evaluate, or on the uniform forms' `value` when given (uniformMixedFvPatchField.C:111-118).
                         Wrong: zeroGradient
 
 rows.py reads TYPES here (unit_types).
@@ -157,16 +158,37 @@ def b_oi_inflow_liquid(fx, base):
 
 
 def b_fg_liquid(fx, base):
-    """fixedGradient 20 with the flow forward and reversed. Wrong: zeroGradient"""
+    """fixedGradient 20 with the flow forward and reversed, and with a `value` its constructor does not read
+    (fixedGradientFvPatchField.C:88). Wrong: zeroGradient"""
     fg = 'type fixedGradient; gradient uniform 20;'
     return [liquid_arm(fx, 'T_outlet', fg, 'type zeroGradient;'),
-            liquid_arm(fx, 'T_outlet_inflow', fg, 'type zeroGradient;', reverse=True)]
+            liquid_arm(fx, 'T_outlet_inflow', fg, 'type zeroGradient;', reverse=True),
+            liquid_arm(fx, 'T_outlet_value', fg + ' value uniform 320;', 'type zeroGradient;')]
 
 
 def b_mixed_liquid(fx, base):
-    """mixed at valueFraction 0.3 and refValue 350. Wrong: zeroGradient"""
-    mx = 'type mixed; refValue uniform 350; refGradient uniform 0; valueFraction uniform 0.3; value uniform 300;'
-    return [liquid_arm(fx, 'T_outlet', mx, 'type zeroGradient;')]
+    """mixed at valueFraction 0.3 and refValue 350, refGradient 0, or 20 with the flow forward and reversed.
+    Wrong: zeroGradient"""
+    mx = 'type mixed; refValue uniform 350; refGradient uniform %s; valueFraction uniform 0.3; value uniform 300;'
+    return [liquid_arm(fx, 'T_outlet', mx % 0, 'type zeroGradient;'),
+            liquid_arm(fx, 'T_outlet_refGradient', mx % 20, 'type zeroGradient;'),
+            liquid_arm(fx, 'T_outlet_refGradient_inflow', mx % 20, 'type zeroGradient;', reverse=True)]
+
+
+def b_ufg_liquid(fx, base):
+    """uniformFixedGradient 20 with the flow forward and reversed, and starting on its `value` 320. Wrong: zeroGradient"""
+    ufg = 'type uniformFixedGradient; uniformGradient constant 20;'
+    return [liquid_arm(fx, 'T_outlet', ufg, 'type zeroGradient;'),
+            liquid_arm(fx, 'T_outlet_inflow', ufg, 'type zeroGradient;', reverse=True),
+            liquid_arm(fx, 'T_outlet_value', ufg + ' value uniform 320;', 'type zeroGradient;')]
+
+
+def b_umx_liquid(fx, base):
+    """uniformMixed at uniformValueFraction 0.3 and uniformValue 350, and starting on its `value` 320. Wrong: zeroGradient"""
+    umx = ('type uniformMixed; uniformValue constant 350; uniformGradient constant 0; '
+           'uniformValueFraction constant 0.3;')
+    return [liquid_arm(fx, 'T_outlet', umx, 'type zeroGradient;'),
+            liquid_arm(fx, 'T_outlet_value', umx + ' value uniform 320;', 'type zeroGradient;')]
 
 
 TYPES = {
@@ -181,4 +203,6 @@ TYPES = {
     'outletInlet-TInflowLiquid': ('ras', b_oi_inflow_liquid, 'rhoSimpleFoam', False),
     'fixedGradient-TLiquid': ('ras', b_fg_liquid, 'rhoSimpleFoam', True),
     'mixed-TLiquid': ('ras', b_mixed_liquid, 'rhoSimpleFoam', True),
+    'uniformFixedGradient-TLiquid': ('ras', b_ufg_liquid, 'rhoSimpleFoam', True),
+    'uniformMixed-TLiquid': ('ras', b_umx_liquid, 'rhoSimpleFoam', True),
 }
