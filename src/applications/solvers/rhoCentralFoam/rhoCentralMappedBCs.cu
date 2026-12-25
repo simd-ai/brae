@@ -7,6 +7,7 @@
 #include "mapped_patch_sampling.cuh"
 
 #include <cuda_runtime.h>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <typeinfo>
@@ -622,7 +623,18 @@ MappedPatches::MappedPatches(
         {
             throw std::runtime_error(who + "Unable to find outlet patch " + ha->outletPatch() + ".");
         }
-        if (oi <= static_cast<label>(pi))
+        // CONTROL BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_UNREFUSED=1: an outlet before it run on its last stored T, unrefused
+        static const bool unrefused = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_UNREFUSED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_UNREFUSED INJECTED: a heat addition whose outlet "
+                            "comes first runs unrefused; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        if (oi <= static_cast<label>(pi) && !unrefused)
         {
             throw std::runtime_error(who + "its outlet '" + ha->outletPatch() + "' does not come after it in the boundary: "
                                      "at e.correctBoundaryConditions() (rhoCentralFoam.C:265) and the e matrix's "

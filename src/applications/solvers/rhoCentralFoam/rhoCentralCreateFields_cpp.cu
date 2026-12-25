@@ -5,6 +5,8 @@
 #include "foam_field_reader.cuh"
 #include "geometric_field.cuh"
 
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -163,6 +165,34 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         }
     }
     evaluatePatches(pf.T, s.T, cs, s.TB);
+    // ...but a uniformFixedGradient or uniformMixed T with a `value` keeps it until its first update, as U's below
+    // (uniformFixedGradientFvPatchField.C:73-80, uniformMixedFvPatchField.C:111-118); the thermo and :265 read it
+    {
+        // CONTROL BRAE_CONTROL_RCF_T_START_VALUE_EVALUATED=1: such a T evaluated from the start, as before
+        static const bool evaluated = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RCF_T_START_VALUE_EVALUATED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RCF_T_START_VALUE_EVALUATED INJECTED: a uniformFixedGradient or "
+                            "uniformMixed T evaluated from the start; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        const FieldData<scalar> Tfd = evaluated ? FieldData<scalar>() : readField<scalar>(dir + "/T");
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size() && !evaluated; ++pi)
+        {
+            if (cs.coupledPatch(pi)) continue;
+            const FvPatch& p = cs.patches[pi];
+            const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
+            if (d && d->hasValue && pf.T.boundary[pi]->keepsFileValue())
+                for (label i = 0; i < p.size; ++i)
+                    s.TB[static_cast<std::size_t>(k0 + i)] = d->valueUniform ? d->uniformValue
+                                                                            : d->values[static_cast<std::size_t>(i)];
+            k0 += p.size;
+        }
+    }
     // timeVaryingMappedFixedValue on U keeps the file's `value` until its first updateCoeffs, :232's (the dictionary
     // constructor maps only without one, timeVaryingMappedFixedValueFvPatchField.C:69-76), and :221's fvc::grad(U) and the
     // first step's fluxes read it; the CUDA arm sets the mapped values at :232 (rhoCentralMappedBCs.cuh). The class's
