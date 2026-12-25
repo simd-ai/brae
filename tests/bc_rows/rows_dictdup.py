@@ -123,9 +123,11 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             unspent on it (entryIO.C:193-212). include: `#default #include "fvSolutionExtra"`, the file a
                             second relaxationFactors, merged. Wrong: the first alone. inputMode: `#default #inputMode
                             protect` and `_u 1;` before the second block, kept out. Wrong: merged. remove: `#default
-                            #remove U` in a third relaxationFactors' equations, U back to ".*". merge: `#merge #remove k`
-                            after a k 0.5, k back to ".*". Wrong: the entry kept. schemes: `#default #include
-                            "fvSchemesExtra"`, the repeatedBlock arm's second divSchemes, merged. Wrong: the first alone
+                            #remove U` after the second block's U, the first's kept. merge: `#merge #remove k` after a
+                            k 0.5 there, k the first's ".*". Wrong: the entry kept. A repeated block is read as a new
+                            dictionary, then merged (entryIO.C:364-370), so its #remove drops its own entries only.
+                            schemes: `#default #include "fvSchemesExtra"`, the repeatedBlock arm's second divSchemes,
+                            merged. Wrong: the first alone
   fvSolution-discardedMode  an #inputMode inside a block that #inputMode protect or #default discards as a repeat is not
                             run (entryIO.C:317-336). default: `#default _b { #inputMode protect }`, then `_x 0.6; _x
                             0.5;` and `".*" $_x` in a second relaxationFactors: merged, 0.5. Wrong: 0.6. Refused by
@@ -138,12 +140,13 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             `$/_v/u`, slashKeyword `$/_lib/strong;`, relativeKeyword `$_lib/strong;`, dotKeyword
                             `$_alt.strong;` where `_alt` is a block, dotdotValue `$..r`, schemesSlash `$/_s/conv` in
                             divSchemes. OpenFOAM's foamDictionary -expand reads each as the scoped entry
-  fvSolution-keywordRefused  a `$` keyword OpenFOAM cannot use. value (stop): `$_x;` naming a value, patternLeaf (stop):
-                            `$_r;` beside a ".*" leaf that matches it first: "Attempt to return primitive entry ... as a
-                            sub-dictionary" (primitiveEntry.C:292-298). namesDictionary (stop): `$_n {` naming a block:
-                            "Attempt to return stream of primitives from a dictionary entry" (dictionaryEntry.C:70-75).
-                            namesExisting: `$_n {` naming equations in a relaxationFactors that holds it, where OpenFOAM
-                            warns "Attempt to add entry", ends the block's read and stops at its `}`: refused by name
+  fvSolution-keywordRefused  a `$` keyword OpenFOAM cannot use. value (stop): `_y { $_x; }`, _x a value, patternLeaf
+                            (stop): `$_r;` beside a ".*" leaf in _y that matches it first: "Attempt to return primitive
+                            entry ... as a sub-dictionary" (primitiveEntry.C:292-298). namesDictionary (stop): `$_n {`
+                            naming a block: "Attempt to return stream of primitives from a dictionary entry"
+                            (dictionaryEntry.C:70-75). namesExisting: `$_n {` naming equations in a relaxationFactors
+                            that holds it, where OpenFOAM warns "Attempt to add entry", ends the block's read and stops
+                            at its `}`: refused by name
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -618,10 +621,9 @@ def b_one_entry_directive(fx, base):
                                         'fvSolutionExtra': second}, {'fvSolution': v}),
             system_arm('inputMode', 'U', {'fvSolution': v + '#default #inputMode protect\n_u 1;\n' + second},
                        {'fvSolution': v + '_u 1;\n' + second}),
-            system_arm('remove', 'U', {'fvSolution': v + second
-                                       + 'relaxationFactors { equations { #default #remove U } }\n'},
+            system_arm('remove', 'U', {'fvSolution': v + 'relaxationFactors { equations { %s #default #remove U } }\n' % eq},
                        {'fvSolution': v + second}),
-            system_arm('merge', 'k', {'fvSolution': v + k + 'relaxationFactors { equations { #merge #remove k } }\n'},
+            system_arm('merge', 'k', {'fvSolution': v + 'relaxationFactors { equations { k 0.5; #merge #remove k } }\n'},
                        {'fvSolution': v + k}),
             system_arm('schemes', 'U', {'fvSchemes': s + '#default #include "fvSchemesExtra"\n',
                                         'fvSchemesExtra': second_block(fx)}, {'fvSchemes': s})]
@@ -686,11 +688,9 @@ def b_keyword_refused(fx, base):
     entry the dictionary holds, refused by name"""
     v = solution(fx)
     prim = r'Attempt to return primitive entry'
-    return [stop_arm('value', 'k', {'fvSolution': v + '_x 0.5;\nrelaxationFactors { equations { $_x; } }\n'}, prim,
+    return [stop_arm('value', 'k', {'fvSolution': v + '_x 0.5;\n_y { $_x; }\n'}, prim,
                      'a keyword substitution of a value takes it as a dictionary'),
-            stop_arm('patternLeaf', 'k', {'fvSolution': v + '_r { k 0.5; }\n'
-                                                            'relaxationFactors { equations { ".*" 0.6; $_r; } '
-                                                            '}\n'}, prim,
+            stop_arm('patternLeaf', 'k', {'fvSolution': v + '_r { k 0.5; }\n_y { ".*" 0.6; $_r; }\n'}, prim,
                      'the ".*" leaf matches `_r` first, and a keyword substitution takes it as a dictionary'),
             stop_arm('namesDictionary', 'k', {'fvSolution': v + '_n { a 1; }\nrelaxationFactors { $_n { ".*" 0.5; } }\n'},
                      r'Attempt to return stream of primitives from a dictionary entry',
