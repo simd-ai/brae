@@ -37,8 +37,10 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-TStart  (rhoSimpleFoam) T's outlet outletInlet, every outlet face outflow. Arm T_outlet: outletValue 300,
                       `value` 200. Arm T_outlet_novalue: outletValue 200, no `value`, so the cells' (300). The thermo
                       is constructed on that start (heThermo.C:79, heRhoThermo.C:102-142): rho and psi on the outlet
-                      until the first energy assembly's switch. Wrong: `value` at the outletValue. The OF-mirror
-                      (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) refuses outletInlet on T by name
+                      until the first energy assembly's switch. Wrong: `value` at the outletValue. Started at the
+                      outletValue, the default path was 1.2e-02 and 5.4e-03 from OpenFOAM at step 20; from the stored
+                      value 3.0e-13 and 6.3e-13. The OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) refuses
+                      outletInlet on T by name
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
