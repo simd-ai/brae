@@ -213,7 +213,8 @@ private:
         DeviceBuffer<T> view;
         std::string name;
     };
-    // FNV-1a over the bytes
+    // FNV-1a over 8-byte words, then the tail bytes. Only a filter: put() confirms every match byte for byte. Byte by byte
+    // it took ~6 s of a 10M-cell aerofoil's start-up, whose empty patches hold 20M faces
     template <typename T>
     static std::uint64_t hashOf(
         const std::vector<T>& h)
@@ -221,7 +222,15 @@ private:
         std::uint64_t x = 1469598103934665603ULL;
         const unsigned char* b = reinterpret_cast<const unsigned char*>(h.data());
         const std::size_t n = h.size() * sizeof(T);
-        for (std::size_t i = 0; i < n; ++i)
+        const std::size_t words = n / sizeof(std::uint64_t);
+        for (std::size_t i = 0; i < words; ++i)
+        {
+            std::uint64_t w;
+            std::memcpy(&w, b + i * sizeof(std::uint64_t), sizeof(w));
+            x ^= w;
+            x *= 1099511628211ULL;
+        }
+        for (std::size_t i = words * sizeof(std::uint64_t); i < n; ++i)
         {
             x ^= b[i];
             x *= 1099511628211ULL;
