@@ -3010,9 +3010,10 @@ inline void sayOnce(const std::string& what)
 class Reader
 {
 public:
-    // `included`: the text holds an #include brae read in place, its bounds not kept
-    Reader(const std::string& text, const std::string& name, bool included)
-        : s_(text), name_(name), included_(included), t_(tokens(text))
+    // `included`: the text holds an #include brae read in place, its bounds not kept; `paths`: a `${a/b}` keyword
+    // substituted where it names a dictionary read before it
+    Reader(const std::string& text, const std::string& name, bool included, bool paths = false)
+        : s_(text), name_(name), included_(included), paths_(paths), t_(tokens(text))
     {
     }
 
@@ -3101,6 +3102,7 @@ private:
     const std::string& s_;
     const std::string& name_;
     const bool included_;
+    const bool paths_;
     std::vector<Token> t_;
     std::size_t p_ = 0;
     // entry::globalInputMode: set by #inputMode, kept across sub-dictionaries and #include (dictionaryIO.C:77-119)
@@ -3247,6 +3249,86 @@ private:
         }
     }
 
+    // the dictionary a `${a/b}` or `${../a}` keyword names among those read so far, found as dictionarySearch.C:170-260
+    // finds it with a word at each level; null where that search fails, a pattern could match, or it holds a `$` left
+    const Node* pathDict(const std::string& w) const
+    {
+        if (w.size() < 4 || w[1] != '{' || w.back() != '}')
+        {
+            return nullptr;
+        }
+        const std::string path = w.substr(2, w.size() - 3);
+        if (path.find('/') == std::string::npos || path.find_first_of("$\"'{}#") != std::string::npos)
+        {
+            return nullptr;
+        }
+        std::vector<const Node*> chain(open_.begin(), path[0] == '/' ? open_.begin() + 1 : open_.end());
+        std::vector<std::string> parts;
+        for (std::size_t a = 0; a <= path.size(); )
+        {
+            const std::size_t b = std::min(path.find('/', a), path.size());
+            if (b > a)
+            {
+                parts.push_back(path.substr(a, b - a));
+            }
+            a = b + 1;
+        }
+        if (parts.empty() || parts.back() == "." || parts.back() == "..")
+        {
+            return nullptr;
+        }
+        for (const std::string& c : parts)
+        {
+            if (c == "..")
+            {
+                if (chain.size() < 2)
+                {
+                    return nullptr;
+                }
+                chain.pop_back();
+            }
+            else if (c != ".")
+            {
+                const Node& at = *chain.back();
+                const long i = find(at, c);
+                if (i < 0 || !at.entries[static_cast<std::size_t>(i)].isDict)
+                {
+                    return nullptr;
+                }
+                chain.push_back(at.entries[static_cast<std::size_t>(i)].dict.get());
+            }
+        }
+        return settled(*chain.back()) ? chain.back() : nullptr;
+    }
+
+    // no `$` left in the dictionary or below
+    static bool settled(const Node& node)
+    {
+        for (const Entry& e : node.entries)
+        {
+            if (e.opaque || (e.isDict && !settled(*e.dict)))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // a copy that shares no sub-dictionary with the original
+    static Node cloned(const Node& node)
+    {
+        Node out;
+        for (Entry e : node.entries)
+        {
+            if (e.dict)
+            {
+                e.dict = std::make_shared<Node>(cloned(*e.dict));
+            }
+            out.entries.push_back(std::move(e));
+        }
+        return out;
+    }
+
     static long find(const Node& node, const std::string& key)
     {
         for (std::size_t i = 0; i < node.entries.size(); ++i)
@@ -3292,6 +3374,31 @@ private:
             Entry e;
             e.opaque = true;
             const std::string v = value();
+            // dictionary::substituteScopedKeyword (dictionary.C:415-444): the named dictionary's entries added here
+            const Node* from = (paths_ && v.empty()) ? pathDict(w) : nullptr;
+            if (from != nullptr)
+            {
+                const Node copy = cloned(*from);
+                const bool merging = mode == Mode::merge || mode == Mode::overwrite;
+                for (const Entry& x : copy.entries)
+                {
+                    const long i = find(node, x.key);
+                    if (i < 0)
+                    {
+                        node.entries.push_back(x);
+                    }
+                    else if (merging && node.entries[static_cast<std::size_t>(i)].isDict && x.isDict)
+                    {
+                        merge(*node.entries[static_cast<std::size_t>(i)].dict, *x.dict);
+                    }
+                    else if (merging)
+                    {
+                        replace(node, static_cast<std::size_t>(i), x);
+                    }
+                }
+                needed_ = true;
+                return true;
+            }
             e.value = v.empty() ? w : w + " " + v;
             node.entries.push_back(std::move(e));
             if (opaque_.empty())
@@ -4310,7 +4417,7 @@ inline std::string resolveControlDictEntries(const std::string& text, const std:
     }
     try
     {
-        return dictEntries::Reader(text, name, included).resolve();
+        return dictEntries::Reader(text, name, included, true).resolve();
     }
     catch (const dictEntries::AsWritten&)
     {
