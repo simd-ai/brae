@@ -2334,7 +2334,15 @@ InterFields buildInterFields(const std::string&          caseDir,
     f.phi = readPhiIfPresent(startDir, patches, m.nInternalFaces(),
                              fvc::flux(f.U, m, g, patches), &f.phiWasRead);
     // ...AND EVERY PATCH THAT DECIDES INFLOW FROM OUTFLOW BY IT LEARNS IT. See pushFluxToPatches.
-    pushFluxToPatches(f, patches);
+    // U's only at the closing push: validate()'s grad(U) takes the constructor's valueFraction
+    // (atmBoundaryLayerInletVelocityFvPatchVectorField.C:69, inletOutletFvPatchField.C:79)
+    static const bool uToldEarly = std::getenv("BRAE_CONTROL_INTER_VALIDATE_U_TOLD") != nullptr;
+    if (uToldEarly)
+    {
+        std::printf("CONTROL BRAE_CONTROL_INTER_VALIDATE_U_TOLD INJECTED: U's patches learn phi before validate()\n");
+        std::fflush(stdout);
+    }
+    pushFluxToPatches(f, patches, /*uCoefficientsKept=*/!uToldEarly);
 
     // --- the mixture --------------------------------------------------------------------------
     // 2: rho from the RAW alpha, mu and nu from the CLAMPED one -- see two_phase_mixture_cpp.cuh.
