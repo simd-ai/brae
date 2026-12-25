@@ -158,13 +158,15 @@ def b_heat_clip(fx, base):
 
 
 # a mixed-family outlet T: the heat addition reads what the last thermo.correct() kept (heRhoThermo.C:112), the last
-# EEqn's Tw.evaluate(). Wrong: the inlet fixed at 300, the same outlet
-def heat_outlet(fx, name, outlet, reverse=False):
+# EEqn's Tw.evaluate(), and before the first EEqn the stored `value`. Wrong: the inlet fixed at 300, the same outlet; for
+# a start arm, the outlet's `value` at the cells'
+def heat_outlet(fx, name, outlet, reverse=False, wrong_outlet=None):
     q = 1e4 if fx['fluid'] == 'compressible' else 3e5
     heat = ('type outletMappedUniformInletHeatAddition; outletPatch outlet; Q %r; TMin 250; TMax 500; '
             'value uniform 300;' % q)
-    a = rows.arm(name, 'T', 'inlet', [('T', 'inlet', heat), ('T', 'outlet', outlet)],
-                 [('T', 'inlet', 'type fixedValue; value uniform 300;'), ('T', 'outlet', outlet)])
+    wrong = ([('T', 'inlet', heat), ('T', 'outlet', wrong_outlet)] if wrong_outlet else
+             [('T', 'inlet', 'type fixedValue; value uniform 300;'), ('T', 'outlet', outlet)])
+    a = rows.arm(name, 'T', 'inlet', [('T', 'inlet', heat), ('T', 'outlet', outlet)], wrong)
     if reverse:
         rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
         a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
@@ -172,8 +174,13 @@ def heat_outlet(fx, name, outlet, reverse=False):
     return a
 
 
+IO = 'type inletOutlet; inletValue uniform 300;'
+OI = 'type outletInlet; outletValue uniform 350;'
+
+
 def b_heat_io_outlet(fx, base):
-    return [heat_outlet(fx, 'T_inlet', 'type inletOutlet; inletValue uniform 300; value uniform 300;')]
+    return [heat_outlet(fx, 'T_inlet', IO + ' value uniform 300;'),
+            heat_outlet(fx, 'T_inlet_start', IO + ' value uniform 320;', wrong_outlet=IO + ' value uniform 300;')]
 
 
 def b_heat_mixed_outlet(fx, base):
@@ -182,7 +189,34 @@ def b_heat_mixed_outlet(fx, base):
 
 
 def b_heat_oi_outlet_inflow(fx, base):
-    return [heat_outlet(fx, 'T_inlet', 'type outletInlet; outletValue uniform 350;', reverse=True)]
+    return [heat_outlet(fx, 'T_inlet', OI, reverse=True),
+            heat_outlet(fx, 'T_inlet_start', OI + ' value uniform 200;', reverse=True,
+                        wrong_outlet=OI + ' value uniform 300;')]
+
+
+# ...and the heat addition on `outlet` reading `inlet`, which comes first in the boundary: he's patches update in that
+# order (fvMatrix.C:396), so the heat addition reads this EEqn's Tw.evaluate() of the inlet (mixedEnergyFvPatchScalar
+# Field.C:118, gradientEnergyFvPatchScalarField.C:109), a uniformFixedGradient's stored `value` evaluated too. The flow
+# reversed, so `inlet` is the outflow, but for outletInlet, which runs on inflow. Wrong: the outlet fixed at 300
+def heat_first(fx, name, inlet, reverse=True):
+    q = 1e4 if fx['fluid'] == 'compressible' else 3e5
+    heat = ('type outletMappedUniformInletHeatAddition; outletPatch inlet; Q %r; TMin 250; TMax 500; '
+            'value uniform 300;' % q)
+    a = rows.arm(name, 'T', 'outlet', [('T', 'outlet', heat), ('T', 'inlet', inlet)],
+                 [('T', 'outlet', 'type fixedValue; value uniform 300;'), ('T', 'inlet', inlet)])
+    if reverse:
+        rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
+        a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
+        a['internal'] = {'U': rev}
+    return a
+
+
+def b_heat_first(fx, base):
+    mx = 'type mixed; refValue uniform 350; refGradient uniform 0; valueFraction uniform 0.3; value uniform 300;'
+    return [heat_first(fx, 'T_outlet_io', IO + ' value uniform 300;'),
+            heat_first(fx, 'T_outlet_mixed', mx),
+            heat_first(fx, 'T_outlet_oi', OI, reverse=False),
+            heat_first(fx, 'T_outlet_ufg', 'type uniformFixedGradient; uniformGradient constant 0; value uniform 320;')]
 
 
 # requireMatch false on nearestPatchFaceAMI (mappedPatchBase.C:1069-1076 reads it, calcAMI passes it to the AMI, .C:1132):
@@ -371,10 +405,11 @@ TYPES = {
     'timeVaryingMappedFixedValue-perturb': ('any', b_tvm_perturb, ALL, True),
     'timeVaryingMappedFixedValue-pointsName': ('any', b_tvm_points_name, ALL, True),
     'outletMappedUniformInletHeatAddition-clip': ('any', b_heat_clip, 'rhoSimpleFoam rhoCentralFoam', True),
-    'outletMappedUniformInletHeatAddition-inletOutletOutlet': ('ras', b_heat_io_outlet, 'rhoSimpleFoam', False),
-    'outletMappedUniformInletHeatAddition-mixedOutlet': ('ras', b_heat_mixed_outlet, 'rhoSimpleFoam', False),
+    'outletMappedUniformInletHeatAddition-inletOutletOutlet': ('ras', b_heat_io_outlet, 'rhoSimpleFoam', True),
+    'outletMappedUniformInletHeatAddition-mixedOutlet': ('ras', b_heat_mixed_outlet, 'rhoSimpleFoam', True),
     'outletMappedUniformInletHeatAddition-outletInletOutletInflow': ('ras', b_heat_oi_outlet_inflow, 'rhoSimpleFoam',
-                                                                     False),
+                                                                     True),
+    'outletMappedUniformInletHeatAddition-outletFirst': ('ras', b_heat_first, 'rhoSimpleFoam', True),
     'mappedField-requireMatchFalse': ('any', b_mapped_field_no_match, ALL, True),
     'mappedMixedField-requireMatchFalse': ('any', b_mapped_mixed_field_no_match, ALL, True),
 }
