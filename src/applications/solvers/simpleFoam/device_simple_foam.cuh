@@ -2247,6 +2247,23 @@ public:
     // 1 on the faces whose T patch does not fix its value, which the EEqn's thermo.correct() inverts from their own T_b
     // (deviceThermoTBoundary's `inverted`); DeviceBoundary face order
     void setInvertedBoundaryT(const std::vector<label>& mask) { TInverted_.copyFrom(mask); }
+    // The thermo constructor's calculate on those faces, seeded with T_b as read (heRhoThermo.C:102-142), ThermoTStop
+    // where OpenFOAM's stops. CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED=1: the cells only, as before
+    void thermoConstructBoundary()
+    {
+        if (!compressible_ || tc_.model == ThermoModel::liquidH2O
+            || TInverted_.size() != static_cast<std::size_t>(dbHe_.n)) return;
+        static const bool unInverted = [] {
+            const bool on = std::getenv("BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED") != nullptr;
+            if (on) std::printf("CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED INJECTED: the thermo's "
+                                "construction inverts the cells only, not T_b where T's patch does not fix it\n");
+            return on;
+        }();
+        if (unInverted) return;
+        DeviceBuffer<scalar> Tb;
+        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
+        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb, &TInverted_);
+    }
     // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
     // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
     // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.

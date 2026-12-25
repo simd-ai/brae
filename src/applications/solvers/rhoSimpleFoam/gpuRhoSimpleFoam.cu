@@ -1701,6 +1701,7 @@ int main(int argc, char** argv)
         try
         {
             deviceThermoCorrect(th, solver.pDevice(), tc);
+            solver.thermoConstructBoundary();
         }
         catch (const ThermoTStop& e)
         {
