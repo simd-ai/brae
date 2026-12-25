@@ -520,13 +520,17 @@ pimpleFoam/sixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 2.971e-11 (
 pimpleFoam/slip	job 6737824 on b3bbe180: gate 9.945e-12 (p internal)
 pimpleFoam/solverNorm	job 7278873 on 8196af0e: gate 1.397e-10 (p internal) (worst of 6 arms)
 pimpleFoam/solverNorm-LM	job 7278873 on 8196af0e: gate 1.136e-11 (p internal) (worst of 3 arms)
+pimpleFoam/solverNorm-LM-outer	job 7291025 on 6033d44b: gate 1.468e-11 (p internal) (worst of 6 arms)
 pimpleFoam/solverNorm-Maxwell	job 7288803 on 1a58941d: gate 2.090e-12 (p internal) (worst of 2 arms)
 pimpleFoam/solverNorm-SpalartAllmaras	job 7288803 on 1a58941d: gate 1.098e-11 (p internal)
+pimpleFoam/solverNorm-SpalartAllmaras-outer	job 7291025 on 6033d44b: gate 1.703e-11 (p internal) (worst of 3 arms)
 pimpleFoam/solverNorm-kEpsilon	job 7278873 on 8196af0e: gate 1.814e-12 (p internal)
 pimpleFoam/solverNorm-outer	job 7288803 on 1a58941d: gate 4.188e-12 (p internal) (worst of 2 arms)
 pimpleFoam/solverNorm-outer-kEpsilon	job 7288803 on 1a58941d: gate 2.424e-11 (p internal) (worst of 2 arms)
 pimpleFoam/solverNorm-pFinal	job 7278873 on 8196af0e: gate 1.542e-11 (p internal)
 pimpleFoam/solverNorm-pcorr	job 7288803 on 1a58941d: gate 1.377e-11 (p internal)
+pimpleFoam/solverNorm-pcorr-iterating	job 7291025 on 6033d44b: gate 8.181e-12 (p internal) (worst of 3 arms)
+pimpleFoam/solverNorm-pcorr-nonOrth	job 7291025 on 6033d44b: gate 7.836e-12 (p internal) (worst of 3 arms)
 pimpleFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
 pimpleFoam/solverNorm-refused-motionBase	job 7288803 on 1a58941d: 1 refusal arm, brae stops and names it
 pimpleFoam/solverNorm-refused-velocityMotion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
