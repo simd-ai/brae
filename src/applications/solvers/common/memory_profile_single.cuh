@@ -27,6 +27,8 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         {"BRAE_MEMX_ALLOC_SPLIT", "1"},
         {"BRAE_MEMX_ALLOC_SPLIT_MIB", "2"},
     };
+    // the host heap's free pages back to the kernel at the loop's start and after its first step
+    t["BRAE_MEMX_HOST_TRIM"] = "1";
     if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
     {
         // DeviceSimpleSolver's persistent buffers: arrays no reader of the case takes, or that hold a copy of another's bytes.
@@ -41,6 +43,8 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         t["BRAE_MEMX_PERSIST_PCORR"] = "1";
         t["BRAE_MEMX_PERSIST_CODED_CF"] = "1";
         t["BRAE_MEMX_PERSIST_EXTRAP"] = "1";
+        // the boundaries' all-zero state arrays that nothing writes as views of one zero block, checked every step
+        t["BRAE_MEMX_STORE3_STATE_ZERO"] = "1";
         // the turbulence closures' and the scalar transport's temporaries, each back to the pool at its last read
         t["BRAE_MEMX_TURB_RELEASE"] = "1";
         t["BRAE_MEMX_TURB_ASM"] = "1";
@@ -80,6 +84,13 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         // the transient step's end is the pool's step end, as interFoam's device loop has it always: a block or slab idle
         // for BRAE_POOL_KEEP_STEPS steps goes back to the driver
         t["BRAE_MEMX_POOL_TRIM"] = "1";
+        if (solver == "pimpleFoam")
+        {
+            // the old levels aged by swapping buffers; the second old levels and p's prevIter back to the pool after their
+            // last reader in the step, the next step ageing them into place again
+            t["BRAE_MEMX_FIELDS_AGE_SWAP"] = "1";
+            t["BRAE_MEMX_FIELDS_STEP_RELEASE"] = "1";
+        }
         return t;
     }
     throw std::logic_error("brae: no memory profile table for the solver " + solver);

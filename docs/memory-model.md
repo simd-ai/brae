@@ -47,7 +47,10 @@ computed value: each has a gate that compares every written file, byte for byte,
 | finest AMG rows without their source list (`PRESS_FINE_SRC`) | on | on | on | | |
 | PCG graph on the solver's own pressure buffers (`PRESS_FEED`) | on | on | on | | |
 | Gauss-Seidel descending walk and residual (`GS_LEAN_LEVELS`, `GS_LEAN_NORM`) | on | on | on | on | on |
-| unread persistent buffers (`FIELDS_*`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
+| unread persistent buffers (`FIELDS_BND_COMP0`, `FIELDS_CONST_DROP`, `FIELDS_ONES_SHARED`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
+| all-zero boundary state arrays as views of one zero block, checked every step (`STORE3_STATE_ZERO`) | on | on | on | | |
+| old levels aged by a swap; second old levels and prevIter released after their last reader (`FIELDS_AGE_SWAP`, `FIELDS_STEP_RELEASE`) | | on | | | |
+| host heap trimmed at the loop's start and after the first step (`HOST_TRIM`) | on | on | on | on | on |
 | turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
 | momentum temporaries, grad(p), the momentum matrix, grad(U) (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
 
