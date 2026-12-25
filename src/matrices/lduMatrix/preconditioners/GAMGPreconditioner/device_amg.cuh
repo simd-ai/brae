@@ -391,11 +391,6 @@ struct AMGData {
     // amgReleaseValues: the values are with the pool, and the sizes to take them again at, in amgForEachValue's order
     bool valuesReleased = false;
     std::vector<std::size_t> releasedSizes;
-    // A CALLER'S CHOICE (coarseUpperTransient): a coarse grid whose products the double cycle takes from its rows (and the
-    // coarsest, when its dense factorisation solves it) reads its cUpper only inside amgGalerkin -- the next grid's Galerkin, its
-    // own rows' gather, the factorisation -- so amgGalerkin hands it back at its end and takes it again at its start. For the direct
-    // double weighted-Jacobi cycle with no coupled pair; refused by name otherwise. A grid of face-form products keeps its own
-    bool coarseUpperTransient = false;
     std::unique_ptr<AMGGraphCache> gcache;                      // cached V-cycle graph (capture once, replay)
     std::unique_ptr<AMGGraphCache> gcacheF;                     // cached FP32 V-cycle graph (#7 mixed precision)
     std::unique_ptr<PCGGraphCache> pcgCache;                    // cached device-resident PCG WHILE-body graph (#6); per-solver lifetime

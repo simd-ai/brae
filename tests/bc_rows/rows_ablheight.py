@@ -33,7 +33,10 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    (the velocity's under kOmegaSST, -initABLFalseRestartSST). Wrong: fixedValue at that
                                    value. interFoam runs omega's two and k's under kOmegaSST (-initABLFalseSST): F1's
                                    patch snGrad is (refValue - cell) deltaCoeffs, k's at its constructor's valueFraction
-                                   1 and omega's after its switch, not the stored value's (mixedFvPatchField.C:255-262)
+                                   1 and omega's after its switch, not the stored value's (mixedFvPatchField.C:255-262).
+                                   rhoSimpleFoam and rhoCentralFoam run omega's two and k's too, and k's restarted under
+                                   kOmegaSST (-initABLFalseRestartSST, with interFoam); rhoCentralFoam the velocity's
+                                   two, whose validate() takes grad(U) from the patch's stored value (gaussGrad.C:100)
 
 simpleFoam's kOmegaSST run with the lowest face below d flows out of that face (U -1033 there at step 1) and carries
 where a linear solve stops forward. OpenFOAM against itself with only its p solver changed, GAMG to PCG-DIC at the
@@ -200,6 +203,7 @@ def b_restart_off(field):
 
 
 SP = 'simpleFoam pimpleFoam'
+RIR = 'rhoSimpleFoam interFoam rhoCentralFoam'
 
 TYPES = {
     'atmBoundaryLayerInletVelocity-belowD': ('ke', b_below('U'), SP, False),
@@ -214,13 +218,14 @@ TYPES = {
     'atmBoundaryLayerInletEpsilon-belowDminusZ0': ('ke', b_refused('epsilon'), SP, False),
     'atmBoundaryLayerInletK-initABLFalse': ('ke', b_init_false('k'), SP, False),
     'atmBoundaryLayerInletEpsilon-initABLFalse': ('ke', b_init_false('epsilon'), SP, False),
-    'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP + ' interFoam', False),
-    'atmBoundaryLayerInletVelocity-initABLFalseRestartSST': ('ras', b_restart_off('U'), SP, True),
+    'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP + ' ' + RIR, False),
+    'atmBoundaryLayerInletVelocity-initABLFalseRestartSST': ('ras', b_restart_off('U'), SP + ' rhoCentralFoam', True),
     'atmBoundaryLayerInletK-initABLFalseRestart': ('ke', b_restart_off('k'), SP, True),
     'atmBoundaryLayerInletEpsilon-initABLFalseRestart': ('ke', b_restart_off('epsilon'), SP, True),
-    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP + ' interFoam', True),
-    'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP, False),
-    'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP + ' interFoam', False),
+    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP + ' ' + RIR, True),
+    'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP + ' rhoCentralFoam', False),
+    'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP + ' ' + RIR, False),
+    'atmBoundaryLayerInletK-initABLFalseRestartSST': ('ras', b_restart_off('k'), RIR, True),
 }
 
 # rhoSimpleFoam's forms (the rho fixtures), but the velocity's under kOmegaSST below d, where OpenFOAM stops (-belowDSSTStop)

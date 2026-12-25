@@ -11,6 +11,7 @@ interFoam/angularOscillatingDisplacement	job 6783729 on c42c7be6: gate 7.124e-13
 interFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 4.323e-10 (U outlet)
 interFoam/atmBoundaryLayerInletEpsilon-zDirScaled	job 7181186 on 0f1ee2c3: worst 4.323e-10 (U outlet)
 interFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
+interFoam/atmBoundaryLayerInletK-initABLFalseRestartSST	job 7291110 on bc6d9f96: gate 9.418e-10 (nut internal), restart 3.366e-09
 interFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7283932 on ea24d123: gate 9.444e-10 (nut internal)
 interFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418e-10 (nut internal)
@@ -116,6 +117,7 @@ interFoam/freestreamPressure-useImplicit	job 6893220 on ba50bd17: gate 1.015e-09
 interFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 1.015e-09 (U top)
 interFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.015e-09 (U top), restart 9.732e-10
 interFoam/inletOutlet	job 6737824 on b3bbe180: gate 3.253e-10 (U outlet)
+interFoam/inletOutlet-kRestartSST	job 7291110 on bc6d9f96: gate 8.941e-10 (nut internal), restart 1.958e-09
 interFoam/interfaceCompression	job 6737824 on b3bbe180: gate 1.892e-09 (U top)
 interFoam/interstitialInletVelocity	job 6793774 on d0a1464f: gate 3.633e-10 (p_rgh inlet), restart 3.638e-10
 interFoam/kEpsilonCoeffs-flat	job 6891030 on 57187676: gate 3.858e-10 (U outlet)
@@ -179,6 +181,7 @@ interFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 9.869e-10 (nut 
 interFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 9.505e-10 (nut internal), restart 1.537e-09
 interFoam/oscillatingDisplacement	job 6783729 on c42c7be6: gate 9.055e-13 (Uf internal), restart 6.397e-13
 interFoam/outletInlet	job 6737824 on b3bbe180: gate 5.442e-10 (U internal)
+interFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 2.261e-09 (nut outlet) (worst of 2 arms)
 interFoam/outletInlet-kStart	job 7283932 on ea24d123: gate 8.798e-10 (nut internal)
 interFoam/outletInlet-omegaSnGrad	job 7283932 on ea24d123: gate 1.964e-09 (nut outlet)
 interFoam/outletMappedUniformInlet	job 6824070 on 56ad3eaa: gate 9.189e-10 (U outlet), restart 7.904e-10
@@ -615,11 +618,17 @@ rhoCentralFoam/activePressureForceBaffleVelocity	job 6826694 on 08e80fbc: gate 1
 rhoCentralFoam/advective	job 6788949 on 7b0709d1: gate 8.189e-14 (p internal) (worst of 2 arms), restart 8.044e-14
 rhoCentralFoam/angularOscillatingVelocity	job 6783729 on c42c7be6: gate 2.169e-12 (meshPhi outlet), restart 3.124e-12
 rhoCentralFoam/atmBoundaryLayerInletK	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
+rhoCentralFoam/atmBoundaryLayerInletK-initABLFalseRestartSST	job 7291110 on bc6d9f96: gate 8.356e-12 (p internal), restart 8.358e-12
+rhoCentralFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7291110 on bc6d9f96: gate 1.017e-11 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletOmega	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
+rhoCentralFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7291110 on bc6d9f96: gate 1.386e-11 (p internal)
+rhoCentralFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7294128 on e4d13de6: gate 8.356e-12 (p internal), restart 8.358e-12
 rhoCentralFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
+rhoCentralFoam/atmBoundaryLayerInletVelocity-initABLFalseRestartSST	job 7291110 on bc6d9f96: gate 8.356e-12 (p internal), restart 8.360e-12
+rhoCentralFoam/atmBoundaryLayerInletVelocity-initABLFalseSST	job 7291110 on bc6d9f96: gate 2.571e-11 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity-negativeUref	job 7181186 on 0f1ee2c3: worst 5.489e-12 (alphat internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity-zDirScaled	job 7181186 on 0f1ee2c3: worst 8.356e-12 (p internal)
 rhoCentralFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 6.305e-13 (alphat top)
@@ -896,14 +905,15 @@ rhoSimpleFoam/atmBoundaryLayerInletK-belowD	job 7284225 on c42b119e: gate 1.973e
 rhoSimpleFoam/atmBoundaryLayerInletK-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's profile is NaN
 rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalse	job 7284225 on c42b119e: gate 3.590e-13 (epsilon bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseRestart	job 7284225 on c42b119e: gate 4.486e-13 (epsilon bottom), restart 3.983e-13
-rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7284225 on c42b119e: gate 2.134e-13 (omega bottom)
+rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseRestartSST	job 7291110 on bc6d9f96: gate 2.137e-13 (omega bottom), restart 2.308e-13
+rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7291110 on bc6d9f96: gate 2.324e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletOmega-belowD	job 7284225 on c42b119e: gate 2.554e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletOmega-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's omega is negative
-rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7284225 on c42b119e: gate 2.027e-13 (k bottom)
-rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7284225 on c42b119e: gate 2.524e-13 (omega bottom), restart 2.652e-13
+rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7291110 on bc6d9f96: gate 2.647e-13 (U internal)
+rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7294128 on e4d13de6: gate 2.137e-13 (omega bottom), restart 3.090e-13
 rhoSimpleFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowD	job 7284225 on c42b119e: gate 8.158e-13 (epsilon bottom)
@@ -1122,6 +1132,8 @@ rhoSimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 4.954e-13 (
 rhoSimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 2.134e-13 (k internal), restart 3.510e-13
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 2.083e-13 (k top) (worst of 2 arms)
+rhoSimpleFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 2.177e-13 (U internal) (worst of 2 arms)
+rhoSimpleFoam/outletInlet-omegaSnGrad	job 7291110 on bc6d9f96: gate 2.059e-13 (U internal)
 rhoSimpleFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.235e-13 (nut internal) (worst of 2 arms), restart 2.347e-13
 rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (U inlet), restart 2.571e-11
 rhoSimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 5.601e-12 (U internal) (worst of 3 arms), restart 5.154e-12
@@ -1444,6 +1456,7 @@ simpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 9.741e-12
 simpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 1.242e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p internal)
 simpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 4.300e-11 (p internal)
+simpleFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 3.969e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 2.730e-12 (p internal)
 simpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 2.709e-11 (nut outlet)
 simpleFoam/outletInlet-kStartLM	job 7236457 on d3dc70c3: gate 9.121e-12 (p internal)
