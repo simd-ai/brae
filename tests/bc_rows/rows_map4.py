@@ -26,8 +26,9 @@ form and changeDictionary writes the arm's offset form into polyMesh/boundary (a
 forms), as a case's own changeDictionaryDict would; the boundary file is then the one both codes read.
 
 THE HEAT ADDITION'S OUTLET T (outletMappedUniformInletHeatAddition-inletOutletOutlet, -mixedOutlet,
--outletInletOutletInflow, -outletFirst, -rampOutlet, -valueOutlet, -outletFirstRefused): what it reads of the outlet's
-T, by patch order and at the start (heat_outlet, heat_first).
+-outletInletOutletInflow, -outletFirst, -rampOutlet, -valueOutlet, -outletFirstRefused, -totalTemperatureFirst,
+-inletOutletTotalTemperatureFirst, -wallHeatFluxFirst, -heatAdditionFirst, -outletFirstFixedValue, -outletFirstZeroGradient,
+-outletFirstFixedGradient): what it reads of the outlet's T, by patch order and at the start (heat_outlet, heat_first).
 """
 import fixtures
 import rows
@@ -252,8 +253,43 @@ def b_heat_value_outlet(fx, base):
     return [heat_outlet(fx, 'T_inlet_ufg', ufg), heat_outlet(fx, 'T_inlet_umx', umx)]
 
 
+# ...a thermal condition or heat addition first, as its own update in that pass leaves it (fixedEnergyFvPatchScalarField.C:
+# 108, outletMappedUniformInletHeatAdditionFvPatchField.C:176). Wrong: the heat-addition patch fixed
+TT = 'type totalTemperature; T0 uniform 310; gamma 1.4; value uniform %r;'
+IOTT = 'type inletOutletTotalTemperature; T0 uniform 310; gamma 1.4; value uniform %r;'
+EWHF = 'type externalWallHeatFluxTemperature; kappaMethod fluidThermo; mode flux; q uniform 2000; value uniform 350;'
+
+
+def heat_reading(outlet, q=1e4):
+    return ('type outletMappedUniformInletHeatAddition; outletPatch %s; Q %r; TMin 250; TMax 500; value uniform 300;'
+            % (outlet, q))
+
+
+def b_heat_tt_first(fx, base):
+    """the heat addition on `outlet` reading a totalTemperature `inlet` (T0 310) whose `value` 250 its first update moves"""
+    return [heat_first(fx, 'T_outlet_tt', TT % 250.0, reverse=False)]
+
+
+def b_heat_iott_first(fx, base):
+    """the heat addition on `outlet` reading an inletOutletTotalTemperature `inlet` (T0 310)"""
+    return [heat_first(fx, 'T_outlet_iott', IOTT % 310.0, reverse=False)]
+
+
+def b_heat_ewhf_first(fx, base):
+    """the heat addition on `bottom` reading an externalWallHeatFluxTemperature `top` (2000 W/m2). Wrong: bottom at 350"""
+    return [rows.arm('T_bottom', 'T', 'bottom', [('T', 'bottom', heat_reading('top')), ('T', 'top', EWHF)],
+                     [('T', 'bottom', 'type fixedValue; value uniform 350;'), ('T', 'top', EWHF)])]
+
+
+def b_heat_heat_first(fx, base):
+    """the heat addition on `bottom` reading `inlet`, itself a heat addition reading `outlet`. Wrong: bottom at 350"""
+    a = ('T', 'inlet', heat_reading('outlet'))
+    return [rows.arm('T_bottom', 'T', 'bottom', [a, ('T', 'bottom', heat_reading('inlet'))],
+                     [a, ('T', 'bottom', 'type fixedValue; value uniform 350;')])]
+
+
 # rhoCentralFoam's heat addition reading a patch that comes first: OpenFOAM reads that patch's T as its own Tw.evaluate()
-# has just set it, which brae does not form; it refuses the order by name
+# has just set it, which brae forms for a fixedValue, zeroGradient or fixedGradient patch only and refuses otherwise
 def heat_bottom_reading_top(top):
     """the heat addition on `bottom` reading `top`, a wall before it, whose T is `top`"""
     heat = ('type outletMappedUniformInletHeatAddition; outletPatch top; Q 3e5; TMin 250; TMax 500; '
@@ -268,6 +304,14 @@ def b_heat_first_refused(fx, base):
     a = rows.arm('T_bottom', 'T', 'bottom', heat_bottom_reading_top(mx), [])
     a['refused'] = r"its outlet 'top' does not come after it in the boundary"
     return [a]
+
+
+def b_heat_first_plain(top):
+    def b(fx, base):
+        """the heat addition on `bottom` reading `top`, a wall before it. Wrong: bottom fixed at 350"""
+        return [rows.arm('T_bottom', 'T', 'bottom', heat_bottom_reading_top(top),
+                         [('T', 'bottom', 'type fixedValue; value uniform 350;'), ('T', 'top', top)])]
+    return b
 
 
 # requireMatch false on nearestPatchFaceAMI (mappedPatchBase.C:1069-1076 reads it, calcAMI passes it to the AMI, .C:1132):
@@ -464,6 +508,19 @@ TYPES = {
     'outletMappedUniformInletHeatAddition-rampOutlet': ('ras', b_heat_ramp_outlet, 'rhoSimpleFoam', True),
     'outletMappedUniformInletHeatAddition-valueOutlet': ('any', b_heat_value_outlet, 'rhoCentralFoam', True),
     'outletMappedUniformInletHeatAddition-outletFirstRefused': ('any', b_heat_first_refused, 'rhoCentralFoam', False),
+    'outletMappedUniformInletHeatAddition-totalTemperatureFirst': ('ras', b_heat_tt_first, 'rhoSimpleFoam', False),
+    'outletMappedUniformInletHeatAddition-inletOutletTotalTemperatureFirst': ('ras', b_heat_iott_first, 'rhoSimpleFoam',
+                                                                              True),
+    'outletMappedUniformInletHeatAddition-wallHeatFluxFirst': ('ras', b_heat_ewhf_first, 'rhoSimpleFoam', True),
+    'outletMappedUniformInletHeatAddition-heatAdditionFirst': ('ras', b_heat_heat_first, 'rhoSimpleFoam', True),
+    'outletMappedUniformInletHeatAddition-outletFirstFixedValue': ('any', b_heat_first_plain('type fixedValue; value '
+                                                                                             'uniform 400;'),
+                                                                   'rhoCentralFoam', False),
+    'outletMappedUniformInletHeatAddition-outletFirstZeroGradient': ('any', b_heat_first_plain('type zeroGradient;'),
+                                                                     'rhoCentralFoam', False),
+    'outletMappedUniformInletHeatAddition-outletFirstFixedGradient': ('any', b_heat_first_plain('type fixedGradient; '
+                                                                                                'gradient uniform 2000;'),
+                                                                      'rhoCentralFoam', False),
     'mappedField-requireMatchFalse': ('any', b_mapped_field_no_match, ALL, True),
     'mappedMixedField-requireMatchFalse': ('any', b_mapped_mixed_field_no_match, ALL, True),
 }
