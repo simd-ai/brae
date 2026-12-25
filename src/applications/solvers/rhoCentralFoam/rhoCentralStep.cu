@@ -1347,6 +1347,9 @@ public:
             fv.Ux = &F_.Ux;
             fv.Uy = &F_.Uy;
             fv.Uz = &F_.Uz;
+            fv.UxB = &F_.UxB;
+            fv.UyB = &F_.UyB;
+            fv.UzB = &F_.UzB;
             fv.mu = &muLamC_;
             fv.muB = &muLamB_;
             // alphat's thermal conditions read he's snGrad as deltaCoeffs*(he_b - he_c), fvPatchField::snGrad, which is
