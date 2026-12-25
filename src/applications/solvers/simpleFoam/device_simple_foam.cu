@@ -471,6 +471,15 @@ void memxSays(
         std::fflush(stdout);
     }
 }
+
+// a level the step's state holds that is not on the device: read as absent it would change the scheme's form
+[[noreturn]] void refuseReleasedLevel(
+    const char* what)
+{
+    throw std::logic_error(std::string("brae: ") + what + " is held this step but is not on the device "
+                           "(BRAE_MEMX_FIELDS_STEP_RELEASE hands it back after its last reader): refused rather than read "
+                           "as absent");
+}
 }   // namespace
 
 
@@ -4744,9 +4753,11 @@ void memxSays(
             const bool steadyDdt = (ddtScheme_ == DdtScheme::steadyState) && steadyTurbulenceDdtActive();
             const DdtCoeffs ddtc = steadyDdt ? ddtCoeffs(steadyTurbDdt_, steadyTurbDeltaT_, scalar(0))
                                              : ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
-            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            const DeviceBuffer<scalar>& kOld2 = levelIfHeld(kOld2_, old2_.k, "k.oldTime().oldTime()");
+            const DeviceBuffer<scalar>& e2Old2 = levelIfHeld(e2Old2_, old2_.e2, "epsilon|omega.oldTime().oldTime()");
+            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2.size()  ? &kOld2  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             DeviceBuffer<scalar> divUAbs;   // kEpsilon's and kOmegaSST's divU on a moving mesh (absoluteDivU)
-            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2.size() ? &e2Old2 : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr, oldVolumes(), oldOldVolumes() };   // kOmegaSSTLM
             const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             // The two-equation closures' gradients, each from its own fvSchemes entry (scheme_parse.cuh). A grad(k) or
@@ -6647,6 +6658,7 @@ void memxSays(
         // simple.loop()'s storePrevIterFields: p's prevIter, boundary included (pimpleControl.C:243, 259: once an outer
         // iteration, before the momentum predictor)
         deviceCopy(pPrevIter_, dp_);
+        pPrevIterHeld_ = true;
         if (freestreamStored())
         {
             deviceCopy(pbPrev_, pbStored_);
@@ -7659,7 +7671,7 @@ void memxSays(
                                ddtc,
                                1.0,
                                Uold_[kk],
-                               Uold2_[kk],
+                               levelIfHeld(Uold2_[kk], old2_.U, "U.oldTime().oldTime()"),
                                relaxSrc[kk],
                                ddtc.cn ? &Uddt0_[kk] : nullptr,
                                oldOldVolumes());
@@ -8664,8 +8676,8 @@ void memxSays(
             // select `backward`, and brae omitted this term for every one of them.
             const bool backwardCorr = (ddtScheme_ == DdtScheme::backward)
                                    && ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_).coefft00 > scalar(0)
-                                   && phiOld2Int_.size() == phiOldInt_.size()
-                                   && Uold2_[0].size() == Uold_[0].size();
+                                   && levelExists(phiOld2Int_, old2_.phi, phiOldInt_.size(), "phi.oldTime().oldTime()")
+                                   && levelExists(Uold2_[0], old2_.U, Uold_[0].size(), "U.oldTime().oldTime()");
             // backward on its first step takes EULER's correction, as OpenFOAM computes it: backwardDdtScheme::deltaT0_(vf)
             // is GREAT while runTime.timeIndex() < 2 (backwardDdtScheme.C:62-71), so fvcDdtPhiCorr's coefft0 is 1 and its
             // coefft00 about 1e-36, and the term is ddtCouplingCoeff*rDeltaT*(phi.oldTime() - (Sf & interpolate(U.oldTime())))
@@ -9686,7 +9698,7 @@ void memxSays(
         // first keeps the corrector's own p. CONTROL BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE=1: that baseline everywhere
         static const bool pRelaxCorrectorBaseline = std::getenv("BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE") != nullptr;
         DeviceBuffer<scalar> pPrev;
-        if (!pRelaxCorrectorBaseline && pPrevIter_.size() == dp_.size())
+        if (!pRelaxCorrectorBaseline && levelExists(pPrevIter_, pPrevIterHeld_, dp_.size(), "p's prevIter"))
         {
             deviceCopy(pPrev, pPrevIter_);
         }
@@ -15211,12 +15223,107 @@ void memxSays(
         };
         pairFlux(Uold_);
         deviceCopy(cycFluxUold_, cyc_.phi);
-        if (Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
+        if (Uold_[0].size() > 0 && levelExists(Uold2_[0], old2_.U, Uold_[0].size(), "U.oldTime().oldTime()"))
         {
             pairFlux(Uold2_);
             deviceCopy(cycFluxUold2_, cyc_.phi);
         }
         deviceCopy(cyc_.phi, keep);
+    }
+
+    bool DeviceSimpleSolver::levelExists(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        std::size_t n,
+        const char* what) const
+    {
+        if (!held)
+        {
+            return false;
+        }
+        if (level.size() == 0 && n > 0)
+        {
+            refuseReleasedLevel(what);
+        }
+        return level.size() == n;
+    }
+
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::levelIfHeld(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        const char* what) const
+    {
+        static const DeviceBuffer<scalar> none;
+        if (!held)
+        {
+            return none;
+        }
+        if (level.size() == 0)
+        {
+            refuseReleasedLevel(what);
+        }
+        return level;
+    }
+
+    void DeviceSimpleSolver::ageLevel(
+        DeviceBuffer<scalar>& older,
+        DeviceBuffer<scalar>& old)
+    {
+        static const bool swap = memx::on("BRAE_MEMX_FIELDS_AGE_SWAP");
+        static bool said = false;
+        if (!swap)
+        {
+            deviceCopy(older, old);
+            return;
+        }
+        if (!said)
+        {
+            said = true;
+            memxSays("BRAE_MEMX_FIELDS_AGE_SWAP", "the old levels age by swapping buffers, not by a copy");
+        }
+        std::swap(older, old);
+    }
+
+    bool DeviceSimpleSolver::stepReleaseTaken()
+    {
+        if (stepRelease_ >= 0)
+        {
+            return stepRelease_ == 1;
+        }
+        std::string why;
+        if (memxSimpleCase().moving || ufActive_ || Vold_.size() != 0)
+        {
+            why = "a moving mesh, whose old fluxes and volumes carry levels of their own";
+        }
+        else if (ddtScheme_ == DdtScheme::CrankNicolson)
+        {
+            why = "CrankNicolson, whose ddt0 recurrence is not covered";
+        }
+        const bool taken = memx::eligible("BRAE_MEMX_FIELDS_STEP_RELEASE", why.empty(), why);
+        if (taken)
+        {
+            memxSays("BRAE_MEMX_FIELDS_STEP_RELEASE", "the second old levels and p's prevIter go back to the pool after "
+                                                      "their last reader in the step");
+        }
+        stepRelease_ = taken ? 1 : 0;
+        return taken;
+    }
+
+    void DeviceSimpleSolver::releaseStepFlowLevels()
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            Uold2_[k].release();
+        }
+        phiOld2Int_.release();
+        phiOld2Bnd_.release();
+        pPrevIter_.release();
+    }
+
+    void DeviceSimpleSolver::releaseStepTurbulenceLevels()
+    {
+        kOld2_.release();
+        e2Old2_.release();
     }
 
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
@@ -15334,9 +15441,13 @@ void memxSays(
         }
         for (int k = 0; k < 3; ++k)
         {
-            if (two && Uold_[k].size()) deviceCopy(Uold2_[k], Uold_[k]);   // t-2 <- t-1  (once t-1 exists)
+            if (two && Uold_[k].size()) ageLevel(Uold2_[k], Uold_[k]);     // t-2 <- t-1  (once t-1 exists)
             deviceCopy(Uold_[k], Uk_[k]);                                  // t-1 <- current
         }
+        // the levels this step holds outlive a release. CONTROL BRAE_CONTROL_FIELDS_OLD2_UNHELD=1: none held while their
+        // buffers are, so every reader takes the first step's form
+        static const bool old2Unheld = std::getenv("BRAE_CONTROL_FIELDS_OLD2_UNHELD") != nullptr;
+        old2_.U = Uold2_[0].size() > 0 && !old2Unheld;
         if (ctl_.maxwell && sig_[0].size())   // fvm::ddt(sigma): the stress carries its own old levels
         {
             for (int k = 0; k < 6; ++k)
@@ -15347,11 +15458,11 @@ void memxSays(
         }
         if (ctl_.turbulent && !ctl_.les)   // turbulence old-time levels for fvm::ddt(k/eps): dk_ = k (or nuTilda), de_ = epsilon|omega. Pure LES nut is algebraic -> no ddt.
         {
-            if (two && kOld_.size()) deviceCopy(kOld2_, kOld_);
+            if (two && kOld_.size()) ageLevel(kOld2_, kOld_);
             deviceCopy(kOld_, dk_);
             if (!ctl_.sa)   // SA is one-equation (no second scalar)
             {
-                if (two && e2Old_.size()) deviceCopy(e2Old2_, e2Old_);
+                if (two && e2Old_.size()) ageLevel(e2Old2_, e2Old_);
                 deviceCopy(e2Old_, de_);
             }
             if (ctl_.lm)   // kOmegaSSTLM transition fields (ReThetat, gammaInt)
@@ -15362,6 +15473,8 @@ void memxSays(
                 deviceCopy(gammaIntOld_, gammaInt_);
             }
         }
+        old2_.k = kOld2_.size() > 0 && !old2Unheld;
+        old2_.e2 = e2Old2_.size() > 0 && !old2Unheld;
         if (cn)   // CrankNicolson: update each transported variable's stored old ddt (ddt0) from the just-rotated old levels.
         {         // deltaT0 = the PREVIOUS deltaT (deltaT_ not yet overwritten); no-op on the first step (no oldTime.oldTime).
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT, deltaT_, ocCoeff_, cnWarm_);
@@ -15384,12 +15497,19 @@ void memxSays(
                     deviceFvmDdtUpdateDdt0(ddtc, gammaIntOld_, gammaIntOld2_, gammaIntddt0_, V0, V00);
                 }
             }
-            if (ddtc.cn && Uold2_[0].size()) cnWarm_ = true;   // first (Euler-startup) ddt0 update done -> subsequent updates use 1+oc
+            if (ddtc.cn && old2_.U) cnWarm_ = true;   // first (Euler-startup) ddt0 update done -> subsequent updates use 1+oc
         }
         // phi.oldTime(): the flux at the PREVIOUS time level, which fvc::ddtCorr reads. OF ages it at
         // runTime++ along with every other field, so it is fixed for the whole step -- all of the step's
         // pressure correctors see the same one, not each other's output.
-        if (phiOldInt_.size()) { deviceCopy(phiOld2Int_, phiOldInt_); deviceCopy(phiOld2Bnd_, phiOldBnd_); }
+        // phi's second level is read by backward's and CrankNicolson's ddtCorr alone: under Euler, where
+        // BRAE_MEMX_FIELDS_STEP_RELEASE is taken, it is not aged at all
+        const bool phiOld2Read = two || !stepReleaseTaken();
+        if (phiOldInt_.size() && phiOld2Read)
+        {
+            ageLevel(phiOld2Int_, phiOldInt_);
+            ageLevel(phiOld2Bnd_, phiOldBnd_);
+        }
         deviceCopy(phiOldInt_, phiInt_);
         deviceCopy(phiOldBnd_, phiBnd_);
         // The interface's phi.oldTime(), and flux(U.oldTime()) across it. Both are fixed for the step, so
@@ -15451,6 +15571,7 @@ void memxSays(
             oldFluxesFromFaceVelocity();
             oldFluxIndex_ = timeIndex_;
         }
+        old2_.phi = phiOld2Int_.size() > 0 && !old2Unheld;
         // a backward restart's first step takes runTime.deltaT0() from setOldLevelsRestart (deltaT_ is still 0 there)
         deltaT0_ = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
         deltaT_  = deltaT;
@@ -15461,11 +15582,11 @@ void memxSays(
             stageDump("stage_adv_dt" + at, std::vector<scalar>{deltaT_, deltaT0_});
             stageDump("stage_adv_phiOld" + at, phiOldInt_);
             stageDump("stage_adv_Uoldx" + at, Uold_[0]);
-            if (Uold2_[0].size())
+            if (old2_.U)
             {
                 stageDump("stage_adv_Uold2x" + at, Uold2_[0]);
             }
-            if (phiOld2Int_.size())
+            if (old2_.phi)
             {
                 stageDump("stage_adv_phiOld2" + at, phiOld2Int_);
             }
@@ -18452,6 +18573,10 @@ void memxSays(
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();
+        // BRAE_MEMX_FIELDS_STEP_RELEASE: the second levels and prevIter go after their last reader in the final iteration.
+        // CONTROL BRAE_CONTROL_FIELDS_RELEASE_EARLY=1: released at that iteration's top, before its readers
+        const bool stepRelease = stepReleaseTaken();
+        static const bool releaseEarly = std::getenv("BRAE_CONTROL_FIELDS_RELEASE_EARLY") != nullptr;
         DeviceSimpleResidual res;
         for (int oc = 0; oc < nOuter; ++oc)
         {
@@ -18479,6 +18604,11 @@ void memxSays(
             }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
             outerPass_ = oc;
+            if (ctl_.finalIter && stepRelease && releaseEarly)
+            {
+                releaseStepFlowLevels();
+                releaseStepTurbulenceLevels();
+            }
             if (ctl_.solveFlow)
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt
@@ -18520,6 +18650,12 @@ void memxSays(
                 }
             }
             }   // solveFlow
+            // the momentum ddt source, ddtCorr and p.relax were the flow's second levels' and prevIter's readers; the
+            // turbulence correction reads neither, and the write takes the first old level alone
+            if (ctl_.finalIter && stepRelease)
+            {
+                releaseStepFlowLevels();
+            }
             // OF pimpleFoam.C: `if (pimple.turbCorr()) { laminarTransport.correct(); turbulence->correct(); }`
             // with turbCorr() = !turbOnFinalIterOnly || finalIter(). The outer loop iterates the
             // pressure-velocity coupling; the turbulence transport is advanced ONCE per time step unless
@@ -18531,6 +18667,11 @@ void memxSays(
                 correctTurbulence();
                 refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
                 ++turbCorrections_;
+            }
+            // ...and the turbulence fields' second levels after their last fvm::ddt
+            if (ctl_.finalIter && stepRelease)
+            {
+                releaseStepTurbulenceLevels();
             }
             nRan = oc + 1;
             if (ctl_.finalIter) break;   // OF leaves the loop after running the final iteration
