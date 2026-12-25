@@ -582,11 +582,10 @@ void readerLegs()
         return readDict(leaf + "/system/fvSolution").subDict("solvers")->subDict("p")->scalarOr("relTol", -1) == 0;
     });
     const std::string value = caseWith("p36", {{"fvSolution", SOLUTION
-        + "uR 0.6;\n_r { U $uR; }\nrelaxationFactors { equations { uR 0.9; $_r; } }\n"}});
-    guarded("p36 `$uR` in a block resolved where the block is written", false, [&]()
+        + "rt 0;\n_base { solver GAMG; relTol $rt; }\nsolvers { p { rt 0.5; $_base; } }\n"}});
+    guarded("p36 `$rt` in a block resolved where the block is written", false, [&]()
     {
-        return readDict(value + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
-            ->scalarOr("U", -1) == 0.6;
+        return readDict(value + "/system/fvSolution").subDict("solvers")->subDict("p")->scalarOr("relTol", -1) == 0;
     });
     const std::string twice = caseWith("p37", {{"fvSolution", SOLUTION
         + "_a { uR 0.6; }\n_b { uR 0.4; }\nrelaxationFactors { $_a; $_b; equations { U $uR; } }\n"}});
