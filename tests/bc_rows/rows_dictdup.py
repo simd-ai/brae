@@ -113,8 +113,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             bodyRemove: `$kRelax` after `$_d;` whose `#remove kRelax` dropped it, where OpenFOAM stops
                             (primitiveEntry.C:139-167); indirectProtect: `_e { $_d; }` and `$_e` under another mode than
                             `_d`'s two equations were resolved in; nestedDefault: `#default $_d;` whose equations, from
-                            `$_e` inside it, the block holds; leafTwiceProtect: uR written twice under `#inputMode
-                            protect`, where OpenFOAM keeps the first: refused by name
+                            `$_e` inside it, the block holds; parentPath: `${../_e}`, which brae does not expand, in a
+                            file that repeats nothing; leafTwiceProtect: uR written twice under `#inputMode protect`,
+                            where OpenFOAM keeps the first: refused by name
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -555,6 +556,9 @@ def b_substituted_refused(fx, base):
                                                            '#default $_d; }\n'},
                         r'`\$_d` substitutes a block whose equations the dictionary it is copied into holds already, '
                         r'under #default'),
+            refusal_arm('parentPath', {'fvSolution': v + '_e { relaxationFactors { equations { U 0.5; } } }\n'
+                                                        '_d { ${../_e}; }\n$_d;\n'},
+                        r'`\$\{\.\./_e\}`, a `\$` reference brae could not expand, would be read as written'),
             refusal_arm('leafTwiceProtect', {'fvSolution': v + 'relaxationFactors { #inputMode protect\n'
                                                               'uR 0.6; uR 0.4; equations { U $uR; } }\n'},
                         r'`\$uR` names relaxationFactors/uR, which the file defines more than once')]

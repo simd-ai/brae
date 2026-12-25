@@ -2129,6 +2129,7 @@ struct Node
 struct ParseError
 {
     std::string what;
+    bool opaque = false;   // a `$` keyword left unexpanded
 };
 
 // the text left as written (BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED)
@@ -2278,13 +2279,13 @@ public:
     {
         Node root;
         body(root, true);
+        if (!opaque_.empty())
+        {
+            throw ParseError{"`" + opaque_ + "`, a `$` reference brae could not expand,", true};
+        }
         if (!needed_)
         {
             return s_;
-        }
-        if (!opaque_.empty())
-        {
-            throw ParseError{"`" + opaque_ + "`, a `$` reference brae could not expand,"};
         }
         std::string out;
         write(root, out, 0);
@@ -2807,7 +2808,17 @@ inline std::string resolveDictEntries(const std::string& text, const std::string
     catch (const dictEntries::ParseError& e)
     {
         const std::string why = dictEntries::repeatOrDirective(dictEntries::tokens(text));
-        if (why.empty() || dictUnfollowedUnrefused())
+        if (dictUnfollowedUnrefused())
+        {
+            return text;
+        }
+        // read as written, `${../a}` became a block `$` (entryIO.C:220-262 expands it where it is read)
+        if (why.empty() && e.opaque)
+        {
+            throw std::runtime_error("brae: " + name + ": " + e.what + " would be read as written; OpenFOAM expands "
+                                     "it where it reads it (entryIO.C:220-262). Refused.");
+        }
+        if (why.empty())
         {
             return text;
         }
