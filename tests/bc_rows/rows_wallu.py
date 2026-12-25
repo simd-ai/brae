@@ -19,29 +19,35 @@ noSlip there, but for the coded rows.
   codedFixedValue-UWallTime*  U codedFixedValue moving the wall downstream at half the inlet speed times (1 + t/T), T the
                        run's length: fvPatchField's snGrad from the value at the call (fvPatchField.C:220-223). Wrong: the
                        snippet at the start's time
+  surfaceNormalFixedValue-UWallRamp*  (simpleFoam, the driver that ramps it) an inflow of 5 % of the inlet speed through
+                       the wall, its ramp a table from 0.5 to 1 over the run. Wrong: the ramp held at 0.5
+  zeroGradient-UWallRNG  zeroGradient-UWall under RNGkEpsilon, which runs the kEpsilon closure's wall functions
   slip-UWallSST        (rhoCentralFoam) U slip, and partialSlip at a fraction 0.3: a transform patch's snGrad is formed
                        from its cells at each call (partialSlipFvPatchField.C:143-157)
 
 rhoCentralFoam's rows run 50 steps: OpenFOAM against itself with the inlet speed moved by 1e-12 differs by 2.5e-12 there,
-by 4.4e-06 at 100 steps and 2.0e-05 at the fixture's 200.
+by 4.4e-06 at 100 steps and 2.0e-05 at the fixture's 200. Its fixedGradient row runs 20: with that wall OpenFOAM against
+itself is 1.0e-12 at 20 steps (the inlet's own move) and 7.6e-10 at 50.
 """
 import fixtures
 import rows
 import rows_lm
 import rows_rkeheld
+import rows_wfcoeff
 
 ZG = 'type zeroGradient;'
 NUT = {'nutCalculated': 'type calculated; value uniform 0;', 'nutZeroGradient': ZG}
 NUT_U = {'nutUSpalding': 'type nutUSpaldingWallFunction; value uniform 0;', 'nutU': 'type nutUWallFunction; value uniform 0;'}
 SUPERSONIC_STEPS = 50
+FIXED_GRADIENT_SUPERSONIC_STEPS = 20
 
 
 def wall_arm(name, p, edits):
     return rows.arm(name, 'U', p, edits, [('U', p, 'type noSlip;')], {p: 'wall'})
 
 
-def steps(fx, arms):
-    return (arms, {'steps': SUPERSONIC_STEPS}) if fx['fluid'] == 'supersonic' else arms
+def steps(fx, arms, n=SUPERSONIC_STEPS):
+    return (arms, {'steps': n}) if fx['fluid'] == 'supersonic' else arms
 
 
 def b_zg_wall(fx, base):
@@ -73,7 +79,8 @@ def b_fg_wall(fx, base):
     """U fixedGradient (-2 U/H 0 0) on the top wall, the fixture's wall functions. Wrong: noSlip"""
     p = rows.wall(fx)
     g = -2.0 * rows.u_speed(fx) / fixtures.H
-    return steps(fx, [wall_arm('U_' + p, p, [('U', p, 'type fixedGradient; gradient uniform (%r 0 0);' % g)])])
+    return steps(fx, [wall_arm('U_' + p, p, [('U', p, 'type fixedGradient; gradient uniform (%r 0 0);' % g)])],
+                 FIXED_GRADIENT_SUPERSONIC_STEPS)
 
 
 def b_io_wall(fx, base):
@@ -106,6 +113,32 @@ def b_coded_wall(fx, base):
                                {p: 'wall'})])
 
 
+def snfv_ramp(fx, frozen):
+    u = rows.u_speed(fx)
+    ramp = 'ramp constant 0.5;' if frozen else 'ramp table ((0 0.5) (20 1));'
+    return 'type surfaceNormalFixedValue; refValue uniform %r; %s value uniform (0 0 0);' % (-0.05 * u, ramp)
+
+
+def b_snfv_ramp_wall(fx, base):
+    """U surfaceNormalFixedValue on the top wall, an inflow ramped in time, the fixture's wall functions. Wrong: the ramp
+    held at its start"""
+    p = rows.wall(fx)
+    return [rows.arm('U_' + p, 'U', p, [('U', p, snfv_ramp(fx, False))], [('U', p, snfv_ramp(fx, True))], {p: 'wall'})]
+
+
+def under(model, builder):
+    def b(fx, base):
+        built = builder(fx, base)
+        arms, extra = built if isinstance(built, tuple) else (built, {})
+        extra = dict(extra)
+        constant = dict(extra.get('constant') or {})
+        constant['turbulenceProperties'] = rows_wfcoeff.turbulence_properties(model, '')
+        extra['constant'] = constant
+        return arms, extra
+    b.__doc__ = builder.__doc__ + '. Under ' + model
+    return b
+
+
 INCOMPRESSIBLE = 'simpleFoam pimpleFoam'
 TYPES = {
     'zeroGradient-UWall': ('ke', b_zg_wall, INCOMPRESSIBLE + ' rhoSimpleFoam', False),
@@ -121,4 +154,7 @@ TYPES = {
     'inletOutlet-UWallSST': ('ras', b_io_wall, 'pimpleFoam', False),
     'codedFixedValue-UWallTime': ('ke', b_coded_wall, INCOMPRESSIBLE + ' rhoSimpleFoam', False),
     'codedFixedValue-UWallTimeSST': ('ras', b_coded_wall, INCOMPRESSIBLE + ' rhoSimpleFoam rhoCentralFoam', False),
+    'surfaceNormalFixedValue-UWallRamp': ('ke', b_snfv_ramp_wall, 'simpleFoam', False),
+    'surfaceNormalFixedValue-UWallRampSST': ('ras', b_snfv_ramp_wall, 'simpleFoam', False),
+    'zeroGradient-UWallRNG': ('ke', under('RNGkEpsilon', b_zg_wall), INCOMPRESSIBLE + ' rhoSimpleFoam', False),
 }
