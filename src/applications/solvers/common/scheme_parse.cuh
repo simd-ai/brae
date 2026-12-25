@@ -1554,7 +1554,8 @@ inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
     }
     // CONTROL BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED=1: every name the solver can look up, whatever the case sets
     const bool ungated = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED",
-                                         "every interpolationSchemes name the solver can look up is refused");
+                                         "every interpolationSchemes name the solver can look up is refused")
+                         || (app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam");
     FoamDict sol;
     if (std::ifstream(caseDir + "/system/fvSolution")) sol = readDict(caseDir + "/system/fvSolution");
     auto on = [&](const char* algo, const char* key, bool dflt)
@@ -1624,7 +1625,7 @@ inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
     }
     if (des) n.push_back("interpolate(DEShybrid:Factor)");
     if (app == "pimpleFoam") return out;
-    // another solver: every name above
+    // another solver: every name of the three
     n.insert(n.end(), {consistentSimplec, "interpolate(rho)", "interpolate((rho*(1|A(U))))",
                        "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))", "interpolate(thermo:psi)",
                        "interpolate((thermo:psi*p))"});
