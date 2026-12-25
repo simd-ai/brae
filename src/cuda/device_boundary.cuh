@@ -72,6 +72,7 @@ struct DeviceBoundary
     // fixedValue(inletValue) construction state from a shipped binary, as BRAE_DILU_KE does for the
     // preconditioner. Never the default.
     DeviceBuffer<scalar> ioStored;
+    // 2: the stored value under the constructor's valueFraction 1 (atmBoundaryLayerInlet*), its snGrad not zero
     DeviceBuffer<label>  ioFresh;
     DeviceBuffer<label>  mixedMask;         // 1 if the face is mixed/Robin (freestreamVelocity/Pressure, plain mixed)
     // 1 if the face's valueFraction is the freestream family's, recomputed each step (deviceUpdateMixedFreestream). A

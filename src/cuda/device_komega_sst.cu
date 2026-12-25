@@ -919,8 +919,9 @@ void f1FaceK(
         return;
     }
     const int c = fc[bi];
-    const bool zeroK = typeK[bi] == 0 || (freshK && freshK[bi]);
-    const bool zeroO = typeO[bi] == 0 || (freshO && freshO[bi]);
+    // a fresh face whose constructor fixed it (2) has the refValue's snGrad
+    const bool zeroK = typeK[bi] == 0 || (freshK && freshK[bi] == 1);
+    const bool zeroO = typeO[bi] == 0 || (freshO && freshO[bi] == 1);
     // an outletInlet face's too: valueFraction (refValue - cell) dc, not its stored value (mixedFvPatchField.C:255-262,
     // outletInletFvPatchField.C:124)
     const bool refKf = (ioK && ioK[bi]) || (oioK && oioK[bi]);
