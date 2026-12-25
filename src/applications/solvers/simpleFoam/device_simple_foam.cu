@@ -17042,6 +17042,27 @@ SimplecSnGrad simplecSnGrad(
         }
         DeviceBuffer<scalar> Tb;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
+        // a mixed-family outlet T keeps what the last EEqn's Tw.evaluate() gave it (heRhoThermo.C:112), as TBnd_ does.
+        // CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_UNHELD=1: the outlet's T from the solved energy, as before
+        static const bool unheld = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_HEAT_ADDITION_T_UNHELD") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_UNHELD INJECTED: the heat addition reads the "
+                            "outlet's T from the solved energy; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        static const bool tIoPostSolve = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
+        if (!unheld)
+        {
+            holdLiquidTStart(Tb);
+            if (ofUpdatePoints_ && !tIoPostSolve)
+            {
+                holdInletOutletT(Tb);
+            }
+        }
         const std::vector<scalar> tb = Tb.host();
         const std::vector<scalar> phi = phiBnd_.host();
         for (const THeatAdditionPatch& e : tHeat_)
@@ -17456,6 +17477,20 @@ SimplecSnGrad simplecSnGrad(
                     haveInletValue ? TFixBnd_.data() : nullptr,
                     radTb_.data());
                 cudaCheck(cudaGetLastError(), "inletOutletT (radiation)");
+                // ...and outletInlet's: the liquid kernel gave every face the outletValue, where inflow's Tw.evaluate()
+                // gives the pre-solve cell (mixedEnergyFvPatchScalarField.C:118) that MarshakRadiation reads
+                if (!outletInletTPostSolve())
+                {
+                    inletOutletTK<<<nBlocks(dbHe_.n), TPB>>>(
+                        dbHe_.n,
+                        dbHe_.oioMask.data(),
+                        dbHe_.bcType.data(),
+                        dbHe_.faceCell.data(),
+                        th_.T.data(),
+                        haveInletValue ? TFixBnd_.data() : nullptr,
+                        radTb_.data());
+                    cudaCheck(cudaGetLastError(), "outletInletT (radiation)");
+                }
             }
             radiation_->correct(radiationTimeIndex_, dm, th_.T, radTb_);
             // CONTROL BRAE_CONTROL_RADIATION_NO_SH=1: the model solved and written, its source left out of the EEqn

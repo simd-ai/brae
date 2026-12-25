@@ -632,6 +632,7 @@ RhoSimpleFields createFields(
     //                      refGrad  -> Cpv*refGrad_T         same zero second term
     //     inletOutlet   -> inletOutlet  on he(T_inletValue)  exact: mixedEnergy is the same mixed BC with
     //                                                        the energy refValue
+    //     outletInlet   -> outletInlet  on he(T_outletValue) the same mixedEnergy, its flux switch reversed
     // A multi-species mixture revives the second term; the refusal below is what stops one becoming a
     // silent wrong answer.
     //
@@ -689,7 +690,7 @@ RhoSimpleFields createFields(
                 if (c)
                 {
                     std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_REFUSED INJECTED: T's outletInlet "
-                                "is refused; this run's numbers are deliberately wrong\n");
+                                "is refused, as before\n");
                     std::fflush(stdout);
                 }
                 return c;
