@@ -5,7 +5,7 @@ epsilonWallFunction and omegaWallFunction form the near-wall cells' G from mag(U
 (epsilonWallFunctionFvPatchScalarField.C:331, omegaWallFunctionFvPatchScalarField.C:329). On a zeroGradient wall that is 0
 (zeroGradientFvPatchField.H:136-139), whatever the cells do; the start's wall velocity held for the run gives |U_c - U_0|.
 Each row puts U on the channel's top wall (type wall), k, epsilon or omega and nut the fixture's wall functions. Wrong:
-noSlip there, but for the coded rows.
+noSlip there, but for the coded, ramp and fixedNormalSlip rows.
 
   zeroGradient-UWall*  U zeroGradient; on simpleFoam and pimpleFoam two more arms take nut calculated and nut
                        zeroGradient on that wall. With magGradUw 0 the wall's nut does not reach G, so those arms differ
@@ -24,15 +24,20 @@ noSlip there, but for the coded rows.
   zeroGradient-UWallRNG  zeroGradient-UWall under RNGkEpsilon, which runs the kEpsilon closure's wall functions
   slip-UWallSST        (rhoCentralFoam) U slip, and partialSlip at a fraction 0.3: a transform patch's snGrad is formed
                        from its cells at each call (partialSlipFvPatchField.C:143-157)
+  fixedNormalSlip-UWallSST  (rhoCentralFoam) U fixedNormalSlip drawing the flow out at 2 % of the inlet speed,
+                       rows_vwall's arm: its snGrad from the cells at the call (fixedNormalSlipFvPatchField.C:136-145).
+                       Wrong: slip
 
 rhoCentralFoam's rows run 50 steps: OpenFOAM against itself with the inlet speed moved by 1e-12 differs by 2.5e-12 there,
-by 4.4e-06 at 100 steps and 2.0e-05 at the fixture's 200. Its fixedGradient row runs 20: with that wall OpenFOAM against
-itself is 1.0e-12 at 20 steps (the inlet's own move) and 7.6e-10 at 50.
+by 4.4e-06 at 100 steps and 2.0e-05 at the fixture's 200. Its fixedGradient row runs 20: OpenFOAM against itself with
+the wall's gradient moved by 1e-12 (relative) differs by 1.3e-13 to step 31, 4.1e-11 at 38, 1.1e-08 at 49 and 9.6e-09
+at 50.
 """
 import fixtures
 import rows
 import rows_lm
 import rows_rkeheld
+import rows_vwall
 import rows_wfcoeff
 
 ZG = 'type zeroGradient;'
@@ -66,6 +71,12 @@ def b_slip_wall(fx, base):
     p = rows.wall(fx)
     return steps(fx, [wall_arm('U_' + p, p, [('U', p, 'type slip;')]),
                       wall_arm('U_%s_partialSlip' % p, p, [('U', p, 'type partialSlip; valueFraction uniform 0.3;')])])
+
+
+def b_fns_wall(fx, base):
+    """U fixedNormalSlip on the top wall, drawing the flow out at 2 % of the inlet speed, the fixture's wall functions.
+    Wrong: slip"""
+    return steps(fx, rows_vwall.b_fixed_normal_slip(fx, base))
 
 
 def b_zg_spalding(fx, base):
@@ -146,6 +157,7 @@ TYPES = {
     'zeroGradient-UWallRealizableKE': ('ke', rows_rkeheld.with_rke(b_zg_wall), INCOMPRESSIBLE, False),
     'zeroGradient-UWallLM': ('ras', rows_lm.under_lm(b_zg_wall), INCOMPRESSIBLE, False),
     'slip-UWallSST': ('ras', b_slip_wall, 'rhoCentralFoam', False),
+    'fixedNormalSlip-UWallSST': ('ras', b_fns_wall, 'rhoCentralFoam', False),
     'zeroGradient-UWallSpalding': ('ke', b_zg_spalding, INCOMPRESSIBLE, False),
     'zeroGradient-UWallSpaldingSST': ('ras', b_zg_spalding, INCOMPRESSIBLE, False),
     'fixedGradient-UWall': ('ke', b_fg_wall, INCOMPRESSIBLE + ' rhoSimpleFoam', False),
