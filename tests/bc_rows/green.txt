@@ -845,6 +845,7 @@ rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7284225 on c42b
 rhoSimpleFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowD	job 7284225 on c42b119e: gate 8.158e-13 (epsilon bottom)
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowDSSTStep4	job 7289588 on 8dc2a7d6: gate 2.976e-10 (nut outlet), on inlet 1.263e-11; 2.710e-01 (k bottom) on 4c5b3b73 and under BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowDSSTStop	job 7284225 on c42b119e: brae stops where OpenFOAM stops, at Time = 5 with its message, T0 5.799e-12 from OpenFOAM's
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's profile is NaN
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-initABLFalseRestartSST	job 7284225 on c42b119e: gate 2.524e-13 (omega bottom), restart 1.685e-13
@@ -906,6 +907,7 @@ rhoSimpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 1.595e-12 (
 rhoSimpleFoam/directionMixed	job 6746091 on f73ba727: gate 2.898e-12 (p internal)
 rhoSimpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 2.817e-12 (p internal)
 rhoSimpleFoam/empty	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/energyDivSchemeName	job 7289895 on 61dc9cb4: brae refuses both arms by name where OpenFOAM stops at Time = 1 on the missing entry
 rhoSimpleFoam/epsilonWallFunction	job 6737824 on b3bbe180: gate 2.750e-12 (p internal)
 rhoSimpleFoam/epsilonWallFunction-blending	job 6836959 on 69e491a7: gate 5.823e-13 (epsilon top) (worst of 4 arms), restart 4.832e-13
 rhoSimpleFoam/epsilonWallFunction-coeffs	job 6891030 on 57187676: gate 3.195e-13 (epsilon top)
@@ -946,6 +948,7 @@ rhoSimpleFoam/fixedEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name whe
 rhoSimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 2.919e-12 (p bottom), restart 8.517e-11
 rhoSimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 7.265e-09 (U internal), restart 7.435e-09
 rhoSimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 2.921e-12 (p internal)
+rhoSimpleFoam/fixedGradient-negativeTStop	job 7289588 on 8dc2a7d6: brae stops where OpenFOAM stops, before the first Time with its message, T0 -1262.4999999999945 as OpenFOAM's
 rhoSimpleFoam/fixedIncidentRadiation	job 6895860 on ad8803a3: gate 2.257e-13 (U internal) (worst of 5 arms), restart 3.252e-13
 rhoSimpleFoam/fixedInternalValue	job 6740512 on c95406fe: gate 2.883e-12 (p internal)
 rhoSimpleFoam/fixedJump	job 6800861 on f2183bd5: gate 5.484e-12 (nut outlet), restart 5.494e-12
