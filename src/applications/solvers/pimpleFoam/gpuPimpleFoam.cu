@@ -913,6 +913,7 @@ try
         stageDump("stage_geom_magSf", g.magSf());
         stageDump("stage_geom_weights", g.weights());
     }
+    tellMemxSimpleCase(true, meshMotion.active || vclMotion.active || hasACMITimeScale(m), fieldDir, ctl, secondName);
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);

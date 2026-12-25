@@ -103,4 +103,41 @@ inline void setupCodedBCs(DeviceSimpleSolver& solver,
     }
 }
 
+// What the solver's memory switches are decided on, told before it is built (memxSimpleCase): a transient run, a moving
+// mesh, and a coded or expression condition, whose kernels read the boundary face centres. The fields setupCodedBCs reads
+inline void tellMemxSimpleCase(
+    bool transient,
+    bool moving,
+    const std::string& fieldDir,
+    const DeviceSimpleControls& ctl,
+    const std::string& secondName)
+{
+    std::vector<std::string> fields = {"U", "p", "nut"};
+    if (ctl.turbulent && !ctl.les)
+    {
+        fields.push_back(ctl.sa ? "nuTilda" : "k");
+        if (!ctl.sa)
+        {
+            fields.push_back(secondName);
+        }
+    }
+    bool coded = !builtExprPatches().empty();
+    for (const std::string& f : fields)
+    {
+        for (const CodedPatchDict& d : readPatchDicts(fieldDir + "/" + f))
+        {
+            const std::string* type = d.find("type");
+            if (type != nullptr && (*type == "codedFixedValue" || *type == "codedMixed"))
+            {
+                coded = true;
+            }
+        }
+    }
+    MemxSimpleCase& c = memxSimpleCase();
+    c.told = true;
+    c.transient = transient;
+    c.moving = moving;
+    c.coded = coded;
+}
+
 }  // namespace brae

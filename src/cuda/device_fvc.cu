@@ -422,7 +422,7 @@ void deviceSnGradInternal(const DeviceMesh& dm, const DeviceBuffer<scalar>& vf, 
         return;
     }
     snGradInternalKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.owner.data(), dm.nei.data(),
-                                                nonOrth ? dm.nonOrthDc.data() : dm.dc.data(), vf.data(), dm.w.data(),
+                                                deviceMeshDeltaCoeffs(dm, nonOrth, "deviceSnGradInternal"), vf.data(), dm.w.data(),
                                                 dm.corrVecX.data(), dm.corrVecY.data(), dm.corrVecZ.data(),
                                                 gx ? gx->data() : nullptr, gy ? gy->data() : nullptr,
                                                 gz ? gz->data() : nullptr, out.data());

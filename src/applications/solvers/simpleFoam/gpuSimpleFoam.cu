@@ -913,6 +913,7 @@ int main(int argc, char** argv)
 
         // device-resident SIMPLE loop
         _tsLap("fields + patches");
+        tellMemxSimpleCase(false, false, fieldDir, ctl, secondName);
         DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                                   ctl.turbulent ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa) ? &tf.eps : nullptr, ctl.turbulent ? &tf.nut : nullptr,
                                   ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr,

@@ -1272,6 +1272,7 @@ int main(int argc, char** argv)
         const int endTime = static_cast<int>(controlDict.scalarOr("endTime", 1000));
 
         mark__("fields+controls read");
+        tellMemxSimpleCase(false, false, t0, ctl, second);
         DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                                   ctl.turbulent ? &tf.k : nullptr,
                                   ctl.turbulent ? &tf.eps : nullptr,

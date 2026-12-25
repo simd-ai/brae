@@ -438,6 +438,38 @@ SimplecSnGrad simplecSnGrad(
     if (lapUnlimitedControl("simplec")) s.cap = scalar(1);
     return s;
 }
+
+// BRAE_MEMX_FIELDS_ONES_SHARED: the unit cell vector is deviceOnes' cached one, which the turbulence solves take too
+const DeviceBuffer<scalar>& memxOnes(
+    int nCells,
+    const DeviceBuffer<scalar>& own)
+{
+    if (!memx::on("BRAE_MEMX_FIELDS_ONES_SHARED"))
+    {
+        return own;
+    }
+    if (memx::announce("BRAE_MEMX_FIELDS_ONES_SHARED"))
+    {
+        std::printf("brae: memx: BRAE_MEMX_FIELDS_ONES_SHARED%s: the solver's unit cell vector is the shared one\n",
+                    memx::how("BRAE_MEMX_FIELDS_ONES_SHARED"));
+    }
+    return deviceOnes(nCells);
+}
+
+// the line a switch prints where it acts, when it prints one (memx::announce)
+void memxSays(
+    const char* name,
+    const std::string& what)
+{
+    if (memx::announce(name))
+    {
+        std::printf("brae: memx: %s%s: %s\n",
+                    name,
+                    memx::how(name),
+                    what.c_str());
+        std::fflush(stdout);
+    }
+}
 }   // namespace
 
 
@@ -612,7 +644,7 @@ SimplecSnGrad simplecSnGrad(
         const GeometricField<scalar>* ReThetat,
         const GeometricField<scalar>* gammaInt,
     bool                          phiWasRead)
-        : fvp_(fvp), ctl_(ctl), nC_(m.nCells()), nIf_(m.nInternalFaces())
+        : fvp_(fvp), ctl_(ctl), nC_(m.nCells()), nIf_(m.nInternalFaces()), ones_(memxOnes(m.nCells(), onesOwn_))
     {
         // Which momentum components OpenFOAM solves on this mesh. polyMesh::calcDirections knocks out
         // only the directions normal to a non-empty EMPTY patch (polyMesh.C:75-118); a wedge knocks out
@@ -707,6 +739,20 @@ SimplecSnGrad simplecSnGrad(
         ctorMark("enter");
         dm_   = buildDeviceMesh(m, g, fvp);
         dm_.scalarNonOrthCoeffs = ctl_.nonOrthCoeffs && !std::getenv("BRAE_CONTROL_SCALAR_ORTHOGONAL_DELTA");
+        // BRAE_MEMX_MESH_NO_DC: the plain deltaCoeffs have no reader when every laplacian and snGrad takes nonOrthDeltaCoeffs.
+        // A reader missed here finds the buffer empty and throws by name
+        {
+            // CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1: released whatever reads it, so an orthogonal case meets the readers' refusal
+            const bool everyNonOrth = (ctl_.nonOrthCoeffs
+                                       && dm_.scalarNonOrthCoeffs
+                                       && (!ctl_.consistent || simplecSnGrad(ctl_).nonOrthCoeffs))
+                                   || std::getenv("BRAE_CONTROL_MESH_NO_DC_ANY") != nullptr;
+            if (memx::eligible("BRAE_MEMX_MESH_NO_DC", everyNonOrth, "a laplacian or snGrad of the case takes the orthogonal deltaCoeffs"))
+            {
+                dm_.dc.release();
+                memxSays("BRAE_MEMX_MESH_NO_DC", "the device mesh's deltaCoeffs released (every coefficient nonOrthDeltaCoeffs)");
+            }
+        }
         ctorMark("deviceMesh built");
         cyc_  = buildDeviceCyclic(cyclics, g, fvp);
         ami_  = buildDeviceAMI(amis);
@@ -1018,8 +1064,36 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
-        dbU_  = buildDeviceVectorBoundary(U, fvp, g);
-        dbP_  = buildDeviceBoundary(p, fvp, g);
+        // BRAE_MEMX_PERSIST_ALIAS: the boundary arrays nothing writes after the build uploaded once by content, each later copy
+        // a view of the first (DeviceUploadShare). Not where a refresh writes them: a moving mesh, an opening baffle
+        const MemxSimpleCase& memxCase = memxSimpleCase();
+        const std::string memxUntold = "no driver told the solver the case before its build";
+        std::string staticWhy;
+        if (!memxCase.told)
+        {
+            staticWhy = memxUntold;
+        }
+        else if (memxCase.moving)
+        {
+            staticWhy = "a moving mesh, whose refresh writes the boundary geometry";
+        }
+        else if (!activeBaffle::collect(fvp, g, U, cyclics).empty())
+        {
+            staticWhy = "an opening baffle, whose update writes the boundary areas";
+        }
+        DeviceUploadShare shareStore;
+        DeviceUploadShare* share = nullptr;
+        if (memx::eligible("BRAE_MEMX_PERSIST_ALIAS", staticWhy.empty(), staticWhy))
+        {
+            share = &shareStore;
+            share->adopt(dm_.bndCell, "dm_.bndCell");
+            share->adopt(dm_.bndIsEmpty, "dm_.bndIsEmpty");
+            persistAliased_ = true;
+        }
+        if (share) share->field("dbU_");
+        dbU_  = buildDeviceVectorBoundary(U, fvp, g, false, share);
+        if (share) share->field("dbP_");
+        dbP_  = buildDeviceBoundary(p, fvp, g, false, share);
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
         mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
         // uniformFixedGradient and uniformMixed with a `value` on U or p: the file's value until the field's first evaluate,
@@ -1192,6 +1266,16 @@ SimplecSnGrad simplecSnGrad(
         // geometry with p's types thrown away, so it is built here beside dbP_ rather than derived at
         // the call site -- the two must see the same patch order or the flux correction lands on the
         // wrong faces.
+        // BRAE_MEMX_PERSIST_PCORR: not built where correctPhi does not run, which it does only on a moving mesh
+        const std::string pcorrWhy = !memxCase.told ? memxUntold
+                                   : memxCase.moving ? "a moving mesh, whose correctPhi reads the pcorr boundary"
+                                   : "";
+        persistPcorr_ = memx::eligible("BRAE_MEMX_PERSIST_PCORR", pcorrWhy.empty(), pcorrWhy);
+        if (persistPcorr_)
+        {
+            memxSays("BRAE_MEMX_PERSIST_PCORR", "pcorr's boundary not built (a static mesh runs no correctPhi)");
+        }
+        if (!persistPcorr_)
         {
             GeometricField<scalar> pc;
             pc.internal.assign(static_cast<std::size_t>(m.nCells()), scalar(0));
@@ -1204,10 +1288,32 @@ SimplecSnGrad simplecSnGrad(
                     pc.boundary.push_back(std::make_unique<ZeroGradientPatchField<scalar>>(fvp[pi]));
             }
             pc.evaluateBoundary();
-            dbPcorr_ = buildDeviceBoundary(pc, fvp, g);
+            if (share) share->field("dbPcorr_");
+            dbPcorr_ = buildDeviceBoundary(pc, fvp, g, false, share);
         }
         wall_ = buildDeviceWallData(m, g, fvp, U, ctl_.turbWallPatch);
         wall_.refreshUw = wallVelocityMovesWithCells(U, fvp);
+        // BRAE_MEMX_MESH_NO_WALLW: the wall weight is read only on a wall cell, where an absent one is 1 by the same expression,
+        // so it is not held where every wall cell's weight is exactly 1 (no partially covered wall). A rebuild makes it again
+        if (memx::on("BRAE_MEMX_MESH_NO_WALLW") && wall_.wallW.size() != 0 && wall_.wallW.size() == wall_.isWallCell.size())
+        {
+            const std::vector<scalar> hw = wall_.wallW.host();
+            const std::vector<label> hi = wall_.isWallCell.host();
+            std::size_t notOne = 0;
+            for (std::size_t c = 0; c < hw.size(); ++c)
+            {
+                if (hi[c] != 0 && hw[c] != scalar(1))
+                {
+                    notOne += 1;
+                }
+            }
+            if (memx::eligible("BRAE_MEMX_MESH_NO_WALLW", notOne == 0,
+                               std::to_string(notOne) + " wall cells of a partially covered wall, whose weight is read"))
+            {
+                wall_.wallW.release();
+                memxSays("BRAE_MEMX_MESH_NO_WALLW", "the wall weights released (every wall cell's is 1)");
+            }
+        }
         applyEpsilonWallCoeffs();
         // a patch whose nut carries a wall function: a `wall` whose 0/nut condition is one (DeviceSimpleControls::nutWallFnPatch;
         // the patch type alone when the caller gave no mask). Every other patch's nut takes its own condition, a wall's included:
@@ -1492,14 +1598,25 @@ SimplecSnGrad simplecSnGrad(
                     ms.push_back(g.magSf()[fvp[pi].start + i]);
                 }
             }
+            // BRAE_MEMX_PERSIST_EXTRAP: every face is type 0 and every reader is deviceBCValue, whose type-0 branch reads bcType
+            // and faceCell alone. Not where a refresh writes its geometry
+            const bool extrapLean = memx::eligible("BRAE_MEMX_PERSIST_EXTRAP", staticWhy.empty(), staticWhy);
+            if (share) share->field("dbExtrap_");
             dbExtrap_.n = (int)ty.size();
             dbExtrap_.bcType.copyFrom(ty);
-            dbExtrap_.refValue.copyFrom(ref);
-            dbExtrap_.deltaCoeffs.copyFrom(dc);
-            dbExtrap_.magSf.copyFrom(ms);
-            dbExtrap_.faceCell.copyFrom(fc);
-            dbExtrap_.valueFraction.copyFrom(std::vector<scalar>(ty.size(), 0.0));
-            dbExtrap_.mixedMask.copyFrom(std::vector<label>(ty.size(), 0));
+            uploadShared(share, dbExtrap_.faceCell, fc, "faceCell");
+            if (extrapLean)
+            {
+                memxSays("BRAE_MEMX_PERSIST_EXTRAP", "the extrapolated boundary keeps its type and face cells alone");
+            }
+            else
+            {
+                dbExtrap_.refValue.copyFrom(ref);
+                uploadShared(share, dbExtrap_.deltaCoeffs, dc, "deltaCoeffs");
+                uploadShared(share, dbExtrap_.magSf, ms, "magSf");
+                dbExtrap_.valueFraction.copyFrom(std::vector<scalar>(ty.size(), 0.0));
+                uploadShared(share, dbExtrap_.mixedMask, std::vector<label>(ty.size(), 0), "mixedMask");
+            }
         }
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             if (U.boundary[pi]->wedgeFaceT())   // axisymmetric wedge: the value is the ROTATED cell value
@@ -2849,6 +2966,16 @@ SimplecSnGrad simplecSnGrad(
         }
         // flat boundary face centres (patch order, cyclic/cyclicAMI excluded) -- the absolute-position Cf indexing used
         // by the NVRTC coded-BC kernels (aligned to the DeviceBoundary refValue/faceCell order). Built once at setup.
+        // BRAE_MEMX_PERSIST_CODED_CF: not uploaded where the case has no coded condition, their only reader
+        const std::string codedWhy = !memxCase.told ? memxUntold
+                                   : memxCase.coded ? "a coded condition, whose kernel reads the boundary face centres"
+                                   : "";
+        persistCodedCf_ = memx::eligible("BRAE_MEMX_PERSIST_CODED_CF", codedWhy.empty(), codedWhy);
+        if (persistCodedCf_)
+        {
+            memxSays("BRAE_MEMX_PERSIST_CODED_CF", "the boundary face centres not uploaded (no coded condition)");
+        }
+        if (!persistCodedCf_)
         {
             std::vector<scalar> bx, by, bz;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -3093,7 +3220,8 @@ SimplecSnGrad simplecSnGrad(
                 {
                     refuseHeldStart(*eps, fvp, ctl_.sst ? "omega" : "epsilon");
                 }
-                dbK_   = buildDeviceBoundary(*k, fvp, g);        // SA: the "k" slot holds nuTilda
+                if (share) share->field("dbK_");
+                dbK_   = buildDeviceBoundary(*k, fvp, g, false, share);   // SA: the "k" slot holds nuTilda
                 dk_.copyFrom(k->internal);
                 ioFreshCtor_[0] = ioFreshAtConstruction(*k, fvp);
                 mappedStartPending_[2] = collectMappedStart(*k, fvp, mappedStartIdx_[2], mappedStartVal_[2]);
@@ -3112,7 +3240,8 @@ SimplecSnGrad simplecSnGrad(
                     {
                         omegaFivMask_.copyFrom(fiv);
                     }
-                    dbEps_ = buildDeviceBoundary(*eps, fvp, g);
+                    if (share) share->field("dbEps_");
+                    dbEps_ = buildDeviceBoundary(*eps, fvp, g, false, share);
                     de_.copyFrom(eps->internal);   // 2nd scalar (omega/eps); SA has none
                     ioFreshCtor_[1] = ioFreshAtConstruction(*eps, fvp);
                     mappedStartPending_[3] = collectMappedStart(*eps, fvp, mappedStartIdx_[3], mappedStartVal_[3]);
@@ -3133,12 +3262,44 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         dnut_.copyFrom(nv);
-        nuConst_.copyFrom(std::vector<scalar>(nC_, ctl_.nu));
-        zeroSrc_.copyFrom(std::vector<scalar>(nC_, 0.0));
+        // BRAE_MEMX_FIELDS_CONST_DROP: zeroSrc_ feeds only a source sum that is discarded; nuConst_, the uniform nu until thermo
+        // writes it, is not held where nothing reads it as a field (Maxwell does), and addNuConst adds the uniform nu
+        static const bool constDropAsked = memx::on("BRAE_MEMX_FIELDS_CONST_DROP");
+        const bool nuDrop = constDropAsked
+                         && memx::eligible("BRAE_MEMX_FIELDS_CONST_DROP", !ctl_.maxwell, "Maxwell, whose stress reads nu as a field");
+        if (!nuDrop)
+        {
+            nuConst_.copyFrom(std::vector<scalar>(nC_, ctl_.nu));
+            zeroSrc_.copyFrom(std::vector<scalar>(nC_, 0.0));
+        }
+        else
+        {
+            memxSays("BRAE_MEMX_FIELDS_CONST_DROP", "the uniform nu and the zero source are not held as cell arrays");
+        }
         zeroBndU_.copyFrom(std::vector<scalar>(dbU_.n, 0.0));
-        ones_.copyFrom(std::vector<scalar>(nC_, 1.0));            // unit vector for the OF normFactor
+        if (&ones_ == &onesOwn_)
+        {
+            onesOwn_.copyFrom(std::vector<scalar>(nC_, 1.0));    // unit vector for the OF normFactor
+        }
+        if (share)
+        {
+            memxSays("BRAE_MEMX_PERSIST_ALIAS", std::to_string(share->shared()) + " boundary arrays ("
+                                                + std::to_string(share->sharedBytes() >> 20) + " MiB) are views of an earlier "
+                                                "array with the same bytes");
+        }
         if (stageDumpActive() && y_.size()) stageDump("stage_y", y_);   // wall distance (SST F1/F2)
         validateTurbulence();                                    // OF turbulenceModel ctor bound() + simpleFoam.C:92 validate()
+    }
+
+    void DeviceSimpleSolver::addNuConst(
+        DeviceBuffer<scalar>& nuEff) const
+    {
+        if (nuConst_.size() == 0)
+        {
+            deviceAxpy(ctl_.nu, ones_, nuEff);
+            return;
+        }
+        deviceAxpy(1.0, nuConst_, nuEff);
     }
 
     void DeviceSimpleSolver::addCodedBC(
@@ -3150,6 +3311,11 @@ SimplecSnGrad simplecSnGrad(
         bool mixed,
         const CodedBcExtras& extras)
     {
+        if (persistCodedCf_)
+        {
+            throw std::logic_error("brae: coded condition '" + name + "' with BRAE_MEMX_PERSIST_CODED_CF taken, which left the "
+                                   "boundary face centres its kernel reads off the device: the driver told a case with none");
+        }
         SolverCodedBC cbc;
         const bool vec = (target == 0);   // U is vector; p/k/second are scalar
         cbc.kernel = mixed ? (vec ? compileCodedMixedVectorBc(name, code, extras) : compileCodedMixedScalarBc(name, code, extras))
@@ -3203,6 +3369,12 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::addExprBC(ExprPatchBC bc)
     {
+        if (persistCodedCf_)
+        {
+            throw std::logic_error("brae: expression condition on patch '" + bc.patch + "' with BRAE_MEMX_PERSIST_CODED_CF taken, "
+                                   "which left the boundary face centres its evaluation reads off the device: the driver told "
+                                   "a case with none");
+        }
         // an exprFixedValue p face is blended by p.relax() like the other p faces whose value an update moves
         // (relaxFacesP_; GeometricField::relax, operator==)
         if (bc.target == 1 && !bc.mixed)
@@ -5346,7 +5518,7 @@ SimplecSnGrad simplecSnGrad(
         if (!ctl_.turbulent || compressible_ || ctl_.maxwell || lag) return;
         DeviceBuffer<scalar> nuEff;
         deviceCopy(nuEff, dnut_);
-        deviceAxpy(1.0, nuConst_, nuEff);
+        addNuConst(nuEff);
         boundaryNuEff(nuEff, nuEffBndHeld_);
         nuEffBndHeldValid_ = true;
     }
@@ -5568,7 +5740,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> nuEff;
                 deviceCopy(nuEff, dnut_);
-                deviceAxpy(1.0, nuConst_, nuEff);
+                addNuConst(nuEff);
                 deviceBCValue(dbExtrap_, nuEff, nuEffB);
             }
         }
@@ -6578,7 +6750,7 @@ SimplecSnGrad simplecSnGrad(
             deviceHadamard(nuEff, th_.rho, dnut_);
         else
             deviceCopy(nuEff, dnut_);
-        deviceAxpy(1.0, nuConst_, nuEff);   // + nu (incompressible) / + mu (compressible, nuConst_ = th_.mu)
+        addNuConst(nuEff);   // + nu (incompressible) / + mu (compressible, nuConst_ = th_.mu)
         // Maxwell: the implicit laplacian coefficient is nu0 = nu + nuM (Maxwell.H:98). nut is identically
         // zero here -- it is a laminar model -- so this is the whole of the difference.
         if (ctl_.maxwell)
@@ -7697,7 +7869,7 @@ SimplecSnGrad simplecSnGrad(
                 deviceScale(cmptAvIC, 1.0/3.0);
             }
             DeviceBuffer<scalar> diagA, dumb, rAU;
-            deviceFold(dm_, mDiagR, zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_, diagA, dumb);
+            deviceFold(dm_, mDiagR, zeroSrc_.size() ? zeroSrc_ : ones_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_, diagA, dumb);
             deviceReciprocalV(dm_, diagA, rAU);
             mvfCorrect(rAU);
         }
@@ -7874,7 +8046,7 @@ SimplecSnGrad simplecSnGrad(
             deviceScale(cmptAvIC, 1.0/3.0);
         }
         DeviceBuffer<scalar> diagA,dumb,rAU;
-        deviceFold(dm,mDiagR,zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_,diagA,dumb);
+        deviceFold(dm,mDiagR,zeroSrc_.size() ? zeroSrc_ : ones_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_,diagA,dumb);
         deviceReciprocalV(dm,diagA,rAU);
         // SIMPLEC: rAtU = 1/(1/rAU - H1) = V/max(A*1, 0.1*diagA) (A*1 = row sum = deviceAmul with ones). drAtU = rAtU - rAU.
         // The pressure's boundary diffusivities take rho's PATCH value, as OpenFOAM's do: `fvm::laplacian(rhorAtU, p)` with
@@ -10593,6 +10765,12 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<vector>& newPoints,
         scalar deltaT)
     {
+        if (persistAliased_ || persistPcorr_)
+        {
+            throw std::logic_error(std::string("brae: ") + (persistAliased_ ? "BRAE_MEMX_PERSIST_ALIAS" : "BRAE_MEMX_PERSIST_PCORR")
+                                   + " taken and the mesh moves, whose refresh writes the boundary geometry and whose "
+                                   "correctPhi reads the pcorr boundary: the driver told a static mesh");
+        }
         // an opening baffle's starting areas are the mesh's at its construction; on a moving mesh
         // activePressureForceBaffleVelocity takes them again at every update (.C:325-337) and activeBaffleVelocity does not
         if (!activeBaffles_.empty())
@@ -11525,6 +11703,11 @@ SimplecSnGrad simplecSnGrad(
     // solver refuses to run the projection unless Uf is being maintained.
     scalar DeviceSimpleSolver::correctPhi(const std::vector<FvPatch>& fvp, int nNonOrth)
     {
+        if (persistPcorr_)
+        {
+            throw std::logic_error("brae: correctPhi with BRAE_MEMX_PERSIST_PCORR taken, which left the pcorr boundary unbuilt: "
+                                   "the driver told a static mesh");
+        }
         const DeviceMesh& dm = dm_;
         if (!ufActive_ || dm.nCells <= 0) return 0;
         // pcorr takes p's patch types (CorrectPhi.C:56-70), so a fan pair's pcorr is a jump cyclic too; this path builds it

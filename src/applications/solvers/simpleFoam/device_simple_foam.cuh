@@ -103,6 +103,25 @@ class DeviceP1;
 struct P1Model;
 }
 
+// What the memory switches that shape the solver's build are decided on, told by the driver before it builds the solver.
+// A solver built untold takes none of them.
+struct MemxSimpleCase
+{
+    bool told = false;
+    // pimpleStep, not step
+    bool transient = false;
+    // a mesh that moves or a cyclicACMI whose scale changes in time: the geometry refresh writes the boundary arrays
+    bool moving = false;
+    // a coded or expression condition on a field the solver carries, whose kernel reads the boundary face centres
+    bool coded = false;
+};
+
+inline MemxSimpleCase& memxSimpleCase()
+{
+    static MemxSimpleCase c;
+    return c;
+}
+
 class DeviceSimpleSolver
 {
 public:
@@ -2115,7 +2134,16 @@ private:
     DeviceBuffer<scalar> gx, gy, gz;   // gradient workspace: grad(U) in the predictor, reused as grad(p) in the pressure phase
     DeviceBuffer<scalar> ReThetat_, gammaInt_, gammaIntEff_;                   // kOmegaSSTLM transition fields
     DeviceBuffer<scalar> dnutBndWall_;                                          // persistent Spalding wall-nut (SA warm seed)
-    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_, ones_;
+    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_, onesOwn_;
+    // the unit cell vector: onesOwn_, or deviceOnes' cached one under BRAE_MEMX_FIELDS_ONES_SHARED
+    const DeviceBuffer<scalar>& ones_;
+    // nuEff += nu: nuConst_, or the uniform nu while it is not held (BRAE_MEMX_FIELDS_CONST_DROP)
+    void addNuConst(
+        DeviceBuffer<scalar>& nuEff) const;
+    // what BRAE_MEMX_PERSIST_ALIAS, _PCORR and _CODED_CF left out or shared at the build
+    bool persistAliased_ = false;
+    bool persistPcorr_ = false;
+    bool persistCodedCf_ = false;
 
     // Compressible state (rhoSimpleFoam). compressible_ stays false for every incompressible case, so
     // none of this is reachable from the existing solvers and the steady/PIMPLE paths are untouched.

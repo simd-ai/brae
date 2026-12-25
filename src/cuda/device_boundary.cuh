@@ -239,11 +239,14 @@ private:
     {
         const std::string as = field_ + "." + member;
         const std::uint64_t k = hashOf(h);
+        // CONTROL BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1: an array views the first of its length, whatever its bytes
+        static const bool bySize = std::getenv("BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE") != nullptr;
         for (const Entry<T>& e : entries)
         {
-            if (h.empty() || e.hash != k || e.view.size() != h.size()) continue;
+            if (h.empty() || e.view.size() != h.size()) continue;
+            if (!bySize && e.hash != k) continue;
             const std::vector<T> d = e.view.host();
-            if (std::memcmp(d.data(), h.data(), h.size() * sizeof(T)) != 0) continue;
+            if (!bySize && std::memcmp(d.data(), h.data(), h.size() * sizeof(T)) != 0) continue;
             dst = DeviceBuffer<T>::borrow(e.view, keep(as + " (a view of " + e.name + ")"));
             shared_ += 1;
             sharedBytes_ += h.size() * sizeof(T);

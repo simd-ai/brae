@@ -23,6 +23,21 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         {"BRAE_MEMX_ALLOC_SPLIT", "1"},
         {"BRAE_MEMX_ALLOC_SPLIT_MIB", "2"},
     };
+    if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
+    {
+        // DeviceSimpleSolver's persistent buffers: arrays no reader of the case takes, or that hold a copy of another's bytes.
+        // Each falls back by itself where the case is not covered
+        t["BRAE_MEMX_FIELDS_BND_COMP0"] = "1";
+        t["BRAE_MEMX_MESH_INVNW_WALLCELL"] = "1";
+        t["BRAE_MEMX_MESH_NO_DC"] = "1";
+        t["BRAE_MEMX_MESH_NO_WALLW"] = "1";
+        t["BRAE_MEMX_FIELDS_CONST_DROP"] = "1";
+        t["BRAE_MEMX_FIELDS_ONES_SHARED"] = "1";
+        t["BRAE_MEMX_PERSIST_ALIAS"] = "1";
+        t["BRAE_MEMX_PERSIST_PCORR"] = "1";
+        t["BRAE_MEMX_PERSIST_CODED_CF"] = "1";
+        t["BRAE_MEMX_PERSIST_EXTRAP"] = "1";
+    }
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
         return t;
