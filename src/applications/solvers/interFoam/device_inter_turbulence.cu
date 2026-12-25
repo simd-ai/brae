@@ -422,10 +422,12 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     const GeometricField<vector>& U,
     const PrimitiveMesh& m,
     const FvGeometry& g,
-    const std::vector<FvPatch>& patches)
+    const std::vector<FvPatch>& patches,
+    bool constructionState)
 {
     DeviceInterTurbulence d;
     if (!t.on) return d;
+    d.constructionCoeffs = constructionState;
     // the build's parts by name: it is a once-a-run cost on a fixed mesh and a once-a-CHANGE one on a refining
     // mesh, where the driver builds the closure again (14.3 ms a step on RAS/motorBike, 2026-10-05)
     std::optional<interPhase::Nested> part;
@@ -498,7 +500,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     d.nutBnd.copyFrom(patchValuesOf(t.nut, patches));
     // storedIoSeed: the closure reconstructs an inletOutlet patch's STORED value at its first step
     d.dbK = buildDeviceBoundary(t.k, patches, g, /*storedIoSeed=*/true);
-    seedConstructionFresh(d.dbK, t.k, patches);
+    if (constructionState) seedConstructionFresh(d.dbK, t.k, patches);
     // copiedFixedValue on k: the kOmegaSST closure copies nut's patch values in at the k equation's constructor
     // (KOmegaSSTInput::copiedKMask); the reader builds the patch under kOmegaSST only (readInterTurbulence)
     {
@@ -532,7 +534,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     if (!les)
     {
         d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
-        seedConstructionFresh(d.dbEps, second, patches);
+        if (constructionState) seedConstructionFresh(d.dbEps, second, patches);
     }
     // nut's own: the closure writes every other kind of face, and this decides the inletOutlet ones
     d.dbNut = buildDeviceBoundary(t.nut, patches, g, /*storedIoSeed=*/false);
@@ -1129,6 +1131,7 @@ void deviceCorrectInterTurbulence(
             "brae interFoam (device): deviceCorrectInterTurbulence needs the step's timeIndex and "
             "finalIter; the caller supplied " + std::to_string(in.timeIndex) + " and "
             + std::to_string(in.finalIter) + ".");
+    d.corrected = true;
     // a table-of-time z0 at the step's time, before the wall updates and correctNut read it
     if (!d.atmWallZ0Slots.empty() || !d.atmNutkZ0Slots.empty() || !d.nutLawZ0Slots.empty())
     {
@@ -1334,7 +1337,7 @@ void deviceCorrectInterTurbulence(
         sin.wallYBndFace = &d.wallYBndFace;
         sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
-        sin.f1SnGradFromCoeffs = !interF1SnGradStored();
+        sin.f1SnGradFromCoeffs = d.constructionCoeffs && !interF1SnGradStored();
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
         sin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
