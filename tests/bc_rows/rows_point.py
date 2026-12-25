@@ -625,6 +625,17 @@ def b_oscillating_velocity(fx, base):
     return velocity_laplacian(fx, 'top_wall', right, 'type fixedValue; value uniform (0 0 0);')
 
 
+def b_oscillating_velocity_regex(fx, base):
+    """oscillatingVelocity's row with laplacian(diffusivity,cellMotionU) given by the pattern
+    "laplacian\\(diffusivity,cellMotionU\\)" Gauss linear uncorrected beside the corrected default. Wrong: the wall at rest"""
+    arms, spec = b_oscillating_velocity(fx, base)
+    old = 'laplacian(diffusivity,cellMotionU) Gauss linear uncorrected'
+    assert old in spec['schemes']
+    spec['schemes'] = spec['schemes'].replace(old, '"laplacian\\(diffusivity,cellMotionU\\)" Gauss linear uncorrected')
+    arms[0]['name'] = 'top_wallRegex'
+    return arms, spec
+
+
 def b_angular_oscillating_velocity(fx, base):
     """angularOscillatingVelocity: the velocity that turns the wall's points about its left end to angle0 +
     amplitude*sin(omega*t) by the end of the step (angularOscillatingVelocityPointPatchVectorField.C). Wrong: angle0
@@ -657,6 +668,7 @@ TYPES = {
     'exprValue': ('lam', b_expr_value, 'interFoam pimpleFoam rhoCentralFoam', False),
     'oscillatingVelocity': ('lam', b_oscillating_velocity, 'pimpleFoam rhoCentralFoam', True),
     'angularOscillatingVelocity': ('lam', b_angular_oscillating_velocity, 'pimpleFoam rhoCentralFoam', True),
+    'oscillatingVelocity-cellMotionURegex': ('lam', b_oscillating_velocity_regex, 'pimpleFoam', False),
 }
 
 

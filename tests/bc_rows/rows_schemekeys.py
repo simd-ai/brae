@@ -59,9 +59,18 @@ form is the scheme a lookup that missed the key would take.
                      `default none` run; wrong: the pattern Gauss cubic
   stressCubic        the explicit stress Gauss cubic, by name, by a pattern and by `default`: refused by name
   wallDistQuoted     wallDist's "method" keyword quoted, meshWave (skew mesh); wrong: exactDistance
+  sigmaRegex, sigmaDefault
+                     Maxwell's div(phi,sigma) Gauss vanAlbada by a pattern and by `default`; wrong: upwind
+  sigmaLinear, maxwellDivCubic
+                     div(phi,sigma) Gauss linear, and Maxwell's div(sigma) and div((nuM*grad(U))) Gauss cubic: refused by
+                     name
+  interpUStatic, interpBackwardEuler, interpDESUnused, interpPsiSubsonic, interpConsistentOff
+                     a cubic entry for a name the case never reaches (static mesh, Euler, no DEShybrid, transonic no,
+                     consistent no) beside `default linear`, so run; wrong: flux(HbyA) cubic
 """
 import fixtures
 import rows
+import rows_norm
 
 
 def schemes(fx):
@@ -547,6 +556,93 @@ def b_walldist_quoted(fx, base):
                 sub(s, WALLDIST, 'wallDist { "method" exactDistance; }'))], {'geometry': 'skew'}
 
 
+MAXDIVS = ['div(sigma) Gauss linear', 'div((nu*dev2(T(grad(U))))) Gauss linear', 'div((nuM*grad(U))) Gauss linear']
+
+
+def maxwell_extra(fx):
+    zero = '(0 0 0 0 0 0)'
+    grad0 = 'type zeroGradient;'
+    sigma = dict(cls='volSymmTensorField', dims='[0 2 -2 0 0 0 0]', internal='uniform ' + zero, patches={
+        'inlet': 'type fixedValue; value uniform %s;' % zero, 'outlet': grad0, 'top': grad0, 'bottom': grad0,
+        'frontAndBack': 'type empty;'})
+    tight = rows_norm.SMOOTH + ' ' + fixtures.TIGHT
+    v = rows_norm.add_entries(fixtures.solution(fx, None), [('sigma', tight), ('sigmaFinal', tight)])
+    return {'constant': {'turbulenceProperties': fixtures.header('dictionary', 'turbulenceProperties') + rows_norm.MAXWELL},
+            'fields': {'sigma': sigma}, 'system': {'fvSolution': v}}
+
+
+def maxwell(fx, sigma_line, others=None):
+    return rows_norm.with_divs(fx, ([sigma_line] if sigma_line else []) + list(MAXDIVS if others is None else others))
+
+
+def b_sigma_regex(fx, base):
+    """Maxwell's div(phi,sigma) Gauss vanAlbada as the pattern "div\\(phi,sigma\\)" (Maxwell.C:227). OpenFOAM against
+    the pattern upwind: sigma 2.2e-02. Wrong: the pattern upwind"""
+    return [arm('sigma_regex', maxwell(fx, '"div\\(phi,sigma\\)" Gauss vanAlbada'),
+                maxwell(fx, '"div\\(phi,sigma\\)" Gauss upwind'))], maxwell_extra(fx)
+
+
+def b_sigma_default(fx, base):
+    """no div(phi,sigma) entry, divSchemes `default Gauss vanAlbada`. OpenFOAM against the default upwind: sigma
+    2.2e-02. Wrong: the default upwind"""
+    s = maxwell(fx, None)
+    return [arm('sigma_default', sub(s, 'default none;', 'default Gauss vanAlbada;'),
+                sub(s, 'default none;', 'default Gauss upwind;'))], maxwell_extra(fx)
+
+
+def b_sigma_linear(fx, base):
+    """div(phi,sigma) Gauss linear, which the driver would run upwind. OpenFOAM against upwind: sigma 3.0e-02. Refused
+    by name"""
+    return [refusal('sigma_linear', maxwell(fx, 'div(phi,sigma) Gauss linear'),
+                    r"div\(phi,sigma\) scheme 'linear' is not implemented")], maxwell_extra(fx)
+
+
+def b_maxwell_div_cubic(fx, base):
+    """Maxwell's div(sigma) and div((nuM*grad(U))) Gauss cubic (Maxwell.C:157-161). OpenFOAM against Gauss linear:
+    sigma 2.6e-03 and p 7.2e-03. Refused by name"""
+    import re
+    sl = 'div(phi,sigma) Gauss vanAlbada'
+    out = []
+    for name, key in (('divSigma_cubic', 'div(sigma)'), ('divNuM_cubic', 'div((nuM*grad(U)))')):
+        o = [x.replace('%s Gauss linear' % key, '%s Gauss cubic' % key) for x in MAXDIVS]
+        out.append(refusal(name, maxwell(fx, sl, o), STRESS_SAID % re.escape(key)))
+    return out, maxwell_extra(fx)
+
+
+def unreached(name, fx, key):
+    return [arm(name, interp(fx, '    default linear;\n    %s cubic;\n' % key),
+                interp(fx, '    default linear;\n    flux(HbyA) cubic;\n'))]
+
+
+def b_interp_u_static(fx, base):
+    """interpolate(U) cubic on a static mesh, where pimpleFoam builds no Uf (createUfIfPresent.H:38). OpenFOAM against
+    the wrong form: U 2.2e-03. Wrong: flux(HbyA) cubic"""
+    return unreached('interp_UStatic', fx, 'interpolate(U)')
+
+
+def b_interp_backward_euler(fx, base):
+    """backward's ddtCorr name cubic under Euler, which names only dotInterpolate(S,U_0) (EulerDdtScheme.C:562). Wrong:
+    flux(HbyA) cubic"""
+    return unreached('interp_backwardEuler', fx, 'dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))')
+
+
+def b_interp_des_unused(fx, base):
+    """interpolate(DEShybrid:Factor) cubic with no DEShybrid scheme. Wrong: flux(HbyA) cubic"""
+    return unreached('interp_DESUnused', fx, 'interpolate(DEShybrid:Factor)')
+
+
+def b_interp_psi_subsonic(fx, base):
+    """interpolate(thermo:psi) cubic under `transonic no` (rhoSimpleFoam pEqn.H:14). OpenFOAM against the wrong form:
+    U 8.6e-05. Wrong: flux(HbyA) cubic"""
+    return unreached('interp_psiSubsonic', fx, 'interpolate(thermo:psi)')
+
+
+def b_interp_consistent_off(fx, base):
+    """the SIMPLEC name interpolate(rho*(rAtU - rAU)) cubic under `consistent no` (rhoSimpleFoam.C:78). Wrong:
+    flux(HbyA) cubic"""
+    return unreached('interp_consistentOff', fx, 'interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))')
+
+
 # each row on the solvers whose lookup missed its form, measured on the stack's base
 INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
 ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
@@ -593,4 +689,13 @@ TYPES = {
     'schemeKey-stressRegexNone': ('any', b_inter_stress_regex_none, 'interFoam', False),
     'schemeKey-stressCubic': ('any', b_stress_cubic, INCOMP, False),
     'schemeKey-wallDistQuoted': ('ras', b_walldist_quoted, INCOMP, False),
+    'schemeKey-sigmaRegex': ('lam', b_sigma_regex, 'pimpleFoam', False),
+    'schemeKey-sigmaDefault': ('lam', b_sigma_default, 'pimpleFoam', False),
+    'schemeKey-sigmaLinear': ('lam', b_sigma_linear, 'pimpleFoam', False),
+    'schemeKey-maxwellDivCubic': ('lam', b_maxwell_div_cubic, 'pimpleFoam', False),
+    'schemeKey-interpUStatic': ('any', b_interp_u_static, 'pimpleFoam', False),
+    'schemeKey-interpBackwardEuler': ('any', b_interp_backward_euler, 'pimpleFoam', False),
+    'schemeKey-interpDESUnused': ('any', b_interp_des_unused, 'pimpleFoam', False),
+    'schemeKey-interpPsiSubsonic': ('any', b_interp_psi_subsonic, 'rhoSimpleFoam', False),
+    'schemeKey-interpConsistentOff': ('any', b_interp_consistent_off, 'rhoSimpleFoam', False),
 }

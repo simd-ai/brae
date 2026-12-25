@@ -173,6 +173,18 @@ def b_laplacian_scheme(fx, base):
     return [u, c], out
 
 
+def b_laplacian_scheme_regex(fx, base):
+    """G's laplacian entry as the pattern "laplacian\\(gammaRad,G\\)" Gauss linear uncorrected beside a corrected
+    default, on the sheared channel. Wrong: G corrected, as the default"""
+    u = rows.arm('G_regexUncorrected', 'G', None, [], [])
+    u['system'] = {'fvSchemes': skew_schemes(fx, 'Gauss linear uncorrected').replace(
+        '    laplacian(gammaRad,G) ', '    "laplacian\\(gammaRad,G\\)" ')}
+    u['wrong_system'] = {'fvSchemes': skew_schemes(fx, None)}
+    out = extra(fx)
+    out['geometry'] = 'skew'
+    return [u], out
+
+
 def incident(kappa, qr, extra=''):
     return ('type fixedIncidentRadiation; %s qrIncident uniform %r; %sgradient uniform 0; value uniform 350;'
             % (kappa, qr, extra))
@@ -318,4 +330,5 @@ TYPES = {
     'MarshakRadiationFixedTemperature': ('ras', b_marshak_fixed_temperature, 'rhoSimpleFoam', True),
     'radiationP1-coupling': ('ras', b_coupling, 'rhoSimpleFoam', True),
     'radiationP1-laplacianScheme': ('ras', b_laplacian_scheme, 'rhoSimpleFoam', False),
+    'radiationP1-laplacianSchemeRegex': ('ras', b_laplacian_scheme_regex, 'rhoSimpleFoam', False),
 }
