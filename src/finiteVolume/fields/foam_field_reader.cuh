@@ -137,6 +137,7 @@ struct PatchFieldData
     std::string    name;
     std::string    type;
     bool           hasValue     = false;
+    bool           hasValueEntry = false;   // the dictionary's own `value` keyword, which hasValue also takes from other entries
     // kLowReWallFunction's own entries, OpenFOAM's defaults when absent (kLowReWallFunctionFvPatchScalarField.C:91-102)
     scalar         kLowReCeps2 = scalar(1.9);
     scalar         kLowReCk = scalar(-0.416);
@@ -2905,6 +2906,7 @@ inline void readPatchEntry(
         {
             readValueOrInternal(ts, fd, p.valueUniform, p.uniformValue, p.values);   // uniform/nonuniform/$internalField
             p.hasValue = true;
+            p.hasValueEntry = true;
             ts.expect(";");
         }
         else if (key == "intensity")   // turbulentIntensityKineticEnergyInlet

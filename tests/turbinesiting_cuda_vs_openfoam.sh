@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# turbineSiting end to end through the CUDA V2 driver, against real OpenFOAM.
+# turbineSiting end to end through simpleFoam's default CUDA driver, against real OpenFOAM. The V2 driver
+# (BRAE_SIMPLEFOAM_V2=1) refuses its atmospheric inlets by name, which it runs off OpenFOAM's iterations.
 #
 # This is the gate that tests what tests/actuationdisk_vs_openfoam.sh CANNOT: not the thrust, but the
 # SIGN IT IS APPLIED WITH. The .dat oracle compares numbers the model produces; only running the case
@@ -64,8 +65,13 @@ PY
 
 prep "$W/on"  on
 prep "$W/off" off
-BRAE_SIMPLEFOAM_V2=1 "$BRAE" "$W/on"  > "$W/on.log"  2>&1 || { echo "FAIL: brae crashed"; tail -15 "$W/on.log"; exit 1; }
-BRAE_SIMPLEFOAM_V2=1 "$BRAE" "$W/off" > "$W/off.log" 2>&1 || { echo "FAIL: the control run crashed"; tail -15 "$W/off.log"; exit 1; }
+prep "$W/v2"  on
+BRAE_SIMPLEFOAM_V2=1 "$BRAE" "$W/v2" > "$W/v2.log" 2>&1 && { echo "FAIL: the V2 driver ran the atmospheric inlets"; exit 1; }
+grep -q "is \`atmBoundaryLayerInletVelocity\`, which this driver runs off OpenFOAM" "$W/v2.log" \
+    || { echo "FAIL: the V2 driver stopped without naming the atmospheric inlet"; tail -5 "$W/v2.log"; exit 1; }
+echo "  ok:   the V2 driver refuses the atmospheric inlet by name"
+"$BRAE" "$W/on"  > "$W/on.log"  2>&1 || { echo "FAIL: brae crashed"; tail -15 "$W/on.log"; exit 1; }
+"$BRAE" "$W/off" > "$W/off.log" 2>&1 || { echo "FAIL: the control run crashed"; tail -15 "$W/off.log"; exit 1; }
 grep -E 'fvOptions actuationDisk' "$W/on.log" | sed 's/^/  /'
 [ -d "$W/on/600" ] || { echo "FAIL: brae wrote no 600 directory"; tail -5 "$W/on.log"; exit 1; }
 
@@ -151,6 +157,6 @@ else:
     if not ok: rc = 1
 
 if rc == 0:
-    print("  ok:   turbineSiting runs end to end on the CUDA V2 driver and matches real OpenFOAM")
+    print("  ok:   turbineSiting runs end to end on the default CUDA driver and matches real OpenFOAM")
 sys.exit(rc)
 PY

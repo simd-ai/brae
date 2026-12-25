@@ -932,6 +932,9 @@ def spec(rid):
     base = fixtures.base_fields(fx)
     built = builder(fx, base)
     arms, extra = built if isinstance(built, tuple) else (built, {})
+    if s == 'simpleFoam':
+        import rows_v2audit
+        arms = rows_v2audit.annotate(typ, arms)
     # supersonic: 200 steps of 1e-5 s, the flow 1.2 m down the channel, its wall layer in the first cell
     steps = 200 if fx['fluid'] == 'supersonic' else 20
     # the atmospheric conditions live in libatmosphericModels, which a case loads by name (turbineSiting's controlDict)
