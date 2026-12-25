@@ -3833,6 +3833,7 @@ SimplecSnGrad simplecSnGrad(
         // the state OF has at that point -- not a special startup path that could drift from the real one.
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
         holdLiquidTStart(TBnd_);
+        liquidTStartEvaluate(TBnd_);
         {
             // the thermo's constructor's rho_b, on p's patch values as read (pBoundaryHeld)
             DeviceBuffer<scalar> pbHeld;
@@ -5402,6 +5403,54 @@ SimplecSnGrad simplecSnGrad(
             return;
         }
         TBnd[i] = Tcell[faceCell[i]];
+    }
+
+    // Tw.evaluate() in T on a plain fixedGradient (kind 1) or mixed (kind 2) T face (fixedGradientFvPatchField.C:191,
+    // mixedFvPatchField.C:241-246, lerp's (1 - f)a + f b): the liquid's he-space blend inverted is another T
+    __global__ void liquidTEvaluateK(
+        int n,
+        const label* __restrict__ kind,
+        const scalar* __restrict__ Tref,
+        const scalar* __restrict__ gradT,
+        const scalar* __restrict__ vf,
+        const scalar* __restrict__ deltaCoeffs,
+        const label* __restrict__ faceCell,
+        const scalar* __restrict__ Tcell,
+        scalar* __restrict__ Tw)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n || !kind[i])
+        {
+            return;
+        }
+        const scalar inner = Tcell[faceCell[i]] + gradT[i] / deltaCoeffs[i];
+        Tw[i] = kind[i] == 2 ? (scalar(1) - vf[i]) * inner + vf[i] * Tref[i] : inner;
+    }
+
+    // ...and he's coefficients from it at p_b (gradientEnergyFvPatchScalarField.C:111-116, mixedEnergyFvPatchScalarField.C:
+    // 121-128; their he(pw, Tw) difference is zero for a pure mixture)
+    __global__ void liquidTEnergyCoeffsK(
+        int n,
+        EnergyForm form,
+        const label* __restrict__ kind,
+        const scalar* __restrict__ Tref,
+        const scalar* __restrict__ gradT,
+        const scalar* __restrict__ Tw,
+        const scalar* __restrict__ pb,
+        scalar* __restrict__ heRef,
+        scalar* __restrict__ heGrad)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n || !kind[i])
+        {
+            return;
+        }
+        const scalar p = pb ? pb[i] : scalar(0);
+        heGrad[i] = h2oCpv(form, p, Tw[i]) * gradT[i];
+        if (kind[i] == 2)
+        {
+            heRef[i] = h2oEnergy(form, p, Tref[i]);
+        }
     }
 
     // a zeroGradient T face: Tw.evaluate() in he's updateCoeffs gives the cell (gradientEnergyFvPatchScalarField.C:109),
@@ -15359,6 +15408,77 @@ SimplecSnGrad simplecSnGrad(
         cudaCheck(cudaGetLastError(), "holdHeldTStart");
     }
 
+    void DeviceSimpleSolver::setLiquidTPatches(const std::vector<label>& kind, const std::vector<scalar>& gradT)
+    {
+        const std::size_t n = static_cast<std::size_t>(dbHe_.n);
+        if (std::none_of(kind.begin(), kind.end(), [](label k) { return k != 0; }))
+        {
+            return;
+        }
+        if (!compressible_ || kind.size() != n || gradT.size() != n || TFixBnd_.size() != n || dbHe_.refValue.size() != n
+            || dbHe_.deltaCoeffs.size() != n || dbHe_.faceCell.size() != n
+            || (std::find(kind.begin(), kind.end(), label(2)) != kind.end() && dbHe_.valueFraction.size() != n))
+        {
+            throw std::runtime_error("brae: setLiquidTPatches before setFixedBoundaryT and setCompressible, or with faces "
+                                     "off the energy boundary");
+        }
+        if (dbHe_.refGrad.size() != n)
+        {
+            dbHe_.refGrad.copyFrom(std::vector<scalar>(n, scalar(0)));
+        }
+        liquidTKind_.copyFrom(kind);
+        liquidTGrad_.copyFrom(gradT);
+    }
+
+    // CONTROL BRAE_CONTROL_RHO_LIQUID_T_HE_BLEND=1: the liquid's fixedGradient and mixed T from he's set-up coefficients
+    bool DeviceSimpleSolver::liquidTEvaluated() const
+    {
+        if (tc_.model != ThermoModel::liquidH2O || liquidTKind_.size() != static_cast<std::size_t>(dbHe_.n)
+            || !liquidTKind_.size())
+        {
+            return false;
+        }
+        static const bool heBlend = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_LIQUID_T_HE_BLEND") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_LIQUID_T_HE_BLEND INJECTED: the liquid's fixedGradient and mixed T "
+                            "from he's set-up coefficients; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return !heBlend;
+    }
+
+    void DeviceSimpleSolver::liquidTEvaluate(DeviceBuffer<scalar>& Tw) const
+    {
+        const int n = dbHe_.n;
+        Tw.resize(static_cast<std::size_t>(n));
+        liquidTEvaluateK<<<nBlocks(n), TPB>>>(
+            n,
+            liquidTKind_.data(),
+            TFixBnd_.data(),
+            liquidTGrad_.data(),
+            dbHe_.valueFraction.size() == static_cast<std::size_t>(n) ? dbHe_.valueFraction.data() : nullptr,
+            dbHe_.deltaCoeffs.data(),
+            dbHe_.faceCell.data(),
+            th_.T.data(),
+            Tw.data());
+        cudaCheck(cudaGetLastError(), "liquidTEvaluate");
+    }
+
+    // before the first EEqn T_b is the constructor's evaluate (fixedGradientFvPatchField.C:93, mixedFvPatchField.C:136),
+    // which heRhoThermo's calculate keeps
+    void DeviceSimpleSolver::liquidTStartEvaluate(DeviceBuffer<scalar>& TBnd) const
+    {
+        if (liquidTEqnDone_ || TBnd.size() != static_cast<std::size_t>(dbHe_.n) || !liquidTEvaluated())
+        {
+            return;
+        }
+        liquidTEvaluate(TBnd);
+    }
+
     // CONTROL BRAE_CONTROL_RHO_LIQUID_T_START_FIXED=1: the liquid's inletOutlet and outletInlet T start at TFix
     void DeviceSimpleSolver::holdLiquidTStart(DeviceBuffer<scalar>& TBnd) const
     {
@@ -17333,6 +17453,7 @@ SimplecSnGrad simplecSnGrad(
         const bool turbRegistered = ofUpdatePoints_ && !turbThermoState;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
         holdLiquidTStart(TBnd_);
+        liquidTStartEvaluate(TBnd_);
         if (tIoHold)
         {
             holdInletOutletT(TBnd_);
@@ -17501,6 +17622,30 @@ SimplecSnGrad simplecSnGrad(
                                      "energy equation: OpenFOAM's assembled solve re-creates the pair's interface on the "
                                      "assembly (fvMatrix.C:477-552), which this driver does not port; refused.");
         }
+        // the liquid's plain fixedGradient and mixed T: Tw.evaluate() in T on the pre-solve cells, and he's coefficients
+        // from it at p_b (mixedEnergyFvPatchScalarField.C:118-128), where he's set-up conversion stood
+        const bool liquidT = compressible_ && liquidTEvaluated();
+        if (liquidT)
+        {
+            liquidTEvaluate(liquidTw_);
+            DeviceBuffer<scalar> pB;
+            if (tc_.internalEnergy && dbP_.n == dbHe_.n)
+            {
+                deviceBCValue(dbP_, dp_, pB);
+            }
+            liquidTEnergyCoeffsK<<<nBlocks(dbHe_.n), TPB>>>(
+                dbHe_.n,
+                tc_.internalEnergy ? EnergyForm::sensibleInternalEnergy : EnergyForm::sensibleEnthalpy,
+                liquidTKind_.data(),
+                TFixBnd_.data(),
+                liquidTGrad_.data(),
+                liquidTw_.data(),
+                pB.size() ? pB.data() : nullptr,
+                dbHe_.refValue.data(),
+                dbHe_.refGrad.data());
+            cudaCheck(cudaGetLastError(), "liquidTEnergyCoeffs");
+            liquidTEqnDone_ = true;
+        }
         // T on its inletOutlet faces as this EEqn's assembly evaluates it, before the solve moves he (holdInletOutletT): the
         // inletValue on inflow, the cell's T on outflow, T's own values (inletOutletTK). deviceThermoTBoundary runs first for
         // the liquid's he refValue, which it re-derives on those faces at the current p_b (mixedEnergyFvPatchScalarField's
@@ -17541,6 +17686,12 @@ SimplecSnGrad simplecSnGrad(
                     haveInletValue ? TFixBnd_.data() : nullptr,
                     TioHeld_.data());
                 cudaCheck(cudaGetLastError(), "outletInletT");
+            }
+            // ...and the liquid's mixed T keeps its evaluate in T until the next EEqn (heRhoThermo.C:112)
+            if (liquidT)
+            {
+                takeMaskedK<<<nBlocks(dbHe_.n), TPB>>>(dbHe_.n, liquidTKind_.data(), liquidTw_.data(), TioHeld_.data());
+                cudaCheck(cudaGetLastError(), "liquidT held");
             }
         }
         // the radiation fvOption (radiation.C:76-87): fv::option::addSup runs radiation_->correct() and then eqn += Sh, as
@@ -17609,6 +17760,11 @@ SimplecSnGrad simplecSnGrad(
                         radTb_.data());
                     cudaCheck(cudaGetLastError(), "outletInletT (radiation)");
                 }
+            }
+            if (liquidT)
+            {
+                takeMaskedK<<<nBlocks(dbHe_.n), TPB>>>(dbHe_.n, liquidTKind_.data(), liquidTw_.data(), radTb_.data());
+                cudaCheck(cudaGetLastError(), "liquidT (radiation)");
             }
             radiation_->correct(radiationTimeIndex_, dm, th_.T, radTb_);
             // CONTROL BRAE_CONTROL_RADIATION_NO_SH=1: the model solved and written, its source left out of the EEqn

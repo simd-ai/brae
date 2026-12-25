@@ -1480,6 +1480,40 @@ int main(int argc, char** argv)
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
         solver.setTotalPressureThermoRho(DeviceSimpleSolver::collectTotalPressureThermoRho(pFd, fvp));
         solver.holdEnergyStart(heldTIdx, heldHe, heldT);
+        // the liquid's plain fixedGradient and mixed T, which basicThermo gives he as gradientEnergy and mixedEnergy
+        // (basicThermo.C:210-221); a generic family's form, a held start and the flux-switched ones keep their own paths
+        if (tc.model == ThermoModel::liquidH2O)
+        {
+            const std::size_t nb = static_cast<std::size_t>(dbT.n);
+            std::vector<label> kind;
+            std::vector<scalar> grad = dbT.refGrad.size() == nb ? dbT.refGrad.host() : std::vector<scalar>(nb, scalar(0));
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const fvPatchField<scalar>& b = *T.boundary[pi];
+                const PatchFieldData<scalar>* e = findPatchEntry(TFdBuild.boundary, fvp[pi]);
+                label k = 0;
+                if (e && e->genericType.empty() && !b.isInletOutlet() && b.bcCategory() != 4 && !b.keepsFileValue())
+                {
+                    if (e->type == "fixedGradient" && dynamic_cast<const FixedGradientPatchField<scalar>*>(&b))
+                    {
+                        k = 1;
+                    }
+                    else if (e->type == "mixed" && dynamic_cast<const MixedPatchField<scalar>*>(&b))
+                    {
+                        k = 2;
+                    }
+                }
+                kind.insert(kind.end(), static_cast<std::size_t>(fvp[pi].size), k);
+            }
+            if (kind.size() == nb)
+            {
+                solver.setLiquidTPatches(kind, grad);
+            }
+        }
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
         // boundary arrays, which run over the non-coupled patches in mesh order (buildDeviceBoundary)
