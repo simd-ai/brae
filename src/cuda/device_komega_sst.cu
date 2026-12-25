@@ -234,7 +234,8 @@ void omegaReactionKernel(
     const scalar* __restrict__ divU,
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
-    const scalar* __restrict__ rho)   // compressible: every term rho-weighted (nullptr -> incompressible)
+    const scalar* __restrict__ rho,   // compressible: every term rho-weighted (nullptr -> incompressible)
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -243,10 +244,11 @@ void omegaReactionKernel(
     // alpha*rho*(...). Same treatment as the k sink -- the flux already carries rho and the diffusivity is
     // scaled by the caller, so only the reaction pair is left. nullptr -> 1.0 -> bit-identical.
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp1 = (2.0/3.0) * gamma[c] * divU[c];
     const scalar sp2 = (F1[c] - 1.0) * CD[c] / om[c];
-    diag[c]   += rw * V[c] * (fmax(sp1, 0.0) + beta[c]*om[c] + fmax(sp2, 0.0));
-    source[c] += rw * (V[c] * gamma[c]*GbyNu0[c] - V[c]*fmin(sp1, 0.0)*om[c] - V[c]*fmin(sp2, 0.0)*om[c]);
+    diag[c]   += rw * V[c] * (suspImplicit(sp1, rs) + beta[c]*om[c] + suspImplicit(sp2, rs));
+    source[c] += rw * (V[c] * gamma[c]*GbyNu0[c] - V[c]*suspExplicit(sp1, rs)*om[c] - V[c]*suspExplicit(sp2, rs)*om[c]);
 }
 
 
@@ -266,7 +268,8 @@ void kReactionSSTKernel(
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
     const scalar* __restrict__ FDES,   // kOmegaSST-DDES: k-dissipation *= FDES (nullptr -> 1 -> plain RANS)
-    const scalar* __restrict__ rho)    // compressible: every term is rho-weighted (nullptr -> 1 -> incompressible)
+    const scalar* __restrict__ rho,    // compressible: every term is rho-weighted (nullptr -> 1 -> incompressible)
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -276,6 +279,7 @@ void kReactionSSTKernel(
     // The flux already carries rho (phase 2) and the diffusivity is scaled by the caller, so all that is
     // left here is the production/sink pair. nullptr -> 1.0 -> bit-identical incompressible behaviour.
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = (2.0/3.0) * divU[c];
     // kOmegaSSTLM transition: Pk *= gammaIntEff, epsilonByk (= betaStar*omega) *= clamp(gammaIntEff, 0.1, 1).
     // gammaIntEff == nullptr (plain kOmegaSST) -> geff = 1 -> bit-identical (clamp(1,0.1,1)=1).
@@ -284,8 +288,8 @@ void kReactionSSTKernel(
     // modelled length scale collapses to the LES scale in detached regions. FDES==nullptr (RANS) -> factor 1 -> unchanged.
     const scalar fdes = FDES ? FDES[c] : scalar(1);
     const scalar Pk = geff * fmin(G[c], c1betaStar * k[c] * om[c]);
-    diag[c]   += rw * V[c] * (fdes * fmin(fmax(geff, 0.1), 1.0) * betaStar * om[c] + fmax(sp, 0.0));
-    source[c] += rw * (V[c] * Pk - V[c] * fmin(sp, 0.0) * k[c]);
+    diag[c]   += rw * V[c] * (fdes * fmin(fmax(geff, 0.1), 1.0) * betaStar * om[c] + suspImplicit(sp, rs));
+    source[c] += rw * (V[c] * Pk - V[c] * suspExplicit(sp, rs) * k[c]);
 }
 
 // kOmegaSST-DDES DES factor: FDES = max( (Lt/(CDES*Delta))*(1 - F2), 1 ), Lt = sqrt(k)/(betaStar*omega) (RANS length),
@@ -680,7 +684,7 @@ void deviceOmegaReaction(
     const int nC = static_cast<int>(V.size());
     omegaReactionKernel<<<nBlocks(nC), TPB>>>(nC, V.data(), gamma.data(), beta.data(), GbyNu0lim.data(), F1.data(),
                                               CD.data(), omega.data(), divU.data(), diag.data(), source.data(),
-                                              rho ? rho->data() : nullptr);
+                                              rho ? rho->data() : nullptr, suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "omegaReaction");
 }
 
@@ -1156,7 +1160,7 @@ void deviceKReactionSST(
     kReactionSSTKernel<<<nBlocks(nC), TPB>>>(nC, V.data(), k.data(), omega.data(), G.data(), divU.data(),
                                              co.betaStar, co.c1 * co.betaStar, gammaIntEff, diag.data(), source.data(),
                                              FDES ? FDES->data() : nullptr,
-                                             rho ? rho->data() : nullptr);
+                                             rho ? rho->data() : nullptr, suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "kReactionSST");
 }
 
