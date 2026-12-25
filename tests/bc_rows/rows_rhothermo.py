@@ -41,6 +41,9 @@
                         at every EEqn (mixedEnergyFvPatchScalarField.C:118-128); the thermo starts on the constructor's
                         evaluate, or on the uniform forms' `value` when given (uniformMixedFvPatchField.C:111-118).
                         Wrong: zeroGradient
+  fixedGradient-TLiquidWall, mixed-TLiquidWall
+                        gate: the same on the top wall, fixedGradient 2000 or mixed (valueFraction 0.3, refValue 350,
+                        refGradient 20). Wrong: zeroGradient
 
 rows.py reads TYPES here (unit_types).
 """
@@ -191,6 +194,24 @@ def b_umx_liquid(fx, base):
             liquid_arm(fx, 'T_outlet_value', umx + ' value uniform 320;', 'type zeroGradient;')]
 
 
+def wall_arm(cond):
+    """T's top wall under the liquid thermo. Wrong: zeroGradient"""
+    a = rows.arm('T_top', 'T', 'top', [('T', 'top', cond)], [('T', 'top', 'type zeroGradient;')])
+    a['constant'] = {'thermophysicalProperties': LIQUID}
+    return a
+
+
+def b_fg_liquid_wall(fx, base):
+    """fixedGradient 2000 on the top wall. Wrong: zeroGradient"""
+    return [wall_arm('type fixedGradient; gradient uniform 2000;')]
+
+
+def b_mixed_liquid_wall(fx, base):
+    """mixed at valueFraction 0.3, refValue 350 and refGradient 20 on the top wall. Wrong: zeroGradient"""
+    return [wall_arm('type mixed; refValue uniform 350; refGradient uniform 20; valueFraction uniform 0.3; '
+                     'value uniform 300;')]
+
+
 TYPES = {
     'energyDivSchemeName': ('lam', b_energy_names, 'rhoSimpleFoam', False),
     'energyDivSchemeQuoted': ('lam', b_energy_quoted, 'rhoSimpleFoam', False),
@@ -205,4 +226,6 @@ TYPES = {
     'mixed-TLiquid': ('ras', b_mixed_liquid, 'rhoSimpleFoam', True),
     'uniformFixedGradient-TLiquid': ('ras', b_ufg_liquid, 'rhoSimpleFoam', True),
     'uniformMixed-TLiquid': ('ras', b_umx_liquid, 'rhoSimpleFoam', True),
+    'fixedGradient-TLiquidWall': ('ras', b_fg_liquid_wall, 'rhoSimpleFoam', True),
+    'mixed-TLiquidWall': ('ras', b_mixed_liquid_wall, 'rhoSimpleFoam', True),
 }

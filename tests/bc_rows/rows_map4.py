@@ -26,8 +26,8 @@ form and changeDictionary writes the arm's offset form into polyMesh/boundary (a
 forms), as a case's own changeDictionaryDict would; the boundary file is then the one both codes read.
 
 THE HEAT ADDITION'S OUTLET T (outletMappedUniformInletHeatAddition-inletOutletOutlet, -mixedOutlet,
--outletInletOutletInflow, -outletFirst): what it reads of a mixed-family outlet T, by patch order and at the start
-(heat_outlet, heat_first).
+-outletInletOutletInflow, -outletFirst, -rampOutlet, -valueOutlet, -outletFirstRefused): what it reads of the outlet's
+T, by patch order and at the start (heat_outlet, heat_first).
 """
 import fixtures
 import rows
@@ -223,6 +223,45 @@ def b_heat_first(fx, base):
             heat_first(fx, 'T_outlet_ufg', 'type uniformFixedGradient; uniformGradient constant 0; value uniform 320;')]
 
 
+# a time-varying fixed outlet T after the heat addition: it reads the value the outlet's last update set
+# (uniformFixedValueFvPatchField.C:171-182, heRhoThermo.C:112), before the first EEqn the stored `value`, not this EEqn's
+RAMP = 'type uniformFixedValue; uniformValue table ((0 300) (100 400));'
+RAMP_EXPR = 'type uniformFixedValue; uniformValue { type expression; expression #{ 300 + time() #}; }'
+
+
+def b_heat_ramp_outlet(fx, base):
+    """the outlet's T a table ramp, at the table's start or a `value` off it, and an `expression` ramp. Wrong: the
+    inlet fixed at 300, the same outlet; for the start arm, the outlet's `value` at the table's start"""
+    return [heat_outlet(fx, 'T_inlet', RAMP + ' value uniform 300;'),
+            heat_outlet(fx, 'T_inlet_start', RAMP + ' value uniform 250;', wrong_outlet=RAMP + ' value uniform 300;'),
+            heat_outlet(fx, 'T_inlet_expression', RAMP_EXPR + ' value uniform 300;')]
+
+
+# rhoCentralFoam: a uniformFixedGradient or uniformMixed outlet T keeps its `value` until its first update
+# (uniformFixedGradientFvPatchField.C:73-80, uniformMixedFvPatchField.C:111-118), so the heat addition's first read at
+# rhoCentralFoam.C:265 is that value
+
+def b_heat_value_outlet(fx, base):
+    """the outlet's T a uniformFixedGradient 200 or a uniformMixed at fraction 0.3 of 350, each with `value` 320.
+    Wrong: the inlet fixed at 300, the same outlet"""
+    ufg = 'type uniformFixedGradient; uniformGradient constant 200; value uniform 320;'
+    umx = ('type uniformMixed; uniformValue constant 350; uniformGradient constant 0; uniformValueFraction constant 0.3; '
+           'value uniform 320;')
+    return [heat_outlet(fx, 'T_inlet_ufg', ufg), heat_outlet(fx, 'T_inlet_umx', umx)]
+
+
+# rhoCentralFoam's heat addition on `outlet` reading `inlet`, which comes first: OpenFOAM reads the inlet's T as its own
+# Tw.evaluate() has just set it, which brae does not form; it refuses the order by name
+def b_heat_first_refused(fx, base):
+    """the heat addition on `outlet` reading `inlet`: brae refuses it by name"""
+    q = 3e5
+    heat = ('type outletMappedUniformInletHeatAddition; outletPatch inlet; Q %r; TMin 250; TMax 500; '
+            'value uniform 300;' % q)
+    a = rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', heat)], [])
+    a['refused'] = r"its outlet 'inlet' does not come after it in the boundary"
+    return [a]
+
+
 # requireMatch false on nearestPatchFaceAMI (mappedPatchBase.C:1069-1076 reads it, calcAMI passes it to the AMI, .C:1132):
 # the outlet laid on the inlet's plane half the height up, so the inlet's upper half overlaps it and the lower half
 # overlaps nothing. A face with no overlap has no weights (faceAreaWeightAMI with requireMatch false keeps it unmatched),
@@ -414,6 +453,9 @@ TYPES = {
     'outletMappedUniformInletHeatAddition-outletInletOutletInflow': ('ras', b_heat_oi_outlet_inflow, 'rhoSimpleFoam',
                                                                      True),
     'outletMappedUniformInletHeatAddition-outletFirst': ('ras', b_heat_first, 'rhoSimpleFoam', True),
+    'outletMappedUniformInletHeatAddition-rampOutlet': ('ras', b_heat_ramp_outlet, 'rhoSimpleFoam', True),
+    'outletMappedUniformInletHeatAddition-valueOutlet': ('any', b_heat_value_outlet, 'rhoCentralFoam', True),
+    'outletMappedUniformInletHeatAddition-outletFirstRefused': ('any', b_heat_first_refused, 'rhoCentralFoam', False),
     'mappedField-requireMatchFalse': ('any', b_mapped_field_no_match, ALL, True),
     'mappedMixedField-requireMatchFalse': ('any', b_mapped_mixed_field_no_match, ALL, True),
 }
