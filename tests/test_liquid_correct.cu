@@ -256,6 +256,7 @@ int main()
         gt.allocate(8);
         std::vector<scalar> ghe(8, 3.0e5), gp(8, 1e5);
         gt.he.copyFrom(ghe);
+        gt.T.copyFrom(std::vector<scalar>(8, 300.0));   // the seed thermo.correct() inverts from (heRhoThermo.C:79-84)
         DeviceBuffer<scalar> gpD;
         gpD.copyFrom(gp);
         deviceThermoCorrect(gt, gpD, g);
@@ -264,7 +265,7 @@ int main()
             std::printf("  FAIL the perfectGas branch allocated liquid fields\n");
             ++failures;
         }
-        else std::printf("  perfectGas branch unchanged (no liquid fields, closed-form he->T)\n");
+        else std::printf("  perfectGas branch unchanged (no liquid fields)\n");
     }
 
     std::printf("test_liquid_correct: %d failures\n", failures);
