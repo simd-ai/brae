@@ -251,6 +251,21 @@ inline bool wallCoeffsModelControl()
     return on;
 }
 
+// fvm::SuSp(rho*s, x) splits on the sign of rho*s (fvmSup.C:268-270): where rho < 0 the kernels move rho*|s| across
+// after the plain split, which keeps its rounding. CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO=1: s's sign alone
+inline bool suspSplitBeforeRhoControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO INJECTED: k's, epsilon's and omega's SuSp terms "
+                    "split on the sign before rho multiplies, not on the whole coefficient's; wrong where rho < 0\n");
+    }
+    return on;
+}
+
 // The predicate the wall set is built on, in one place so the DeviceWallData faces and the wall-face ->
 // boundary-face map below cannot drift apart.
 inline bool isTurbWallPatch(const std::vector<FvPatch>& fvp, std::size_t pi, const std::vector<char>& wfPatch)

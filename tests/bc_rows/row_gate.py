@@ -127,8 +127,12 @@ def brae(case, log):
         env[CASE_SOLVER_VAR] = '1'
     env.update(PIN_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
+    path = os.path.join(case, 'brae.log')
+    text = open(path, errors='replace').read() if os.path.exists(path) else ''
+    # a control's INJECTED line, echoed whatever the exit: a control run that reaches the end prints no log below
+    for line in sorted({l.strip() for l in text.splitlines() if re.search(r'CONTROL \S+ INJECTED', l)}):
+        print('    %s: %s' % (log, line[:300]))
     if r.returncode != 0:
-        text = open(os.path.join(case, 'brae.log'), errors='replace').read()
         # brae's refusal names itself on one line, often far above the log's tail
         said = [l for l in text.splitlines() if re.search(r'error|ERROR|refus|unsupported|not ported', l)
                 and 'NOTICE' not in l]
@@ -233,10 +237,33 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     return case, True
 
 
-def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
+def stop_said(pattern, m_of, text, of_text, arm, bound):
+    """whether brae's log says OpenFOAM's message (a group `value` within the bound of OpenFOAM's), and the figure; with
+    the arm's `stop_time`, at OpenFOAM's last `Time =` before it, or before the first (brae's last up to its line's end)"""
+    if 'value' in m_of.groupdict():
+        v = float(m_of.group('value'))
+        hit = next((m for m in re.finditer(pattern, text) if abs(float(m.group('value')) - v) <= bound * abs(v)), None)
+        found = (hit.group(0), hit.end()) if hit else None
+    else:
+        i = text.find(m_of.group(0))
+        found = (m_of.group(0), i + len(m_of.group(0))) if i >= 0 else None
+    if found is None:
+        return False, 'brae stopped on another message'
+    said = '"%s" in its log' % found[0]
+    if not arm.get('stop_time'):
+        return True, said
+    t_of = re.findall(r'^Time = (\S+)', of_text[:m_of.start()], re.M)
+    eol = text.find('\n', found[1])
+    t_br = re.findall(r'(?<![A-Za-z])Time = ([0-9][0-9.eE+-]*)', text[:eol if eol >= 0 else len(text)])
+    t_of, t_br = (t_of[-1] if t_of else None), (t_br[-1] if t_br else None)
+    where = lambda t: 'at Time = %s' % t if t else 'before the first Time'
+    return t_of == t_br, '%s %s, OpenFOAM %s' % (said, where(t_br), where(t_of))
+
+
+def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only, bound):
     """an arm on which OpenFOAM stops (rows.arm's `stop`: the regex of OpenFOAM's FatalError message, and what it is):
-    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave, and the arm
-    fails where brae runs on or stops on another"""
+    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave (stop_said),
+    and the arm fails where brae runs on or stops on another"""
     pattern, what = arm['stop']
     right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
     say('%s: OpenFOAM meshes the case' % tag, m1)
@@ -244,7 +271,8 @@ def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
         return
     ok_of = foam(right, fx['app'], log=tag + ' OpenFOAM (expected to stop)')
     log_of = os.path.join(right, fx['app'] + '.log')
-    m_of = re.search(pattern, open(log_of, errors='replace').read()) if os.path.exists(log_of) else None
+    of_text = open(log_of, errors='replace').read() if os.path.exists(log_of) else ''
+    m_of = re.search(pattern, of_text)
     say('%s: PREMISE OpenFOAM stops: %s' % (tag, what), not ok_of and m_of is not None,
         'MEASURED %s' % (('"%s"' % m_of.group(0)) if m_of else ('it ran to the end' if ok_of else 'another stop')))
     if premise_only or m_of is None:
@@ -253,10 +281,9 @@ def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
     ok_brae = m3 and brae(ours, tag + ' brae (expected to stop)')
     log_br = os.path.join(ours, 'brae.log')
     text = open(log_br, errors='replace').read() if os.path.exists(log_br) else ''
-    said = m_of.group(0) in text
+    said, figure = stop_said(pattern, m_of, text, of_text, arm, bound)
     say('%s: GATE brae stops where OpenFOAM stops, with its message' % tag, m3 and not ok_brae and said,
-        'MEASURED %s' % ('brae ran to the end' if ok_brae else ('"%s" in its log' % m_of.group(0)) if said
-                         else 'brae stopped on another message'))
+        'MEASURED %s' % ('brae ran to the end' if ok_brae else figure))
 
 
 def main():
@@ -343,7 +370,7 @@ def main():
             say('%s: REFUSAL brae stops and names it' % tag, not ran and hit is not None, said)
             continue
         if arm.get('stop'):
-            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only)
+            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only, bound)
             continue
         right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
         wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)

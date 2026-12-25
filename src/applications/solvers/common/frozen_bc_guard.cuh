@@ -12,7 +12,10 @@
 // drivers that needed it. So those drivers call this at their READ sites -- the last place the
 // dictionary type still exists -- and refuse by name.
 #include "brae_notice.cuh"         // noticeEquivalent: refuseUseImplicit's inert fields
+#include "foam_dict.cuh"            // isConstraintPatchType: refuseCalculatedT
 #include "foam_field_reader.cuh"
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -167,6 +170,32 @@ inline void refuseEnergyTypeOnT(const FieldData<scalar>& fd, const char* driver)
                 "which is itself, and OpenFOAM recurses until it crashes. Give T the condition the energy's is derived "
                 "from (fixedValue, fixedGradient, mixed).");
         }
+    }
+}
+
+// calculated and extrapolatedCalculated on T keep their type on he (basicThermo::heBoundaryTypes, basicThermo.C:198-233), and
+// the first energy assembly asks it for coefficients: OpenFOAM stops at Time = 1 (calculatedFvPatchField.C:138-197)
+template <class Patch>
+inline void refuseCalculatedT(const FieldData<scalar>& fd, const std::vector<Patch>& patches, const char* driver)
+{
+    // CONTROL BRAE_CONTROL_THERMO_CALCULATED_T_ACCEPTED=1: run on the patch's value, as before
+    static const bool accepted = [] {
+        const bool on = std::getenv("BRAE_CONTROL_THERMO_CALCULATED_T_ACCEPTED") != nullptr;
+        if (on) std::printf("CONTROL BRAE_CONTROL_THERMO_CALCULATED_T_ACCEPTED INJECTED: a calculated or "
+                            "extrapolatedCalculated T patch runs on its value\n");
+        return on;
+    }();
+    if (accepted) return;
+    for (const auto& b : fd.boundary)
+    {
+        if (b.type != "calculated" && b.type != "extrapolatedCalculated") continue;
+        const auto it = std::find_if(patches.begin(), patches.end(), [&](const Patch& p) { return p.name == b.name; });
+        if (it != patches.end() && isConstraintPatchType(it->type)) continue;   // the patch's own type replaces it
+        throw std::runtime_error(
+            std::string("brae: ") + driver + ": T patch '" + b.name + "' is `" + b.type + "`, which he takes as its own "
+            "type, and OpenFOAM's first energy equation stops on it at Time = 1: \"cannot be called for a "
+            "calculatedFvPatchField\". Give T a condition he is derived from (fixedValue, zeroGradient, fixedGradient, "
+            "mixed).");
     }
 }
 

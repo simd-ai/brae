@@ -445,9 +445,15 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("ddt", "Euler / backward / CrankNicolson / localEuler", "implemented", "interFoam", "1 GPU",
                     "interFoam's own reader (inter_case_cpp.cu)"));
     // linear solvers: a policy, not a table
-    v.push_back(cap("linear solver", "p, p_rgh, pcorr: any entry", "approximated", "all", "1 GPU",
+    v.push_back(cap("linear solver", "p, p_rgh: any entry", "approximated", "all", "1 GPU",
                     "brae runs its AMG-preconditioned PCG to the entry's tolerance and relTol, whatever solver it names, and says "
                     "so (NOTICE [approximated]); the policy in CLAUDE.md"));
+    v.push_back(cap("linear solver", "pcorr, pcorrFinal: any entry but PCG with diagonal", "approximated", "pimpleFoam",
+                    "1 GPU", "correctPhi runs Jacobi-PCG (PCG with diagonal) to the entry's tolerance, relTol, maxIter and "
+                    "minIter, whatever solver it names, and says so (NOTICE [approximated])"));
+    v.push_back(cap("linear solver", "pcorr, pcorrFinal: any entry", "approximated", "interFoam", "1 GPU",
+                    "the device loop runs its AMG-preconditioned PCG whatever solver the entry names and says so ('pcorr: ... "
+                    "asks for'); the host arm, and BRAE_PRESSURE_CASE_SOLVER=1, run the case's own"));
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: smoothSolver GaussSeidel|symGaussSeidel", "implemented",
                     legacy3, "1 GPU", "OpenFOAM's sweep, its stopping rule (tolerance, relTol, maxIter, minIter, nSweeps)"));
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: any other entry", "approximated", legacy3, "1 GPU",

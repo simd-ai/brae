@@ -2236,6 +2236,7 @@ private:
     // live p_b every correct(), instead of inverting an he_b frozen at the initial pressure.
     DeviceBuffer<label>  TFixMask_;
     DeviceBuffer<scalar> TFixBnd_;
+    DeviceBuffer<label>  TInverted_;
 public:
     // Both vectors are in DeviceBoundary face order and must be dbHe_.n long, or they are ignored.
     void setFixedBoundaryT(const std::vector<label>& mask, const std::vector<scalar>& value)
@@ -2243,6 +2244,37 @@ public:
         if (mask.size() != value.size()) return;
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
+    }
+    // 1 on the faces whose T patch does not fix its value, which the EEqn's thermo.correct() inverts from their own T_b
+    // (deviceThermoTBoundary's `inverted`); DeviceBoundary face order
+    void setInvertedBoundaryT(const std::vector<label>& mask) { TInverted_.copyFrom(mask); }
+    // The thermo constructor's calculate on those faces, seeded with T_b (TbStart, or for hConst the closed form of he_b),
+    // heRhoThermo.C:102-142; ThermoTStop where OpenFOAM's stops. CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED=1
+    void thermoConstructBoundary(const std::vector<scalar>& TbStart)
+    {
+        if (!compressible_ || TInverted_.size() != static_cast<std::size_t>(dbHe_.n)) return;
+        static const bool unInverted = [] {
+            const bool on = std::getenv("BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED") != nullptr;
+            if (on) std::printf("CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED INJECTED: the thermo's "
+                                "construction inverts the cells only, not T_b where T's patch does not fix it\n");
+            return on;
+        }();
+        if (unInverted) return;
+        if (tc_.model == ThermoModel::liquidH2O)
+        {
+            // the liquid's Newton is brae's own (nsrds_functions.cuh); OpenFOAM's negative-seed stop comes before any step
+            if (TbStart.size() != static_cast<std::size_t>(dbHe_.n)) return;
+            const std::vector<label> inv = TInverted_.host();
+            for (std::size_t i = 0; i < TbStart.size(); ++i)
+            {
+                if (inv[i] && TbStart[i] < 0)
+                    throw ThermoTStop(1, "boundary face " + std::to_string(i), TbStart[i], 0, 0, 0, 0, 0);
+            }
+            return;
+        }
+        DeviceBuffer<scalar> Tb;
+        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
+        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb, &TInverted_);
     }
     // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
     // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
