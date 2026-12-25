@@ -29,7 +29,7 @@
 #include "turbulence_setup.cuh"   // selectNutWall: the nut wall function the 0/nut BC chooses
 #include "device_komega_sst.cuh"    // deviceKOmegaSSTCorrect building blocks + KOmegaSSTCoeffs
 #include "komega_sst_coeffs.cuh"
-#include "kOmegaSSTLM_cpp.cuh"   // the LM coefficient reader; the reference this port was gated against
+#include "kOmegaSSTLM_cpp.cuh"   // the _cpp reference this port was gated against
 #include "realizableKE_cpp.cuh"   // RealizableKECoeffs + readRealizableKECoeffs
 #include "SpalartAllmaras_cpp.cuh"
 #include "spalart_coeffs.cuh"
@@ -1282,7 +1282,7 @@ int runSimpleFoamV2(const std::string& caseDir)
     bool   lmModel = false;
     DeviceBuffer<scalar> dReThetat, dGammaInt, dGammaIntEff;
     DeviceBoundary       dbReThetat, dbGammaInt;
-    cpu::kOmegaSSTLM::Coeffs lmCoeffs{};
+    KOmegaSSTLMCoeffs lmCoeffs;
     cpu::SA::Coeffs saCoeffs;
     // nutUSpaldingWallFunction faces, and their wall distance. See where they are built for why the mask
     // is keyed off nut's BC rather than the patch type.
@@ -1669,10 +1669,18 @@ int runSimpleFoamV2(const std::string& caseDir)
             // F1/F2 blend on the wall distance at EVERY cell (kOmegaSSTBase.C), not the near-wall face
             // distance the wall functions use. Two different quantities with the same symbol in OpenFOAM.
             dY.copyFrom(cellWallDist(m, g, fvp));
-            readKOmegaSSTCoeffs(turbProps.subDict("RAS"), sstCoeffs);
-            // kOmegaSSTLM's own coeffDict. The device carried OpenFOAM's DEFAULTS hardcoded, so a case
-            // that overrode ca1 or cThetat ran the defaults silently.
-            if (lmModel) cpu::kOmegaSSTLM::readCoeffs(turbProps.subDict("RAS"), lmCoeffs);
+            // kOmegaSSTLM's SST constants and its own from one coeffDict, kOmegaSSTLMCoeffs (RASModel.C:72).
+            // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: the SST constants from kOmegaSSTCoeffs
+            static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+            if (lmModel && lmCoeffsSstName)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME INJECTED: kOmegaSSTLM's SST constants come from "
+                            "kOmegaSSTCoeffs; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            readKOmegaSSTCoeffs(turbProps.subDict("RAS"), sstCoeffs,
+                                (lmModel && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs");
+            if (lmModel) readKOmegaSSTLMCoeffs(turbProps.subDict("RAS"), lmCoeffs);
         }
         // SA needs the same CELL wall distance: dTilda is y everywhere, not only near the wall.
         if (saModel) dY.copyFrom(cellWallDist(m, g, fvp));
@@ -2087,7 +2095,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                 refreshBoundaryNut();
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
-                                         gf.phiInt, gf.phiBnd, nu, relaxReThetat, relaxGammaInt, tolKE, relTolKE,
+                                         gf.phiInt, gf.phiBnd, nu, lmCoeffs, relaxReThetat, relaxGammaInt, tolKE, relTolKE,
                                          /*keCheckEvery*/1, boundedEps, nonOrthLaplacian, gsKE,
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,

@@ -728,17 +728,19 @@ void deviceEpsReactionRealizable(const DeviceMesh& dm, const DeviceBuffer<scalar
 // Cell-local (gradU is the only halo-coupled input, provided by the caller). ReThetat/gammaInt are the two extra
 // transport fields; deviceLMReDiff = sigmaThetat*(nut+nu); Prep fills the semi-implicit sp/su + Fth; GammaEff the
 // effective intermittency (feeds the SST k-production modulation); AddReaction folds sp/su into a transport diag/src.
-void deviceLMReDiff(const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& D);
+void deviceLMReDiff(const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& D,
+    const KOmegaSSTLMCoeffs& lm);
 void deviceLMReThetatPrep(const DeviceMesh& dm, const DeviceBuffer<scalar>& gradU,
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
     const DeviceBuffer<scalar>& ReThetat, const DeviceBuffer<scalar>& gammaInt, scalar nu,
-    DeviceBuffer<scalar>& Fth, DeviceBuffer<scalar>& spR, DeviceBuffer<scalar>& suR);
+    DeviceBuffer<scalar>& Fth, DeviceBuffer<scalar>& spR, DeviceBuffer<scalar>& suR,
+    const KOmegaSSTLMCoeffs& lm);
 void deviceLMGammaPrep(const DeviceMesh& dm, const DeviceBuffer<scalar>& gradU,
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
     const DeviceBuffer<scalar>& ReThetat, const DeviceBuffer<scalar>& gammaInt, scalar nu,
-    DeviceBuffer<scalar>& spG, DeviceBuffer<scalar>& suG);
+    DeviceBuffer<scalar>& spG, DeviceBuffer<scalar>& suG, const KOmegaSSTLMCoeffs& lm);
 void deviceLMGammaEff(const DeviceMesh& dm, const DeviceBuffer<scalar>& gradU,
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
@@ -1053,6 +1055,7 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               const DeviceBuffer<scalar>& nut, const DeviceBuffer<scalar>& y,
                               DeviceBuffer<scalar>& ReThetat, DeviceBuffer<scalar>& gammaInt, DeviceBuffer<scalar>& gammaIntEff,
                               const DeviceBuffer<scalar>& phiInt, const DeviceBuffer<scalar>& phiBnd, scalar nu,
+                              const KOmegaSSTLMCoeffs& lm,   // the case's kOmegaSSTLMCoeffs
                               scalar relaxReThetat, scalar relaxGammaInt, scalar tol, scalar relTolKE, int keCheckEvery,
                               bool bounded, bool nonOrth,
                               bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,

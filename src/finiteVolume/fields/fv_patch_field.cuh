@@ -13713,7 +13713,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // outflow face held the profile. CONTROL BRAE_CONTROL_ATM_INLET_FIXED_VALUE=1: the fixedValue, as before.
     // u* = kappa|Uref|/ln((Zref+z0)/z0):
     //   U(z)=(u*/kappa)ln((z+z0)/z0)flowDir ; k=u*^2/sqrt(Cmu) ; eps=u*^3/(kappa(z+z0)) ; omega=u*/(sqrt(Cmu)kappa(z+z0)).
-    // OF defaults C1=0,C2=1 -> k is height-constant. z clamped >=0 at/below the ground plane (OF max(z-d,0)).
+    // OF defaults C1=0,C2=1 -> k is height-constant.
     auto atmInlet = [&](std::vector<T> profile) -> std::unique_ptr<fvPatchField<T>>
     {
         static const bool fixedValueCtl = std::getenv("BRAE_CONTROL_ATM_INLET_FIXED_VALUE") != nullptr;
@@ -13749,6 +13749,46 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         }
         return vector{v.x / m, v.y / m, v.z / m};
     };
+    // z - groundMin - d + z0 of face i, unclamped as atmBoundaryLayer.C:223-265 takes it. CONTROL
+    // BRAE_CONTROL_ABL_HEIGHT_CLAMP=1: the height clamped at 0, as before
+    const auto ablHeight = [&](label i, const vector& zh, scalar groundMin) -> scalar
+    {
+        static const bool clampCtl = std::getenv("BRAE_CONTROL_ABL_HEIGHT_CLAMP") != nullptr;
+        static bool said = false;
+        if (clampCtl && !said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_ABL_HEIGHT_CLAMP INJECTED: the atmospheric inlets' height is clamped at 0; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        const vector& c = p.Cf[i];
+        scalar zr = c.x*zh.x + c.y*zh.y + c.z*zh.z - groundMin - d.ablD;
+        if (clampCtl && zr < 0) zr = 0;
+        const scalar h = zr + d.ablZ0;
+        // at or below d - z0 OpenFOAM's U, k and epsilon are NaN (the log of h <= 0) and its omega is negative, which
+        // brae's nut does not follow. CONTROL BRAE_CONTROL_ABL_HEIGHT_UNREFUSED=1: runs on there
+        static const bool unrefusedCtl = std::getenv("BRAE_CONTROL_ABL_HEIGHT_UNREFUSED") != nullptr;
+        if (h <= 0 && !unrefusedCtl)
+        {
+            throw std::runtime_error("brae: " + d.type + " on patch '" + p.name + "': face " + std::to_string(i)
+                                     + " lies at or below d - z0 (z - d + z0 = " + std::to_string(h) + "), where "
+                                     "OpenFOAM's profile takes the log of a non-positive number for U, k and epsilon "
+                                     "and gives a negative omega (atmBoundaryLayer.C:218-265). Refused.");
+        }
+        if (h <= 0)
+        {
+            static bool saidRuns = false;
+            if (!saidRuns)
+            {
+                saidRuns = true;
+                std::printf("CONTROL BRAE_CONTROL_ABL_HEIGHT_UNREFUSED INJECTED: an atmospheric inlet face at or below "
+                            "d - z0 runs; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+        }
+        return h;
+    };
     if (d.type == "atmBoundaryLayerInletVelocity")
     {
         if constexpr (std::is_same_v<T, vector>)
@@ -13767,10 +13807,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             std::vector<vector> vals(p.size);
             for (label i = 0; i < p.size; ++i)
             {
-                const vector& c = p.Cf[i];
-                scalar zr = c.x*zh.x + c.y*zh.y + c.z*zh.z - groundMin - d.ablD;
-                if (zr < 0) zr = 0;
-                const scalar Um = (Ustar / kap) * std::log((zr + z0) / z0);
+                const scalar Um = (Ustar / kap) * std::log(ablHeight(i, zh, groundMin) / z0);
                 vals[i] = vector{fh.x*Um, fh.y*Um, fh.z*Um};
             }
             return atmInlet(std::move(vals));
@@ -13790,19 +13827,17 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             std::vector<scalar> vals(p.size);
             for (label i = 0; i < p.size; ++i)
             {
-                const vector& c = p.Cf[i];
-                scalar zr = c.x*zh.x + c.y*zh.y + c.z*zh.z - groundMin - d.ablD;
-                if (zr < 0) zr = 0;
+                const scalar h = ablHeight(i, zh, groundMin);
                 // The YGCJ factor sqrt(C1*log((z+z0)/z0) + C2) rides on k (atmBoundaryLayer.C:238-240)
                 // and epsilon (:252-254) but NOT omega (:258-267). At the defaults C1=0, C2=1 it is
                 // IEEE-exactly 1; the ygcj guard skips the multiply entirely there so the five green
                 // turbineSiting gates stay bit-identical by construction.
                 const bool   ygcj = (d.ablC1 != 0.0 || d.ablC2 != 1.0);
-                const scalar fac  = ygcj ? std::sqrt(d.ablC1 * std::log((zr + z0) / z0) + d.ablC2)
+                const scalar fac  = ygcj ? std::sqrt(d.ablC1 * std::log(h / z0) + d.ablC2)
                                          : scalar(1);
                 vals[i] = isK   ? fac * Ustar*Ustar / std::sqrt(Cmu)
-                        : isEps ? fac * Ustar*Ustar*Ustar / (kap * (zr + z0))
-                                :       Ustar / (std::sqrt(Cmu) * kap * (zr + z0));
+                        : isEps ? fac * Ustar*Ustar*Ustar / (kap * h)
+                                :       Ustar / (std::sqrt(Cmu) * kap * h);
             }
             return atmInlet(std::move(vals));
         }

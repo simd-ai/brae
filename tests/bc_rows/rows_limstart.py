@@ -17,6 +17,7 @@ reads the first. Each row has two arms, the outlet's nut calculated (the fixture
                                      constructor keeps the value read (outletInletFvPatchField.C:71-84). Wrong: the
                                      value at the outletValue
   ...RealizableKE                    the inletOutlet and freestreamVelocity rows under realizableKE
+  freestreamVelocity-UStartLimitedKEpsilon  the freestreamVelocity row under kEpsilon
 """
 import math
 
@@ -94,4 +95,5 @@ TYPES = {
     'inletOutlet-UStartLimitedRealizableKE': ('ke', rows_rkeheld.with_rke(limited(b_inlet_outlet)), S, False),
     'freestreamVelocity-UStartLimitedRealizableKE': ('ke', rows_rkeheld.with_rke(limited(b_freestream_velocity)), S,
                                                      False),
+    'freestreamVelocity-UStartLimitedKEpsilon': ('ke', limited(b_freestream_velocity), S, False),
 }
