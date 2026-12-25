@@ -31,8 +31,8 @@ residual never asks for an iteration, or PIMPLE's outer residualControl.
   solverNorm-pcorr-iterating, -pcorr-nonOrth
                         (pimpleFoam) pcorrFinal, and pcorr's base entry under nNonOrthogonalCorrectors 1, on the moving
                         channel on PCG with the diagonal preconditioner, solved loosely under each of the three words.
-                        PCG-diagonal is the recurrence brae runs for pcorr whatever the entry names; OpenFOAM's GAMG at
-                        pcorrFinal's tolerance 0.1 stops at another iterate, 1.3e-4 of U from its own PCG-diagonal
+                        brae's correctPhi substitutes PCG-diagonal for whatever solver the entry names and says so
+                        (tests/pcorr_solver_notice.py): OpenFOAM's GAMG at pcorrFinal's tolerance 0.1 stops 1.3e-4 of U away
   solverNorm-unknown    `norm bogus` on U, p and k: OpenFOAM stops at the field's solve, `Lookup:norm enumeration bogus is
                         not in enumeration`; -diagonal: on rhoCentralFoam's rho, rhoU and rhoE, whose diagonalSolver reads
                         the entry's norm too
@@ -122,7 +122,7 @@ SIGMA_TOL = 1e-2
 S_TOL = 1e-3
 # pcorr's unscaled initial residual is at most 1.19e-2 over the row's 20 solves, its scaled one 1
 PCORR_TOL = 1e-1
-# on PCG-diagonal, `norm none` at 1e-3 takes 74-89 iterations at 15 of the 20 solves; the last 5 start under it
+# on PCG-diagonal, OpenFOAM's `norm none` at 1e-3 takes 73-89 iterations at 15 of the 20 solves; the last 5 start under it
 PCORR_ITER = 1e-3
 PCORR_BASE = 1e-3
 PCORR_AFTER = 1e-2
@@ -350,7 +350,7 @@ def on_channel(arms, wall):
 
 
 def pcg_diagonal(tol):
-    """PCG with the diagonal preconditioner (PCG.C, diagonalPreconditioner.C): the recurrence brae runs for pcorr"""
+    """PCG with the diagonal preconditioner (PCG.C, diagonalPreconditioner.C): what brae's correctPhi runs on any pcorr entry"""
     return 'solver PCG; preconditioner diagonal; tolerance %g; relTol 0; maxIter 1000;%%s' % tol
 
 
