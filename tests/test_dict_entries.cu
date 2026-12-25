@@ -672,6 +672,39 @@ void readerLegs()
         "relaxationFactors\n{\n    ${_v};\n}\n#inputMode merge\n"}});
     refused("p48 a `${...}` keyword in a discarded block", [&]() { readDict(braced + "/system/fvSolution"); },
             "`${_v}` as a keyword in a block #inputMode protect or #default discards");
+    // a `${a/b}` keyword in controlDict adds the dictionary's entries (dictionary.C:415-444), foamDictionary -expand:
+    // colours y 2 x 1, got q 5, top z (v 6 w 4) x 3 y 2
+    const std::string ctl = "FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
+                            "application simpleFoam;\n_v { writeControl writeTime; }\n_s { a { x 1; y 2; } }\n";
+    const std::string scoped = caseWith("p49", {{"controlDict", ctl + "functions\n{\n    post\n    {\n"
+        "        scheme { a { x 1; y 2; } b { x 3; z { w 4; } } }\n        colours { y 7; ${../scheme/a}; }\n"
+        "        here { scheme { a { q 5; } } got { ${../scheme/a}; } }\n"
+        "        top { z { v 6; } ${/_s/a}; ${../scheme/b}; }\n        $_v;\n    }\n}\n#remove _v\n#remove _s\n"}});
+    guarded("p49 `${../scheme/a}` and `${/_s/a}` in controlDict add the dictionaries they name", false, [&]()
+    {
+        const FoamDict d = readDict(scoped + "/system/controlDict");
+        const FoamDict* post = d.subDict("functions")->subDict("post");
+        const FoamDict* colours = post->subDict("colours");
+        const FoamDict* got = post->subDict("here")->subDict("got");
+        const FoamDict* top = post->subDict("top");
+        const FoamDict* z = top->subDict("z");
+        return colours->scalarOr("y", -1) == 2 && colours->scalarOr("x", -1) == 1 && got->scalarOr("q", -1) == 5
+            && got->scalarOr("x", -1) == -1 && z->scalarOr("v", -1) == 6 && z->scalarOr("w", -1) == 4
+            && top->scalarOr("x", -1) == 3 && top->scalarOr("y", -1) == 2;
+    });
+    const std::string kept = caseWith("p50", {{"controlDict", ctl + "functions { post {\n"
+        "scheme { a { x 1; y 2; } }\n#inputMode protect\ncolours { y 7; ${../scheme/a}; }\n#inputMode merge\n} }\n"
+        "#remove _v\n"}});
+    // OpenFOAM keeps colours' y 7 and adds x 1 there; brae refuses a `$` keyword under another mode than merge
+    const std::string protect = "p50 `${../scheme/a}` under #inputMode protect";
+    check(throwsWith(protect, [&]() { readDict(kept + "/system/controlDict"); },
+                     "a `$` substitution and an input mode other than merge"), false, protect + ": refused");
+    // OpenFOAM's search of a dictionary still being read fails and adds nothing; brae refuses it
+    const std::string reading = caseWith("p51", {{"controlDict", ctl + "functions { post {\n"
+        "scheme { b { x 3; } }\ntop { ${/functions/post/scheme/b}; }\n} }\n#remove _v\n"}});
+    const std::string unread = "p51 `${/functions/post/scheme/b}` inside functions";
+    check(throwsWith(unread, [&]() { readDict(reading + "/system/controlDict"); },
+                     "`${/functions/post/scheme/b}`, a `$` reference"), false, unread + ": refused");
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
     refused("p27 an #include whose name is not quoted",
