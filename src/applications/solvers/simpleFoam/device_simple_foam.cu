@@ -9251,14 +9251,8 @@ SimplecSnGrad simplecSnGrad(
             DeviceBuffer<scalar> pBndV;
             deviceBCValue(dbP_, dp_, pBndV);
             // ...which holds only while rho_b = psi_b p_b, so OF's own quotient is taken (pcEqn.H:23, :28; pEqn.H:19, :22):
-            // psi_b thermo's from this iteration's T_b over the registered rho_b that weighted phiHbyA. Under pcEqn.H the two
-            // are one number in exact arithmetic, and three pinned iterations of squareBend moved 1.8e-10 between them
-            // (Arrhenius 6307919); run to convergence as validation/transonic_vs_openfoam.sh runs it, 1/p_b went NaN by
-            // iteration 500 where the quotient converges in 154 iterations against OpenFOAM's 156 (Arrhenius 6309572,
-            // 6306797). Where the two part on the way is not localised. CONTROL BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1:
-            // 1/p_b, as before (transonic_vs_openfoam's control).
-            static const bool psiFromP = std::getenv("BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P") != nullptr;
-            const bool psiExact = ofUpdatePoints_ && !psiFromP && tc_.model != ThermoModel::liquidH2O
+            // psi_b from this iteration's T_b over the registered rho_b, one number with 1/p_b in exact arithmetic here
+            const bool psiExact = ofUpdatePoints_ && tc_.model != ThermoModel::liquidH2O
                 && TBnd_.size() == static_cast<std::size_t>(dbP_.n)
                 && rhoBndP_.size() == static_cast<std::size_t>(dbP_.n);
             DeviceBuffer<scalar> psiOverRhoB;
@@ -9277,6 +9271,21 @@ SimplecSnGrad simplecSnGrad(
             else
             {
                 deviceDivide(phidB, phiHb0, pBndV);
+            }
+            // phid on the patches too (pcEqn.H:20-24), which carries the inlet's and outlet's mass flux into fvm::div(phid, p).
+            // CONTROL BRAE_CONTROL_TRANSONIC_BOUNDARY_PHID_DROPPED=1: phid on the internal faces only
+            static const bool phidBDropped = std::getenv("BRAE_CONTROL_TRANSONIC_BOUNDARY_PHID_DROPPED") != nullptr;
+            if (phidBDropped)
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::printf("CONTROL BRAE_CONTROL_TRANSONIC_BOUNDARY_PHID_DROPPED INJECTED: the transonic phid on the "
+                                "internal faces only, none on the patches\n");
+                    std::fflush(stdout);
+                }
+                deviceScale(phidB, 0.0);
             }
 
             DeviceBuffer<scalar> psip, psipF, fac, tmp;
