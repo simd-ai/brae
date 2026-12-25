@@ -1011,7 +1011,7 @@ rhoSimpleFoam/fixedEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name whe
 rhoSimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 2.919e-12 (p bottom), restart 8.517e-11
 rhoSimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 7.265e-09 (U internal), restart 7.435e-09
 rhoSimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 2.921e-12 (p internal)
-rhoSimpleFoam/fixedGradient-TLiquid	job 7311668 on 9f2cd3ad: gate 1.924e-11 (p internal) (worst of 2 arms), restart 1.927e-11
+rhoSimpleFoam/fixedGradient-TLiquid	job 7315538 on 6847c08f: gate 1.924e-11 (p internal) (worst of 3 arms), restart 1.927e-11
 rhoSimpleFoam/fixedGradient-negativeTStop	job 7289588 on 8dc2a7d6: brae stops where OpenFOAM stops, before the first Time with its message, T0 -1262.4999999999945 as OpenFOAM's
 rhoSimpleFoam/fixedGradient-negativeTStopLiquid	job 7292557 on fd31bf7f: brae stops where OpenFOAM stops, before the first Time with its message, T0 -1262.4999999999945 as OpenFOAM's
 rhoSimpleFoam/fixedIncidentRadiation	job 6895860 on ad8803a3: gate 2.257e-13 (U internal) (worst of 5 arms), restart 3.252e-13
@@ -1092,7 +1092,7 @@ rhoSimpleFoam/matchedFlowRateOutletVelocity	job 6737824 on b3bbe180: gate 2.843e
 rhoSimpleFoam/maxwellSlipU	job 6783729 on c42c7be6: gate 2.836e-12 (p internal)
 rhoSimpleFoam/maxwellSlipU-thermalCreep	job 6783729 on c42c7be6: gate 2.895e-12 (p internal)
 rhoSimpleFoam/mixed	job 6737824 on b3bbe180: gate 2.880e-12 (p internal)
-rhoSimpleFoam/mixed-TLiquid	job 7311668 on 9f2cd3ad: gate 5.378e-14 (p internal), restart 7.470e-14
+rhoSimpleFoam/mixed-TLiquid	job 7315538 on 6847c08f: gate 1.086e-12 (p internal) (worst of 3 arms), restart 1.102e-12
 rhoSimpleFoam/mixedEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoSimpleFoam/movingWallVelocity	job 6737824 on b3bbe180: gate 2.984e-12 (p internal)
 rhoSimpleFoam/noSlip	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
@@ -1209,6 +1209,7 @@ rhoSimpleFoam/turbulentMixingLengthFrequencyInlet	job 6737824 on b3bbe180: gate 
 rhoSimpleFoam/uniformDensityHydrostaticPressure	job 6737824 on b3bbe180: gate 2.953e-12 (p internal)
 rhoSimpleFoam/uniformDensityHydrostaticPressure_skew	GB10 on 8fc6a99f: gate 2.048e-13 (k bottom)
 rhoSimpleFoam/uniformFixedGradient	job 6737824 on b3bbe180: gate 2.927e-12 (p internal)
+rhoSimpleFoam/uniformFixedGradient-TLiquid	job 7315538 on 6847c08f: gate 1.552e-10 (T outlet) (worst of 3 arms), restart 1.553e-10
 rhoSimpleFoam/uniformFixedValue	job 6737824 on b3bbe180: gate 2.221e-12 (k internal), restart 1.029e-11
 rhoSimpleFoam/uniformFixedValue-forms	job 6898941 on 60e8ff02: gate 2.309e-13 (U internal) (worst of 2 arms), restart 2.230e-13
 rhoSimpleFoam/uniformFixedValue-tableBounds	job 6892295 on 858c3670: gate 2.939e-13 (U internal), restart 1.773e-13
@@ -1217,6 +1218,7 @@ rhoSimpleFoam/uniformJump	job 6800861 on f2183bd5: gate 4.403e-12 (nut outlet), 
 rhoSimpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 8.215e-12 (nut outlet), restart 7.862e-12
 rhoSimpleFoam/uniformJumpAMI	job 6800861 on f2183bd5: gate 4.690e-12 (nut outlet), restart 4.694e-12
 rhoSimpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 2.810e-12 (p internal)
+rhoSimpleFoam/uniformMixed-TLiquid	job 7315538 on 6847c08f: gate 6.689e-14 (p internal) (worst of 2 arms), restart 9.149e-14
 rhoSimpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 1.807e-13 (U outlet) (worst of 2 arms), restart 4.159e-13
 rhoSimpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 1.190e-12 (alphat inlet) (worst of 2 arms), restart 2.992e-12
 rhoSimpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 2.727e-12 (p internal)
