@@ -499,38 +499,16 @@ inline std::string fvSchemesBlocksMerged(
     return merged;
 }
 
-// One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block (every block of that name,
-// merged), the keyword's own entry if any, else `default` (whitespace normalised, a quoted keyword unquoted). Keys such
-// as `laplacian(diffusivity,cellMotionU)` and `div(phi,k)` are matched as written, which FoamDict's key lookup does
-// not do for them. Empty: neither found.
+// One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block (every block of that name, merged),
+// as fvSchemeEntryNamed finds it for `key` (literal, then patterns), else `default`, whitespace normalised. Empty: neither.
 inline std::string fvSchemesStatement(const std::string& caseDir, const char* block, const std::string& key)
 {
-    std::string body = fvSchemesBlocksMerged(readFvSchemesText(caseDir), block);
-    std::string hit, def;
-    std::size_t a = 0;
-    while (a < body.size())
-    {
-        const std::size_t e = body.find(';', a);
-        std::string st = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        a = (e == std::string::npos) ? body.size() : e + 1;
-        std::string norm;
-        for (char ch : st)
-        {
-            const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
-            if (ws) { if (!norm.empty() && norm.back() != ' ') norm += ' '; }
-            else norm += ch;
-        }
-        while (!norm.empty() && norm.front() == ' ') norm.erase(0, 1);
-        while (!norm.empty() && norm.back() == ' ') norm.pop_back();
-        const std::size_t k = norm.find(' ');
-        if (k == std::string::npos) continue;
-        std::string kw = norm.substr(0, k);
-        if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"') kw = kw.substr(1, kw.size() - 2);
-        const std::string val = norm.substr(k + 1);
-        if (kw == key) hit = val;
-        else if (kw == "default") def = val;
-    }
-    return hit.empty() ? def : hit;
+    const auto stmts = fvSchemesStatementsOf(fvSchemesBlocksMerged(readFvSchemesText(caseDir), block));
+    // CONTROL BRAE_CONTROL_SCHEME_STATEMENT_LITERAL=1: no keyword taken as a pattern here
+    const bool literal = schemeControlOn("BRAE_CONTROL_SCHEME_STATEMENT_LITERAL",
+                                         "fvSchemesStatement matches keywords as written, none as a pattern");
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key, !literal);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default", false).value;
 }
 
 inline bool schemeHasWord(const std::string& s, const std::string& w)
@@ -1547,36 +1525,110 @@ inline std::pair<std::string, std::string> turbulenceDivFields(const std::string
     return {"k", "omega"};
 }
 
-// The interpolationSchemes names each solver looks up, as OpenFOAM's schemesLookup debug output prints them
-// (createPhi.H:48, pEqn.H, pcEqn.H, fvcMeshPhi.C:235, DEShybrid.H:334, EulerDdtScheme.C:562)
-inline std::vector<std::string> interpolatedSchemeNames(const std::string& caseDir)
+// The laminar model a laminar turbulenceProperties names, else empty
+inline std::string laminarModelOf(const std::string& caseDir)
 {
-    const std::vector<std::string> simple = {
-        "flux(U)", "flux(HbyA)", "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))"};
-    // backward's and CrankNicolson's ddtCorr name U's old times with the step's coefficients (backwardDdtScheme.C:767,
-    // CrankNicolsonDdtScheme.C:1312): these are a constant step's; any other `dotInterpolate(S,` key is taken as one
-    const std::vector<std::string> pimple = {
-        "flux(U)", "flux(HbyA)", "interpolate((1|A(U)))",
-        "interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))",
-        "interpolate(U)", "dotInterpolate(S,U_0)", "dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
-        "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))", "dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
-        "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))", "interpolate(DEShybrid:Factor)"};
-    const std::vector<std::string> rho = {
-        "flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))",
-        "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))", "interpolate(thermo:psi)",
-        "interpolate((thermo:psi*p))"};
+    if (!std::ifstream(caseDir + "/constant/turbulenceProperties")) return {};
+    const FoamDict tp = readDict(caseDir + "/constant/turbulenceProperties");
+    const FoamDict* lam = tp.subDict("laminar");
+    if (tp.wordOr("simulationType", "") != "laminar" || !lam) return {};
+    return lam->wordOr("model", lam->wordOr("laminarModel", ""));
+}
+
+// The interpolationSchemes names a solver looks up, as OpenFOAM's schemesLookup debug output prints them, and whether any
+// other `dotInterpolate(S,` key is taken as ddtCorr's (its coefficients vary under backward and CrankNicolson)
+struct InterpolatedNames
+{
+    std::vector<std::string> names;
+    bool ddtCorrPrefix = false;
+};
+
+// Each name where the case reaches it: createUfIfPresent.H:38 (Uf on a moving mesh), pimpleFoam pEqn.H:5-26 (ddtCorr,
+// consistent), simpleFoam pEqn.H, rhoSimpleFoam pEqn.H:14-22 (transonic), DEShybrid.H:334, EulerDdtScheme.C:562
+inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
+{
     std::string app;
     if (std::ifstream(caseDir + "/system/controlDict"))
     {
         app = readDict(caseDir + "/system/controlDict").wordOr("application", "");
     }
-    if (app == "simpleFoam") return simple;
-    if (app == "pimpleFoam") return pimple;
-    if (app == "rhoSimpleFoam") return rho;
-    std::vector<std::string> all = simple;
-    all.insert(all.end(), pimple.begin(), pimple.end());
-    all.insert(all.end(), rho.begin(), rho.end());
-    return all;
+    // CONTROL BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED=1: every name the solver can look up, whatever the case sets
+    const bool ungated = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED",
+                                         "every interpolationSchemes name the solver can look up is refused");
+    FoamDict sol;
+    if (std::ifstream(caseDir + "/system/fvSolution")) sol = readDict(caseDir + "/system/fvSolution");
+    auto on = [&](const char* algo, const char* key, bool dflt)
+    {
+        if (ungated) return true;
+        const FoamDict* a = sol.subDict(algo);
+        const std::string v = a ? a->wordOr(key, dflt ? "yes" : "no") : (dflt ? "yes" : "no");
+        return v == "yes" || v == "on" || v == "true" || v == "y" || v == "t" || v == "1";
+    };
+    const std::string consistentSimplec = "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))";
+    InterpolatedNames out;
+    std::vector<std::string>& n = out.names;
+    if (app == "simpleFoam")
+    {
+        n = {"flux(U)", "flux(HbyA)"};
+        if (on("SIMPLE", "consistent", false)) n.push_back(consistentSimplec);
+        return out;
+    }
+    if (app == "rhoSimpleFoam")
+    {
+        n = {"flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))"};
+        if (on("SIMPLE", "consistent", false)) n.push_back("interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))");
+        if (on("SIMPLE", "transonic", false)) n.insert(n.end(), {"interpolate(thermo:psi)", "interpolate((thermo:psi*p))"});
+        return out;
+    }
+    // backward's and CrankNicolson's ddtCorr name U's old times with the step's coefficients (backwardDdtScheme.C:767,
+    // CrankNicolsonDdtScheme.C:1312): these are a constant step's
+    const std::vector<std::string> euler = {"dotInterpolate(S,U_0)"};
+    const std::vector<std::string> backward = {"dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
+                                               "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))"};
+    const std::vector<std::string> cn = {"dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
+                                         "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))"};
+    n = {"flux(U)", "flux(HbyA)"};
+    if (on("PIMPLE", "consistent", false))
+        n.push_back("interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))");
+    bool dynamic = ungated;
+    if (std::ifstream(caseDir + "/constant/dynamicMeshDict"))
+    {
+        dynamic = dynamic || readDict(caseDir + "/constant/dynamicMeshDict").wordOr("dynamicFvMesh", "staticFvMesh")
+                                 != "staticFvMesh";
+    }
+    if (dynamic) n.push_back("interpolate(U)");
+    if (on("PIMPLE", "ddtCorr", true))
+    {
+        n.push_back("interpolate((1|A(U)))");
+        std::string ddt;
+        {
+            std::istringstream in(fvSchemeLookup(fvSchemesStatements(caseDir, "ddtSchemes"), "ddt(U)").value);
+            in >> ddt;
+            if (ddt == "bounded") in >> ddt;
+        }
+        if (ungated || (ddt != "Euler" && ddt != "backward" && ddt != "CrankNicolson" && ddt != "steadyState"))
+        {
+            for (const auto* v : {&euler, &backward, &cn}) n.insert(n.end(), v->begin(), v->end());
+            out.ddtCorrPrefix = true;
+        }
+        else if (ddt == "Euler") n.insert(n.end(), euler.begin(), euler.end());
+        else if (ddt == "backward") n.insert(n.end(), backward.begin(), backward.end());
+        else if (ddt == "CrankNicolson") n.insert(n.end(), cn.begin(), cn.end());
+        out.ddtCorrPrefix = out.ddtCorrPrefix || ddt == "backward" || ddt == "CrankNicolson";
+    }
+    bool des = ungated;
+    for (const auto& st : fvSchemesStatements(caseDir, "divSchemes"))
+    {
+        std::istringstream in(st.second);
+        for (std::string w; in >> w; ) des = des || w == "DEShybrid";
+    }
+    if (des) n.push_back("interpolate(DEShybrid:Factor)");
+    if (app == "pimpleFoam") return out;
+    // another solver: every name above
+    n.insert(n.end(), {consistentSimplec, "interpolate(rho)", "interpolate((rho*(1|A(U))))",
+                       "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))", "interpolate(thermo:psi)",
+                       "interpolate((thermo:psi*p))"});
+    return out;
 }
 
 // The div(phi,X) schemes parseFvSchemesControls takes, field by field: `exact` runs OpenFOAM's scheme, `approximated` runs a
@@ -1678,6 +1730,12 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 // EEqn.H:6-12: div(phi,he) and the kinetic term, K beside h and Ekp beside e
                 if (energy == "sensibleEnthalpy") divTerms.insert(divTerms.end(), {"div(phi,h)", "div(phi,K)"});
                 if (energy == "sensibleInternalEnergy") divTerms.insert(divTerms.end(), {"div(phi,e)", "div(phi,Ekp)"});
+                // Maxwell's stress transport fvm::div(alphaRhoPhi, sigma) (Maxwell.C:227)
+                // CONTROL BRAE_CONTROL_SCHEME_SIGMA_UNRESOLVED=1: div(phi,sigma) left to the as-written text search
+                if (laminarModelOf(caseDir) == "Maxwell"
+                    && !schemeControlOn("BRAE_CONTROL_SCHEME_SIGMA_UNRESOLVED",
+                                        "div(phi,sigma) is not resolved through patterns and the divSchemes default"))
+                    divTerms.push_back("div(phi,sigma)");
                 auto blockStatements = [&](const std::string& block)
                 {
                     std::vector<std::pair<std::string, std::string>> kv;
@@ -2128,6 +2186,13 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 {
                     const std::string sw = divSchemeWord(ln);
                     if (sw == "vanAlbada") ctl.divSigmaVanAlbada = true;
+                    // the driver has upwind and vanAlbada only (device_simple_foam.cu correctMaxwell)
+                    // CONTROL BRAE_CONTROL_SCHEME_SIGMA_LINEAR_RUN=1: Gauss linear accepted, and run upwind
+                    else if (sw == "linear" && !schemeControlOn("BRAE_CONTROL_SCHEME_SIGMA_LINEAR_RUN",
+                                                                "div(phi,sigma) Gauss linear is accepted and run upwind"))
+                        throw std::runtime_error(
+                            "brae: div(phi,sigma) scheme 'linear' is not implemented: the stress transport runs "
+                            "`upwind` or `vanAlbada` only, and would run upwind in its place:\n  " + ln);
                     else if (!sw.empty() && sw != "linear" && sw != "upwind")
                         throw std::runtime_error(
                             "brae: div(phi,sigma) scheme '" + sw + "' is not implemented (brae has "
@@ -2554,9 +2619,8 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 if (d.found && d.value != "linear" && d.value.rfind("none", 0) != 0)
                     throw interpRefusal(d.keyword, d.value, "is the default, which every name without an entry takes "
                                                             "(schemesLookupDetail.C:76-89)");
-                const std::vector<std::string> names = interpolatedSchemeNames(caseDir);
-                const bool ddtCorr = std::find(names.begin(), names.end(), "dotInterpolate(S,U_0)") != names.end();
-                for (const std::string& n : names)
+                const InterpolatedNames reached = interpolatedSchemeNames(caseDir);
+                for (const std::string& n : reached.names)
                 {
                     const FvSchemeEntry e = fvSchemeLookup(interpKv, n);
                     if (e.found && e.value != "linear")
@@ -2566,40 +2630,43 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 {
                     if (s.second == "linear" || s.first == "default") continue;
                     const std::string text = fvSchemeKeyQuoted(s.first) ? s.first.substr(1, s.first.size() - 2) : s.first;
-                    if (interpEvery || (ddtCorr && text.rfind("dotInterpolate(S,", 0) == 0))
+                    if (interpEvery || (reached.ddtCorrPrefix && text.rfind("dotInterpolate(S,", 0) == 0))
                         throw interpRefusal(s.first, s.second, interpEvery ? "is not linear"
                                                                            : "names one of ddtCorr's interpolations");
                     noticeIgnored("interpolationSchemes", s.first + " " + s.second + " -- no name this solver interpolates "
                                                           "takes it, as in OpenFOAM's run");
                 }
             }
-            // The explicit stress, fvc::div((nuEff*dev2(T(grad(U))))) with rho in front when compressible and nu under Maxwell
-            // (linearViscousStress.C:114, Maxwell.C:162): every driver here forms it Gauss linear
+            // The explicit stress (nu under Maxwell, rho in front when compressible) and Maxwell's div((nuM*grad(U))) and
+            // div(sigma) (linearViscousStress.C:114, Maxwell.C:157-162): every driver here forms them Gauss linear
             {
-                std::string laminarModel;
-                std::ifstream tpFile(caseDir + "/constant/turbulenceProperties");
-                if (tpFile)
-                {
-                    const FoamDict tp = readDict(caseDir + "/constant/turbulenceProperties");
-                    const FoamDict* lam = tp.subDict("laminar");
-                    if (tp.wordOr("simulationType", "") == "laminar" && lam)
-                    {
-                        laminarModel = lam->wordOr("model", lam->wordOr("laminarModel", ""));
-                    }
-                }
-                const std::string nu = (laminarModel == "Maxwell") ? "nu" : "nuEff";
+                const bool maxwell = laminarModelOf(caseDir) == "Maxwell";
+                const std::string nu = maxwell ? "nu" : "nuEff";
                 const bool compressible = static_cast<bool>(std::ifstream(caseDir + "/constant/thermophysicalProperties"));
-                const std::string key = compressible ? "div(((rho*" + nu + ")*dev2(T(grad(U)))))"
-                                                     : "div((" + nu + "*dev2(T(grad(U)))))";
-                const FvSchemeEntry e = fvSchemeLookup(fvSchemesStatements(caseDir, "divSchemes"), key);
-                // CONTROL BRAE_CONTROL_SCHEME_STRESS_UNREAD=1: the entry not read, the stress run Gauss linear whatever it says
-                const bool unread = schemeControlOn("BRAE_CONTROL_SCHEME_STRESS_UNREAD",
-                                                    "the explicit stress's divSchemes entry is not read");
-                if (e.found && e.value != "Gauss linear" && !unread)
-                    throw std::runtime_error(
-                        "brae: fvSchemes divSchemes resolves `" + key + "` to `" + e.value + "` (" + e.keyword
-                        + "). This driver forms the explicit viscous stress `Gauss linear` and has no other scheme for "
-                          "it; refused rather than run linear under that entry.");
+                std::vector<std::pair<std::string, bool>> keys = {
+                    {compressible ? "div(((rho*" + nu + ")*dev2(T(grad(U)))))" : "div((" + nu + "*dev2(T(grad(U)))))", false}};
+                if (maxwell)
+                {
+                    keys.emplace_back(compressible ? "div(((rho*nuM)*grad(U)))" : "div((nuM*grad(U)))", true);
+                    keys.emplace_back(compressible ? "div((rho*sigma))" : "div(sigma)", true);
+                }
+                const auto divs = fvSchemesStatements(caseDir, "divSchemes");
+                for (const auto& k : keys)
+                {
+                    const FvSchemeEntry e = fvSchemeLookup(divs, k.first);
+                    // CONTROL BRAE_CONTROL_SCHEME_STRESS_UNREAD=1: the entry not read, the stress run Gauss linear whatever it says
+                    // CONTROL BRAE_CONTROL_SCHEME_MAXWELL_DIVS_UNREAD=1: the same for Maxwell's nuM and sigma divergences
+                    const bool unread = k.second ? schemeControlOn("BRAE_CONTROL_SCHEME_MAXWELL_DIVS_UNREAD",
+                                                                   "Maxwell's div((nuM*grad(U))) and div(sigma) entries are "
+                                                                   "not read")
+                                                 : schemeControlOn("BRAE_CONTROL_SCHEME_STRESS_UNREAD",
+                                                                   "the explicit stress's divSchemes entry is not read");
+                    if (e.found && e.value != "Gauss linear" && !unread)
+                        throw std::runtime_error(
+                            "brae: fvSchemes divSchemes resolves `" + k.first + "` to `" + e.value + "` (" + e.keyword
+                            + "). This driver forms the explicit viscous stress `Gauss linear` and has no other scheme for "
+                              "it; refused rather than run linear under that entry.");
+                }
             }
             if (!schemesText.empty() && !foundDivU)
                 throw std::runtime_error("fvSchemes: no div(phi,U) scheme, and the divSchemes `default` is"
