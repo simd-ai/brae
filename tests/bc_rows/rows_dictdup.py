@@ -166,6 +166,31 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   fvSolution-inlineExpressionRefused  `".*" ${{ $_r/2 }}` (ratio), `${{ $_r*0.5 }}` (product) and `${{ 0.35*2 }}`
                             (constant), inline expressions OpenFOAM evaluates where it reads them (primitiveEntryIO.C:
                             58-76): refused by name
+  fvSolution-scopedKeyword  a quoted keyword holding a `/`, the entry at that path (entryIO.C:286-430):
+                            `"divSchemes/div(phi,U)"` upwind, `"relaxationFactors/equations/U" 0.5` (relax), `"SIMPLE/
+                            consistent" no`, `"relaxationFactors/fields/p" 0.3` (newPath, its dictionary made), the path
+                            from inside relaxationFactors (inBlock) and from SIMPLE by `..` (parent), a block at the path
+                            merged (blockValue); pimpleFoam `"PIMPLE/nCorrectors" 1`, and from inside a PIMPLE by `..`.
+                            Wrong: the file without it. protect: the replacement under protect, wrong: taken.
+                            overwriteBlock: `"relaxationFactors/equations" { U 0.5; }` under overwrite, wrong: merged.
+                            madeExists: `"_a/../relaxationFactors/equations/U"`, whose search fails and whose made path
+                            holds U, so the add fails and the read ends (dictionary.C:700-707); wrong: U and SIMPLE read
+  fvSolution-scopedKeywordRefused  a `$` in a scoped keyword's entry (value), a `$` naming what a scoped keyword wrote
+                            (later), a scoped keyword in a block a `$` substitutes (body): refused by name. nonDictionary
+                            (stop): `"SIMPLE/consistent/x"`, "Cannot create sub-dictionary entry" (dictionarySearch.C:
+                            540-552)
+  controlDict-entryDirective  controlDict's deltaT 2 then `#remove deltaT` (and a list), `#inputMode overwrite`, then
+                            deltaT 1; deltaT 1 then deltaT 2 under protect or #default. Wrong: deltaT 2. inline: `deltaT
+                            ${{ 2/2 }}`, protectSubstitution: a `$` keyword under protect, refused by name
+  fvSolution-blockTwice     `$_r` naming `_r { U 0.5; }` then `_r { U 0.4; }` (twice), a value then a block (valueFirst),
+                            nested blocks merged (nested), the second under overwrite (overwrite), `$_n {` then a literal
+                            block of that name (named): OpenFOAM's merged block. Wrong: the first alone. valueLast (stop): a
+                            value after the block, "Attempt to return primitive entry"
+  fvSolution-oneEntrySemicolon  `#default;` and `#overwrite ;`: the `;` skipped, the next entry read under the mode
+                            (entryIO.C:40-54). Wrong: the mode spent on the `;`. brace (stop): `#default }`, "Unexpected '}'
+                            while reading dictionary entry" (inputMode.C:139-145)
+  fvSolution-caretReference  `tolerance $^_t`, the top level's _t, beside a nearer _t (shadow), and `$^_d;` at a keyword
+                            (dictionarySearch.C:315-350). Wrong: the fixture's tolerance, the nearer _t, no k
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -196,7 +221,12 @@ BRAE_CONTROL_DICT_DISCARDED_SUBSTITUTED=1 substitutes and checks a `$` in a disc
 valueKeyword arm is refused; BRAE_CONTROL_DICT_REPEAT_DOUBTFUL=1 takes any pattern #remove or `$` keyword before a
 repeat for doubtful, and patternRemove and emptySubstitution are refused; BRAE_CONTROL_DICT_NAMED_BLOCK_UNRECORDED=1
 records the name `$n {` gives as a value, and namedBlock is refused; under BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1
-inlineExpressionRefused reads on.
+inlineExpressionRefused reads on; BRAE_CONTROL_DICT_SCOPED_KEY_FLAT=1 reads a quoted `a/b` as a pattern key where it
+stands, and scopedKeyword goes red and scopedKeywordRefused reads on; BRAE_CONTROL_DICT_CONTROL_DIRECTIVES_READ=1 reads
+controlDict's directives as before, and entryDirective goes red; BRAE_CONTROL_DICT_BLOCK_TWICE_REFUSED=1 refuses a block
+written twice for `$name`, and blockTwice is refused; BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1 spends a one-entry mode on
+its `;`, and oneEntrySemicolon goes red; BRAE_CONTROL_DICT_CARET_UNREAD=1 leaves `$^name` as written, and
+caretReference goes red.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -756,6 +786,127 @@ def b_named_block(fx, base):
     return [system_arm('merged', 'k', {'fvSolution': v + text % '$_base; '}, {'fvSolution': v + text % ''})]
 
 
+def b_scoped_keyword(fx, base):
+    """a quoted keyword holding a `/` writes the entry at that path (entryIO.C:286-430): replaced or merged where found,
+    its dictionaries made where not. Wrong: the file without it (protect: the replacement taken; overwriteBlock: merged)"""
+    v = solution(fx)
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    arms = [system_arm('div', 'U', {'fvSchemes': s + '"divSchemes/%s" %s;\n' % (key, up)}, {'fvSchemes': s})]
+    if fx['transient']:
+        arms.append(system_arm('pimple', 'U', {'fvSolution': v + '"PIMPLE/nCorrectors" 1;\n'}, {'fvSolution': v}))
+        arms.append(system_arm('pimpleInBlock', 'U', {'fvSolution': v + 'PIMPLE { "../PIMPLE/nCorrectors" 1; }\n'},
+                               {'fvSolution': v}))
+        return arms
+    half = '"relaxationFactors/equations/U" 0.5;\n'
+    eq = 'relaxationFactors { equations { U 0.5; ".*" 0.9; } }\n'
+    arms += [system_arm('relax', 'U', {'fvSolution': v + half}, {'fvSolution': v}),
+             system_arm('simple', 'U', {'fvSolution': v + '"SIMPLE/consistent" no;\n'}, {'fvSolution': v}),
+             system_arm('newPath', 'U', {'fvSolution': v + '"relaxationFactors/fields/p" 0.3;\n'}, {'fvSolution': v}),
+             system_arm('inBlock', 'U', {'fvSolution': v + 'relaxationFactors { "equations/U" 0.5; }\n'},
+                        {'fvSolution': v}),
+             system_arm('parent', 'U', {'fvSolution': v + 'SIMPLE { "../relaxationFactors/equations/U" 0.5; }\n'},
+                        {'fvSolution': v}),
+             system_arm('blockValue', 'U', {'fvSolution': v + '"relaxationFactors/equations" { U 0.5; }\n'},
+                        {'fvSolution': v}),
+             system_arm('protect', 'U', {'fvSolution': v + '#inputMode protect\n' + half + '#inputMode merge\n'},
+                        {'fvSolution': v + eq}),
+             system_arm('overwriteBlock', 'U', {'fvSolution': v + '#inputMode overwrite\n'
+                                                              '"relaxationFactors/equations" { U 0.5; }\n'},
+                        {'fvSolution': v + '"relaxationFactors/equations" { U 0.5; }\n'}),
+             system_arm('madeExists', 'U', {'fvSolution': v + '"_a/../relaxationFactors/equations/U" 0.5;\n'
+                                                          '"SIMPLE/consistent" no;\n'},
+                        {'fvSolution': v + half + '"SIMPLE/consistent" no;\n'})]
+    return arms
+
+
+def b_scoped_keyword_refused(fx, base):
+    """a `$` in or after a scoped keyword's entry, and a scoped keyword in a substituted block, which OpenFOAM reads in
+    the dictionary the path names: refused by name. nonDictionary: a path through a value, where OpenFOAM stops"""
+    v = solution(fx)
+    said = r'stands in an entry a scoped keyword writes'
+    return [refusal_arm('value', {'fvSolution': v + '_u 0.5;\n"relaxationFactors/equations/U" $_u;\n'}, said),
+            refusal_arm('later', {'fvSolution': v + '_u 0.9;\n"/_u" 0.5;\nrelaxationFactors { equations { U $_u; } }\n'},
+                        r'`\$_u` names _u, which a scoped keyword writing _u changes before the reference'),
+            refusal_arm('body', {'fvSolution': v + '_d { "equations/U" 0.5; }\nrelaxationFactors { $_d; }\n'},
+                        r'`\$_d` substitutes a block whose body holds the scoped keyword "equations/U"'),
+            stop_arm('nonDictionary', 'U', {'fvSolution': v + '"SIMPLE/consistent/x" 1;\n'},
+                     r"Cannot create sub-dictionary entry 'consistent'",
+                     'the path runs through the value consistent')]
+
+
+def b_control_directive(fx, base):
+    """controlDict's #remove, #inputMode and one-entry modes, run as OpenFOAM reads (entryIO.C:193-212): deltaT 1.
+    Wrong: deltaT 2. Refused by name: an inline expression, and a `$` substitution under protect"""
+    c = fixtures.control_dict(fx, 20, [20], 1).replace('writeControl timeStep;', 'writeControl runTime;')
+    wrong = one(c, 'deltaT 1;\n', 'deltaT 2;\n')
+    arms = []
+    for name, text in (('remove', 'deltaT 2;\n#remove deltaT\ndeltaT 1;\n'),
+                       ('removeList', 'deltaT 2;\n#remove (startTime deltaT)\nstartTime 0;\ndeltaT 1;\n'),
+                       ('overwrite', 'deltaT 2;\n#inputMode overwrite\ndeltaT 1;\n'),
+                       ('protect', 'deltaT 1;\n#inputMode protect\ndeltaT 2;\n#inputMode merge\n'),
+                       ('default', 'deltaT 1;\n#default deltaT 2;\n')):
+        arms.append(system_arm(name, 'U', {'controlDict': one(c, 'deltaT 1;\n', text)}, {'controlDict': wrong}))
+    arms.append(refusal_arm('inline', {'controlDict': one(c, 'deltaT 1;\n', 'deltaT ${{ 2/2 }};\n')},
+                            r'`\$\{\{ 2/2 \}\}` is an inline expression'))
+    arms.append(refusal_arm('protectSubstitution', {'controlDict': c + '_d { deltaT 2; }\n#inputMode protect\n$_d;\n'},
+                            r'holds a `\$` substitution and an input mode other than merge'))
+    return arms
+
+
+def b_block_twice(fx, base):
+    """`$name` naming a block written twice: the second merged into the first, recursively (entryIO.C:364-370,
+    dictionary.C:806-848), a value before it replaced (dictionary.C:641-670), under overwrite the first cleared. The
+    fixture's relaxationFactors is replaced, so no ".*" there matches the name (dictionary.C:430)"""
+    v, line, _ = relaxation(fx)
+    v = one(v, line + '\n', '')
+    ref = 'relaxationFactors { equations { $_r; "(k|omega)" 0.9; } }\n'
+    lone = 'relaxationFactors { equations { %s "(k|omega)" 0.9; } }\n'
+    return [system_arm('twice', 'U', {'fvSolution': v + '_r { U 0.5; }\n_r { U 0.4; }\n' + ref},
+                       {'fvSolution': v + lone % 'U 0.5;'}),
+            system_arm('valueFirst', 'U', {'fvSolution': v + '_r 0.5;\n_r { U 0.4; }\n' + ref}, {'fvSolution': v + lone % ''}),
+            system_arm('nested', 'k', {'fvSolution': v + '_r { equations { U 0.5; } }\n_r { equations { k 0.4; } }\n'
+                                                       'relaxationFactors { $_r; }\n'},
+                       {'fvSolution': v + 'relaxationFactors { equations { k 0.4; } }\n'}),
+            system_arm('overwrite', 'k', {'fvSolution': v + '_r { U 0.4; k 0.3; }\n#inputMode overwrite\n_r { U 0.4; }\n'
+                                                          '#inputMode merge\nrelaxationFactors { equations { $_r; } }\n'},
+                       {'fvSolution': v + 'relaxationFactors { equations { U 0.4; k 0.3; } }\n'}),
+            system_arm('named', 'U', {'fvSolution': v + line + '\n_n _us;\n$_n { solver smoothSolver; '
+                                                      'smoother symGaussSeidel; tolerance 1e-13; }\n_us { relTol 0.5; }\n'
+                                                      'solvers { U { $_us; } }\n'},
+                       {'fvSolution': v + line + '\nsolvers { U { solver smoothSolver; smoother symGaussSeidel; '
+                                          'tolerance 1e-13; relTol 0; } }\n'}),
+            stop_arm('valueLast', 'U', {'fvSolution': v + '_r { U 0.5; }\n_r 0.4;\n' + ref},
+                     r'Attempt to return primitive entry', 'the value written last replaced the block')]
+
+
+def b_one_entry_semicolon(fx, base):
+    """#default, #overwrite: the entry after the `;` (entryIO.C:40-54). Wrong: the mode spent on the `;`. brace: `#default`
+    before its dictionary's `}`, where OpenFOAM stops"""
+    v = solution(fx)
+    second = 'relaxationFactors { equations { U 0.5; } }\n'
+    return [system_arm('inBlock', 'U', {'fvSolution': one(v, 'equations { U 0.9;', 'equations { U 0.9; #default; U 0.5;')},
+                       {'fvSolution': one(v, 'equations { U 0.9;', 'equations { U 0.5;')}),
+            system_arm('top', 'U', {'fvSolution': v + '#default;\n' + second}, {'fvSolution': v + second}),
+            system_arm('overwrite', 'k', {'fvSolution': v + '#overwrite ;\n' + second}, {'fvSolution': v + second}),
+            stop_arm('brace', 'U', {'fvSolution': one(v, '".*" 0.9; } }', '".*" 0.9; #default } }')},
+                     r"Unexpected '\}' while reading dictionary entry", '`#default` finds the `}` of equations')]
+
+
+def b_caret_reference(fx, base):
+    """`$^name`, the top level's entry (dictionarySearch.C:315-350). Wrong: the nearer entry, or none"""
+    v = solution(fx)
+    ptol = '"(p|pFinal)" { solver GAMG; smoother GaussSeidel; tolerance 1e-12;'
+    top = lambda t, entry: one(t, 'solvers\n{\n', entry + 'solvers\n{\n')
+    t = top(v, '_t 1e-03;\n')
+    return [system_arm('value', 'p', {'fvSolution': one(t, ptol, ptol.replace('1e-12', '$^_t'))}, {'fvSolution': v}),
+            system_arm('shadow', 'p', {'fvSolution': one(t, ptol, ptol.replace('tolerance 1e-12', '_t 1e-12; tolerance $^_t'))},
+                       {'fvSolution': one(t, ptol, ptol.replace('tolerance 1e-12', '_t 1e-12; tolerance $_t'))}),
+            system_arm('keyword', 'k', {'fvSolution': one(top(v, '_d { k 0.5; }\n'), 'equations { U 0.9;',
+                                                          'equations { U 0.9; $^_d;')},
+                       {'fvSolution': v})]
+
+
 def b_inline_expression_refused(fx, base):
     """`${{ expr }}`, which OpenFOAM evaluates where it reads the entry (primitiveEntryIO.C:58-76): refused by name"""
     v = solution(fx)
@@ -790,4 +941,10 @@ TYPES = {
     'fvSolution-keywordRefused': ('any', b_keyword_refused, 'simpleFoam', False),
     'fvSolution-namedBlock': ('any', b_named_block, 'simpleFoam', False),
     'fvSolution-inlineExpressionRefused': ('any', b_inline_expression_refused, 'simpleFoam', False),
+    'fvSolution-scopedKeyword': ('any', b_scoped_keyword, 'simpleFoam pimpleFoam', False),
+    'fvSolution-scopedKeywordRefused': ('any', b_scoped_keyword_refused, 'simpleFoam', False),
+    'controlDict-entryDirective': ('any', b_control_directive, 'simpleFoam', False),
+    'fvSolution-blockTwice': ('any', b_block_twice, 'simpleFoam', False),
+    'fvSolution-oneEntrySemicolon': ('any', b_one_entry_semicolon, 'simpleFoam', False),
+    'fvSolution-caretReference': ('any', b_caret_reference, 'simpleFoam', False),
 }

@@ -966,15 +966,18 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // arrives inside an included fragment.
     std::string txt = captureVerbatim(readWhole(path), verbatim_);
     const bool fv = isFvDictionaryFile(path);
-    const bool included = fv && hasIncludeDirective(txt);
+    const bool control = !fv && expandVars && isControlDictFile(path);
+    const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    if (control) refuseControlDictForms(txt, path);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
     if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string());
     // one entry per keyword, as OpenFOAM's dictionary holds them
     if (fv) txt = resolveDictEntries(txt, path, included);
+    if (control) txt = resolveControlDictEntries(txt, path, included);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
     std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);

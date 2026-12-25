@@ -479,11 +479,13 @@ inline bool dictDiscardedModeRead()
     return dictControl("BRAE_CONTROL_DICT_DISCARDED_MODE_READ", "an #inputMode in a block protect discards is read");
 }
 
-// CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE=1: a directive after a one-entry mode read as an entry under it, as before
+// CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE=1: a directive after a one-entry mode read as an entry under it, and a
+// one-entry word before an #include or ending an included file kept, as before
 inline bool dictOneEntryDirective()
 {
     return dictControl("BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE",
-                       "a directive after #default, #merge, #overwrite, #warn or #error is read under that mode");
+                       "a directive after #default, #merge, #overwrite, #warn or #error is read under that mode, and "
+                       "a one-entry word before an #include or ending an included file is kept");
 }
 
 // CONTROL BRAE_CONTROL_DICT_EVAL_DEFERRED=1: the `$` names in an #eval value resolved where the value is used, as before
@@ -508,6 +510,40 @@ inline bool dictDiscardedSubstituted()
 inline bool dictRepeatDoubtful()
 {
     return dictControl("BRAE_CONTROL_DICT_REPEAT_DOUBTFUL", "a pattern #remove or `$` keyword makes a later repeat doubtful");
+}
+
+// CONTROL BRAE_CONTROL_DICT_CARET_UNREAD=1: `$^name` left as written, as before
+inline bool dictCaretUnread()
+{
+    return dictControl("BRAE_CONTROL_DICT_CARET_UNREAD", "`$^name` is left as written");
+}
+
+// CONTROL BRAE_CONTROL_DICT_BLOCK_TWICE_REFUSED=1: a `$name` keyword naming a block written more than once is refused, as
+// before
+inline bool dictBlockTwiceRefused()
+{
+    return dictControl("BRAE_CONTROL_DICT_BLOCK_TWICE_REFUSED", "a block written more than once is refused for `$name`");
+}
+
+namespace dictEntries
+{
+// `bodies` each read as a dictionary and merged into the ones before (dictionary.C:806-848), written out to `out`;
+// false where one holds a directive, a `$`, a repeat or a form the reader does not follow
+inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& out);
+}
+
+// CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1: a `;` after #default, #merge, #overwrite, #warn or #error spends it,
+// as before
+inline bool dictOneEntrySemicolon()
+{
+    return dictControl("BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON", "a `;` after a one-entry mode is the entry it reads");
+}
+
+// CONTROL BRAE_CONTROL_DICT_SCOPED_KEY_FLAT=1: a quoted keyword holding a `/` read as a pattern key where it stands, as
+// before
+inline bool dictScopedKeyFlat()
+{
+    return dictControl("BRAE_CONTROL_DICT_SCOPED_KEY_FLAT", "a quoted keyword holding a `/` is a pattern where it stands");
 }
 
 // the words a directive reads before the next entry: one for #inputMode, #remove (or a list) and the includes
@@ -932,8 +968,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         Instances open;
         bool leaf;
         bool merging;
+        bool clears = false;   // overwrite: a block written over one is cleared first (entryIO.C:352-359)
     };
     std::map<std::string, std::vector<Write>> writes;
+    // what each write of an entry holds once read, by its path and where it is written (fvSchemes, fvSolution)
+    std::map<std::pair<std::string, std::size_t>, std::string> writeContent;
     // the mode the last #inputMode before `at` set: merge if none, or for a name it does not know (inputMode.C:113-135)
     const auto modeAt = [](const std::string& t, std::size_t at)
     {
@@ -965,6 +1004,12 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         Instances open;
     };
     std::vector<Removal> removals;
+    // each quoted keyword holding a `/`: the path it writes, from its dictionary or the top, and where (entryIO.C:286-430)
+    std::vector<std::pair<std::string, std::size_t>> scopedWrites;
+    const auto isScopedKey = [&](const std::string& w)
+    {
+        return isQuoted(w) && w.find('/') != std::string::npos && !dictScopedKeyFlat();
+    };
     // where each block protect or #default discards opens and closes in `raw`: OpenFOAM reads it with no `$` substitution
     // (entryIO.C:317-335)
     std::vector<std::pair<std::size_t, std::size_t>> discardedSpans;
@@ -1069,7 +1114,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 discards = false;
                 doubts = false;
                 last.clear();
-                oneEntry.clear();
+                // a one-entry mode reads its keyword past any `;` (entryIO.C:40-54)
+                if (c != ';' || dictOneEntrySemicolon())
+                {
+                    oneEntry.clear();
+                }
                 atEntry = true;
                 ++i;
                 continue;
@@ -1112,6 +1161,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 }
                 i = std::min(i + 1, raw.size());
                 last.clear();
+                oneEntry.clear();
                 atEntry = false;
                 continue;
             }
@@ -1192,6 +1242,23 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
             if (atEntry)
             {
                 const std::string full = sc.empty() ? last : scopeOf(sc, sc.size()) + '/' + last;
+                if (isScopedKey(last))
+                {
+                    std::vector<std::string> to = last[1] == '/' ? std::vector<std::string>() : sc;
+                    std::istringstream parts(last.substr(1, last.size() - 2));
+                    for (std::string c; std::getline(parts, c, '/'); )
+                    {
+                        if (c == ".." && !to.empty())
+                        {
+                            to.pop_back();
+                        }
+                        else if (!c.empty() && c != ".")
+                        {
+                            to.push_back(c);
+                        }
+                    }
+                    scopedWrites.emplace_back(scopeOf(to, to.size()), w0);
+                }
                 written.emplace(full, std::make_pair(w0, open));
                 std::size_t e = i;
                 while (e < raw.size() && std::isspace(static_cast<unsigned char>(raw[e])))
@@ -1234,7 +1301,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     repeat = repeat || (wr.open == open && !removed);
                 }
                 writes[full].push_back(Write{w0, open, e >= raw.size() || raw[e] != '{',
-                                             mode == "merge" || mode == "overwrite"});
+                                             mode == "merge" || mode == "overwrite", mode == "overwrite"});
                 const bool block = e < raw.size() && raw[e] == '{' && (mode == "protect" || mode == "default");
                 discards = block && repeat && !doubt;
                 doubts = block && doubt;
@@ -1576,6 +1643,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         written.emplace(full, std::make_pair(at, open));
                         writes[full].push_back(Write{at, open, !a.block, merging});
+                        writeContent[{full, at}] = a.val;
                     }
                     if (a.block && !isQuoted(a.key))
                     {
@@ -1769,6 +1837,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         // `late { ${__surf} ; ; ; ; ;; }` against foamDictionary -expand's `type surfaceSlip;`.
         // blockOpen holds where in `out` each open block's content starts.
         std::vector<std::size_t> blockOpen;
+        // where in `text` the keyword of each open block, of the word last read and of the entry being read is
+        std::vector<std::size_t> blockKeyAt;
+        std::size_t lastWordAt = 0;
+        std::size_t entryKeyAt = 0;
         // the open blocks, as `written` counts them
         Instances openBlocks;
         std::map<std::string, int> opened;
@@ -1812,6 +1884,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 else if (pass == 0 && !dictBodyRaw() && scoped.count(full))
                 {
                     scoped[full] = value;
+                    writeContent[{full, entryKeyAt}] = value;
                 }
             }
             entryKey.clear();
@@ -1822,7 +1895,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
             {
                 directiveWords = 0;
                 directiveList = false;
-                oneEntry.clear();
+                if (text[i] != ';' || dictOneEntrySemicolon())
+                {
+                    oneEntry.clear();
+                }
             }
             if (text[i] == '{')
             {
@@ -1849,6 +1925,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 atEntry = !evalBody;
                 out += text[i++];
                 blockOpen.push_back(out.size());
+                blockKeyAt.push_back(lastWordAt);
                 continue;
             }
             if (text[i] == '}')
@@ -1868,9 +1945,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         openBlocks.pop_back();
                     }
                     const std::size_t open = blockOpen.empty() ? out.size() : blockOpen.back();
+                    const std::size_t keyAt = blockKeyAt.empty() ? std::string::npos : blockKeyAt.back();
                     if (!blockOpen.empty())
                     {
                         blockOpen.pop_back();
+                        blockKeyAt.pop_back();
                     }
                     // a block is added when its `}` is read, holding what was read in it
                     const std::string sc = scopeOf(useScope, useScope.size());
@@ -1887,6 +1966,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     else if (fv && pass == 0 && !dictBodyRaw() && isIdent(closed) && scoped.count(full))
                     {
                         scoped[full] = oneLine(out.substr(open));
+                        writeContent[{full, keyAt}] = scoped[full];
                     }
                     if (isQuoted(closed))
                     {
@@ -1978,6 +2058,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                        && text[i] != '{' && text[i] != '}' && text[i] != ';'
                        && text[i] != '$') { out += text[i]; ++i; }
                 lastWord = text.substr(w0, i - w0);
+                lastWordAt = w0;
                 if (directiveWords > 0)
                 {
                     // the directive's word, or a word of its list
@@ -2005,6 +2086,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 {
                     entryKey = lastWord;
                     entryAt = out.size();
+                    entryKeyAt = w0;
                 }
                 atEntry = false;
                 continue;
@@ -2078,6 +2160,8 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 // flat (every entry, whatever its depth, under its own name), so a root-scoped lookup is
                 // the top level's entry (`rooted` below). Leading `:` is OF's older spelling of the same thing.
                 // In fvSchemes and fvSolution a path `a/b` and a dotted or `..` name are refused by name below.
+                // a leading `^` names the top level as `:` does (dictionarySearch.C:315-350)
+                if (j < text.size() && text[j] == '^' && !dictCaretUnread()) ++j;
                 while (j < text.size() && (text[j] == '/' || text[j] == ':')) ++j;
                 const std::size_t s = j;
                 const std::string prefix = text.substr(i + (brace ? 2 : 1), s - i - (brace ? 2 : 1));
@@ -2296,6 +2380,36 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                                  "brae looks the whole name up, nearest first. Refused.");
                     }
                 }
+                // a scoped keyword's entry is read in the dictionary its path names (entryIO.C:381-430), and brae writes it
+                // there after substituting (dictEntries::Reader)
+                if (fv && pass == 0 && !dictUnfollowedUnrefused())
+                {
+                    const bool inScoped = (!keyword && isScopedKey(entryKey))
+                                       || std::any_of(useScope.begin(), useScope.end(), isScopedKey);
+                    std::string by;
+                    for (std::size_t k = 0; hitPath && by.empty() && k < scopedWrites.size(); ++k)
+                    {
+                        const std::string& to = scopedWrites[k].first;
+                        const std::string& at = *hitPath;
+                        if (scopedWrites[k].second < i
+                            && (to == at || at.compare(0, to.size() + 1, to + '/') == 0
+                                || to.compare(0, at.size() + 1, at + '/') == 0))
+                        {
+                            by = to;
+                        }
+                    }
+                    if (inScoped || !by.empty())
+                    {
+                        throw std::runtime_error("brae: " + refuseRepeatsIn + ": `" + text.substr(i, j - i) + "` "
+                                                 + (inScoped ? std::string("stands in an entry a scoped keyword writes, "
+                                                                           "which OpenFOAM reads in the dictionary its "
+                                                                           "path names")
+                                                             : "names " + *hitPath + ", which a scoped keyword writing "
+                                                               + by + " changes before the reference")
+                                                 + " (entryIO.C:286-430); brae substitutes before it places the scoped "
+                                                   "entry. Refused.");
+                    }
+                }
                 if (unscoped && pass == 0 && !refuseRepeatsIn.empty() && !dictUnfollowedUnrefused())
                 {
                     throw std::runtime_error("brae: " + refuseRepeatsIn + ": `" + text.substr(i, j - i) + "` names no "
@@ -2304,6 +2418,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                              "stops (primitiveEntry.C:139-167); brae would substitute a `" + name
                                              + "` from elsewhere. Refused.");
                 }
+                // a keyword naming a block written more than once: the blocks after its last value, merged as read
+                std::string mergedBody;
+                bool useMerged = false;
                 // OpenFOAM substitutes the entry as it stands where the reference is read (entryIO.C:274,
                 // primitiveEntry.C:127-139); this map holds the last definition written, whole
                 if (hitPath && !refuseRepeatsIn.empty() && !dictUnfollowedUnrefused())
@@ -2318,11 +2435,38 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     std::vector<Write> order = last ? ws->second : std::vector<Write>();
                     std::stable_sort(order.begin(), order.end(),
                                      [](const Write& a, const Write& b) { return a.at < b.at; });
+                    // ...and a block written again under merge merged into it, recursively (entryIO.C:364-370, dictionary.C:
+                    // 806-848), under overwrite cleared first (entryIO.C:352-359), a value replaced by it
+                    const std::size_t slash = hitPath->rfind('/');
+                    const bool blocks = keyword && fv && !dictBlockTwiceRefused()
+                                     && !isQuoted(hitPath->substr(slash == std::string::npos ? 0 : slash + 1));
+                    std::vector<std::string> run;
+                    bool block = false;
                     for (std::size_t k = 0; last && k < order.size(); ++k)
                     {
                         const Write& d = order[k];
-                        last = d.leaf && d.at < i && (k == 0 || d.merging) && d.open.size() <= openBlocks.size()
+                        const auto held = writeContent.find({*hitPath, d.at});
+                        last = (d.leaf || (blocks && held != writeContent.end())) && d.at < i && (k == 0 || d.merging)
+                            && d.open.size() <= openBlocks.size()
                             && std::equal(d.open.begin(), d.open.end(), openBlocks.begin());
+                        if (last && !d.leaf)
+                        {
+                            if (!block || d.clears)
+                            {
+                                run.clear();
+                            }
+                            run.push_back(held->second);
+                        }
+                        block = !d.leaf;
+                    }
+                    if (last && definitions[*hitPath] > 1 && blocks)
+                    {
+                        hitBlock = block;
+                        if (run.size() > 1)
+                        {
+                            last = dictEntries::mergedBlocks(run, mergedBody);
+                            useMerged = last;
+                        }
                     }
                     if (definitions[*hitPath] > 1 && !last)
                     {
@@ -2408,7 +2552,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                                  + ". Refused.");
                     }
                 }
-                std::string body = hit ? *hit : std::string();
+                std::string body = useMerged ? mergedBody : hit ? *hit : std::string();
                 // a one-entry mode is spent on this substitution and all it adds (inputMode.C:139-187,
                 // entryIO.C:265-274): empty statements are no entry, and with nothing added it reads no later entry
                 bool firstKey = true;
@@ -2431,7 +2575,21 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     const std::string mode = siteMode.empty() ? global : siteMode;
                     const bool merging = mode == "merge" || mode == "overwrite";
                     std::string why;
-                    if (std::regex_search(body, carriedMode))
+                    // a scoped keyword is placed from the dictionary it is read in (entryIO.C:381-430)
+                    bool atKey = true;
+                    for (const std::string& w : tokenize(body))
+                    {
+                        if (atKey && why.empty() && isScopedKey(w))
+                        {
+                            why = "whose body holds the scoped keyword " + w + ", which OpenFOAM placed where the block "
+                                  "is written";
+                        }
+                        atKey = w == "{" || w == "}" || w == ";";
+                    }
+                    if (!why.empty())
+                    {
+                    }
+                    else if (std::regex_search(body, carriedMode))
                     {
                         why = "whose body holds an #inputMode";
                     }
@@ -2510,14 +2668,16 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         }
                         ++definitions[full];
                         written.emplace(full, std::make_pair(i, openBlocks));
-                        writes[full].push_back(Write{i, openBlocks, false, mode == "merge" || mode == "overwrite"});
+                        writes[full].push_back(Write{i, openBlocks, false, mode == "merge" || mode == "overwrite",
+                                                     mode == "overwrite"});
                     }
                     out += body;
-                    i = j;
                     if (named)
                     {
                         lastWord = oneLine(body);
+                        lastWordAt = i;
                     }
+                    i = j;
                     changed = true;
                     continue;
                 }
@@ -2810,6 +2970,67 @@ public:
         return out;
     }
 
+    // whether the text read repeats a keyword or holds a directive
+    bool repeats() const
+    {
+        return needed_;
+    }
+
+    // the entries read, for a text holding no `$` brae left unexpanded
+    Node read()
+    {
+        Node root;
+        body(root, true);
+        if (!opaque_.empty())
+        {
+            throw ParseError{"`" + opaque_ + "`, a `$` reference brae could not expand,", true};
+        }
+        return root;
+    }
+
+    // dictionary::merge (dictionary.C:806-848): sub-dictionaries merged recursively, any other entry replaced
+    static void merge(Node& dst, const Node& src)
+    {
+        for (const Entry& e : src.entries)
+        {
+            const long i = e.opaque ? -1 : find(dst, e.key);
+            if (i < 0)
+            {
+                dst.entries.push_back(e);
+            }
+            else if (dst.entries[static_cast<std::size_t>(i)].isDict && e.isDict)
+            {
+                merge(*dst.entries[static_cast<std::size_t>(i)].dict, *e.dict);
+            }
+            else
+            {
+                replace(dst, static_cast<std::size_t>(i), e);
+            }
+        }
+    }
+
+    static void write(const Node& node, std::string& out, int depth)
+    {
+        const std::string pad(static_cast<std::size_t>(4 * depth), ' ');
+        for (const Entry& e : node.entries)
+        {
+            if (e.opaque)
+            {
+                out += pad + e.value + ";\n";
+            }
+            else if (e.isDict)
+            {
+                out += pad + e.keyText + "\n" + pad + "{\n";
+                write(*e.dict, out, depth + 1);
+                out += pad + "}\n";
+            }
+            else
+            {
+                out += pad + e.keyText + (e.value.empty() ? "" : " " + e.value) + ";\n";
+            }
+        }
+    }
+
 private:
     const std::string& s_;
     const std::string& name_;
@@ -2822,6 +3043,9 @@ private:
     // a sub-dictionary's read ended at a repeat (#inputMode warn), its remaining entries read by the parent
     bool stopped_ = false;
     std::string opaque_;
+    // the dictionaries being read, the file's top level first: a scoped keyword's `..` and `/` (dictionarySearch.C:
+    // 179-260); a block is added to its parent once read (entryIO.C:440-457), so none of these is reachable from the top
+    std::vector<Node*> open_;
 
     const std::string& at(std::size_t i) const
     {
@@ -2834,6 +3058,12 @@ private:
 
     void body(Node& node, bool top)
     {
+        struct Open
+        {
+            std::vector<Node*>& v;
+            ~Open() { v.pop_back(); }
+        } opened{open_};
+        open_.push_back(&node);
         while (p_ < t_.size())
         {
             const std::string& w = t_[p_].text;
@@ -2842,7 +3072,8 @@ private:
                 if (top && stopped_)
                 {
                     throw std::runtime_error("brae: " + name_ + ": Unexpected '}' while reading dictionary entry. "
-                                             "#inputMode warn ended a sub-dictionary's read at a repeat, its other "
+                                             "A failed add of a repeat (#inputMode warn, or a scoped keyword's path "
+                                             "made where its search failed) ended a sub-dictionary's read, its other "
                                              "entries went to the dictionary around it, and its `}` reached the top "
                                              "level, where OpenFOAM stops (entryIO.C:152-158)");
                 }
@@ -2953,27 +3184,6 @@ private:
         }
     }
 
-    // dictionary::merge (dictionary.C:806-848): sub-dictionaries merged recursively, any other entry replaced
-    static void merge(Node& dst, const Node& src)
-    {
-        for (const Entry& e : src.entries)
-        {
-            const long i = e.opaque ? -1 : find(dst, e.key);
-            if (i < 0)
-            {
-                dst.entries.push_back(e);
-            }
-            else if (dst.entries[static_cast<std::size_t>(i)].isDict && e.isDict)
-            {
-                merge(*dst.entries[static_cast<std::size_t>(i)].dict, *e.dict);
-            }
-            else
-            {
-                replace(dst, static_cast<std::size_t>(i), e);
-            }
-        }
-    }
-
     bool entry(Node& node, Mode mode)
     {
         const Token k = t_[p_++];
@@ -3008,12 +3218,16 @@ private:
         e.pattern = w.size() >= 2 && w.front() == '"' && w.back() == '"';
         e.key = e.pattern ? w.substr(1, w.size() - 2) : w;
         e.isDict = at(p_) == "{";
-        const long i = find(node, e.key);
+        // a quoted keyword holding a `/` names an entry by its path (entryIO.C:286-300)
+        const bool path = e.pattern && e.key.find('/') != std::string::npos && !dictScopedKeyFlat();
+        bool made = false;
+        Node& in = path ? scoped(e, made) : node;
+        long i = find(in, e.key);
         if (i >= 0)
         {
             needed_ = true;
             // entryIO.C:317-343: the first one kept (protect, and always FoamFile), or a stop (error)
-            if (e.key == "FoamFile" || mode == Mode::protect)
+            if (!made && ((!path && e.key == "FoamFile") || mode == Mode::protect))
             {
                 if (e.isDict)
                 {
@@ -3026,9 +3240,9 @@ private:
                 }
                 return true;
             }
-            // warn: the repeat read, its directives run, and not added; the failed add stops this dictionary's read
-            // loop (entryIO.C:364-380, dictionary.C:700-707), and an #include's read only, where its bounds are kept
-            if (mode == Mode::warn)
+            // warn, or a scoped path made where its search failed (entryIO.C:381-430): the repeat is read, not added,
+            // and the failed add ends this dictionary's read (dictionary.C:700-707)
+            if (made || mode == Mode::warn)
             {
                 if (e.isDict)
                 {
@@ -3042,14 +3256,16 @@ private:
                 }
                 if (included_ && !dictUnfollowedUnrefused())
                 {
-                    throw std::runtime_error("brae: " + name_ + ": #inputMode warn stops the read at the repeated `"
+                    throw std::runtime_error("brae: " + name_ + ": " + (made ? "a scoped keyword's failed add" :
+                                             "#inputMode warn") + " stops the read at the repeated `"
                                              + e.key + "` in a file that #includes another. OpenFOAM's stop ends the "
                                              "read of the file the repeat is in, the including file read on "
                                              "(includeEntry.C:166); brae reads the included text in place, without "
                                              "its bounds. Refused.");
                 }
                 sayOnce("brae: " + name_ + ": attempt to add entry " + e.key + " which already exists; the first is "
-                        "kept and the dictionary read no further, as OpenFOAM does (#inputMode warn)");
+                        "kept and the dictionary read no further, as OpenFOAM does (" + (made ? "a scoped keyword's "
+                        "path made where its search failed" : "#inputMode warn") + ")");
                 return false;
             }
             if (mode == Mode::error)
@@ -3068,12 +3284,22 @@ private:
         {
             e.value = value();
         }
+        // a scoped keyword read in the block may have written this entry meanwhile, where OpenFOAM's add then fails
+        // (dictionary.C:700-707)
+        const long now = find(in, e.key);
+        if (i < 0 && now >= 0)
+        {
+            throw std::runtime_error("brae: " + name_ + ": `" + e.key + "` is written by a scoped keyword inside its own "
+                                     "first block, where OpenFOAM's add of the block fails (dictionary.C:700-707). "
+                                     "Refused.");
+        }
+        i = now;
         if (i < 0)
         {
-            node.entries.push_back(std::move(e));
+            in.entries.push_back(std::move(e));
             return true;
         }
-        Entry& x = node.entries[static_cast<std::size_t>(i)];
+        Entry& x = in.entries[static_cast<std::size_t>(i)];
         // the repeat takes the first one's keyword (entryIO.C:313); overwrite clears a sub-dictionary first (:352-359)
         e.keyText = x.keyText;
         e.pattern = x.pattern;
@@ -3087,9 +3313,193 @@ private:
         }
         else
         {
-            replace(node, static_cast<std::size_t>(i), std::move(e));
+            replace(in, static_cast<std::size_t>(i), std::move(e));
         }
         return true;
+    }
+
+    // fileName::clean (fileName.C:67-192): repeated and trailing `/` and `/./` dropped, `x/..` dropped where a `/`
+    // at or after the first one stands before x, so a leading `x/..` of a relative path is kept
+    static std::string cleanPath(std::string str)
+    {
+        const std::size_t maxLen = str.size();
+        std::size_t nChar = 0;
+        char prev = 0;
+        std::size_t top = std::string::npos;
+        for (std::size_t src = 0; src < maxLen; )
+        {
+            const char c = str[src++];
+            if (c == '/' && top == std::string::npos)
+            {
+                top = src - 1;
+            }
+            if (prev == '/')
+            {
+                if (c == '/')
+                {
+                    continue;
+                }
+                if (c == '.')
+                {
+                    if (src >= maxLen)
+                    {
+                        break;
+                    }
+                    const char c1 = str[src];
+                    if (c1 == '/')
+                    {
+                        ++src;
+                        continue;
+                    }
+                    if (c1 == '.' && (src + 1 >= maxLen || str[src + 1] == '/'))
+                    {
+                        std::size_t parent = std::string::npos;
+                        if (nChar > 2 && top != std::string::npos
+                            && (parent = str.rfind('/', nChar - 2)) != std::string::npos && parent >= top)
+                        {
+                            nChar = parent + 1;
+                            src += 2;
+                            continue;
+                        }
+                        top = nChar + 2;
+                    }
+                }
+            }
+            str[nChar++] = prev = c;
+        }
+        if (nChar > 1 && str[nChar - 1] == '/')
+        {
+            --nChar;
+        }
+        str.erase(nChar);
+        return str;
+    }
+
+    // a scoped keyword's dictionary, `e` given its last word: the path searched literally (dictionarySearch.C:179-260),
+    // else cleaned and made, `made` then set (entryIO.C:381-430, dictionarySearch.C:478-560)
+    Node& scoped(Entry& e, bool& made)
+    {
+        needed_ = true;
+        const std::string path = e.key;
+        const std::string written = e.keyText;
+        const auto refuse = [&](const std::string& why) -> std::runtime_error
+        {
+            return std::runtime_error("brae: " + name_ + ": the scoped keyword `" + written + "` " + why + ". Refused.");
+        };
+        std::vector<std::string> parts;
+        for (std::size_t a = 0; a <= path.size(); )
+        {
+            const std::size_t b = std::min(path.find('/', a), path.size());
+            if (b > a)
+            {
+                parts.push_back(path.substr(a, b - a));
+            }
+            a = b + 1;
+        }
+        for (const std::string& c : parts)
+        {
+            if (c.find_first_of("\"'\\$#{};") != std::string::npos
+                || std::any_of(c.begin(), c.end(), [](char ch) { return std::isspace(static_cast<unsigned char>(ch)); }))
+            {
+                throw refuse("holds `" + c + "`, a word brae does not follow there");
+            }
+        }
+        if (parts.empty() || parts.back() == "." || parts.back() == "..")
+        {
+            throw refuse("names no entry: OpenFOAM's search there fails and the path it then makes has no keyword "
+                         "(entryIO.C:381-430)");
+        }
+        std::vector<Node*> chain(open_.begin(), path[0] == '/' ? open_.begin() + 1 : open_.end());
+        const std::string name = parts.back();
+        e.keyText = name;
+        e.key = name;
+        e.pattern = false;
+        // the search: literal at each level (keyType::LITERAL, entryIO.C:295-298)
+        {
+            std::vector<Node*> at = chain;
+            bool found = true;
+            for (std::size_t k = 0; found && k + 1 < parts.size(); ++k)
+            {
+                const std::string& c = parts[k];
+                if (c == "..")
+                {
+                    if (at.size() < 2)
+                    {
+                        throw std::runtime_error("brae: " + name_ + ": No parent of current dictionary when searching "
+                                                 "for " + path + " at .., where OpenFOAM stops (dictionarySearch.C:"
+                                                 "214-228)");
+                    }
+                    at.pop_back();
+                }
+                else if (c != ".")
+                {
+                    const long i = find(*at.back(), c);
+                    found = i >= 0 && at.back()->entries[static_cast<std::size_t>(i)].isDict;
+                    if (found)
+                    {
+                        at.push_back(at.back()->entries[static_cast<std::size_t>(i)].dict.get());
+                    }
+                }
+            }
+            if (found && find(*at.back(), name) >= 0)
+            {
+                return *at.back();
+            }
+        }
+        // the path made (dictionarySearch.C:484-560): fileName::path of the cleaned keyword, cleaned again, its words
+        // walked with `.` skipped and `..` to the parent
+        made = true;
+        const std::string full = cleanPath(path);
+        const std::size_t slash = full.rfind('/');
+        const std::string dir = cleanPath(slash == std::string::npos ? std::string(".")
+                                          : slash == 0 ? std::string("/") : full.substr(0, slash));
+        std::vector<std::string> clean;
+        for (std::size_t a = 0; a <= dir.size(); )
+        {
+            const std::size_t b = std::min(dir.find('/', a), dir.size());
+            if (b > a)
+            {
+                clean.push_back(dir.substr(a, b - a));
+            }
+            a = b + 1;
+        }
+        for (const std::string& c : clean)
+        {
+            if (c == ".")
+            {
+                continue;
+            }
+            if (c == "..")
+            {
+                if (chain.size() < 2)
+                {
+                    throw std::runtime_error("brae: " + name_ + ": No parent for dictionary while searching " + path
+                                             + ", where OpenFOAM stops (dictionarySearch.C:515-525)");
+                }
+                chain.pop_back();
+                continue;
+            }
+            Node& at = *chain.back();
+            long i = find(at, c);
+            if (i >= 0 && !at.entries[static_cast<std::size_t>(i)].isDict)
+            {
+                throw std::runtime_error("brae: " + name_ + ": Cannot create sub-dictionary entry '" + c + "' - a "
+                                         "non-dictionary entry is in the way, while reading the scoped keyword "
+                                         + written + ", where OpenFOAM stops (dictionarySearch.C:540-552)");
+            }
+            if (i < 0)
+            {
+                Entry d;
+                d.keyText = c;
+                d.key = c;
+                d.isDict = true;
+                d.dict = std::make_shared<Node>();
+                at.entries.push_back(std::move(d));
+                i = static_cast<long>(at.entries.size()) - 1;
+            }
+            chain.push_back(at.entries[static_cast<std::size_t>(i)].dict.get());
+        }
+        return *chain.back();
     }
 
     bool directive(Node& node)
@@ -3131,10 +3541,21 @@ private:
         // entry::New sending a `#` keyword to its function whatever the mode (entryIO.C:193-212)
         if (name == "default" || name == "merge" || name == "overwrite" || name == "warn" || name == "error")
         {
-            // at the file's end it reads nothing (entryIO.C:162-170)
+            // its keyword read past any `;` (entryIO.C:40-54); at the file's end it reads nothing (entryIO.C:162-170)
+            const bool semicolon = dictOneEntrySemicolon();
+            while (!semicolon && p_ < t_.size() && t_[p_].text == ";")
+            {
+                ++p_;
+            }
             if (p_ >= t_.size())
             {
                 return true;
+            }
+            if (!semicolon && t_[p_].text == "}")
+            {
+                throw std::runtime_error("brae: " + name_ + ": Unexpected '}' while reading dictionary entry: `#" + name
+                                         + "` reads the entry after it, and finds the `}` of its dictionary, where "
+                                         "OpenFOAM stops (inputMode.C:139-145, entryIO.C:152-158)");
             }
             if (t_[p_].text.size() > 1 && t_[p_].text[0] == '#' && t_[p_].text[1] != '{'
                 && !dictOneEntryDirective())
@@ -3243,28 +3664,37 @@ private:
         }
     }
 
-    static void write(const Node& node, std::string& out, int depth)
+};
+
+inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& out)
+{
+    static const std::string name = "a block written more than once";
+    Node all;
+    for (const std::string& b : bodies)
     {
-        const std::string pad(static_cast<std::size_t>(4 * depth), ' ');
-        for (const Entry& e : node.entries)
+        if (b.find_first_of("$#") != std::string::npos)
         {
-            if (e.opaque)
+            return false;
+        }
+        try
+        {
+            Reader r(b, name, false);
+            const Node n = r.read();
+            if (r.repeats())
             {
-                out += pad + e.value + ";\n";
+                return false;
             }
-            else if (e.isDict)
-            {
-                out += pad + e.keyText + "\n" + pad + "{\n";
-                write(*e.dict, out, depth + 1);
-                out += pad + "}\n";
-            }
-            else
-            {
-                out += pad + e.keyText + (e.value.empty() ? "" : " " + e.value) + ";\n";
-            }
+            Reader::merge(all, n);
+        }
+        catch (...)
+        {
+            return false;
         }
     }
-};
+    out.clear();
+    Reader::write(all, out, 0);
+    return true;
+}
 
 // the first keyword written twice in one block, or the first directive, found by the braces alone: what a form the
 // reader does not follow would leave unresolved
@@ -3363,6 +3793,88 @@ inline bool isFvDictionaryFile(const std::string& path)
     const std::size_t s = path.find_last_of('/');
     const std::string base = (s == std::string::npos) ? path : path.substr(s + 1);
     return base == "fvSchemes" || base == "fvSolution";
+}
+
+// system/controlDict, whose #inputMode, #remove and one-entry modes are run as OpenFOAM reads them (entryIO.C:193-212)
+inline bool isControlDictFile(const std::string& path)
+{
+    const std::size_t s = path.find_last_of('/');
+    return path.substr(s == std::string::npos ? 0 : s + 1) == "controlDict";
+}
+
+// CONTROL BRAE_CONTROL_DICT_CONTROL_DIRECTIVES_READ=1: controlDict's #inputMode, #remove and one-entry modes read as
+// entries, as before
+inline bool dictControlDirectivesRead()
+{
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_DIRECTIVES_READ",
+                       "controlDict's #inputMode, #remove and one-entry modes are read as entries");
+}
+
+inline const std::regex& entryDirective()
+{
+    static const std::regex re("(^|[\\s{};])#(remove|inputMode|default|merge|overwrite|warn|error)\\b");
+    return re;
+}
+
+// controlDict forms refused by name: an inline expression, and beside a directive a `$` under a mode other than merge
+// or after a #remove, which OpenFOAM reads as it reads the file (dictionary.C:428-436, removeEntry.C:54-87)
+inline void refuseControlDictForms(const std::string& text, const std::string& path)
+{
+    const std::string t = stripFoamComments(text);
+    const std::size_t inl = t.find("${{");
+    if (inl != std::string::npos && !dictUnfollowedUnrefused())
+    {
+        const std::size_t e = t.find("}}", inl);
+        throw std::runtime_error("brae: " + path + ": `" + t.substr(inl, e == std::string::npos ? 3 : e + 2 - inl)
+                                 + "` is an inline expression, which OpenFOAM evaluates where it reads the entry "
+                                 "(primitiveEntryIO.C:58-76, evalEntry.C:88-105); brae does not evaluate it here. "
+                                 "Refused.");
+    }
+    if (dictControlDirectivesRead() || dictUnfollowedUnrefused() || !std::regex_search(t, entryDirective()))
+    {
+        return;
+    }
+    static const std::regex other("#inputMode\\s+(overwrite|protect|warn|error)\\b"
+                                  "|(^|[\\s{};])#(default|merge|overwrite|warn|error)\\b");
+    static const std::regex keyword("(^|[{};\\n])[ \\t]*\\$");
+    const std::size_t removed = t.find("#remove");
+    const std::size_t after = removed == std::string::npos ? std::string::npos : t.find('$', removed);
+    if ((std::regex_search(t, other) && std::regex_search(t, keyword)) || after != std::string::npos)
+    {
+        throw std::runtime_error("brae: " + path + ": the file holds a `$` substitution "
+                                 + std::string(after != std::string::npos ? "after a #remove"
+                                                                          : "and an input mode other than merge")
+                                 + ", which OpenFOAM reads as it reads the file (dictionary.C:428-436, entryIO.C:265-274, "
+                                   "removeEntry.C:54-87); brae substitutes first. Refused.");
+    }
+}
+
+// controlDict's entries as OpenFOAM holds them once read, where it holds an entry directive
+inline std::string resolveControlDictEntries(const std::string& text, const std::string& name, bool included)
+{
+    if (dictControlDirectivesRead() || !std::regex_search(text, entryDirective()))
+    {
+        return text;
+    }
+    try
+    {
+        return dictEntries::Reader(text, name, included).resolve();
+    }
+    catch (const dictEntries::AsWritten&)
+    {
+        return text;
+    }
+    catch (const dictEntries::ParseError& e)
+    {
+        if (dictUnfollowedUnrefused())
+        {
+            return text;
+        }
+        throw std::runtime_error("brae: " + name + ": " + e.what + " is a form brae's reading of the file's entries does "
+                                 "not follow, and the file holds an #inputMode, #remove or one-entry mode, which "
+                                 "OpenFOAM runs as it reads (entryIO.C:193-212); read as written, its entries would not "
+                                 "be OpenFOAM's. Refused.");
+    }
 }
 
 inline std::string readFileExpanded(const std::string& path)
