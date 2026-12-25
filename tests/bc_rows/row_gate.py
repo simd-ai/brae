@@ -30,8 +30,9 @@ EVERY ARM ASSERTS, in this order:
 
 A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
 brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
-carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex) makes it a refusal
-arm when the gate runs with that variable at 1, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
+carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex and optionally the
+variable's values, ('1',) when absent; or a list of these) makes it a refusal arm when the gate runs with that variable at
+one of those values, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
 `boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
 mesher's write leaves out.
 
@@ -320,9 +321,10 @@ def main():
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
         refused = arm.get('refused')
-        under = arm.get('refused_under')
-        if under and os.environ.get(under[0]) == '1':
-            refused = under[1]
+        under = arm.get('refused_under') or []
+        for u in (under if isinstance(under, list) else [under]):
+            if os.environ.get(u[0]) in (u[2] if len(u) > 2 else ('1',)):
+                refused = u[1]
         if refused:
             # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
             # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the

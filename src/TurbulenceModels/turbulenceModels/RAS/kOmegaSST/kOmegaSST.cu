@@ -269,6 +269,28 @@ void gatherCellToFaceKernel(
 // CDkOmega's own patch value needs the gradients' patch values, and gaussGrad::correctBoundaryConditions
 // (gaussGrad.C:96-115) replaces their normal component with the patch snGrad: gb = gc + n*(snGrad - n&gc).
 // y_b is the wall-distance field's patch value: zeroGradient off a wall, so the owner cell's.
+// A flux-conditional face's snGrad is vf (refValue - cell) deltaCoeffs (mixedFvPatchField.C:255-262), not its stored
+// value's, where the caller asks (KOmegaSSTInput::f1SnGradFromCoeffs)
+struct FluxSnGrad
+{
+    const label*  io    = nullptr;
+    const label*  oio   = nullptr;
+    const label*  type  = nullptr;
+    const label*  fresh = nullptr;
+    const scalar* ref   = nullptr;
+
+    __device__ scalar snGrad(int i, scalar vb, scalar vc, scalar dc) const
+    {
+        if (!type || !((io && io[i]) || (oio && oio[i])))
+        {
+            return (vb - vc) * dc;
+        }
+        // the constructor's valueFraction until the first switch: 0, or 1 where it fixed the face (ioFresh 2)
+        const bool fixed = (fresh && fresh[i]) ? fresh[i] == 2 : type[i] == 1;
+        return fixed ? (ref[i] - vc) * dc : scalar(0);
+    }
+};
+
 __global__
 void f1BoundaryKernel(
     int nB,
@@ -294,6 +316,8 @@ void f1BoundaryKernel(
     const scalar* __restrict__ nuB,
     scalar betaStar,
     scalar alphaOmega2,
+    const FluxSnGrad kSn,
+    const FluxSnGrad oSn,
     scalar* __restrict__ F1b)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -309,8 +333,8 @@ void f1BoundaryKernel(
     const scalar iMag = 1.0 / magSf[f];
     const scalar nx = Sfx[f]*iMag, ny = Sfy[f]*iMag, nz = Sfz[f]*iMag;
 
-    const scalar snK = (kB[i]  - kCell[c])  * deltaCoeffs[i];
-    const scalar snO = (ob     - omCell[c]) * deltaCoeffs[i];
+    const scalar snK = kSn.snGrad(i, kB[i], kCell[c], deltaCoeffs[i]);
+    const scalar snO = oSn.snGrad(i, ob, omCell[c], deltaCoeffs[i]);
     const scalar nK  = nx*kgx[c] + ny*kgy[c] + nz*kgz[c];
     const scalar nO  = nx*ogx[c] + ny*ogy[c] + nz*ogz[c];
     const scalar gKx = kgx[c] + nx*(snK - nK), gKy = kgy[c] + ny*(snK - nK), gKz = kgz[c] + nz*(snK - nK);
@@ -324,6 +348,24 @@ void f1BoundaryKernel(
     const scalar arg1 = fmin(fmin(a, b), scalar(10.0));
     const scalar a4   = arg1*arg1*arg1*arg1;
     F1b[i] = tanh(a4);
+}
+
+FluxSnGrad fluxSnGrad(
+    const DeviceBoundary& db,
+    bool on)
+{
+    FluxSnGrad s;
+    const std::size_t n = static_cast<std::size_t>(db.n);
+    if (!on || db.bcType.size() != n || db.refValue.size() != n)
+    {
+        return s;
+    }
+    s.io = db.ioMask.size() == n ? db.ioMask.data() : nullptr;
+    s.oio = db.oioMask.size() == n ? db.oioMask.data() : nullptr;
+    s.type = db.bcType.data();
+    s.fresh = db.ioFresh.size() == n ? db.ioFresh.data() : nullptr;
+    s.ref = db.refValue.data();
+    return s;
 }
 
 // `bounded Gauss ...` -- boundedConvectionScheme subtracts fvm::Sp(fvc::div(phi), psi), i.e. divPhi*V
@@ -871,7 +913,8 @@ void correct(
             k.data(), omega.data(), kbv.data(), obv.data(),
             kgx.data(), kgy.data(), kgz.data(), ogx.data(), ogy.data(), ogz.data(),
             in.yCell->data(), in.nuBndFace->data(),
-            in.co.betaStar, in.co.alphaOmega2, F1b.data());
+            in.co.betaStar, in.co.alphaOmega2, fluxSnGrad(dbK, in.f1SnGradFromCoeffs && !in.f1KSnGradStored),
+            fluxSnGrad(dbOmega, in.f1SnGradFromCoeffs), F1b.data());
         cudaCheck(cudaGetLastError(), "kOmegaSST F1 boundary");
         // rho*D + mu on the boundary, the dynamic form the laplacian's patch coefficient wants. mu_b is
         // formed from nu_b*rho_b rather than carried as its own buffer: both are already required

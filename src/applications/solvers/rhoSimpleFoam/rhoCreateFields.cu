@@ -1,5 +1,6 @@
 // The device projection of rhoSimpleFoam's createFields.H. See rhoCreateFields.cuh for the contract and
 // for what deliberately stays on the host.
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include "nut_wall_function.cuh"   // enum class NutWall: which member each nut patch carries
@@ -522,7 +523,7 @@ RhoDeviceFields createDeviceFields(
         // the model-wide value the kernels fall back to is the legacy drivers' approximation.
         std::vector<scalar> nCmu25, nKappa, nE, nYpl;
         std::vector<label>  nKind;   // per boundary face: which nut wall function (a NutWall code)
-        std::vector<scalar> eCmu25, eCmu75, eKappa, eE, eYpl;
+        std::vector<scalar> eCmu25, eCmu75, eKappa, eE, eYpl, eBeta1;
         std::vector<label> f1One;
         label bndIdx = 0;
         for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -554,6 +555,7 @@ RhoDeviceFields createDeviceFields(
                     eKappa.push_back(ec.kappa);
                     eE.push_back(ec.E);
                     eYpl.push_back(ec.yPlusLam());
+                    eBeta1.push_back(ec.beta1);
                 }
                 // The wall-face ORDER has to be the one buildDeviceWallData built, because
                 // deviceGatherWallNu indexes into it -- so it is recorded here, where that order is
@@ -588,6 +590,18 @@ RhoDeviceFields createDeviceFields(
         d.wall.wfKappa.copyFrom(eKappa);
         d.wall.wfE.copyFrom(eE);
         d.wall.wfYplLam.copyFrom(eYpl);
+        // omegaWallFunction's own beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408); without, the wall took the
+        // model's. CONTROL BRAE_CONTROL_RHO_MIRROR_WALL_BETA1_MODEL=1: without
+        if (std::getenv("BRAE_CONTROL_RHO_MIRROR_WALL_BETA1_MODEL"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_WALL_BETA1_MODEL INJECTED: the omega wall function takes the "
+                        "model's beta1; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            d.wall.wfBeta1.copyFrom(eBeta1);
+        }
     }
 
     return d;

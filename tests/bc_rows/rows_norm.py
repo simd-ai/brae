@@ -17,11 +17,30 @@ residual never asks for an iteration, or PIMPLE's outer residualControl.
   solverNorm-LM         (kOmegaSSTLM) ReThetat's and gammaInt's entries, 3 steps
   solverNorm-unknown    `norm bogus` on U, p and k: OpenFOAM stops at the field's solve, `Lookup:norm enumeration bogus is
                         not in enumeration`
-  solverNorm-refused    interFoam's p_rghFinal, alpha, pcorr and kFinal, rhoCentralFoam's U, e and k: these solves
-                        divide by the normFactor, so `norm none` is refused by name. OpenFOAM reads it and runs
+  solverNorm-outer      (pimpleFoam) k's and omega's (epsilon's) base entries over two outer correctors, the turbulence
+                        corrected on each
+  solverNorm-residualControlU
+                        (pimpleFoam) residualControl on U over six outer correctors, U relaxed and swept a fixed number
+                        of times, so only the residual pimpleControl tests reads the norm
+  solverNorm-SpalartAllmaras, -Maxwell, -scalarTransport, -pcorr
+                        nuTilda's entry (nuTildaFinal on pimpleFoam), sigmaFinal's and sigma's over two outer
+                        correctors, the scalarTransport object's s, and pcorrFinal on the moving channel at a tolerance
+                        its unscaled initial residual is under at every solve
+  solverNorm-unknown    `norm bogus` on U, p and k: OpenFOAM stops at the field's solve, `Lookup:norm enumeration bogus is
+                        not in enumeration`; -diagonal: on rhoCentralFoam's rho, rhoU and rhoE, whose diagonalSolver reads
+                        the entry's norm too
+  solverNorm-refused    interFoam's p_rghFinal, alpha, pcorr and kFinal, rhoCentralFoam's U, e, k and omega: these
+                        solves divide by the normFactor, so `norm none` is refused by name. OpenFOAM reads it and runs.
+                        -base: interFoam's base entries where a corrector that is not the last solves them; -kEpsilon:
+                        interFoam's epsilonFinal
   solverNorm-refused-motion, -velocityMotion, -P1
                         the same for the mesh-motion equation (cellDisplacement on interFoam's tank, cellMotionUy and
-                        cellMotionU on the channel), at the solve that takes the entry, and for P1's G on rhoSimpleFoam
+                        cellMotionU on the channel), at the solve that takes the entry, and for P1's G on rhoSimpleFoam;
+                        -motionBase, -velocityMotionBase: the base entries over two outer correctors
+
+The steady arms are refusal arms under the opt-in drivers that divide every solve by the normFactor
+(`refused_under`): BRAE_SIMPLEFOAM_V2=1 on simpleFoam, BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda on rhoSimpleFoam, and the
+mirror's host scalarTransport (=1) on its s.
 
 rows.py reads TYPES here (unit_types).
 """
@@ -32,6 +51,7 @@ import rows
 import rows_lm
 import rows_point
 import rows_radiation
+import rows_wfcoeff
 
 SMOOTH = 'solver smoothSolver; smoother symGaussSeidel; nSweeps 1;'
 GAMG = 'solver GAMG; smoother GaussSeidel;'
@@ -77,16 +97,40 @@ def unsolved(tol):
 
 # at 1e-4 the fixture does not tell rhoSimpleFoam's U or pimpleFoam's kFinal from the wrong form by 3e-5
 LOOSE = 1e-3
+K_OUTER = 1e-3
+U_RC = 3e-2
+U_RC_RELAX = 0.5
+SA_TOL = 1e-3
+SIGMA_TOL = 1e-2
+S_TOL = 1e-3
+# pcorr's unscaled initial residual is at most 1.19e-2 over the row's 20 solves, its scaled one 1
+PCORR_TOL = 1e-1
+
+
+# the opt-in steady drivers, whose every solve divides by the normFactor: simpleFoamV2.cu and rhoSimpleFoamDriver*.cu
+V2 = 'BRAE_SIMPLEFOAM_V2'
+MIRROR = 'BRAE_RHOSIMPLEFOAM_MIRROR'
+MIRRORS = ('1', 'cpu', 'cuda', '2')
+
+
+def opt_in(fx, a, key):
+    """the arm refused by name under the opt-in driver of its solver, an ordinary arm on the default path"""
+    if fx['app'] == 'simpleFoam':
+        a['refused_under'] = (V2, r'solvers/%s norm none: [^\n]*simpleFoam \(V2\)' % key)
+    elif fx['app'] == 'rhoSimpleFoam':
+        a['refused_under'] = (MIRROR, r'solvers/%s norm none: [^\n]*the OF-mirror \(%s\)' % (key, MIRROR), MIRRORS)
+    return a
 
 
 def b_norm(fx, base):
-    """each solver entry's `norm none`. Wrong: the entry without it"""
+    """each solver entry's `norm none`. Wrong: the entry without it. Refused by name under BRAE_SIMPLEFOAM_V2 and
+    BRAE_RHOSIMPLEFOAM_MIRROR"""
     second = 'omega' if fx['closure'] == 'kOmegaSST' else 'epsilon'
     if not fx['transient']:
-        arms = [norm_arm(f, f, fx, [(f, loose(LOOSE))]) for f in ('U', 'k', second)]
+        arms = [opt_in(fx, norm_arm(f, f, fx, [(f, loose(LOOSE))]), f) for f in ('U', 'k', second)]
         if fx['fluid'] == 'compressible':
-            arms.append(norm_arm('e', 'e', fx, [('e', loose(1e-1))]))
-        arms.append(norm_arm('p', 'p', fx, [('p', unsolved(1e-2))]))
+            arms.append(opt_in(fx, norm_arm('e', 'e', fx, [('e', loose(1e-1))]), 'e'))
+        arms.append(opt_in(fx, norm_arm('p', 'p', fx, [('p', unsolved(1e-2))]), 'p'))
         return arms
     arms = [norm_arm('UFinal', 'U', fx, [('UFinal', loose(1e-2))])]
     arms += [norm_arm(f + 'Final', f, fx, [(f + 'Final', loose(LOOSE))]) for f in ('k', second)]
@@ -102,15 +146,41 @@ def b_norm(fx, base):
     return arms
 
 
+def b_norm_outer(fx, base):
+    """(pimpleFoam) two outer correctors with the turbulence corrected on each (turbOnFinalIterOnly false): the first
+    solves k and omega (epsilon) on their base entries (fvMatrix.C:1536-1541), each with `norm none`. Wrong: the entry
+    without it"""
+    second = 'omega' if fx['closure'] == 'kOmegaSST' else 'epsilon'
+    return [norm_arm(f + '_outer', f, fx, [(f, loose(K_OUTER)), (f + 'Final', loose(K_OUTER) % '')], rows_lm.two_outer)
+            for f in ('k', second)]
+
+
+RELAX_ONE = 'relaxationFactors { equations { ".*" 1; } }'
+
+
+def b_norm_u_residual_control(fx, base):
+    """(pimpleFoam) residualControl on U over six outer correctors, U relaxed on all but the last, its entries with `norm
+    none` and swept a fixed number of times in both forms (tolerance 0), so the norm acts only on the initial residual
+    pimpleControl tests (pimpleControl.C:61-126). Wrong: the entries without it"""
+    head = 'PIMPLE { residualControl { U { tolerance %g; relTol 0; } } nOuterCorrectors 6;' % U_RC
+
+    def edit(v):
+        if v.count(RELAX_ONE) != 1:
+            raise SystemExit('rows_norm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(RELAX_ONE), RELAX_ONE))
+        return pimple_edit(v, head).replace(RELAX_ONE, 'relaxationFactors { equations { U %g; ".*" 1; } }' % U_RC_RELAX)
+    fixed = SMOOTH + ' tolerance 0; relTol 0; maxIter 2;%s'
+    return [norm_arm('U_residualControl', 'U', fx, [('U', fixed), ('UFinal', fixed)], edit)]
+
+
 def b_norm_pfinal(fx, base):
     """pFinal's `norm none` over 6 steps, its unscaled residual under the tolerance at each. Wrong: without it"""
     return [norm_arm('pFinal', 'p', fx, [('pFinal', unsolved(1e-3))])], {'steps': 6}
 
 
 def b_norm_ke(fx, base):
-    """epsilon's `norm none`. Wrong: the entry without it"""
+    """epsilon's `norm none`. Wrong: the entry without it. Refused by name under BRAE_SIMPLEFOAM_V2"""
     name = 'epsilonFinal' if fx['transient'] else 'epsilon'
-    return [norm_arm(name, 'epsilon', fx, [(name, loose(LOOSE))])]
+    return [opt_in(fx, norm_arm(name, 'epsilon', fx, [(name, loose(LOOSE))]), name)]
 
 
 def b_norm_lm(fx, base):
@@ -123,8 +193,105 @@ def b_norm_lm(fx, base):
     for name, keys in (('ReThetat', ['ReThetat']), ('gammaInt', ['gammaInt']), ('both', ['ReThetat', 'gammaInt'])):
         a = norm_arm(name, keys[0], fx, [(k + sfx, loose(tol[k])) for k in keys], base=v)
         a['internal'] = {'gammaInt': 'uniform 0.5'}
-        arms.append(a)
+        arms.append(opt_in(fx, a, keys[0]))
     return arms
+
+
+# ---- the honouring paths' own fields: Spalart-Allmaras' nuTilda, Maxwell's sigma, the scalarTransport object's s,
+# moving-mesh pimpleFoam's pcorr
+
+def with_divs(fx, lines):
+    """the fixture's fvSchemes with `lines` added to divSchemes"""
+    sch = fixtures.schemes(fx, None)
+    head = 'divSchemes\n{\n    default none;\n'
+    if sch.count(head) != 1:
+        raise SystemExit('rows_norm: the fixture\'s fvSchemes has %d `default none` divSchemes, not 1' % sch.count(head))
+    return sch.replace(head, head + ''.join('    %s;\n' % x for x in lines))
+
+
+def scalar_field(inlet, walls, internal=None):
+    return dict(cls='volScalarField', dims='[0 2 -1 0 0 0 0]', internal='uniform %r' % (internal if internal is not None
+                                                                                        else inlet), patches={
+        'inlet': 'type fixedValue; value uniform %r;' % inlet, 'outlet': 'type zeroGradient;', 'top': walls,
+        'bottom': walls, 'frontAndBack': 'type empty;'})
+
+
+SA_IN = 0.01   # nuTilda at the inlet and in the cells: about the kOmegaSST fixture's inlet nut
+
+
+def b_norm_sa(fx, base):
+    """Spalart-Allmaras' nuTilda (nuTildaFinal on pimpleFoam), its walls low-Re (nuTilda 0, nut by Spalding's law), with
+    `norm none`. Wrong: the entry without it. Refused by name under BRAE_SIMPLEFOAM_V2"""
+    walls = [('nut', w, 'type nutUSpaldingWallFunction; value uniform 0;') for w in ('top', 'bottom')]
+    if fx['transient']:
+        name, entries = 'nuTildaFinal', [('nuTilda', SMOOTH + ' ' + fixtures.TIGHT), ('nuTildaFinal', loose(SA_TOL))]
+    else:
+        name, entries = 'nuTilda', [('nuTilda', loose(SA_TOL))]
+    a = opt_in(fx, norm_arm(name, 'nuTilda', fx, entries), 'nuTilda')
+    a['edits'] = walls
+    up = 'bounded Gauss upwind'
+    return [a], {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties('SpalartAllmaras', '')},
+                 'fields': {'nuTilda': scalar_field(SA_IN, 'type fixedValue; value uniform 0;')},
+                 'system': {'fvSchemes': with_divs(fx, ['div(phi,nuTilda) ' + up])}}
+
+
+MAXWELL = 'simulationType laminar;\nlaminar { model Maxwell; printCoeffs off; nuM 0.002; lambda 0.03; }\n'
+
+
+def b_norm_maxwell(fx, base):
+    """Maxwell's sigma (planarContraction's model and coefficients) with `norm none` on sigmaFinal, and on sigma over two
+    outer correctors with the model corrected on each. Wrong: the entry without it"""
+    zero = '(0 0 0 0 0 0)'
+    grad0 = 'type zeroGradient;'
+    sigma = dict(cls='volSymmTensorField', dims='[0 2 -2 0 0 0 0]', internal='uniform ' + zero, patches={
+        'inlet': 'type fixedValue; value uniform %s;' % zero, 'outlet': grad0, 'top': grad0, 'bottom': grad0,
+        'frontAndBack': 'type empty;'})
+    tight = SMOOTH + ' ' + fixtures.TIGHT
+    arms = [norm_arm('sigmaFinal', 'sigma', fx, [('sigma', tight), ('sigmaFinal', loose(SIGMA_TOL))]),
+            norm_arm('sigma_outer', 'sigma', fx, [('sigma', loose(SIGMA_TOL)), ('sigmaFinal', loose(SIGMA_TOL) % '')],
+                     rows_lm.two_outer)]
+    divs = ['div(phi,sigma) Gauss upwind', 'div(sigma) Gauss linear', 'div((nu*dev2(T(grad(U))))) Gauss linear',
+            'div((nuM*grad(U))) Gauss linear']
+    return arms, {'constant': {'turbulenceProperties': fixtures.header('dictionary', 'turbulenceProperties') + MAXWELL},
+                  'fields': {'sigma': sigma}, 'system': {'fvSchemes': with_divs(fx, divs)}}
+
+
+TRACER = """
+functions
+{
+    s1
+    {
+        type scalarTransport; libs (solverFunctionObjects); writeControl writeTime; field s; D 1e-3;
+    }
+}
+"""
+
+
+def b_norm_tracer(fx, base):
+    """the scalarTransport function object's s (sEqn.solve(schemesField_), scalarTransport.C:335-357), inlet 1 into 0,
+    with `norm none`. Wrong: the entry without it. Refused by name under BRAE_RHOSIMPLEFOAM_MIRROR=1, the OF-mirror's host
+    tracer"""
+    steps = 20
+    dt = fixtures.time_step(fx) if fx['transient'] else 1
+    a = norm_arm('s', 's', fx, [('s', loose(S_TOL))])
+    a['system']['controlDict'] = fixtures.control_dict(fx, steps, [steps], dt) + TRACER
+    if fx['app'] == 'rhoSimpleFoam':
+        a['refused_under'] = (MIRROR, r"solvers/s norm none: [^\n]*the OF-mirror's host scalarTransport", ('1', 'cpu'))
+    s = scalar_field(1.0, 'type zeroGradient;', 0.0)
+    s['dims'] = '[0 0 0 0 0 0 0]'
+    return [a], {'fields': {'s': s}, 'system': {'fvSchemes': with_divs(fx, ['div(phi,s) Gauss upwind'])}}
+
+
+def b_norm_pcorr(fx, base):
+    """pcorrFinal's `norm none` on the moving top wall (timeVaryingUniformFixedValue's channel): CorrectPhi solves pcorr at
+    every mesh update (correctPhi defaults to mesh.dynamic(), pcorr.select(finalNonOrthogonalIter()), CorrectPhi.C),
+    at a tolerance its unscaled initial residual stays under. Wrong: the entry without it"""
+    arms, extra = rows_point.b_time_varying_uniform_fixed_value(fx, base)
+    v = fixtures.solution(fx, extra['solution'])
+    a = norm_arm('pcorrFinal', 'p', fx, [('pcorrFinal', unsolved(PCORR_TOL))], base=v)
+    a['edits'] = list(arms[0]['edits'])
+    a['system'] = dict(arms[0]['system'], fvSolution=a['system']['fvSolution'])
+    return [a], extra
 
 
 def b_norm_unknown(fx, base):
@@ -142,19 +309,26 @@ def b_norm_unknown(fx, base):
     return arms
 
 
+def refusal(name, field, key, text):
+    a = rows.arm(name, field, None, [], [])
+    a['system'] = {'fvSolution': text}
+    a['refused'] = r'solvers/%s norm none: ' % key
+    return a
+
+
+ALPHA = 'nAlphaCorr 2; nAlphaSubCycles 1; cAlpha 1; MULESCorr yes; nLimiterIter 3; ' + SMOOTH + ' ' + fixtures.TIGHT
+GS = 'solver smoothSolver; smoother GaussSeidel; nSweeps 1; ' + fixtures.TIGHT
+
+
 def b_norm_refused(fx, base):
     """`norm none` on an entry this driver solves with the normFactor: refused by name"""
     v = fixtures.solution(fx, None)
 
     def arm(name, field, key, body, text=None):
-        a = rows.arm(name, field, None, [], [])
-        a['system'] = {'fvSolution': text or add_entries(v, [(key, body + NONE)])}
-        a['refused'] = r'solvers/%s norm none: ' % key
-        return a
+        return refusal(name, field, key, text or add_entries(v, [(key, body + NONE)]))
     if fx['fluid'] == 'twoPhase':
         pt = 'solver PCG; preconditioner DIC; ' + fixtures.PTIGHT
-        alpha = ('nAlphaCorr 2; nAlphaSubCycles 1; cAlpha 1; MULESCorr yes; nLimiterIter 3; ' + SMOOTH + ' '
-                 + fixtures.TIGHT)
+        alpha = ALPHA
         final = 'p_rghFinal { $p_rgh; }'
         if v.count(final) != 1:
             raise SystemExit('rows_norm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(final), final))
@@ -162,8 +336,51 @@ def b_norm_refused(fx, base):
                 arm('alpha', 'alpha.water', 'alpha.waterFinal', alpha),
                 arm('pcorr', 'p_rgh', 'pcorrFinal', pt),
                 arm('kFinal', 'k', 'kFinal', SMOOTH + ' ' + fixtures.TIGHT)]
-    gs = 'solver smoothSolver; smoother GaussSeidel; nSweeps 1; ' + fixtures.TIGHT
-    return [arm(f, f, f, gs) for f in ('U', 'e', 'k')]
+    return [arm(f, f, f, GS) for f in ('U', 'e', 'k', 'omega')]
+
+
+INTER_ONE = 'PIMPLE { momentumPredictor no; nOuterCorrectors 1;'
+
+
+def inter_outer(v, predictor='no'):
+    """interFoam's fixture fvSolution with two outer correctors and the closure corrected on each"""
+    if v.count(INTER_ONE) != 1:
+        raise SystemExit('rows_norm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(INTER_ONE), INTER_ONE))
+    return v.replace(INTER_ONE, 'PIMPLE { momentumPredictor %s; nOuterCorrectors 2; turbOnFinalIterOnly false;'
+                     % predictor)
+
+
+def b_norm_refused_base(fx, base):
+    """`norm none` on interFoam's base entries, each solved on a corrector that is not the last: p_rgh with nCorrectors 3
+    (pEqn.H's p_rgh.select(finalInnerIter())), alpha.water (MULESCorr), U (momentumPredictor) and k (turbOnFinalIterOnly
+    false) on the first of two outer correctors (fvMatrix.C:1536-1541): refused by name"""
+    v = fixtures.solution(fx, None)
+    smooth = SMOOTH + ' ' + fixtures.TIGHT + NONE
+    return [refusal('p_rgh', 'p_rgh', 'p_rgh', with_norm_none(v, ['p_rgh'])),
+            refusal('alpha', 'alpha.water', 'alpha.water', inter_outer(add_entries(v, [('alpha.water', ALPHA + NONE)]))),
+            refusal('U', 'U', 'U', inter_outer(add_entries(v, [('U', smooth)]), 'yes')),
+            refusal('k', 'k', 'k', inter_outer(add_entries(v, [('k', smooth)])))]
+
+
+def b_norm_refused_ke(fx, base):
+    """`norm none` on interFoam's epsilonFinal: refused by name (rhoCentralFoam refuses kEpsilon itself)"""
+    v = fixtures.solution(fx, None)
+    return [refusal('epsilonFinal', 'epsilon', 'epsilonFinal',
+                    add_entries(v, [('epsilonFinal', SMOOTH + ' ' + fixtures.TIGHT + NONE)]))]
+
+
+def b_norm_unknown_diagonal(fx, base):
+    """`norm bogus` on rho, rhoU and rhoE: diagonalSolver's base reads the entry's norm (lduMatrixSolver.C:187,203), so
+    OpenFOAM stops at the field's first solve (rhoCentralFoam.C:224-231)"""
+    v = fixtures.solution(fx, None)
+    arms = []
+    for f in ('rho', 'rhoU', 'rhoE'):
+        a = rows.arm(f + '_bogus', f, None, [], [])
+        a['system'] = {'fvSolution': add_entries(v, [(f, 'solver diagonal; norm bogus;')])}
+        a['stop'] = (r'Lookup:norm enumeration bogus is not in enumeration: \([A-Za-z0-9_ ]*\)',
+                     'lduMatrix::normTypesNames_ has no `bogus`')
+        arms.append(a)
+    return arms
 
 
 def with_norm_none(solution, keys):
@@ -185,6 +402,26 @@ def refused_motion(builder, keys, name):
         extra['solution'] = with_norm_none(extra['solution'], [k + f for k in keys(fx) for f in ('', 'Final')])
         return [a], extra
     b.__doc__ = '`norm none` on the motion equation\'s entries, which this solve divides by the normFactor: refused by name'
+    return b
+
+
+def refused_motion_base(builder, keys):
+    """the builder's first arm with `norm none` on the motion equation's base entries and two outer correctors: the
+    first, which moves the mesh, solves on them (pimpleFoam.C and interFoam.C: mesh.update() on pimple.firstIter());
+    refused by name"""
+    def b(fx, base):
+        arms, extra = builder(fx, base)
+        a = dict(arms[0], name='motion_base')
+        a['refused'] = r'solvers/(%s) norm none: ' % '|'.join(keys(fx))
+        extra = dict(extra)
+        extra['solution'] = with_norm_none(extra['solution'], keys(fx))
+        v = fixtures.solution(fx, extra['solution'])
+        one = 'nOuterCorrectors 1;'
+        if v.count(one) != 1:
+            raise SystemExit('rows_norm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(one), one))
+        a['system'] = dict(a.get('system') or {}, fvSolution=v.replace(one, 'nOuterCorrectors 2;'))
+        return [a], extra
+    b.__doc__ = refused_motion_base.__doc__
     return b
 
 
@@ -211,4 +448,21 @@ TYPES = {
                                                                 lambda fx: ['cellMotionU'], 'motion'),
                                           'pimpleFoam rhoCentralFoam', False),
     'solverNorm-refused-P1': ('ras', b_norm_refused_p1, 'rhoSimpleFoam', False),
+    'solverNorm-outer': ('ras', b_norm_outer, 'pimpleFoam', False),
+    'solverNorm-outer-kEpsilon': ('ke', b_norm_outer, 'pimpleFoam', False),
+    'solverNorm-residualControlU': ('ras', b_norm_u_residual_control, 'pimpleFoam', False),
+    'solverNorm-refused-base': ('ras', b_norm_refused_base, 'interFoam', False),
+    'solverNorm-refused-kEpsilon': ('ke', b_norm_refused_ke, 'interFoam', False),
+    'solverNorm-refused-motionBase': ('lam', refused_motion_base(rows_point.b_time_varying_uniform_fixed_value,
+                                                                 lambda fx: ['cellDisplacement' if fx['app'] == 'interFoam'
+                                                                             else 'cellMotionUy']),
+                                      'interFoam pimpleFoam', False),
+    'solverNorm-refused-velocityMotionBase': ('lam', refused_motion_base(rows_point.b_oscillating_velocity,
+                                                                         lambda fx: ['cellMotionU']),
+                                              'pimpleFoam', False),
+    'solverNorm-unknown-diagonal': ('lam', b_norm_unknown_diagonal, 'rhoCentralFoam', False),
+    'solverNorm-SpalartAllmaras': ('ras', b_norm_sa, 'simpleFoam pimpleFoam', False),
+    'solverNorm-Maxwell': ('lam', b_norm_maxwell, 'pimpleFoam', False),
+    'solverNorm-scalarTransport': ('ras', b_norm_tracer, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'solverNorm-pcorr': ('lam', b_norm_pcorr, 'pimpleFoam', False),
 }

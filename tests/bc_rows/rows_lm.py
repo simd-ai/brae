@@ -160,8 +160,9 @@ def b_k_intensity_lm(fx, base):
     k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
     edits = [('k', 'inlet', 'type turbulentIntensityKineticEnergyInlet; intensity 0.1; value uniform 1;'),
              ('omega', 'inlet', 'type fixedValue; value uniform %r;' % (2 * omega))]
-    return [rows.arm('k_inlet', 'k', 'inlet', edits,
-                     [('k', 'inlet', 'type fixedValue; value %s;' % rows.base_value(base, 'k', 'inlet'))])]
+    return [rows.v2_turbulent_inlet(fx, rows.arm('k_inlet', 'k', 'inlet', edits,
+                     [('k', 'inlet', 'type fixedValue; value %s;' % rows.base_value(base, 'k', 'inlet'))]),
+                                    'k', 'turbulentIntensityKineticEnergyInlet')]
 
 
 def b_omega_sngrad_lm(fx, base):
