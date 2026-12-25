@@ -12,7 +12,8 @@
 // number and a bracket (ISstream.C:711-790). Refused by name: a `$` reference OpenFOAM resolves otherwise (to an entry
 // written twice, written after it, in another instance of a repeated block, in no open dictionary, dropped by an
 // earlier #remove), a block substituted with a directive or under #inputMode overwrite, a warn stop in a file that
-// #includes another, and a form the resolver does not follow in a file that repeats a keyword.
+// #includes another, and a form the resolver does not follow in a file that repeats a keyword. A substituted block's
+// entries are the ones OpenFOAM read where it is written, and a one-entry mode is spent on a `$name;` adding nothing.
 // `${_${FOAM_EXECUTABLE}}` is read with the solver's name (entryIO.C:222-236), `${/name}` and `$:name` name the top
 // level's entry (dictionarySearch.C:185-193, 335-347).
 //
@@ -565,6 +566,46 @@ void readerLegs()
         const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
         return eq && eq->scalarOr("k", -1) == 0.5;
     });
+    // a one-entry mode is spent on a `$name;` that adds nothing (inputMode.C:139-187): the next block merges in
+    const std::string spent = caseWith("p34", {{"fvSolution", SOLUTION
+        + "#default $_missing;\nrelaxationFactors { equations { U 0.5; } }\n"}});
+    guarded("p34 `#default $_missing;` before a repeated relaxationFactors", false, [&]()
+    {
+        const FoamDict d = readDict(spent + "/system/fvSolution");
+        return d.subDict("relaxationFactors")->subDict("equations")->scalarOr("U", -1) == 0.5;
+    });
+    // a substituted block's entries as OpenFOAM read them where it is written (primitiveEntry.C:127-139)
+    const std::string leaf = caseWith("p35", {{"fvSolution", SOLUTION
+        + "pRelTol 0;\n_s { \"(T|e)\" { pRelTol 0.5; } }\nsolvers { $_s; p { solver GAMG; relTol $pRelTol; } }\n"}});
+    guarded("p35 a substituted pattern's leaf is no entry of the dictionary around it", false, [&]()
+    {
+        return readDict(leaf + "/system/fvSolution").subDict("solvers")->subDict("p")->scalarOr("relTol", -1) == 0;
+    });
+    const std::string value = caseWith("p36", {{"fvSolution", SOLUTION
+        + "uR 0.6;\n_r { U $uR; }\nrelaxationFactors { equations { uR 0.9; $_r; } }\n"}});
+    guarded("p36 `$uR` in a block resolved where the block is written", false, [&]()
+    {
+        return readDict(value + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("U", -1) == 0.6;
+    });
+    const std::string twice = caseWith("p37", {{"fvSolution", SOLUTION
+        + "_a { uR 0.6; }\n_b { uR 0.4; }\nrelaxationFactors { $_a; $_b; equations { U $uR; } }\n"}});
+    guarded("p37 two substitutions writing uR: the second", false, [&]()
+    {
+        return readDict(twice + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("U", -1) == 0.4;
+    });
+    const std::string pattern = caseWith("p38", {{"fvSolution", SOLUTION
+        + "_s { \"(k|yy)\" { solver PBiCGStab; } }\nsolvers { $_s; U { $yy; } }\n"}});
+    guarded("p38 `$yy` finds the pattern a substitution added", false, [&]()
+    {
+        return readDict(pattern + "/system/fvSolution").subDict("solvers")->subDict("U")->wordOr("solver", "")
+            == "PBiCGStab";
+    });
+    const std::string dropped = caseWith("p39", {{"fvSolution", SOLUTION
+        + "_d { kRelax 0.5; #remove kRelax }\nrelaxationFactors { $_d; equations { \".*\" $kRelax; } }\n"}});
+    refused("p39 `$kRelax` that a substituted block's #remove drops",
+            [&]() { readDict(dropped + "/system/fvSolution"); }, "`$kRelax` names no entry of the dictionaries open");
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
     refused("p27 an #include whose name is not quoted",
