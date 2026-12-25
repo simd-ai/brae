@@ -84,6 +84,9 @@ form is the scheme a lookup that missed the key would take.
                      `default backward`; wrong: the first block's Euler, and backward
   ddtSecondBlockNamed
                      ddt(U) backward in a second ddtSchemes block beside the default Euler: refused by name
+  ddtSecondBlockSteady
+                     simpleFoam's closure under a default Euler that a second ddtSchemes block sets to steadyState;
+                     wrong: Euler
   gradSecondBlock, gradSecondBlockLam
                      grad(U) leastSquares in a second gradSchemes block (skew mesh), simpleFoam and pimpleFoam; wrong:
                      the first block's Gauss linear
@@ -819,6 +822,13 @@ def b_ddt_second_block_named(fx, base):
                     r"fvSchemes ddtSchemes `ddt\(U\) backward`: a ddt term's own entry")]
 
 
+def b_ddt_second_block_steady(fx, base):
+    """a default Euler, which the closure's fvm::ddt takes on simpleFoam, then a second ddtSchemes block naming
+    steadyState, which OpenFOAM merges over it. Wrong: Euler"""
+    euler = sub(schemes(fx), 'ddtSchemes { default steadyState; }', 'ddtSchemes { default Euler; }')
+    return [arm('ddt_secondBlockSteady', euler + 'ddtSchemes { default steadyState; }\n', euler)]
+
+
 def b_ddt_comment(fx, base):
     """`// default backward;` above `default Euler;`: OpenFOAM runs Euler. OpenFOAM against backward: p 8.0e-04. Wrong:
     backward"""
@@ -958,6 +968,7 @@ TYPES = {
     'schemeKey-desSecondBlock': ('any', b_des_second_block, 'pimpleFoam', False),
     'schemeKey-ddtSecondBlockDefault': ('lam', b_ddt_second_block_default, 'pimpleFoam', False),
     'schemeKey-ddtSecondBlockNamed': ('lam', b_ddt_second_block_named, 'pimpleFoam', False),
+    'schemeKey-ddtSecondBlockSteady': ('ras', b_ddt_second_block_steady, 'simpleFoam', False),
     'schemeKey-ddtComment': ('lam', b_ddt_comment, 'pimpleFoam', False),
     'schemeKey-gradSecondBlock': ('any', b_grad_second_block, 'simpleFoam', False),
     'schemeKey-gradSecondBlockLam': ('lam', b_grad_second_block, 'pimpleFoam', False),
