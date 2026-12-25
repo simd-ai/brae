@@ -26,14 +26,14 @@ def b_energy_names(fx, base):
     h_names = fixtures.schemes(fx, None).replace('div(phi,e)', 'div(phi,h)').replace('div(phi,Ekp)', 'div(phi,K)')
     a = rows.arm('e_hNames', 'T', None, [], [])
     a['system'] = {'fvSchemes': h_names}
-    a['refused'] = r"fvSchemes divSchemes has no 'div\(phi,e\)' entry"
+    a['refused'] = r"fvSchemes divSchemes has (no '|`default none` and no `)div\(phi,e\)['`] entry"
     tp = fixtures.constant_files(fx)['thermophysicalProperties'].replace('sensibleInternalEnergy', 'sensibleEnthalpy')
     sol = fixtures.solution(fx, None).replace('"(U|e|k|omega|epsilon)"', '"(U|h|k|omega|epsilon)"').replace(
         ' e 0.7;', ' h 0.7;')
     b = rows.arm('h_eNames', 'T', None, [], [])
     b['constant'] = {'thermophysicalProperties': tp}
     b['system'] = {'fvSolution': sol}
-    b['refused'] = r"fvSchemes divSchemes has no 'div\(phi,h\)' entry"
+    b['refused'] = r"fvSchemes divSchemes has (no '|`default none` and no `)div\(phi,h\)['`] entry"
     return [a, b]
 
 

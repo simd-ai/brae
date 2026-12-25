@@ -212,15 +212,15 @@ TYPES['atmBoundaryLayerInletVelocity-belowDSSTStep4'] = ('ras', b_below_step4, '
 
 def b_below_ke(fx, base):
     """the velocity's profile with d 0.02 and Uref 7 times the fixture's under kEpsilon, to step 14, where 14 cells' rho is
-    negative: k's and epsilon's SuSp split on the whole coefficient (fvmSup.C:268-270). Wrong: z - d clamped at 0"""
-    uref = rows.u_speed(fx) * UREF_KE_SCALE
-    e = []
-    for f, t in KIND.items():
-        if f in base:
-            abl = UREF_ZREF_Z0 % ((uref, D_BELOW, '') if f == 'U' else (uref, 0.0, ''))
-            e.append((f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet'))))
-    return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', clamped('U', uref, D_BELOW, 0.0))])], {'steps': 14}
+    negative: k's and epsilon's SuSp split on the whole coefficient (fvmSup.C:268-270). Wrong: Uref 5 times, rho > 0"""
+    def entries(scale):
+        uref = rows.u_speed(fx) * scale
+        return [(f, 'inlet', 'type %s; %s value %s;' % (t, UREF_ZREF_Z0 % (uref, D_BELOW if f == 'U' else 0.0, ''),
+                                                      rows.base_value(base, f, 'inlet')))
+                for f, t in KIND.items() if f in base]
+    return [rows.arm('U_inlet', 'U', 'inlet', entries(UREF_KE_SCALE), entries(UREF_KE_WRONG))], {'steps': 14}
 
 
-UREF_KE_SCALE = 7
+# OpenFOAM v2412 on that case: Uref 7 times stops at Time = 15, 5 times runs 20 steps with T above 62
+UREF_KE_SCALE, UREF_KE_WRONG = 7, 5
 TYPES['atmBoundaryLayerInletVelocity-belowDKEStep14'] = ('ke', b_below_ke, 'rhoSimpleFoam', False)
