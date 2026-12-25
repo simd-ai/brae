@@ -193,10 +193,8 @@ struct DeviceWallData
     // switches, G[c] = (1-w)*G[c] + w*G0[c] and the same for epsilon (epsilonWallFunction.C:592).
     DeviceBuffer<scalar> wallW;
     DeviceBuffer<scalar> wfY, wfDc;
-    // the wall faces' velocity, U's patch value: a snapshot at the build, which is U's value at every later instant on a
-    // wall that fixes it. On a wall whose U is a transform of its cells (slip, partialSlip, fixedNormalSlip) the value
-    // moves with them, and refreshUw asks the closures to re-gather it from U's boundary before the wall functions read
-    // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
+    // the wall faces' velocity, a snapshot at the build; refreshUw re-gathers it from U's boundary before the wall functions
+    // read it (deviceRefreshWallVelocity), hence mutable: the closures hold this struct const
     mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
     bool                 refreshUw = false;
     // 1/(the wall faces of a cell), the wall functions' corner weight. A cell array, read at the wall cells alone (the
@@ -1042,8 +1040,8 @@ void deviceRefreshWallVelocity(
     const DeviceBuffer<scalar>& Uy,
     const DeviceBuffer<scalar>& Uz);
 
-// CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED=1: the build's wall velocity in the wall functions on a wall whose U is not a fixed
-// value, and on every wall under rhoCentralFoam and simpleFoamV2
+// CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED=1: the build's wall velocity in the wall functions on a wall that is neither a
+// transform nor fixedShearStress, and on every wall under rhoCentralFoam and simpleFoamV2
 inline bool wallUUnrefreshedControl()
 {
     static const bool on = std::getenv("BRAE_CONTROL_WALL_U_UNREFRESHED") != nullptr;
@@ -1051,18 +1049,15 @@ inline bool wallUUnrefreshedControl()
     if (on && !said)
     {
         said = true;
-        std::printf("CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED INJECTED: the wall functions keep the build's wall velocity where "
-                    "U is not a fixed value; this run's numbers are deliberately wrong\n");
+        std::printf("CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED INJECTED: the wall functions keep the build's wall velocity on a "
+                    "wall that is neither a transform nor fixedShearStress; this run's numbers are deliberately wrong\n");
         std::fflush(stdout);
     }
     return on;
 }
 
-// Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), or a
-// fixedShearStress whose value updateCoeffs re-forms from the cells and nuEff (fixedShearStressFvPatchVectorField.C:99-126):
-// the walls whose velocity the snapshot does not hold. MEASURED with the snapshot on a fixedShearStress wall: U on the
-// wall 2.9 (simpleFoam), 3.2 (pimpleFoam), 3.1 (rhoSimpleFoam) relative from OpenFOAM at step 20, the wall functions'
-// G0 formed from the build's wall velocity (bc rows, Arrhenius 6794041)
+// Whether the wall functions re-gather the wall velocity at each G0: any wall U but noSlip can follow its cells or the time,
+// and OpenFOAM reads mag(Uw.snGrad()) at every correction (epsilonWallFunctionFvPatchScalarField.C:331)
 inline bool wallVelocityMovesWithCells(
     const GeometricField<vector>& U,
     const std::vector<FvPatch>& fvp)
@@ -1073,19 +1068,12 @@ inline bool wallVelocityMovesWithCells(
         {
             continue;
         }
-        if (U.boundary[pi]->isSymmetry())
-        {
-            return true;
-        }
-        if (dynamic_cast<const FixedShearStressPatchField*>(U.boundary[pi].get()))
-        {
-            return true;
-        }
-        // a wall U that is not a fixed value (zeroGradient, fixedGradient, the mixed family) is evaluated from its cells, so
-        // G0's snGrad moves with them: zeroGradient's is 0 (zeroGradientFvPatchField.H:136-139), not |U_c - U_0|
         const fvPatchField<vector>* pf = U.boundary[pi].get();
-        if (!dynamic_cast<const NoSlipPatchField<vector>*>(pf) && !dynamic_cast<const FixedValuePatchField<vector>*>(pf)
-            && !wallUUnrefreshedControl())
+        if (pf->isSymmetry() || dynamic_cast<const FixedShearStressPatchField*>(pf))
+        {
+            return true;
+        }
+        if (!dynamic_cast<const NoSlipPatchField<vector>*>(pf) && !wallUUnrefreshedControl())
         {
             return true;
         }
