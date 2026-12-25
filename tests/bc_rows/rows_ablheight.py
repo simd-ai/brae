@@ -9,9 +9,7 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    value at z = d; k with C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2),
                                    :238-254), as k is height-constant at C1 0. Wrong: the field's profile with z - d
                                    clamped at 0, an inletOutlet on those values. The velocity's row runs kEpsilon, and
-                                   kOmegaSST on pimpleFoam (-belowDSST) and on rhoSimpleFoam to step 4 (-belowDSSTStep4)
-                                   and to OpenFOAM's stop (-belowDSSTStop); on rhoSimpleFoam also kEpsilon at 7 times
-                                   Uref to step 14 (-belowDKEStep14): once the lowest face flows out, simpleFoam's
+                                   kOmegaSST on pimpleFoam only (-belowDSST): once the lowest face flows out, simpleFoam's
                                    kOmegaSST run amplifies round-off: OpenFOAM against itself started 1e-12 apart is
                                    2.4e-09 apart at step 20 (1.0e-13 at d 0, 4.4e-13 under kEpsilon)
   atmBoundaryLayerInlet*-belowDminusZ0
