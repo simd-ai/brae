@@ -16,9 +16,11 @@
 #include "function1_new.cuh"   // every other Function1 form, read from the patch dictionary (resolveFunction1Forms)
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
+#include "foam_dict.cuh"   // dictControl, compileFoamRegex
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
 #include "case_order.cuh"   // BRAE_RENUMBER: a field's values into the run's cell order as they are read
 #include <algorithm>
+#include <regex>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -3985,17 +3987,147 @@ inline void readPatchEntry(
     finishGenericEntry(p);
 }
 
+// A field file's repeats and directives, which OpenFOAM resolves as it reads: refused by name where they would differ.
+// CONTROL BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1: read as they stand, as before
+struct FieldEntryChecks
+{
+    std::string path;
+    std::string mode;                                           // a directive under which a repeat reads otherwise
+    std::vector<std::string> repeats;                           // keywords written more than once
+    std::map<std::string, std::pair<std::size_t, std::size_t>> patches;   // each patch entry's tokens, first written
+
+    static bool unrefused()
+    {
+        return dictControl("BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED", "a field file's repeats and directives are read "
+                                                                   "as they stand");
+    }
+    void refuse(const std::string& what) const
+    {
+        if (!unrefused())
+        {
+            throw std::runtime_error("brae: " + path + ": " + what + ", which OpenFOAM resolves as it reads the file "
+                                     "(entryIO.C:301-380, removeEntry.C:54-87, inputMode.C:139-185) and brae's field "
+                                     "reader does not. Refused.");
+        }
+    }
+    // a top-level directive the reader met: #remove's words read, a mode recorded
+    void directive(const std::string& t, TokenStream& ts)
+    {
+        if (t == "#remove")
+        {
+            std::vector<std::string> names;
+            if (ts.peek() == "(")
+            {
+                ts.next();
+                while (!ts.eof() && ts.peek() != ")")
+                {
+                    names.push_back(ts.next());
+                }
+                ts.expect(")");
+            }
+            else
+            {
+                names.push_back(ts.next());
+            }
+            for (const std::string& n : names)
+            {
+                const bool quoted = n.size() >= 2 && n.front() == '"' && n.back() == '"';
+                for (const char* k : {"dimensions", "internalField", "boundaryField"})
+                {
+                    bool hit = !quoted && n == k;
+                    if (quoted)
+                    {
+                        try
+                        {
+                            hit = std::regex_match(std::string(k), compileFoamRegex(n.substr(1, n.size() - 2)));
+                        }
+                        catch (...)
+                        {
+                            hit = true;
+                        }
+                    }
+                    if (hit)
+                    {
+                        refuse("`#remove " + n + "` takes away `" + k + "`");
+                    }
+                }
+            }
+        }
+        else if (t == "#inputMode")
+        {
+            const std::string m = ts.next();
+            if (m != "merge" && m != "default")
+            {
+                mode = t + " " + m;
+            }
+        }
+        else if (t == "#default" || t == "#overwrite" || t == "#warn" || t == "#error")
+        {
+            mode = t;
+        }
+    }
+    // a patch entry read, its tokens from `from` to the cursor
+    void patch(const std::string& name, const TokenStream& ts, std::size_t from)
+    {
+        const std::size_t to = ts.position();
+        for (std::size_t i = from; i < to; ++i)
+        {
+            const std::string& w = ts.tokenAt(i);
+            if (w.size() > 1 && w[0] == '#')
+            {
+                refuse("`" + w + "` in boundaryField/" + name);
+            }
+        }
+        const auto it = patches.find(name);
+        if (it == patches.end())
+        {
+            patches.emplace(name, std::make_pair(from, to));
+            return;
+        }
+        const auto [a, b] = it->second;
+        bool same = b - a == to - from;
+        for (std::size_t k = 0; same && k < to - from; ++k)
+        {
+            same = ts.tokenAt(a + k) == ts.tokenAt(from + k);
+        }
+        if (!same)
+        {
+            refuse("boundaryField/" + name + " written twice, which OpenFOAM merges (dictionary.C:806-848) where brae "
+                   "takes the first");
+        }
+        repeats.push_back("boundaryField/" + name);
+    }
+    void finish() const
+    {
+        if (!mode.empty() && !repeats.empty())
+        {
+            refuse("`" + mode + "` and `" + repeats.front() + "` written twice");
+        }
+    }
+};
+
 template <typename T>
 inline FieldData<T> readField(const std::string& path)
 {
     TokenStream ts(path, /*expandVars=*/true);   // expand in-file $macros (e.g. Uinlet (0 1 0); ... $Uinlet)
     FieldData<T> fd;
+    FieldEntryChecks checks{path, {}, {}, {}};
+    bool internalRead = false;
 
     while (!ts.eof())
     {
         const std::string t = ts.next();
-        if (t == "internalField")
+        if (t.size() > 1 && t[0] == '#')
         {
+            checks.directive(t, ts);
+        }
+        else if (t == "internalField")
+        {
+            if (internalRead)
+            {
+                checks.repeats.push_back(t);
+            }
+            internalRead = true;
             readUniformOrList(ts, fd.internalUniform, fd.internalUniformValue, fd.internalField);
             ts.expect(";");
         }
@@ -4005,6 +4137,10 @@ inline FieldData<T> readField(const std::string& path)
             while (ts.peek() != "}")
             {
                 const std::string pname = ts.next();
+                if (pname.size() > 1 && pname[0] == '#')
+                {
+                    checks.refuse("`" + pname + "` in boundaryField");
+                }
                 if (ts.peek() != "{")
                 {
                     // Non-sub-dict entry at the boundaryField level: a leftover variable definition spliced from an
@@ -4018,13 +4154,16 @@ inline FieldData<T> readField(const std::string& path)
                 PatchFieldData<T> p;
                 p.name = pname;
                 p.sourcePath = path;
+                const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);
+                checks.patch(pname, ts, from);
                 fd.boundary.push_back(std::move(p));
             }
             ts.expect("}");
         }
         // dimensions and other top-level entries are skipped token-by-token.
     }
+    checks.finish();
     // BRAE_RENUMBER: a vol field's cells into the run's order. A surface field's internal faces are taken there by
     // readSurfaceField, which knows whether the field is a flux; a point field's points keep their numbers. Any other
     // list the run cannot place is refused rather than read in the files' order onto a renumbered mesh.

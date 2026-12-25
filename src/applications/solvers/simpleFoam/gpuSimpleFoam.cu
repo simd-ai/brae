@@ -346,6 +346,19 @@ int main(int argc, char** argv)
         {
             refuseSimpleFoamMeshMotion(caseDir);
         }
+        // -partition skips the dispatch, which names the solver: the caches are the case's solver's, read as it reads
+        // its files. CONTROL BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET=1: left unnamed, as before
+        else if (std::getenv("BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET INJECTED: -partition reads the case without the "
+                        "solver's name; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            setExecutableFromControlDict(caseDir + "/system/controlDict");
+            setExecutableEnvironment(readDict(caseDir + "/system/controlDict").wordOr("application", ""));
+        }
 
         // The REBUILT simpleFoam (UEqn.cu + pEqn.cu + simpleFoam.cu), selected with BRAE_SIMPLEFOAM_V2=1.
         // It covers a strict subset of what the code below runs, so it is opt-in -- but once selected it

@@ -55,7 +55,7 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
         }
     }
     // CONTROL BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN=1: the file as written, its first ddtSchemes, the first `default` after it,
-    // and a coefficient that is not a number read as 1
+    // and a coefficient that is not a number read as 1. Else as the other readers take the file (readFvSchemesText)
     std::vector<std::string> t;
     if (caseDir.empty() || schemeControlOn("BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN",
                                            "ddtSchemes.default is read from the raw text's first block, any psi taken"))

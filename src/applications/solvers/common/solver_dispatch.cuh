@@ -24,6 +24,9 @@
 #include <cstdlib>   // getenv/setenv: the one-hand-over-per-run guard
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -184,10 +187,41 @@ struct SolverDecision
     std::string why;
 };
 
+// the solver's name, which a dictionary's `${_${FOAM_EXECUTABLE}}` reads: OpenFOAM's argList sets it unless the
+// environment has one (argList.C:895-896)
+inline void setExecutableEnvironment(const std::string& application)
+{
+    if (!application.empty())
+    {
+        setenv("FOAM_EXECUTABLE", application.c_str(), 0);
+    }
+}
+
+// controlDict's `application` word, taken from its text before its entries are read, which may name
+// `${FOAM_EXECUTABLE}`. CONTROL BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE=1: left unset for that read, as before
+inline void setExecutableFromControlDict(const std::string& path)
+{
+    if (dictControl("BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE", "FOAM_EXECUTABLE is unset for controlDict's first read"))
+    {
+        return;
+    }
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    static const std::regex re("(^|[\\n;{}])[ \\t]*application[ \\t]+([A-Za-z0-9_.+-]+)[ \\t]*;");
+    const std::string t = stripFoamComments(ss.str());
+    std::smatch m;
+    if (std::regex_search(t, m, re))
+    {
+        setExecutableEnvironment(m[2].str());
+    }
+}
+
 inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& controlDict)
 {
     SolverDecision out;
     const std::string application = controlDict.wordOr("application", "");
+    setExecutableEnvironment(application);
     const std::string ddt = readDdtSchemeWord(caseDir + "/system/fvSchemes");
     const bool transientCase = !ddt.empty() && ddt != "steadyState";
 
@@ -240,6 +274,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
         why = "no controlDict application, ddtSchemes.default = " + (ddt.empty() ? std::string("(none)") : ddt);
     }
 
+    setExecutableEnvironment(chosen->application);
     out.row = chosen;
     return out;
 }
@@ -248,6 +283,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
 // already exec'd the right one, or thrown because brae does not have it.
 inline void dispatchSolver(const std::string& caseDir, int argc, char** argv)
 {
+    setExecutableFromControlDict(caseDir + "/system/controlDict");
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
     // OF: Time::readDict -> IOstream::defaultPrecision(writePrecision) -> Sout, which is what Info
     // writes through (TimeIO.C:375-383). Set here because every driver reaches the case through this
