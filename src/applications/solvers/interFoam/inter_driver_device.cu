@@ -6313,6 +6313,7 @@ RunReport runInterFoamDevice(
     }
     interPhase::start();
     poolStatsAt("start-up", false);
+    memxHostTrim("the loop's start");
     for (label s = 0; s < nSteps; ++s)
     {
         interPhase::mark("0 between steps (clock, write, downloads)");
@@ -6321,6 +6322,7 @@ RunReport runInterFoamDevice(
         poolPhase("step");
         // a step has ended: the pool hands back what has sat idle too long (DevicePool::endOfStep)
         if (s > 0) detail::devicePool().endOfStep();
+        if (s > 0) memxHostTrimAfterFirstStep();
         // the pool's counters once the first step has asked for every size a fixed mesh needs
         if (s == 1 && !poolAtLoopSet)
         {

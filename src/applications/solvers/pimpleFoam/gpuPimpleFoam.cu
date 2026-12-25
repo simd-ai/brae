@@ -2226,6 +2226,7 @@ try
     }
     interPhase::start();
     poolStatsAt("start-up", false);
+    memxHostTrim("the loop's start");
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2527,6 +2528,7 @@ try
         if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
         poolStatsAtStepEnd(static_cast<long>(timeIndex));
         memxPoolStepEnd();
+        memxHostTrimAfterFirstStep();
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is

@@ -766,6 +766,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     // uniform/time) -- and ++runTime after setRDeltaT.H, :186-190; nothing in the step reads the time between
     interPhase::start();
     poolStatsAt("start-up", false);
+    memxHostTrim("the loop's start");
     while (clock.run())
     {
         if (tc.adjustTimeStep && !cs.lts)
@@ -831,6 +832,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         }
         poolStatsAtStepEnd(steps);
         memxPoolStepEnd();
+        memxHostTrimAfterFirstStep();
     }
     flushArm();
     poolStatsAt("loop end", true);

@@ -2289,6 +2289,7 @@ int main(int argc, char** argv)
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("rhoSimpleFoam")) return 0;
         poolStatsAt("start-up", false);
+        memxHostTrim("the loop's start");
         // runTime.timeIndex() as OpenFOAM carries it across a restart, which the radiation model's solverFreq counts
         // (radiationModel.C:235): the start's index (startIndex above) plus the iterations run. brae's time.timeIndex()
         // counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and 19 where
@@ -2330,6 +2331,7 @@ int main(int argc, char** argv)
             poolPhase("output");
             poolStatsAtStepEnd(static_cast<long>(iter));
             memxPoolStepEnd();
+            memxHostTrimAfterFirstStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
             printOfResidualLog(iter, r, cumulativeCont);   // no-op unless BRAE_OF_LOG=1
