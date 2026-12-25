@@ -235,7 +235,11 @@ namespace {
 // order, which is the whole point. Runs once per level at hierarchy build; the AMG cache stores the
 // agglomeration this is derived from, so a cached hierarchy rebuilds these for free.
 template <class AgglomT>
-void buildGalerkinGather(AMGLevel& L, const AgglomT& a, int nFine)
+void buildGalerkinGather(
+    AMGLevel& L,
+    const AgglomT& a,
+    int nFine,
+    bool keepFlips = true)
 {
     const int nC = a.nCoarse, nCF = a.nCoarseFaces;
     const int nFaces = static_cast<int>(a.faceRestrict.size());
@@ -280,7 +284,8 @@ void buildGalerkinGather(AMGLevel& L, const AgglomT& a, int nFine)
     L.galCellStart.copyFrom(cs);   L.galCellList.copyFrom(cl);
     L.galDFaceStart.copyFrom(ds);  L.galDFaceList.copyFrom(dl);
     L.galFaceStart.copyFrom(fs);   L.galFaceList.copyFrom(fl);
-    L.galFaceFlipList.copyFrom(ff);
+    // a hierarchy built for one off-diagonal (AMGBuildLean::symmetric): its gather never reads the flips
+    if (keepFlips) L.galFaceFlipList.copyFrom(ff);
 }
 
 // THE BUILD'S PARAMETERS, read in ONE place: buildAMG and agglomerate take them from here, and so does the
@@ -1350,6 +1355,44 @@ AMGData buildAMG(
     int nFine,
     const bool* smoothedAggregation)
 {
+    return buildAMG(fineOwner, fineNei, faceWeights, nFine, smoothedAggregation, AMGBuildLean());
+}
+
+namespace
+{
+
+// a coarse grid's face addressing on the host, kept until the next level shows it is not the coarsest (AMGBuildLean::coarseRows)
+struct HeldAddressing
+{
+    bool held = false;
+    std::vector<label> own, nei, ownerStart, losort, losortStart;
+};
+
+void uploadAddressing(
+    AMGLevel& L,
+    const std::vector<label>& own,
+    const std::vector<label>& nei,
+    const std::vector<label>& ownerStart,
+    const std::vector<label>& losort,
+    const std::vector<label>& losortStart)
+{
+    L.cOwn.copyFrom(own);
+    L.cNei.copyFrom(nei);
+    L.cOwnerStart.copyFrom(ownerStart);
+    L.cLosort.copyFrom(losort);
+    L.cLosortStart.copyFrom(losortStart);
+}
+
+}   // namespace
+
+AMGData buildAMG(
+    const std::vector<label>& fineOwner,
+    const std::vector<label>& fineNei,
+    const std::vector<scalar>& faceWeights,
+    int nFine,
+    const bool* smoothedAggregation,
+    const AMGBuildLean& lean)
+{
     // Keep coarsening until the coarsest grid is <= TARGET cells. Overridable (BRAE_AMG_TARGET)
     // so a tiny mesh can still be made to build a real hierarchy: the demo/teaching cases are
     // below the default target and would otherwise get zero levels (coarsest solve only).
@@ -1372,6 +1415,18 @@ AMGData buildAMG(
     A.gsSmooth = gs;
     const bool sa = smoothedAggregation ? *smoothedAggregation : useSA();
     A.saSmooth = sa;                    // smoothed aggregation (BRAE_AMG_SA): general RAP coarse op
+    if (lean.any() && (sa || gs))
+        throw std::runtime_error("brae AMG: a lean hierarchy (AMGBuildLean) is the injection Galerkin's with the weighted-Jacobi cycle: "
+                                 "not for smoothed aggregation (BRAE_AMG_SA) or the Gauss-Seidel smoother (BRAE_AMG_GS)");
+    A.lean = lean;
+    // AMGBuildLean::coarseRows: the grids that get the double cycle's rows are amgGatherCsr64's, those under BRAE_AMG_CSR64_BELOW
+    // cells with a face; their rows are made here from the host's addressing, and each level's addressing waits on the host until
+    // the next level shows it is not the coarsest grid's
+    const int rowsBelow = lean.coarseRows ? amgCsr64BelowCells() : 0;
+    std::vector<std::vector<label>> rowsRow, rowsCol, rowsSrc;
+    HeldAddressing heldAddressing;
+    int rowsGrids = 0;
+    std::size_t rowsEntries = 0;
     std::vector<label> owner = fineOwner, nei = fineNei;
     std::vector<scalar> fw = faceWeights;
     int n = nFine;
@@ -1405,17 +1460,44 @@ AMGData buildAMG(
                 interPhase::Nested timedUp("hierarchy: a level's addressing uploaded");
                 L.map.copyFrom(a.map);
                 L.addressingId = nextDeviceAddressingId();
-                L.cOwn.copyFrom(a.cOwn);
-                L.cNei.copyFrom(a.cNei);
-                L.cOwnerStart.copyFrom(a.cOS);
-                L.cLosort.copyFrom(a.cLosort);
-                L.cLosortStart.copyFrom(a.cLS);
-                L.faceRestrict.copyFrom(a.faceRestrict);
-                L.faceFlip.copyFrom(a.faceFlip);
+                const bool rowsHere = rowsBelow > 0 && a.nCoarse < rowsBelow && a.nCoarseFaces > 0;
+                if (rowsHere)
+                {
+                    // this grid's rows stand for its face addressing on the device; the addressing waits on the host in case the grid
+                    // is the coarsest
+                    heldAddressing = HeldAddressing();
+                    std::vector<label> row, col, src;
+                    amgRows64OnHost(a.nCoarse, a.cOS, a.cLS, a.cLosort, a.cNei, a.cOwn, row, col, src);
+                    const std::size_t grid = A.level.size() + 1;
+                    rowsRow.resize(grid + 1);
+                    rowsCol.resize(grid + 1);
+                    rowsSrc.resize(grid + 1);
+                    rowsEntries += col.size();
+                    ++rowsGrids;
+                    rowsRow[grid] = std::move(row);
+                    rowsCol[grid] = std::move(col);
+                    rowsSrc[grid] = std::move(src);
+                    heldAddressing.held = true;
+                    heldAddressing.own = a.cOwn;
+                    heldAddressing.nei = a.cNei;
+                    heldAddressing.ownerStart = a.cOS;
+                    heldAddressing.losort = a.cLosort;
+                    heldAddressing.losortStart = a.cLS;
+                }
+                else
+                {
+                    heldAddressing = HeldAddressing();
+                    uploadAddressing(L, a.cOwn, a.cNei, a.cOS, a.cLosort, a.cLS);
+                }
+                if (!lean.faceRestrict)
+                {
+                    L.faceRestrict.copyFrom(a.faceRestrict);
+                    L.faceFlip.copyFrom(a.faceFlip);
+                }
             }
             {
                 interPhase::Nested timedGather("hierarchy: the Galerkin gather lists (host) and their upload");
-                buildGalerkinGather(L, a, n);
+                buildGalerkinGather(L, a, n, !lean.symmetric);
             }
             {
                 interPhase::Nested timedRest("hierarchy: a level's coarse matrix sized, the level kept");
@@ -1492,6 +1574,33 @@ AMGData buildAMG(
     }
     A.nCoarse = A.level.empty() ? nFine : A.level.front().nCoarse;
     A.nCoarseFaces = A.level.empty() ? 0 : A.level.front().nCoarseFaces;
+    if (lean.coarseRows)
+    {
+        // the coarsest grid keeps its addressing for its dense factorisation (amgGalerkin) and its iterated solves
+        if (heldAddressing.held && !A.level.empty())
+            uploadAddressing(A.level.back(), heldAddressing.own, heldAddressing.nei, heldAddressing.ownerStart, heldAddressing.losort,
+                             heldAddressing.losortStart);
+        const int G = A.nLevels();
+        A.csr64Row.resize(G + 1);
+        A.csr64Col.resize(G + 1);
+        A.csr64Src.resize(G + 1);
+        A.csr64Val.resize(G + 1);
+        for (int g = 1; g <= G && g < static_cast<int>(rowsRow.size()); ++g)
+        {
+            if (rowsRow[g].empty()) continue;
+            A.csr64Row[g].copyFrom(rowsRow[g]);
+            A.csr64Col[g].copyFrom(rowsCol[g]);
+            A.csr64Src[g].copyFrom(rowsSrc[g]);
+            A.csr64Val[g].resize(rowsCol[g].size());
+        }
+        // amgGatherCsr64 gathers their values at every Galerkin and makes none
+        A.csr64Built = true;
+        std::printf("brae AMG: NOTICE: the double cycle's row layout on %d coarse grids under %d cells: %zu entries, made from the host's "
+                    "addressing, which only the coarsest grid keeps on the device (a lean hierarchy)\n",
+                    rowsGrids,
+                    rowsBelow,
+                    rowsEntries);
+    }
     if (std::getenv("BRAE_AMG_DEBUG"))
     {
         std::printf("[AMG] hierarchy: %d levels  (TARGET=%d)\n  L0(fine)=%d cells", A.nLevels(), TARGET, nFine);
@@ -1696,6 +1805,32 @@ void amgGalerkin(
     const DeviceBuffer<scalar>& fineUpper,
     const DeviceBuffer<scalar>& fineLower)
 {
+    amgGalerkin(A, fineDiag.data(), fineUpper.data(), fineLower.data(), static_cast<int>(fineUpper.size()));
+}
+
+void amgGalerkin(
+    AMGData& A,
+    const scalar* fineDiagP,
+    const scalar* fineUpperP,
+    const scalar* fineLowerP,
+    int nFineFaces)
+{
+    if (A.valuesReleased)
+        throw std::logic_error("brae AMG: amgGalerkin of a hierarchy whose values are handed back (amgReleaseValues): take them again first");
+    // AMGData::coarseUpperTransient: the coarse grids' upper coefficients handed back at the end of the last call, taken again
+    // here; every one is written whole below, before anything reads it
+    if (A.coarseUpperTransient)
+    {
+        if (A.saSmooth || A.gsSmooth || A.corrScaling || A.fp32Alloc || A.pair.n != 0 || useChebyshev())
+            throw std::runtime_error("brae AMG: AMGData::coarseUpperTransient is for the injection "
+                                     "hierarchy's direct double weighted-Jacobi cycle with no coupled pair: a single-precision copy, a "
+                                     "smoothed hierarchy, a Gauss-Seidel or Chebyshev smoother, the scaled coarse correction and a pair "
+                                     "read the coarse upper coefficients in the cycle");
+        for (AMGLevel& L : A.level)
+        {
+            if (static_cast<int>(L.cUpper.size()) != L.nCoarseFaces) L.cUpper.resize(L.nCoarseFaces);
+        }
+    }
     // the coarse matrices are about to change: nothing kept describes them, and no cast is theirs
     A.keptValid = false;
     A.fp32Current = false;
@@ -1706,7 +1841,10 @@ void amgGalerkin(
     // one: its view hands cUpper as the lower. The lifetime audit (2026-10-17) found cUpper and cLower equal
     // byte for byte on all 16 coarse grids of boxy5 at 4.94 M cells, 225 MiB there. A smoothed level keeps both
     // (its RAP recipe writes them apart), and so does a level that has once taken its own.
-    const bool oneOffDiagonal = !A.saSmooth && fineUpper.data() == fineLower.data();
+    const bool oneOffDiagonal = !A.saSmooth && fineUpperP == fineLowerP;
+    if (!oneOffDiagonal && A.lean.symmetric)
+        throw std::runtime_error("brae AMG: a hierarchy built for one off-diagonal (AMGBuildLean::symmetric) keeps no flips for a fine matrix "
+                                 "with two: hand upper as the lower, or build it with its flips");
     if (!oneOffDiagonal) amgTakeCoarseLower(A);
     for (int k = 0; k < A.nLevels(); ++k)                      // grid k matrix -> grid k+1 (Galerkin scatter)
     {
@@ -1717,10 +1855,10 @@ void amgGalerkin(
         int nFaces;
         if (k == 0)
         {
-            fd = fineDiag.data();
-            fu = fineUpper.data();
-            fl = fineLower.data();
-            nFaces = static_cast<int>(fineUpper.size());
+            fd = fineDiagP;
+            fu = fineUpperP;
+            fl = fineLowerP;
+            nFaces = nFineFaces;
         }
         else
         {
@@ -1799,7 +1937,7 @@ void amgGalerkin(
         {
             if (g == 0)
             {
-                amgGatherPermutedGSCoeffs(A.coloring[0], fineDiag.data(), fineUpper.data(), fineLower.data());
+                amgGatherPermutedGSCoeffs(A.coloring[0], fineDiagP, fineUpperP, fineLowerP);
             }
             else
             {
@@ -1910,6 +2048,20 @@ void amgGalerkin(
         }
     }
     amgGatherCsr64(A);
+    // AMGData::coarseUpperTransient: read by nothing until the next call on a grid whose products are its rows, and on the coarsest
+    // when its factorisation is this call's
+    if (A.coarseUpperTransient)
+    {
+        const int G = A.nLevels();
+        for (int k = 0; k < G; ++k)
+        {
+            AMGLevel& L = A.level[k];
+            const int g = k + 1;
+            const bool rows = g < static_cast<int>(A.csr64Val.size()) && A.csr64Val[g].size() > 0;
+            const bool factorised = g == G && A.coarseLUn == L.nCoarse;
+            if ((g < G && rows) || factorised) L.cUpper = DeviceBuffer<scalar>();
+        }
+    }
 }
 
 // BRAE_POOL_STATS=1: every device buffer of the hierarchy by name and grid, bytes and element count, in one line a grid and a
