@@ -10272,6 +10272,23 @@ void memxSays(
         deviceCopy(phiInt_, phiHi);
         deviceAxpy(-1.0, pfi, phiInt_);
         if (ctl_.nonOrth) deviceAxpy(-1.0, ffcP, phiInt_);   // phi -= faceFluxCorrection (continuity on non-orth faces)
+        // BRAE_MEMX_PSTEP_PMATREL: the flux was the pressure matrix's last reader, and the next corrector assembles all of it again.
+        // The PCG graph that reads these in place is rewritten where they come back elsewhere
+        static const bool memxPmatRel = memx::on("BRAE_MEMX_PSTEP_PMATREL");
+        if (memxPmatRel)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                memxSays("BRAE_MEMX_PSTEP_PMATREL", "the pressure matrix and source go back to the pool after the flux");
+            }
+            pD_.park();
+            pU_.park();
+            pL_.park();
+            diagCp_.park();
+            bp_.park();
+        }
         DeviceBuffer<scalar> pfb;
         deviceMatrixFluxBoundary(dbP_, pIC, pBC, dp_, pfb);
         deviceCopy(phiBnd_, phiHb);
