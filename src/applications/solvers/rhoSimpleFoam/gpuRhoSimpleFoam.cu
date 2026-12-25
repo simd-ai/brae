@@ -991,6 +991,28 @@ int main(int argc, char** argv)
                                            "rhoSimpleFoam (default path; the OF-mirror, BRAE_RHOSIMPLEFOAM_MIRROR=1 or "
                                            "cuda, computes leastSquares)");
         }
+        // EEqn.H looks div(phi,he) and div(phi,K|Ekp) up under the energy's own names; OpenFOAM stops at Time = 1 where
+        // no entry or default gives one (schemesLookupDetail.C:76-89). CONTROL BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED=1
+        if (std::getenv("BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED") != nullptr)
+        {
+            std::printf("CONTROL BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED INJECTED: div(phi,h|e) and div(phi,K|Ekp) "
+                        "are read under either energy form's names\n");
+        }
+        else
+        {
+            const auto divs = fvSchemesStatements(caseDir, "divSchemes");
+            const std::string form = tc.internalEnergy ? "sensibleInternalEnergy" : "sensibleEnthalpy";
+            for (const char* key : tc.internalEnergy ? std::vector<const char*>{"div(phi,e)", "div(phi,Ekp)"}
+                                                     : std::vector<const char*>{"div(phi,h)", "div(phi,K)"})
+            {
+                const std::string v = resolveGradSchemeEntry(divs, key);
+                if (v.empty() || v == "none")
+                    throw std::runtime_error("brae: rhoSimpleFoam: fvSchemes divSchemes has no '" + std::string(key)
+                                             + "' entry, which the " + form + " energy equation looks up (EEqn.H); "
+                                             "OpenFOAM stops at Time = 1 on this case. The other energy form's "
+                                             "entries do not stand in for it.");
+            }
+        }
 
         // div(phi,h|e) linearUpwind is HONOURED: measured against OF on the heated duct it agrees to
         // 8.2e-7, i.e. as well as upwind does. An earlier measurement said otherwise (7.1e-2) and was
