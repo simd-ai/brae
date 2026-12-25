@@ -16,6 +16,7 @@ interFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418
 interFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
+interFoam/atmBoundaryLayerInletVelocity-belowDSST	job 7277332 on 3d4d2167: gate 1.363e-09 (nut outlet)
 interFoam/atmBoundaryLayerInletVelocity-negativeUref	job 7181186 on 0f1ee2c3: worst 9.964e-10 (nut internal)
 interFoam/atmBoundaryLayerInletVelocity-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418e-10 (nut internal)
 interFoam/atmEpsilonWallFunction	job 6800861 on f2183bd5: gate 3.324e-10 (U outlet)
@@ -266,6 +267,7 @@ pimpleFoam/atmBoundaryLayerInletEpsilon-initABLFalseRestart	job 7270360 on 1bbf6
 pimpleFoam/atmBoundaryLayerInletEpsilon-zDirScaled	job 7181186 on 0f1ee2c3: worst 1.746e-11 (p internal)
 pimpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 3.613e-12 (p internal)
 pimpleFoam/atmBoundaryLayerInletK-belowD	job 7268725 on 06ab8fc0: gate 1.376e-11 (p internal)
+pimpleFoam/atmBoundaryLayerInletK-belowDAll	job 7277050 on 53ec0319: gate 4.641e-12 (p internal)
 pimpleFoam/atmBoundaryLayerInletK-belowDminusZ0	job 7268725 on 06ab8fc0: brae refuses it by name where OpenFOAM's profile is NaN
 pimpleFoam/atmBoundaryLayerInletK-initABLFalse	job 7268725 on 06ab8fc0: gate 3.545e-11 (p internal)
 pimpleFoam/atmBoundaryLayerInletK-initABLFalseRestart	job 7270360 on 1bbf68cb: gate 1.746e-11 (p internal), restart 2.761e-11
@@ -1132,6 +1134,7 @@ simpleFoam/atmBoundaryLayerInletEpsilon-initABLFalseRestart	job 7270360 on 1bbf6
 simpleFoam/atmBoundaryLayerInletEpsilon-zDirScaled	job 7181186 on 0f1ee2c3: worst 3.368e-11 (p internal)
 simpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 2.383e-12 (p internal)
 simpleFoam/atmBoundaryLayerInletK-belowD	job 7268725 on 06ab8fc0: gate 2.169e-11 (p internal)
+simpleFoam/atmBoundaryLayerInletK-belowDAll	job 7277050 on 53ec0319: gate 2.385e-10 (p internal)
 simpleFoam/atmBoundaryLayerInletK-belowDminusZ0	job 7268725 on 06ab8fc0: brae refuses it by name where OpenFOAM's profile is NaN
 simpleFoam/atmBoundaryLayerInletK-initABLFalse	job 7268725 on 06ab8fc0: gate 1.405e-11 (p internal)
 simpleFoam/atmBoundaryLayerInletK-initABLFalseRestart	job 7270360 on 1bbf68cb: gate 3.368e-11 (p internal), restart 2.363e-11
@@ -1146,6 +1149,7 @@ simpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7270360 on 1bbf68c
 simpleFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.383e-12 (p internal)
 simpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.383e-12 (p internal)
 simpleFoam/atmBoundaryLayerInletVelocity-belowD	job 7268725 on 06ab8fc0: gate 2.000e-11 (p internal)
+simpleFoam/atmBoundaryLayerInletVelocity-belowDSST	job 7277050 on 53ec0319: gate 2.354e-10 (nut inlet)
 simpleFoam/atmBoundaryLayerInletVelocity-belowDminusZ0	job 7268725 on 06ab8fc0: brae refuses it by name where OpenFOAM's profile is NaN
 simpleFoam/atmBoundaryLayerInletVelocity-initABLFalseRestartSST	job 7270360 on 1bbf68cb: gate 2.383e-12 (p internal), restart 2.957e-11
 simpleFoam/atmBoundaryLayerInletVelocity-initABLFalseSST	job 7268725 on 06ab8fc0: gate 6.764e-12 (p internal)
