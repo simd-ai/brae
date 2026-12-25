@@ -79,6 +79,22 @@ form is the scheme a lookup that missed the key would take.
   stressSecondBlock, desSecondBlock
                      the explicit stress Gauss cubic, and DEShybrid with its factor's entry cubic, in a second
                      divSchemes block, which OpenFOAM merges: refused by name
+  ddtSecondBlockDefault, ddtComment
+                     pimpleFoam's ddt default backward in a second ddtSchemes block, and Euler under a commented-out
+                     `default backward`; wrong: the first block's Euler, and backward
+  ddtSecondBlockNamed
+                     ddt(U) backward in a second ddtSchemes block beside the default Euler: refused by name
+  gradSecondBlock, gradSecondBlockLam
+                     grad(U) leastSquares in a second gradSchemes block (skew mesh), simpleFoam and pimpleFoam; wrong:
+                     the first block's Gauss linear
+  desOverridden      a DEShybrid div(phi,U) that a second divSchemes block overrides, with its factor's entry cubic:
+                     never read, so run; wrong: DEShybrid in effect
+  cnRamp, cnBare, cnRange
+                     CrankNicolson with a Function1 coefficient: refused by name; with none, and with 1.5: stopped as
+                     OpenFOAM stops
+  ddtCorrOffWords, ddtCorrLabel
+                     PIMPLE `ddtCorr none` and `ddtCorr f`, Switch's off; `ddtCorr 2`, a label read as on; wrong:
+                     ddtCorr on, and off
 """
 import fixtures
 import rows
@@ -786,6 +802,96 @@ def b_des_second_block(fx, base):
     return [a], {'libs': ['turbulenceModelSchemes']}
 
 
+DDT = 'ddtSchemes { default Euler; }'
+
+
+def b_ddt_second_block_default(fx, base):
+    """a second ddtSchemes block naming default backward, which OpenFOAM merges over the first (entry.C:42,
+    entryIO.C:348-351). OpenFOAM against the first block alone: p 8.0e-04. Wrong: Euler"""
+    s = schemes(fx)
+    return [arm('ddt_secondBlockDefault', s + 'ddtSchemes { default backward; }\n', s)]
+
+
+def b_ddt_second_block_named(fx, base):
+    """ddt(U) backward in a second ddtSchemes block beside the default Euler. OpenFOAM against Euler: p 8.0e-04.
+    Refused by name, as the same entry in the first block is"""
+    return [refusal('ddt_secondBlockNamed', schemes(fx) + 'ddtSchemes { ddt(U) backward; }\n',
+                    r"fvSchemes ddtSchemes `ddt\(U\) backward`: a ddt term's own entry")]
+
+
+def b_ddt_comment(fx, base):
+    """`// default backward;` above `default Euler;`: OpenFOAM runs Euler. OpenFOAM against backward: p 8.0e-04. Wrong:
+    backward"""
+    s = schemes(fx)
+    return [arm('ddt_comment', sub(s, DDT, 'ddtSchemes\n{\n    // default backward;\n    default Euler;\n}'),
+                sub(s, DDT, 'ddtSchemes { default backward; }'))]
+
+
+def b_grad_second_block(fx, base):
+    """a second gradSchemes block naming grad(U) leastSquares, which OpenFOAM merges over the first (skew mesh). OpenFOAM
+    against the first block alone: U 8.9e-01 simpleFoam, 9.9e-01 pimpleFoam. Wrong: Gauss linear"""
+    s = schemes(fx)
+    return [arm('grad_secondBlock', s + 'gradSchemes { grad(U) leastSquares; }\n', s)], {'geometry': 'skew'}
+
+
+def b_des_overridden(fx, base):
+    """kOmegaSSTDDES with a DEShybrid div(phi,U) that a second divSchemes block overrides with the fixture's entry, and
+    interpolate(DEShybrid:Factor) cubic, which OpenFOAM then never reads. Wrong: the DEShybrid entry alone"""
+    key, val = momentum(fx)
+    line = '    %s %s;\n' % (key, val)
+    s = schemes(fx)
+    right = sub(cubic(s, 'interpolate(DEShybrid:Factor)'), line, '    %s\n' % DES_U) + 'divSchemes { %s }\n' % line.strip()
+    return [des_arm('des_overridden', right, sub(s, line, '    %s\n' % DES_U))], {'libs': ['turbulenceModelSchemes']}
+
+
+RAMP = ('ddtSchemes\n{\n    default CrankNicolson\n    ocCoeff\n    {\n        type scale;\n        scale linearRamp;\n'
+        '        duration 0.04;\n        value 0.9;\n    };\n}')
+
+
+def b_cn_ramp(fx, base):
+    """CrankNicolson with a Function1 coefficient, a linear ramp to 0.9 (CrankNicolsonDdtScheme.C:317-322). OpenFOAM
+    against CrankNicolson 1: p 1.7e-04. Refused by name"""
+    return [refusal('cn_ramp', sub(schemes(fx), DDT, RAMP),
+                    r'ddtSchemes\.default `CrankNicolson ocCoeff\.\.\.`: OpenFOAM reads a coefficient that is not a number')]
+
+
+def cn_stop(name, scheme, pattern, what, fx):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': sub(schemes(fx), DDT, 'ddtSchemes { default %s; }' % scheme)}
+    a['stop'] = (pattern, what)
+    return a
+
+
+def b_cn_bare(fx, base):
+    """CrankNicolson with no coefficient, which OpenFOAM reads as a Function1 `ocCoeff` it does not find"""
+    return [cn_stop('cn_bare', 'CrankNicolson', r'Missing or invalid Function1 entry: ocCoeff',
+                    'CrankNicolson without a coefficient', fx)]
+
+
+def b_cn_range(fx, base):
+    """CrankNicolson 1.5, outside [0, 1] (CrankNicolsonDdtScheme.C:303-309)"""
+    return [cn_stop('cn_range', 'CrankNicolson 1.5', r'Off-centreing coefficient = 1\.5 should be >= 0 and <= 1',
+                    'CrankNicolson psi outside [0, 1]', fx)]
+
+
+def switch_arm(name, word, wrong, fx):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSolution': pimple_with(fx, 'ddtCorr %s;' % word)}
+    a['wrong_system'] = {'fvSolution': pimple_with(fx, 'ddtCorr %s;' % wrong)}
+    return a
+
+
+def b_ddtcorr_off_words(fx, base):
+    """`ddtCorr none` and `ddtCorr f`, which Switch reads as off (Switch.C:87-137). OpenFOAM against ddtCorr on: p
+    3.1e-03. Wrong: ddtCorr yes"""
+    return [switch_arm('ddtCorr_none', 'none', 'yes', fx), switch_arm('ddtCorr_f', 'f', 'yes', fx)]
+
+
+def b_ddtcorr_label(fx, base):
+    """`ddtCorr 2`, a label Switch reads as on (Switch.C:233-236). Wrong: ddtCorr no"""
+    return [switch_arm('ddtCorr_label', '2', 'no', fx)]
+
+
 # each row on the solvers whose lookup missed its form, measured on the stack's base
 INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
 ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
@@ -850,4 +956,15 @@ TYPES = {
     'schemeKey-interpRhoRAUConsistent': ('any', b_interp_rho_rau_consistent, 'rhoSimpleFoam', False),
     'schemeKey-stressSecondBlock': ('any', b_stress_second_block, INCOMP, False),
     'schemeKey-desSecondBlock': ('any', b_des_second_block, 'pimpleFoam', False),
+    'schemeKey-ddtSecondBlockDefault': ('lam', b_ddt_second_block_default, 'pimpleFoam', False),
+    'schemeKey-ddtSecondBlockNamed': ('lam', b_ddt_second_block_named, 'pimpleFoam', False),
+    'schemeKey-ddtComment': ('lam', b_ddt_comment, 'pimpleFoam', False),
+    'schemeKey-gradSecondBlock': ('any', b_grad_second_block, 'simpleFoam', False),
+    'schemeKey-gradSecondBlockLam': ('lam', b_grad_second_block, 'pimpleFoam', False),
+    'schemeKey-desOverridden': ('ras', b_des_overridden, 'pimpleFoam', False),
+    'schemeKey-cnRamp': ('lam', b_cn_ramp, 'pimpleFoam', False),
+    'schemeKey-cnBare': ('lam', b_cn_bare, 'pimpleFoam', False),
+    'schemeKey-cnRange': ('lam', b_cn_range, 'pimpleFoam', False),
+    'schemeKey-ddtCorrOffWords': ('lam', b_ddtcorr_off_words, 'pimpleFoam', False),
+    'schemeKey-ddtCorrLabel': ('lam', b_ddtcorr_label, 'pimpleFoam', False),
 }
