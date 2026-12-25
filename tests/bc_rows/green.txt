@@ -1291,15 +1291,20 @@ simpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.324e-11 (p in
 simpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
 simpleFoam/fvSolution-directiveRefused	job 7289964 on 76d4ab4d: 3 refusal arms, brae stops and names each directive
 simpleFoam/fvSolution-directiveScope	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
+simpleFoam/fvSolution-discardedMode	job 7295552 on c21e3d3c: gate 1.358e-12 (p internal), 3 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-executableBlock	job 7289964 on 76d4ab4d: gate 7.893e-12 (p internal) (worst of 5 arms)
 simpleFoam/fvSolution-inputMode	job 7289964 on 76d4ab4d: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "duplicate entry: relaxationFactors"
+simpleFoam/fvSolution-keywordRefused	job 7295552 on c21e3d3c: brae stops with OpenFOAM's "Attempt to return primitive entry" (2 arms) and "Attempt to return stream of primitives from a dictionary entry", 1 refusal arm names the form
+simpleFoam/fvSolution-oneEntryDirective	job 7295552 on c21e3d3c: gate 1.324e-11 (p internal) (worst of 5 arms)
 simpleFoam/fvSolution-oneEntryDropped	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal) (worst of 9 arms)
 simpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.683e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-rootReference	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
+simpleFoam/fvSolution-scopedNameRefused	job 7295552 on c21e3d3c: 6 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-unfollowedRefused	job 7289964 on 76d4ab4d: 17 refusal arms, brae stops and names each form
+simpleFoam/fvSolution-verbatimValue	job 7295552 on c21e3d3c: gate 1.358e-12 (p internal) (worst of 4 arms)
 simpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 3.329e-12 (p internal) (worst of 2 arms)
 simpleFoam/inletOutlet-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 4.981e-12 (p internal) (worst of 2 arms)
 simpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.551e-11 (p internal) (worst of 2 arms)
