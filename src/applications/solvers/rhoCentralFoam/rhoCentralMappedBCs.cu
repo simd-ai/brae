@@ -634,12 +634,30 @@ MappedPatches::MappedPatches(
             }
             return c;
         }();
-        if (oi <= static_cast<label>(pi) && !unrefused)
+        // CONTROL BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_BLANKET=1: every outlet before it refused, whatever its T type
+        static const bool blanket = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_BLANKET") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RCF_HEAT_ADDITION_ORDER_BLANKET INJECTED: a heat addition whose outlet "
+                            "comes first is refused whatever the outlet's T; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        // ...but a fixedValue, zeroGradient or fixedGradient outlet by its dictionary's type: its Tw.evaluate() is the T it
+        // stores (fvPatchField.C:336-344, zeroGradientFvPatchField.C:96-105, fixedGradientFvPatchField.C:182-195)
+        const std::string ot = static_cast<std::size_t>(oi) < cs.Ttype.size() ? cs.Ttype[static_cast<std::size_t>(oi)]
+                                                                             : std::string();
+        const bool plainFirst = !blanket && oi < static_cast<label>(pi)
+                             && (ot == "fixedValue" || ot == "zeroGradient" || ot == "fixedGradient");
+        if (oi <= static_cast<label>(pi) && !unrefused && !plainFirst)
         {
             throw std::runtime_error(who + "its outlet '" + ha->outletPatch() + "' does not come after it in the boundary: "
                                      "at e.correctBoundaryConditions() (rhoCentralFoam.C:265) and the e matrix's "
                                      "construction OpenFOAM then reads the outlet's T as its own Tw.evaluate() has just "
-                                     "set it, which this port does not form. Refused.");
+                                     "set it, which this port forms only for a fixedValue, zeroGradient or fixedGradient "
+                                     "outlet. Refused.");
         }
         TPatch e;
         e.name = p.name;

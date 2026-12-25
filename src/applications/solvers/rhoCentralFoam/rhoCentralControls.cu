@@ -1283,6 +1283,7 @@ Case readRhoCentralCase(const std::string& caseDir)
     const std::vector<std::string> Utypes = checkPatchFieldTypes(readField<vector>(dir + "/U"), cs.patches, "U");
     const std::vector<std::string> ptypes = checkPatchFieldTypes(readField<scalar>(dir + "/p"), cs.patches, "p");
     const std::vector<std::string> Ttypes = checkPatchFieldTypes(readField<scalar>(dir + "/T"), cs.patches, "T");
+    cs.Ttype = Ttypes;
     const FieldData<scalar> pfd = readField<scalar>(dir + "/p");
     const FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
     const FieldData<vector> Ufd = readField<vector>(dir + "/U");
