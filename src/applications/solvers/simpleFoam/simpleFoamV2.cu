@@ -1772,7 +1772,6 @@ int runSimpleFoamV2(const std::string& caseDir)
                     "`pressureInletOutletVelocity` with an inflow face at iteration " + std::to_string(it) + ", whose "
                     "directionMixed update this driver does not run; the default simpleFoam path runs it.");
     };
-    piovInflowStop(0);
 
     const FoamDict turbProps = readDict(caseDir + "/constant/turbulenceProperties");
     const bool ras = (turbProps.wordOr("simulationType", "laminar") == "RAS");
@@ -3492,6 +3491,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             throw std::runtime_error(msg);
         }
     }
+    piovInflowStop(0);
 
     // ---- the SIMPLE loop ---------------------------------------------------------------------
     SolverWorkspace ws;
