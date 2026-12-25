@@ -113,6 +113,21 @@ __global__ void thermalAlphatKernel(
         control);
 }
 
+// CONTROL BRAE_CONTROL_RCF_F1_SNGRAD_STORED=1: F1's patch half takes k's and omega's stored-value snGrad, as before
+bool f1SnGradStored()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_RCF_F1_SNGRAD_STORED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_RCF_F1_SNGRAD_STORED INJECTED: F1's patch half reads the stored value's "
+                    "snGrad; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
 } // namespace
 
 // alphat_.correctBoundaryConditions() at the end of EddyDiffusivity::correctNut (EddyDiffusivity.C:37-40) on the thermal
@@ -246,6 +261,14 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     // holds its file `value` until its first flux switch, as OpenFOAM's construction leaves it
     dbK_ = buildDeviceBoundary(c.k, patches, g, /*storedIoSeed=*/true);
     dbOmega_ = buildDeviceBoundary(c.omega, patches, g, /*storedIoSeed=*/true);
+    // F1's patch half takes an inletOutlet face's snGrad from its coefficients (mixedFvPatchField.C:255-262), an
+    // atmBoundaryLayerInlet face's at its constructor's valueFraction 1 until the first switch
+    if (!f1SnGradStored())
+    {
+        seedConstructedFixedFresh(dbK_, c.k, patches);
+        seedConstructedFixedFresh(dbOmega_, c.omega, patches);
+        in_.f1SnGradFromCoeffs = true;
+    }
     wall_ = buildDeviceWallData(m, g, patches, U, c.wfPatch);
     wfMask_.copyFrom(c.wfMask);
     {

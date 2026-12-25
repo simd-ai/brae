@@ -1,5 +1,6 @@
 // The device projection of rhoSimpleFoam's createFields.H. See rhoCreateFields.cuh for the contract and
 // for what deliberately stays on the host.
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include "nut_wall_function.cuh"   // enum class NutWall: which member each nut patch carries
@@ -11,6 +12,25 @@
 namespace brae {
 namespace gpu {
 namespace rhoSimple {
+
+namespace {
+
+// CONTROL BRAE_CONTROL_RHO_MIRROR_F1_SNGRAD_STORED=1: F1's patch half takes the stored-value snGrad, as before
+bool f1SnGradStored()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_RHO_MIRROR_F1_SNGRAD_STORED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_F1_SNGRAD_STORED INJECTED: F1's patch half reads the stored "
+                    "value's snGrad; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+} // namespace
 
 std::vector<scalar> flattenBoundary(
     const std::vector<std::vector<scalar>>& perPatch,
@@ -396,6 +416,14 @@ RhoDeviceFields createDeviceFields(
         // reconstructs each field's stored patch values at its first step from these coefficients.
         d.dbK   = buildDeviceBoundary(hf.k, patches, g, /*storedIoSeed=*/true);
         d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
+        // F1's patch half takes an inletOutlet face's snGrad from its coefficients (mixedFvPatchField.C:255-262), an
+        // atmBoundaryLayerInlet face's at its constructor's valueFraction 1 until the first switch
+        if (sstModel && !f1SnGradStored())
+        {
+            seedConstructedFixedFresh(d.dbK, hf.k, patches);
+            seedConstructedFixedFresh(d.dbEps, second, patches);
+            d.f1SnGradFromCoeffs = true;
+        }
 
         // F1 and F2 read the wall distance per CELL (arg1/arg2 in kOmegaSSTBase.C), which is a
         // different field from the per-boundary-face nearWallDist the wall functions take.

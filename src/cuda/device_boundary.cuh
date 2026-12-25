@@ -215,6 +215,35 @@ inline DeviceBoundary buildDeviceBoundary(
     return db;
 }
 
+// ioFresh 2 on an inletOutlet face its constructor fixed (valueFraction 1, atmBoundaryLayerInletKFvPatchScalarField.C:
+// 67-79), so F1's coefficient snGrad is (refValue - cell) deltaCoeffs there until the first switch
+inline void seedConstructedFixedFresh(DeviceBoundary& db, const GeometricField<scalar>& f,
+                                      const std::vector<FvPatch>& fvp)
+{
+    if (!ioStoredEnabled() || db.ioFresh.size() != static_cast<std::size_t>(db.n))
+    {
+        return;
+    }
+    std::vector<label> fr = db.ioFresh.host();
+    std::size_t off = 0;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (isCoupledInterfaceType(fvp[pi].type)) continue;
+        const bool fixed = fvp[pi].type != "processor" && f.boundary[pi]->bcCategory() == 3
+                           && f.boundary[pi]->constructedFullyFixed();
+        for (label i = 0; i < fvp[pi].size; ++i, ++off)
+        {
+            if (fixed && off < fr.size()) fr[off] = 2;
+        }
+    }
+    if (off != fr.size())
+    {
+        throw std::runtime_error("brae: the construction state has " + std::to_string(off) + " faces for a boundary of "
+                                 + std::to_string(fr.size()) + ".");
+    }
+    db.ioFresh.copyFrom(fr);
+}
+
 struct DeviceMesh;
 // A MESH MOVE moves the patch geometry this descriptor copied at its construction: deltaCoeffs, 1/|nf & (Cf - C)|
 // (fvPatch.C:156-161, basicFvGeometryScheme's patch deltaCoeffs, as fv_patch.cu forms them), and |Sf|. Formed here
