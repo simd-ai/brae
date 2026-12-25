@@ -154,21 +154,12 @@ struct FieldDivScheme
 
 // Extract the brace-delimited body of a top-level fvSchemes block ("divSchemes", "laplacianSchemes").
 // Needed because searching the whole file for `default` finds ddtSchemes' entry first -- every
-// fvSchemes has several -- and that misreports why a lookup failed.
+// fvSchemes has several -- and that misreports why a lookup failed. The block's keyword at the file's top level
+// (topLevelBlocks): a sub-dictionary named like it, or a longer keyword holding its name, is another entry.
 inline std::string fvSchemesBlock(const std::string& all, const std::string& name)
 {
-    const std::size_t b = all.find(name);
-    if (b == std::string::npos) return std::string();
-    const std::size_t o = all.find('{', b);
-    if (o == std::string::npos) return std::string();
-    int depth = 0;
-    std::size_t i = o;
-    for (; i < all.size(); ++i)
-    {
-        if (all[i] == '{') ++depth;
-        else if (all[i] == '}') { if (--depth == 0) break; }
-    }
-    return all.substr(o, (i < all.size() ? i - o : std::string::npos));
+    const std::vector<std::string> b = topLevelBlocks(all, name);
+    return b.empty() ? std::string() : b.front();
 }
 
 // `vectorField`: the V forms exist only for vectors in OpenFOAM (limitedLinearV/linearUpwindV are
@@ -184,54 +175,17 @@ inline std::string fvSchemesBlock(const std::string& all, const std::string& nam
 // (advectiveFvPatchField.C:180-183), read where it is used. Whitespace is normalised, so two spellings of one scheme agree.
 inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& caseDir)
 {
-    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), "ddtSchemes");
-    if (!body.empty() && body[0] == '{') body.erase(0, 1);
     std::vector<std::pair<std::string, std::string>> st;
     std::string def;
-    std::size_t a = 0;
-    while (a < body.size())
+    for (const auto& e : topLevelStatements(fvSchemesBlock(readFvSchemesText(caseDir), "ddtSchemes")))
     {
-        const std::size_t e = body.find(';', a);
-        const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        a = (e == std::string::npos) ? body.size() : e + 1;
-        std::string norm;
-        for (char ch : raw)
+        if (e.first == "default")
         {
-            const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
-            if (ws)
-            {
-                if (!norm.empty() && norm.back() != ' ')
-                {
-                    norm += ' ';
-                }
-            }
-            else
-            {
-                norm += ch;
-            }
-        }
-        while (!norm.empty() && norm.front() == ' ')
-        {
-            norm.erase(0, 1);
-        }
-        while (!norm.empty() && norm.back() == ' ')
-        {
-            norm.pop_back();
-        }
-        const std::size_t k = norm.find(' ');
-        if (k == std::string::npos)
-        {
-            continue;
-        }
-        const std::string kw = norm.substr(0, k);
-        const std::string val = norm.substr(k + 1);
-        if (kw == "default")
-        {
-            def = val;
+            def = e.second;
         }
         else
         {
-            st.emplace_back(kw, val);
+            st.push_back(e);
         }
     }
     std::vector<std::string> off;
@@ -247,40 +201,12 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
     return off;
 }
 
-// A block body's statements as (keyword, value) pairs, the value's tokens joined by single spaces, in the order written.
-// A quoted keyword keeps its quotes (fvSchemeEntryNamed reads them).
+// A block body's statements as (keyword, value) pairs, the value's tokens joined by single spaces, in the order written,
+// a sub-dictionary in it left out (topLevelStatements). A quoted keyword keeps its quotes (fvSchemeEntryNamed reads them).
 inline std::vector<std::pair<std::string, std::string>> fvSchemesStatementsOf(
-    std::string body)
+    const std::string& body)
 {
-    if (!body.empty() && body[0] == '{')
-    {
-        body.erase(0, 1);
-    }
-    std::vector<std::pair<std::string, std::string>> out;
-    std::size_t a = 0;
-    while (a < body.size())
-    {
-        const std::size_t e = body.find(';', a);
-        const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        a = (e == std::string::npos) ? body.size() : e + 1;
-        std::istringstream in(raw);
-        std::vector<std::string> t;
-        for (std::string w; in >> w; )
-        {
-            t.push_back(w);
-        }
-        if (t.size() < 2)
-        {
-            continue;
-        }
-        std::string val;
-        for (std::size_t k = 1; k < t.size(); ++k)
-        {
-            val += (k > 1 ? " " : "") + t[k];
-        }
-        out.emplace_back(t[0], val);
-    }
-    return out;
+    return topLevelStatements(body);
 }
 
 // The statements of one fvSchemes block (the first of that name)
@@ -445,38 +371,10 @@ inline std::string fvSchemesBlocksMerged(
     const std::string& name)
 {
     std::string merged;
-    std::size_t from = 0;
-    while (from < all.size())
+    for (const std::string& b : topLevelBlocks(all, name))
     {
-        const std::size_t b = all.find(name, from);
-        if (b == std::string::npos)
-        {
-            break;
-        }
-        const std::size_t o = all.find('{', b);
-        if (o == std::string::npos)
-        {
-            break;
-        }
-        int depth = 0;
-        std::size_t i = o;
-        for (; i < all.size(); ++i)
-        {
-            if (all[i] == '{')
-            {
-                ++depth;
-            }
-            else if (all[i] == '}')
-            {
-                if (--depth == 0)
-                {
-                    break;
-                }
-            }
-        }
-        merged += all.substr(o + 1, (i < all.size() ? i - o - 1 : std::string::npos));
+        merged += b.substr(1);
         merged += ";\n";
-        from = (i < all.size()) ? i + 1 : all.size();
     }
     return merged;
 }

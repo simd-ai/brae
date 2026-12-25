@@ -78,24 +78,21 @@ inline std::string selfExecutableName()
 }
 
 // ddtSchemes.default in system/fvSchemes, its repeated blocks merged; "" if the case has no readable ddtSchemes block.
-// fvSchemes is not a plain key/value dict (multi-token values, $-vars), so scan the text, bounded by the
-// block's own braces -- an empty ddtSchemes must not pick up the next block's `default`.
+// Read from the text's top-level block, so a sub-dictionary's ddtSchemes or `default` is not the file's.
 inline std::string readDdtSchemeWord(const std::string& fvSchemesPath)
 {
     std::string text;
     try { text = readFvSchemesMerged(fvSchemesPath); } catch (...) { return ""; }
-    const std::size_t blk = text.find("ddtSchemes");
-    if (blk == std::string::npos) return "";
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return "";
-    const std::size_t close = text.find('}', open);
-    std::size_t d = text.find("default", open);
-    if (d == std::string::npos || (close != std::string::npos && d > close)) return "";
-    d += 7;
-    while (d < text.size() && std::isspace(static_cast<unsigned char>(text[d]))) ++d;
-    std::string w;
-    while (d < text.size() && !std::isspace(static_cast<unsigned char>(text[d])) && text[d] != ';') w += text[d++];
-    return w;
+    const std::vector<std::string> blk = topLevelBlocks(text, "ddtSchemes");
+    if (blk.empty()) return "";
+    for (const auto& st : topLevelStatements(blk.front()))
+    {
+        if (st.first == "default" || st.first == "\"default\"")
+        {
+            return st.second.substr(0, st.second.find(' '));
+        }
+    }
+    return "";
 }
 
 // The solvers brae has, formatted for an error message.

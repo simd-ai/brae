@@ -217,9 +217,27 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             `#default internalField` after internalField (defaultInternal), which OpenFOAM resolves as it
                             reads: refused by name. twiceSame (inlet twice alike) and helper (a top-level `#remove _h`):
                             read as written (guards). Wrong: inlet at 5 m/s
+  fvSchemes-nestedBlock     a sub-dictionary named like a block (nested: `_alt { divSchemes { ... } }`, rhoCentralFoam
+                            interpolationSchemes), a longer keyword holding its name (substring: `_divSchemes`), a
+                            nested ddtSchemes (ddt) and the other solver's `_<solver>` block before this one's
+                            (executable): the file's top-level block read (dictionarySearch.C:270-300). Wrong: the
+                            sub-dictionary's
+  fvSolution-scopedPattern  `"relaxationFactors/equations/\\"(U|k)\\"" 0.5;`, a scoped keyword ending in a pattern
+                            (entryIO.C:404-416): k 0.5. Wrong: the file without it
+  controlDict-scopedValue   deltaT `$_t/dt`, `${_t/dt}`, `${/_t/dt}`, `${./_t/dt}` and `$:_t.dt`: the entry at the path
+                            (primitiveEntry.C:127-139, dictionarySearch.C:165-350). Wrong: deltaT 2. notDictionary:
+                            `$_d/x` with _d a value, where OpenFOAM stops, refused by name
+  controlDict-scopedSubstitution  `${./_t};` and `${/_t/s};` keywords after deltaT 2 add the dictionary's deltaT 1
+                            (dictionary.C:415-444). Wrong: deltaT 2
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
-repeatedBlock, repeatedKeyword, inputMode and include types goes red;
+repeatedBlock, repeatedKeyword, inputMode and include types goes red; BRAE_CONTROL_DICT_MODES_AS_MERGE=1 reads every
+#inputMode and one-entry mode as merge, and inputMode's protect, defaultEntry and warn arms and include's inputMode arm,
+which read alike as written, go red; BRAE_CONTROL_DICT_BLOCK_TEXT_FIND=1 takes a block for the first text holding its
+name, and nestedBlock goes red; BRAE_CONTROL_DICT_SCOPED_PATTERN_REFUSED=1 refuses a scoped keyword ending in a pattern,
+and scopedPattern is refused; BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 leaves controlDict's path values as before,
+and scopedValue goes red; BRAE_CONTROL_DICT_CONTROL_REPEATS_UNREAD=1 reads controlDict's `$` keywords naming a path by
+the one-level merge, and scopedSubstitution goes red;
 BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on; BRAE_CONTROL_DICT_UNFOLLOWED_
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
 word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 under BRAE_SIMPLEFOAM_V2=1 lets the rebuilt
@@ -1111,6 +1129,62 @@ def b_field_entries(fx, base):
     return [twice, removed, dflt, same, helper]
 
 
+def b_nested_block(fx, base):
+    """a block of fvSchemes is the file's top-level entry of that name (dictionarySearch.C:270-300): a sub-dictionary
+    named like it, or a longer keyword holding its name, is another entry. nested: `_alt { divSchemes { ... } }` before
+    the file's blocks, its momentum entry upwind (rhoCentralFoam: interpolationSchemes, the reconstruct entries upwind);
+    substring: `_divSchemes { ... }` the same; pimpleFoam ddt: `_alt { ddtSchemes { default backward; } }`; executable:
+    `_simpleFoam { ddtSchemes { default backward; } }` before `_pimpleFoam`'s Euler and `${_${FOAM_EXECUTABLE}};`
+    (entryIO.C:222-236). Wrong: the sub-dictionary's"""
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    if fx['fluid'] == 'supersonic':
+        inner, wrong = second_block(fx), s + second_block(fx)
+    else:
+        inner, wrong = 'divSchemes { %s %s; }\n' % (key, up), upwind_first(fx)
+    before = lambda text: one(s, 'ddtSchemes {', text + 'ddtSchemes {')
+    arms = [system_arm('nested', 'U', {'fvSchemes': before('_alt { %s}\n' % inner)}, {'fvSchemes': wrong}),
+            system_arm('substring', 'U', {'fvSchemes': before('_' + inner)}, {'fvSchemes': wrong})]
+    if fx['app'] == 'pimpleFoam':
+        moved = {'fvSchemes': one(s, 'ddtSchemes { default Euler; }', 'ddtSchemes { default backward; }')}
+        arms.append(system_arm('ddt', 'U', {'fvSchemes': before('_alt { ddtSchemes { default backward; } }\n')}, moved))
+        arms.append(system_arm('executable', 'U', {'fvSchemes': before(
+            '_simpleFoam { ddtSchemes { default backward; } }\n_pimpleFoam { ddtSchemes { default Euler; } }\n')
+            + '${_${FOAM_EXECUTABLE}};\n'}, moved))
+    return arms
+
+
+def b_scoped_pattern(fx, base):
+    """a scoped keyword whose last word is quoted writes a pattern there (entryIO.C:404-416): `"relaxationFactors/
+    equations/\\"(U|k)\\"" 0.5;` adds the pattern (U|k), searched before the earlier ".*", so k takes 0.5 (dictionary.C:
+    659-663). Wrong: the file without it"""
+    v = solution(fx)
+    return [system_arm('pattern', 'k', {'fvSolution': v + '"relaxationFactors/equations/\\"(U|k)\\"" 0.5;\n'},
+                       {'fvSolution': v})]
+
+
+def b_control_scoped_value(fx, base):
+    """controlDict's deltaT a value naming an entry by its path (primitiveEntry.C:127-139, dictionarySearch.C:165-350):
+    unbraced `$_t/dt`, braced `${_t/dt}`, root `${/_t/dt}`, dot `${./_t/dt}`, colon `$:_t.dt`, `_t { dt 1; }` before it.
+    Wrong: deltaT 2. Refused by name: notDictionary, `$_d/x` where _d is a value, where OpenFOAM stops (primitiveEntry.C:
+    156-162), written after meshing"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', '_t { dt 1; }\n' + text)}
+    return [system_arm(name, 'U', at('deltaT %s;\n' % ref), {'controlDict': wrong})
+            for name, ref in (('unbraced', '$_t/dt'), ('braced', '${_t/dt}'), ('root', '${/_t/dt}'),
+                              ('dot', '${./_t/dt}'), ('colon', '$:_t.dt'))] \
+        + [late_refusal_arm('notDictionary', at('_d 1;\ndeltaT $_d/x;\n'), r'`\$_d/x` names an entry by its path')]
+
+
+def b_control_scoped_substitution(fx, base):
+    """a `$` keyword in controlDict naming a dictionary by its path adds that dictionary's entries (entryIO.C:220-274,
+    dictionary.C:415-444): `${./_t};` (dot) and `${/_t/s};` (path) after deltaT 2, holding deltaT 1. Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', 'deltaT 2;\n' + text)}
+    return [system_arm('dot', 'U', at('_t { deltaT 1; }\n${./_t};\n'), {'controlDict': wrong}),
+            system_arm('path', 'U', at('_t { s { deltaT 1; } }\n${/_t/s};\n'), {'controlDict': wrong})]
+
+
 TYPES = {
     'fvSchemes-repeatedBlock': ('any', b_repeated_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                                 False),
@@ -1150,4 +1224,8 @@ TYPES = {
     'fvSolution-slashKeyword': ('any', b_slash_keyword, 'simpleFoam pimpleFoam', False),
     'fvSolution-commentInString': ('any', b_comment_in_string, 'simpleFoam', False),
     'zeroU-entryRepeat': ('any', b_field_entries, 'simpleFoam', False),
+    'fvSchemes-nestedBlock': ('any', b_nested_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'fvSolution-scopedPattern': ('any', b_scoped_pattern, 'simpleFoam', False),
+    'controlDict-scopedValue': ('any', b_control_scoped_value, 'simpleFoam', False),
+    'controlDict-scopedSubstitution': ('any', b_control_scoped_substitution, 'simpleFoam', False),
 }

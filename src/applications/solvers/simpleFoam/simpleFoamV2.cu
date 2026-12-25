@@ -106,12 +106,8 @@ std::string blockEntryResolved(const std::string& blockText, const std::string& 
 // grad(U)` was measured reporting grad(k)'s coefficient for div(phi,U).
 std::string divUEntry(const std::string& text)
 {
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return "";
-    const std::size_t open = text.find('{', blk);
-    const std::size_t close = text.find('}', open == std::string::npos ? blk : open);
-    if (open == std::string::npos) return "";
-    const std::string blkText = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string blkText = fvSchemesBlock(text, "divSchemes");
+    if (blkText.empty()) return "";
     return blockEntryResolved(blkText, "div(phi,U)");
 }
 
@@ -154,12 +150,8 @@ TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
     TurbDivScheme out;
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return out; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return out;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return out;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return out;
 
     const std::string entry = blockEntryResolved(b, key);
     if (entry.empty()) return out;
@@ -259,12 +251,8 @@ std::string linearUpwindGradUnsupported(const std::string& caseDir, scalar* limi
 std::string gradSchemeUnsupported(const std::string& text, const std::string& gradName, scalar* limitK)
 {
     if (limitK) *limitK = 0.0;
-    const std::size_t gblk = text.find("gradSchemes");
-    if (gblk == std::string::npos) return "";          // no block -> OpenFOAM's default is Gauss linear
-    const std::size_t open = text.find('{', gblk);
-    if (open == std::string::npos) return "";
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "gradSchemes");
+    if (b.empty()) return "";          // no block -> OpenFOAM's default is Gauss linear
 
     const std::string entry = blockEntryResolved(b, gradName);
     if (entry.empty()) return "";
@@ -323,12 +311,8 @@ scalar divUSchemeCoeff(const std::string& caseDir, scalar def)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return def; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return def;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return def;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return def;
     const std::string entry = blockEntryResolved(b, "div(phi,U)");
     static const std::regex num(R"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)");
     std::smatch nm;
@@ -340,12 +324,8 @@ bool divUBounded(const std::string& caseDir)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return false; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return false;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return false;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return false;
     const std::string entry = blockEntryResolved(b, "div(phi,U)");
     return entry.find("bounded") != std::string::npos;
 }
@@ -379,12 +359,8 @@ LaplacianScheme laplacianScheme(const std::string& caseDir)
     LaplacianScheme r;
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
-    const std::size_t blk = text.find("laplacianSchemes");
-    if (blk == std::string::npos) return r;                 // absent -> OpenFOAM default is `corrected`
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return r;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "laplacianSchemes");
+    if (b.empty()) return r;                 // absent -> OpenFOAM default is `corrected`
 
     if (b.find("limited") != std::string::npos)
     {

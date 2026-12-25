@@ -18,14 +18,18 @@
 // level's entry (dictionarySearch.C:185-193, 335-347).
 //
 // CONTROL: the binary re-runs itself with BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 (the files as before: repeats left in
-// place, the text readers' #include unexpanded) and requires every check marked `resolves` red there.
+// place, the text readers' #include unexpanded) and requires every check marked `resolves` red there; a check tagged with
+// a control of its own (checkTagged) re-runs under that control and must be red there too.
 #include "foam_dict.cuh"
 #include "scheme_parse.cuh"
 #include "pimple_controls.cuh"
+#include "solver_dispatch.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <tuple>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -52,6 +56,37 @@ void check(
         resolvingRed += resolves ? 1 : 0;
     }
     std::printf("%s %s%s\n", ok ? "ok  " : "FAIL", what.c_str(), resolves ? "" : " (guard)");
+}
+
+// checks a control of their own turns red: counted per control, all required red when the binary re-runs under it
+std::map<std::string, std::pair<int, int>> tagged;
+
+void checkTagged(
+    bool ok,
+    const std::string& control,
+    const std::string& what)
+{
+    check(ok, false, what + " [" + control + "]");
+    auto& t = tagged[control];
+    ++t.first;
+    t.second += ok ? 0 : 1;
+}
+
+void guardedTagged(
+    const std::string& what,
+    const std::string& control,
+    const std::function<bool()>& body)
+{
+    bool ok = false;
+    try
+    {
+        ok = body();
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("     (%s threw: %s)\n", what.c_str(), e.what());
+    }
+    checkTagged(ok, control, what);
 }
 
 void guarded(
@@ -731,11 +766,358 @@ void readerLegs()
     });
 }
 
+// path and nesting texts; each check's comment gives foamDictionary -entry on the same text
+const char* const T_nestPlain = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object fvSchemes;
+}
+_alt { divSchemes { div(phi,U) Gauss linear; } ddtSchemes { default Euler; } }
+ddtSchemes { default steadyState; }
+gradSchemes { default Gauss linear; }
+divSchemes
+{
+    default none;
+    div(phi,U) bounded Gauss linearUpwind grad(U);
+    div(phi,k) bounded Gauss upwind;
+    div(phi,epsilon) bounded Gauss upwind;
+    div((nuEff*dev2(T(grad(U))))) Gauss linear;
+}
+laplacianSchemes { default Gauss linear corrected; }
+interpolationSchemes { default linear; }
+snGradSchemes { default corrected; }
+)P";
+const char* const T_schSubstring = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object fvSchemes;
+}
+_ddtSchemes { default Euler; }
+_divSchemes { div(phi,U) Gauss linear; }
+ddtSchemes { default steadyState; }
+gradSchemes { default Gauss linear; }
+divSchemes
+{
+    default none;
+    div(phi,U) bounded Gauss linearUpwind grad(U);
+    div(phi,k) bounded Gauss upwind;
+    div(phi,epsilon) bounded Gauss upwind;
+    div((nuEff*dev2(T(grad(U))))) Gauss linear;
+}
+laplacianSchemes { default Gauss linear corrected; }
+interpolationSchemes { default linear; }
+snGradSchemes { default corrected; }
+)P";
+const char* const T_nestExec2 = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object fvSchemes;
+}
+_pimpleFoam { ddtSchemes { default Euler; } }
+_simpleFoam { ddtSchemes { default steadyState; } }
+ddtSchemes { default Euler; }
+gradSchemes { default Gauss linear; }
+divSchemes { default none; div(phi,U) bounded Gauss linearUpwind grad(U); div(phi,k) bounded Gauss upwind; div(phi,epsilon) bounded Gauss upwind; div((nuEff*dev2(T(grad(U))))) Gauss linear; }
+laplacianSchemes { default Gauss linear corrected; }
+interpolationSchemes { default linear; }
+snGradSchemes { default corrected; }
+${_${FOAM_EXECUTABLE}};
+#remove _simpleFoam
+)P";
+const char* const T_cdNested = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+endTime 10;
+deltaT 1;
+writeControl timeStep;
+writeInterval 5;
+functions
+{
+    f1 { type forces; libs (forces); patches (wall); rho rhoInf; rhoInf 1; CofR (0 0 0); log true; writeControl timeStep; writeInterval 1; }
+}
+functions
+{
+    f1 { log false; }
+}
+)P";
+const char* const T_cdFoTyped = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+endTime 10;
+deltaT 1;
+writeControl timeStep;
+writeInterval 5;
+functions
+{
+    forces1 { type forces; libs (forces); patches (wall); rho rhoInf; rhoInf 1.2; CofR (1 2 3); writeControl timeStep; writeInterval 1; }
+}
+functions
+{
+    forces1 { type forces; patches (wall lid); }
+}
+)P";
+const char* const T_cdkUpup = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+endTime 10;
+deltaT 1;
+writeControl timeStep;
+writeInterval 5;
+fo { type forces; libs (forces); patches (wall); rho rhoInf; rhoInf 1.2; CofR (1 2 3); }
+functions { f1 { ${../../fo}; log true; } }
+)P";
+const char* const T_cdvUnbraced = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT $times/dt;
+writeInterval 5;
+)P";
+const char* const T_cdvBraced = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime ${times/end};
+deltaT 1;
+writeInterval 5;
+)P";
+const char* const T_cdvRoot = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT 1;
+writeInterval ${/times/w};
+)P";
+const char* const T_cdvColon = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT 1;
+writeInterval $:times.w;
+)P";
+const char* const T_cdvPrimSlash = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+a 5;
+endTime $a/2;
+deltaT 1;
+writeInterval 5;
+)P";
+const char* const T_fsPatternScoped = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object fvSolution;
+}
+solvers
+{
+    p { solver GAMG; smoother GaussSeidel; tolerance 1e-6; relTol 0.1; }
+    "(U|k|epsilon)" { solver smoothSolver; smoother GaussSeidel; tolerance 1e-5; relTol 0.1; }
+}
+relaxationFactors { equations { "(U|k)" 0.7; "(k|epsilon)" 0.5; } }
+"relaxationFactors/equations/\"(U|k)\"" 0.3;
+SIMPLE { nNonOrthogonalCorrectors 0; }
+)P";
+
+std::string fileCase(
+    const std::string& name,
+    const std::string& file,
+    const std::string& text)
+{
+    return caseWith(name, {{file, text}});
+}
+
+void pathLegs()
+{
+    const std::string blocks = "BRAE_CONTROL_DICT_BLOCK_TEXT_FIND";
+    // the top-level block, not a sub-dictionary's or `_divSchemes`: foamDictionary -entry div(phi,U) bounded Gauss
+    // linearUpwind grad(U), ddtSchemes/default steadyState
+    for (const auto& c : {std::make_pair("p52 a sub-dictionary named like a block", T_nestPlain),
+                          std::make_pair("p53 a keyword holding a block's name", T_schSubstring)})
+    {
+        const std::string dirOf = fileCase(std::string(c.first).substr(0, 3), "fvSchemes", c.second);
+        guardedTagged(std::string(c.first) + ": the top-level blocks read", blocks, [&]()
+        {
+            return fvSchemesStatement(dirOf, "divSchemes", "div(phi,U)") == "bounded Gauss linearUpwind grad(U)"
+                && fvSchemesStatement(dirOf, "ddtSchemes", "default") == "steadyState"
+                && readDdtSchemeWord(dirOf + "/system/fvSchemes") == "steadyState";
+        });
+    }
+    // `${_${FOAM_EXECUTABLE}}` of simpleFoam after `_pimpleFoam { ddtSchemes { ... } }`: steadyState
+    const std::string exec = fileCase("p54", "fvSchemes", T_nestExec2);
+    const char* was = std::getenv("FOAM_EXECUTABLE");
+    const std::string before = was ? was : "";
+    setenv("FOAM_EXECUTABLE", "simpleFoam", 1);
+    guardedTagged("p54 the solver's block merged, not the other's sub-dictionary", blocks, [&]()
+    {
+        return readDdtSchemeWord(exec + "/system/fvSchemes") == "steadyState"
+            && fvSchemesStatement(exec, "ddtSchemes", "default") == "steadyState";
+    });
+    if (was)
+    {
+        setenv("FOAM_EXECUTABLE", before.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("FOAM_EXECUTABLE");
+    }
+    // controlDict's repeated block merged recursively, a `${../../fo}` keyword substituted: -entry functions/f1/type
+    // forces and log false; forces1/CofR (1 2 3) and rhoInf 1.2; f1/type forces and CofR (1 2 3)
+    const std::string repeats = "BRAE_CONTROL_DICT_CONTROL_REPEATS_UNREAD";
+    const auto words = [](const std::vector<std::string>* v)
+    {
+        std::string w;
+        for (std::size_t k = 0; v && k < v->size(); ++k)
+        {
+            w += (k ? " " : "") + (*v)[k];
+        }
+        return w;
+    };
+    const auto fo = [](const FoamDict& d, const char* name)
+    {
+        const FoamDict* f = d.subDict("functions");
+        return f ? f->subDict(name) : nullptr;
+    };
+    const std::string nested = fileCase("p55", "controlDict", T_cdNested);
+    guardedTagged("p55 a repeated functions block merged into the first", repeats, [&]()
+    {
+        const FoamDict d = readDict(nested + "/system/controlDict");
+        const FoamDict* f1 = fo(d, "f1");
+        return f1 && f1->wordOr("type", "") == "forces" && f1->wordOr("log", "") == "false";
+    });
+    const std::string typed = fileCase("p56", "controlDict", T_cdFoTyped);
+    guardedTagged("p56 a repeated function object merged into the first", repeats, [&]()
+    {
+        const FoamDict d = readDict(typed + "/system/controlDict");
+        const FoamDict* f = fo(d, "forces1");
+        return f && words(f->find("CofR")) == "( 1 2 3 )" && f->scalarOr("rhoInf", -1) == 1.2;
+    });
+    const std::string upup = fileCase("p57", "controlDict", T_cdkUpup);
+    guardedTagged("p57 `${../../fo}` in a function object adds fo's entries", repeats, [&]()
+    {
+        const FoamDict d = readDict(upup + "/system/controlDict");
+        const FoamDict* f1 = fo(d, "f1");
+        return f1 && f1->wordOr("type", "") == "forces" && words(f1->find("CofR")) == "( 1 2 3 )";
+    });
+    // controlDict values naming an entry by its path: -entry deltaT 0.5, endTime 7, writeInterval 3 and 3; `$a/2` stops
+    // OpenFOAM ("Illegal dictionary entry or environment variable name a/2")
+    const std::string values = "BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD";
+    for (const auto& c : {std::make_tuple("p58 `$times/dt`", T_cdvUnbraced, "deltaT", 0.5),
+                          std::make_tuple("p59 `${times/end}`", T_cdvBraced, "endTime", 7.0),
+                          std::make_tuple("p60 `${/times/w}`", T_cdvRoot, "writeInterval", 3.0),
+                          std::make_tuple("p61 `$:times.w`", T_cdvColon, "writeInterval", 3.0)})
+    {
+        const std::string at = fileCase(std::string(std::get<0>(c)).substr(0, 3), "controlDict", std::get<1>(c));
+        guardedTagged(std::string(std::get<0>(c)) + " reads the entry at the path", values, [&]()
+        {
+            return readDict(at + "/system/controlDict").scalarOr(std::get<2>(c), -1) == std::get<3>(c);
+        });
+    }
+    const std::string prim = fileCase("p62", "controlDict", T_cdvPrimSlash);
+    checkTagged(throwsWith("p62", [&]() { readDict(prim + "/system/controlDict"); },
+                           "`$a/2` names an entry by its path, whose part a is no dictionary"),
+                values, "p62 `$a/2` with a a value: refused");
+    // a scoped keyword ending in a pattern replaces that pattern: -entry relaxationFactors/equations/k 0.3
+    const std::string pattern = fileCase("p63", "fvSolution", T_fsPatternScoped);
+    guardedTagged("p63 `\"relaxationFactors/equations/\\\"(U|k)\\\"\"` replaces the pattern", "BRAE_CONTROL_DICT_SCOPED_PATTERN_REFUSED",
+                  [&]()
+    {
+        const FoamDict d = readDict(pattern + "/system/fvSolution");
+        const FoamDict* r = d.subDict("relaxationFactors");
+        const FoamDict* eq = r ? r->subDict("equations") : nullptr;
+        return eq && eq->scalarOr("k", -1) == 0.3;
+    });
+}
+
 int runChecks()
 {
     dictionaryLegs();
     lookupLegs();
     readerLegs();
+    pathLegs();
+    for (const auto& t : tagged)
+    {
+        std::printf("TAGGED %s %d of %d red\n", t.first.c_str(), t.second.second, t.second.first);
+    }
     std::printf("FAILURES %d of %d, %d of %d resolving checks\n", failures, checks, resolvingRed, resolving);
     return failures == 0 ? 0 : 1;
 }
@@ -781,5 +1163,28 @@ int main(
             std::printf("  | %s\n", line.c_str());
         }
     }
-    return (rc == 0 && controlRed) ? 0 : 1;
+    // each tagged control: every check it tags red, and its INJECTED line said
+    bool taggedRed = true;
+    for (const auto& t : tagged)
+    {
+        const std::string log = dir + "/control-" + t.first + ".log";
+        std::system((t.first + "=1 '" + self + "' --control > '" + log + "' 2>&1").c_str());
+        std::ifstream in2(log);
+        int r = -1;
+        int n = -1;
+        bool said = false;
+        while (std::getline(in2, line))
+        {
+            said = said || line.rfind("CONTROL " + t.first + " INJECTED", 0) == 0;
+            if (line.rfind("TAGGED " + t.first + " ", 0) == 0)
+            {
+                std::sscanf(line.c_str() + 8 + t.first.size(), "%d of %d", &r, &n);
+            }
+        }
+        const bool ok = said && n == t.second.first && r == n;
+        std::printf("%s control %s: %d of %d tagged checks red%s\n", ok ? "ok  " : "FAIL", t.first.c_str(), r, n,
+                    said ? "" : ", no INJECTED line");
+        taggedRed = taggedRed && ok;
+    }
+    return (rc == 0 && controlRed && taggedRed) ? 0 : 1;
 }
