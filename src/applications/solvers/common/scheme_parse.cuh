@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <map>
@@ -2375,17 +2376,27 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     std::istringstream words(ln);
                     std::string kw;
                     words >> kw;
+                    std::string single;   // the one name a quoted pattern of escaped characters only matches
                     if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
                     {
                         kw = kw.substr(1, kw.size() - 2);
+                        const char* meta = "()[]{}.*+?|^$\\";
+                        for (std::size_t i = 0; i < kw.size(); ++i)
+                        {
+                            if (kw[i] == '\\' && i + 1 < kw.size() && std::strchr(meta, kw[i + 1])) single += kw[++i];
+                            else if (std::strchr(meta, kw[i])) { single.clear(); break; }
+                            else single += kw[i];
+                        }
+                        // CONTROL BRAE_CONTROL_SCHEME_STATEMENT_LITERAL=1 (fvSchemesStatement): no pattern is the model's
+                        if (std::getenv("BRAE_CONTROL_SCHEME_STATEMENT_LITERAL") != nullptr) single.clear();
                     }
                     // ...and the P1 radiation model's G equation, fvm::laplacian(gammaRad, G_) (P1.C:224-231): the model
                     // looks its own entry up named-then-default (radiationP1_cpp.cu, readLaplacianScheme) and refuses what
                     // it has not ported. Counted here, a case naming `uncorrected` for G beside a `corrected` default was
                     // refused as two schemes for the flow.
-                    ownEntryLap = (kw == "laplacian(diffusivity,cellMotionU)"
-                                 || kw == "laplacian(diffusivity,cellDisplacement)"
-                                 || kw == "laplacian(gammaRad,G)");
+                    for (const std::string& k : {kw, single})
+                        ownEntryLap = ownEntryLap || k == "laplacian(diffusivity,cellMotionU)"
+                                      || k == "laplacian(diffusivity,cellDisplacement)" || k == "laplacian(gammaRad,G)";
                 }
                 if (inLap && !ownEntryLap)
                 {
