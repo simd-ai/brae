@@ -605,6 +605,50 @@ bool v2ValueOffEvaluated(const PatchFieldData<T>& b, const std::vector<T>& evalu
     return false;
 }
 
+// a `value` of zero on every face
+inline bool v2ZeroValue(const PatchFieldData<scalar>& b)
+{
+    if (!b.hasValueEntry)
+    {
+        return false;
+    }
+    if (b.valueUniform)
+    {
+        return b.uniformValue == scalar(0);
+    }
+    for (const scalar v : b.values)
+    {
+        if (v != scalar(0))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Is U's `value` off the face this driver starts a gradient condition from, the cells plus the gradient/deltaCoeffs?
+bool v2GradientValueOff(const PatchFieldData<vector>& b, const GeometricField<vector>& Uf, const FvPatch& p,
+                        std::size_t pi)
+{
+    const std::vector<vector>* g = Uf.boundary[pi]->refGradPtr();
+    if (!b.hasValueEntry || !g || g->size() != static_cast<std::size_t>(p.size))
+    {
+        return b.hasValueEntry;
+    }
+    for (label i = 0; i < p.size; ++i)
+    {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const vector& c = Uf.internal[static_cast<std::size_t>(p.faceCells[k])];
+        const scalar d = p.deltaCoeffs[k];
+        const vector e{c.x + (*g)[k].x / d, c.y + (*g)[k].y / d, c.z + (*g)[k].z / d};
+        if (!v2Same(v2StartValue(b, i, e), e))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // the entry OpenFOAM resolves for the patch: its name, a group, the last pattern (patch_entry_lookup.cuh)
 template <class T>
 const PatchFieldData<T>* v2EntryOf(const FieldData<T>& fd, const FvPatch& p, bool exactKey)
@@ -643,8 +687,13 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     const bool byPresence = std::getenv("BRAE_CONTROL_V2_START_BY_PRESENCE") != nullptr;
     // CONTROL BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO=1: U's equation factor <= 0 refused
     const bool relaxZeroRefused = std::getenv("BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_REFUSE_LOWRE=1: epsilonWallFunction's lowReCorrection refused
+    const bool lowReRefused = std::getenv("BRAE_CONTROL_V2_REFUSE_LOWRE") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_ABL_BY_CLASS=1: every atmospheric inlet refused
+    const bool ablByClass = std::getenv("BRAE_CONTROL_V2_ABL_BY_CLASS") != nullptr;
     for (const char* c : {"BRAE_CONTROL_V2_REFUSAL_EXACT_KEY", "BRAE_CONTROL_V2_START_BY_PRESENCE",
-                          "BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO"})
+                          "BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO", "BRAE_CONTROL_V2_REFUSE_LOWRE",
+                          "BRAE_CONTROL_V2_ABL_BY_CLASS"})
     {
         if (std::getenv(c))
         {
@@ -697,6 +746,30 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     };
     const auto typeOf = [](const auto& b) { return b.genericType.empty() ? b.type : b.genericType; };
 
+    // this driver runs no function object; one the default path runs is refused, any other noticed as that path does
+    if (const FoamDict* fns = controlDict.subDict("functions"))
+    {
+        for (const auto& s : fns->subs)
+        {
+            const std::string type = s.second.wordOr("type", "");
+            const std::string on = s.second.wordOr("enabled", "true");
+            if (on == "false" || on == "no" || on == "off" || on == "n" || on == "f")
+            {
+                continue;
+            }
+            if (type == "scalarTransport" || type == "forces" || type == "forceCoeffs" || type == "wallShearStress")
+            {
+                blockers.push_back("controlDict function object '" + s.first + "' is `" + type + "`, which this driver "
+                                   "does not run" + tail);
+            }
+            else
+            {
+                noticeIgnored("functions/" + s.first, "type '" + type + "' is not implemented, so this functionObject "
+                              "is NOT run. OpenFOAM would execute it every time step.");
+            }
+        }
+    }
+
     if (fileExists(dir + "U"))
     {
         const FieldData<vector> fd = readField<vector>(dir + "U");
@@ -713,7 +786,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             const bool wall = p.type == "wall";
             if (t == "fixedNormalInletOutletVelocity" || t == "fixedNormalSlip" || t == "partialSlip"
                 || t == "permeableAlphaPressureInletOutletVelocity" || t == "pressureInletOutletParSlipVelocity"
-                || t == "uniformInletOutlet" || t == "freestream" || t == "atmBoundaryLayerInletVelocity")
+                || t == "uniformInletOutlet" || t == "freestream" || t == "pressureInletOutletVelocity")
             {
                 refuse("U", p.name, t, ", which this driver runs off OpenFOAM");
             }
@@ -726,30 +799,39 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 refuse("U", p.name, t, " with a `value` off its first update, which OpenFOAM keeps until that update and "
                                        "this driver replaces at the start");
             }
-            // ...and these with zero coefficients until it (uniformMixed...C:111, uniformFixedGradient...C:74)
-            else if (b.hasValueEntry && (t == "uniformMixed" || t == "uniformFixedGradient"))
+            // ...and these with zero coefficients until it (uniformMixed...C:111, uniformFixedGradient...C:74); the
+            // gradient's, a value at the cells plus it, is this driver's start too
+            else if (t == "uniformFixedGradient" && (byPresence ? b.hasValueEntry : v2GradientValueOff(b, Uf, p, pi)))
+            {
+                refuse("U", p.name, t, " with a `value` off its first update, which OpenFOAM keeps until that update "
+                                       "and this driver replaces at the start");
+            }
+            else if (b.hasValueEntry && t == "uniformMixed")
             {
                 refuse("U", p.name, t, " with a `value`, which OpenFOAM keeps until the first update and this driver "
                                        "replaces at the start");
             }
             // valueFraction 0 at construction (outletInletFvPatchField.C:79): this driver starts the face fixedValue
-            else if (t == "outletInlet" && ras && v2StartOff(fd, b, p, true, true, false))
+            else if (t == "outletInlet" && v2StartOff(fd, b, p, true, true, false))
             {
                 refuse("U", p.name, t, " starting off its cells or its outletValue, where OpenFOAM's start is the value "
                                        "at valueFraction 0 and this driver's is not");
             }
             // realizableKE's first correctNut takes rCmu from grad(U) through these faces (realizableKE.C:83, :94)
-            else if (rke && (t == "inletOutlet" || t == "outletInlet" || t == "pressureInletOutletVelocity"
-                             || t == "freestreamVelocity"))
+            else if (rke && (t == "inletOutlet" || t == "outletInlet" || t == "freestreamVelocity"))
             {
                 refuse("U", p.name, t, " under realizableKE, which this driver runs off OpenFOAM");
             }
-            // ...and the SST's first correctNut reads grad(U) through that start (kOmegaSSTBase.C:130-132)
-            else if (sst && (t == "inletOutlet" || t == "pressureInletOutletVelocity")
-                     && v2StartOff(fd, b, p, true, false, false))
+            // under the SST it runs off OpenFOAM at its cells too (p 1.9e-04 at step 20 on the bc rows' channel)
+            else if (sst && t == "inletOutlet")
             {
-                refuse("U", p.name, t, " starting off its cells under " + model + ", whose first grad(U) OpenFOAM takes "
-                                       "at valueFraction 0 and this driver does not");
+                refuse("U", p.name, t, " under " + model + ", which this driver runs off OpenFOAM");
+            }
+            // valueFraction 0 at construction (inletOutletFvPatchField.C:79), which phi's first flux reads (createPhi.H)
+            else if (t == "inletOutlet" && v2StartOff(fd, b, p, true, false, false))
+            {
+                refuse("U", p.name, t, " starting off its cells under " + model + ", where OpenFOAM's first flux and "
+                                       "grad(U) take that start at valueFraction 0 and this driver's do not");
             }
             // valueFraction 1 at construction, on freestreamValue (freestreamVelocityFvPatchVectorField.C:55-60)
             else if (sst && t == "freestreamVelocity" && v2StartOff(fd, b, p, false, true, true))
@@ -760,6 +842,71 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             else if (ras && !sa && wall && t == "slip")
             {
                 refuse("U", p.name, t, " on a wall under " + model + ", which this driver runs off OpenFOAM");
+            }
+        }
+    }
+
+    // the atmospheric inlets run only where the bc rows measured this driver on OpenFOAM (kEpsilon, kOmegaSST,
+    // laminar): the start of U's beside an epsilon one, U's under kOmegaSST, k's or omega's at initABL false are off it
+    if (fileExists(dir + "U"))
+    {
+        const FieldData<vector> ufd = readField<vector>(dir + "U");
+        FieldData<scalar> kfd, sfd;
+        const bool kOn = ras && !sa && fileExists(dir + "k");
+        const bool sOn = ras && !sa && fileExists(dir + second);
+        if (kOn)
+        {
+            kfd = readField<scalar>(dir + "k");
+        }
+        if (sOn)
+        {
+            sfd = readField<scalar>(dir + second);
+        }
+        const bool measured = !ras || model == "kEpsilon" || model == "kOmegaSST";
+        for (const FvPatch& p : fvp)
+        {
+            if (isCoupledInterfaceType(p.type))
+            {
+                continue;
+            }
+            const PatchFieldData<vector>* ue = v2EntryOf(ufd, p, exactKey);
+            const PatchFieldData<scalar>* ke = kOn ? v2EntryOf(kfd, p, exactKey) : nullptr;
+            const PatchFieldData<scalar>* se = sOn ? v2EntryOf(sfd, p, exactKey) : nullptr;
+            const bool uA = ue && typeOf(*ue) == "atmBoundaryLayerInletVelocity";
+            const bool kA = ke && typeOf(*ke) == "atmBoundaryLayerInletK";
+            const bool sA = se && (typeOf(*se) == "atmBoundaryLayerInletEpsilon"
+                                   || typeOf(*se) == "atmBoundaryLayerInletOmega");
+            const std::string off = ", which this driver runs off OpenFOAM";
+            const auto init = [](bool on) { return std::string(on ? " at initABL true" : " at initABL false"); };
+            if (ablByClass || !measured)
+            {
+                const std::string why = off + (ablByClass ? std::string() : " under " + model);
+                if (uA) refuse("U", p.name, typeOf(*ue), why);
+                if (kA) refuse("k", p.name, typeOf(*ke), why);
+                if (sA) refuse(second, p.name, typeOf(*se), why);
+                continue;
+            }
+            if (uA && !ue->ablInit)
+            {
+                refuse("U", p.name, typeOf(*ue), off + init(false));
+            }
+            else if (uA && sst)
+            {
+                refuse("U", p.name, typeOf(*ue), off + " under " + model);
+            }
+            else if (uA && ((kA && !ke->ablInit) || (sA && !(kA && ke->ablInit && !se->ablInit))))
+            {
+                const bool byK = kA && !ke->ablInit;
+                refuse("U", p.name, typeOf(*ue), off + " beside " + (byK ? std::string("k") : second) + "'s `"
+                                                 + typeOf(byK ? *ke : *se) + "`" + init(byK ? false : se->ablInit));
+            }
+            if (sst && kA && !ke->ablInit)
+            {
+                refuse("k", p.name, typeOf(*ke), off + init(false) + " under " + model);
+            }
+            if (sst && sA && !se->ablInit && kA)
+            {
+                refuse(second, p.name, typeOf(*se), off + init(false) + " beside k's `" + typeOf(*ke) + "`");
             }
         }
     }
@@ -820,8 +967,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 }
                 const PatchFieldData<scalar>& b = *e;
                 const std::string t = typeOf(b);
-                if (t == "freestream" || t == "atmBoundaryLayerInletK" || t == "atmBoundaryLayerInletEpsilon"
-                    || t == "atmBoundaryLayerInletOmega")
+                if (t == "freestream")
                 {
                     refuse(f, p.name, t, ", which this driver runs off OpenFOAM");
                 }
@@ -831,8 +977,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                     refuse(f, p.name, t, " starting off its outletValue, where OpenFOAM's start is the value at "
                                          "valueFraction 0 and this driver's is not");
                 }
-                // the viscous branch below yPlusLam, and no G there (epsilonWallFunctionFvPatchScalarField.C:242-247, :338)
-                else if (t == "epsilonWallFunction" && b.epsLowRe)
+                else if (lowReRefused && t == "epsilonWallFunction" && b.epsLowRe)
                 {
                     refuse(f, p.name, t, " with lowReCorrection, which this driver runs off OpenFOAM");
                 }
@@ -845,6 +990,17 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     if (ras && fileExists(dir + "nut"))
     {
         const FieldData<scalar> fd = readField<scalar>(dir + "nut");
+        FieldData<scalar> sfd, ntd;
+        const bool haveSecond = !sa && fileExists(dir + second);
+        const bool haveNuTilda = sa && fileExists(dir + "nuTilda");
+        if (haveSecond)
+        {
+            sfd = readField<scalar>(dir + second);
+        }
+        if (haveNuTilda)
+        {
+            ntd = readField<scalar>(dir + "nuTilda");
+        }
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             const FvPatch& p = fvp[pi];
@@ -854,10 +1010,21 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 continue;
             }
             const std::string t = typeOf(*e);
+            const PatchFieldData<scalar>* se = haveSecond ? v2EntryOf(sfd, p, exactKey) : nullptr;
+            const std::string st = se ? typeOf(*se) : std::string();
+            const PatchFieldData<scalar>* ne = haveNuTilda ? v2EntryOf(ntd, p, exactKey) : nullptr;
             if (!sa && p.type == "wall" && !isNutWallFnType(t))
             {
                 refuse("nut", p.name, t, " on a wall under " + model + ", whose nut on a wall without a wall function this "
                                      "driver does not evaluate");
+            }
+            // this driver takes a wall's faces from epsilon's or omega's wall function, where OpenFOAM's nut wall
+            // function reads k and y alone (nutkWallFunctionFvPatchScalarField.C:38-75)
+            else if (!sa && p.type == "wall" && se && st != "epsilonWallFunction" && st != "omegaWallFunction"
+                     && st != "atmEpsilonWallFunction" && st != "atmOmegaWallFunction")
+            {
+                refuse("nut", p.name, t, " on a wall whose " + second + " is `" + st + "`, where this driver applies "
+                                     "no nut wall function");
             }
             else if (rke && p.type != "wall" && t == "calculated")
             {
@@ -869,6 +1036,20 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             else if (sa && p.type == "wall" && isNutWallFnType(t) && t != "nutUSpaldingWallFunction")
             {
                 refuse("nut", p.name, t, " under SpalartAllmaras, which this driver runs as nutUSpaldingWallFunction");
+            }
+            // the wall's condition evaluated after the nut = nuTilda*fv1 assignment (SpalartAllmarasBase.C:166-167)
+            else if (sa && p.type == "wall" && !isNutWallFnType(t) && t != "calculated" && t != "fixedValue")
+            {
+                refuse("nut", p.name, t, " on a wall under SpalartAllmaras, whose condition after the nut = "
+                                     "nuTilda*fv1 assignment this driver does not evaluate");
+            }
+            // a fixedValue keeps its value through that assignment (fixedValueFvPatchField.H, operator=); this driver
+            // assigns it, which is the value only where both are zero
+            else if (sa && p.type == "wall" && t == "fixedValue"
+                     && !(v2ZeroValue(*e) && ne && typeOf(*ne) == "fixedValue" && v2ZeroValue(*ne)))
+            {
+                refuse("nut", p.name, t, " on a wall under SpalartAllmaras with a value or nuTilda off zero, which "
+                                     "OpenFOAM keeps and this driver replaces with nuTilda*fv1");
             }
         }
     }
@@ -1727,11 +1908,11 @@ int runSimpleFoamV2(const std::string& caseDir)
         // Running deviceBoundaryNut first would overwrite nb with cell values, destroying the previous
         // WALL nut that Spalding's Newton warm-starts from -- OpenFOAM seeds it from nut_ itself, and
         // seeding from the adjacent cell instead leaves the wall 14% out at convergence.
-        // the first uTau iteration starts from the patch's nut as read (nutUSpaldingWallFunctionFvPatchScalarField.C:135,
-        // nutUBlendedWallFunctionFvPatchScalarField.C:95); CONTROL BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED=1: from zero, as before
         if (!saModel && (v2NutWall == NutWall::Spalding || v2NutWall == NutWall::Blended)
             && nb.size() != static_cast<std::size_t>(dm.nBndFaces))
         {
+            // The first uTau iteration starts from the nut as read (nutUSpaldingWallFunctionFvPatchScalarField.C:135,
+            // nutUBlendedWallFunctionFvPatchScalarField.C:95); CONTROL BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED=1: from zero
             if (std::getenv("BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED"))
             {
                 std::printf("CONTROL BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED INJECTED: the wall nut iteration starts from zero; "

@@ -9,7 +9,7 @@ rows.py's spec() applies REFUSED_UNDER and RESTART_REFUSED_UNDER to the simpleFo
 Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
   atmBoundaryLayerInletVelocity-noValue, atmBoundaryLayerInletEpsilon-noValue  rows.py's atmospheric inlet without the
       `value` entries, the form OpenFOAM's initABL takes (atmBoundaryLayerInletVelocityFvPatchVectorField.C:71-79). Refused
-      under the driver by class.
+      under the driver: U's under the SST, and beside epsilon's at initABL true.
   slip-wallSST, slip-wallSSTNutZg, slip-wallSSTNutk, slip-wallKE, slip-wallKENutk  the top wall slip under kOmegaSST or
       kEpsilon, nut calculated (zeroGradient, nutkWallFunction) there. Refused.
   calculated-nutWallSST, zeroGradient-nutWallSST, fixedValue-nutWallSST, and their kEpsilon rows (KE)  the top wall
@@ -29,12 +29,34 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
       patches as OpenFOAM does. CONTROL BRAE_CONTROL_V2_REFUSAL_EXACT_KEY=1 skips it, as before.
   nutUSpaldingWallFunction-coeffsSA  SpalartAllmaras with both walls' Spalding law at kappa 0.38 and E 8. Run with the
       walls' own coefficients. CONTROL BRAE_CONTROL_V2_NUT_FACE_COEFFS_MODEL=1: the model's, as before.
+  omegaZeroGradient-nutkWall, omegaFixedValue-nutkWall, epsilonZeroGradient-nutkWall, epsilonFixedValue-nutkWall,
+  nutLowReWallFunction-omegaFixedValueWalls  a nut wall function on a wall whose omega or epsilon is no wall function,
+      where the driver takes its wall faces from: refused.
+  inletOutlet-UStartKE, inletOutlet-UStartLaminar, outletInlet-UStartLaminar  the start rows under kEpsilon and laminar:
+      refused, as under the SST. inletOutlet-UAtCellsKE, inletOutlet-UAtCellsLaminar  the start at the cells: run;
+      inletOutlet-UAtCellsSST refused, the SST's inletOutlet by class.
+  pressureInletOutletVelocity-UAtCellsKE, pressureInletOutletVelocity-UAtCellsLaminar  the top's start at the cells:
+      refused, the class under every model.
+  zeroGradient-nutWallSA, fixedValue-nutWallSAValue  SpalartAllmaras' top wall nut zeroGradient, or fixedValue 1e-5:
+      refused. calculated-nutWallSAValue  calculated with a `value` 1e-5, which the assignment replaces: run.
+  uniformFixedGradient-UNoValueRestart  U's outlet without `value`, restarted from each code's own write: run, the
+      written value at the cells plus the gradient. CONTROL BRAE_CONTROL_V2_START_BY_PRESENCE=1 refuses the restart.
+  atmBoundaryLayerInlet*-...KE, -Laminar, -SA, -withK, -initABLFalse...  the atmospheric inlets as the driver runs them
+      under kEpsilon, kOmegaSST and laminar (the -initABLFalse rows' kEpsilon epsilon among them), and refuses them:
+      U's at initABL false, U's beside epsilon's but epsilon's at false with k's at true, k's at false beside U's or
+      under the SST, omega's at false beside k's, any under another model. CONTROL BRAE_CONTROL_V2_ABL_BY_CLASS=1
+      refuses every one, as before.
+  solverNorm-scalarTransport  its function object, which the driver does not run: refused.
+  epsilonWallFunction-lowReCorrection, -coeffsLowRe  run. CONTROL BRAE_CONTROL_V2_REFUSE_LOWRE=1 refuses them, as
+      before.
 """
 
 import fixtures
 import rows
+import rows_oistart
 import rows_rkeheld
 import rows_smisc
+import rows_vrow
 import rows_wfcoeff
 
 VAR = 'BRAE_SIMPLEFOAM_V2'
@@ -76,13 +98,28 @@ def sst_start(patch, cls):
     return "U patch '%s' is `%s` starting off its cells under" % (patch, cls)
 
 
+def wall_second(second, cls, nut='nutkWallFunction'):
+    return "nut patch 'top' is `%s` on a wall whose %s is `%s`" % (nut, second, cls)
+
+
+def sst_u(patch, cls):
+    return "U patch '%s' is `%s` under kOmegaSST, which this driver runs off OpenFOAM" % (patch, cls)
+
+
+def abl(field, cls, why):
+    return "%s patch 'inlet' is `%s`, which this driver runs off OpenFOAM%s" % (field, cls, why)
+
+
+def function_object(name, cls):
+    return "controlDict function object '%s' is `%s`, which this driver does not run" % (name, cls)
+
+
 def fsv_start(patch):
     return "U patch '%s' is `freestreamVelocity` starting off its freestreamValue" % patch
 
 
 ABL = off('U', 'inlet', 'atmBoundaryLayerInletVelocity')
 RKE = "nut patch 'inlet' is `calculated` under realizableKE"
-LOWRE = "epsilon patch 'top' is `epsilonWallFunction` with lowReCorrection"
 WEDGE = "patch `front` is a wedge"
 P_RELAXED = "p patch 'outlet' is `outletInlet` under the p field factor"
 # the stop arms, which the driver refuses before its own start-up check
@@ -101,8 +138,6 @@ REFUSED_UNDER = {
     ('atmBoundaryLayerInletVelocity-negativeUref', 'U_inlet'): ABL,
     ('atmBoundaryLayerInletVelocity-zDirScaled', 'U_inlet'): ABL,
     ('cylindricalInletVelocity', 'U_inlet'): held_off('U', 'inlet', 'cylindricalInletVelocity'),
-    ('epsilonWallFunction-coeffsLowRe', 'epsilon_lowRe_E'): LOWRE,
-    ('epsilonWallFunction-lowReCorrection', 'epsilon_walls_lowRe'): LOWRE,
     ('fanPressure-curveNoType', 'p_fan'): FAN,
     ('fanPressure-outOfBoundsError', 'p_fan'): FAN,
     ('fanPressure-tableOrder', 'p_fan'): FAN,
@@ -124,8 +159,8 @@ REFUSED_UNDER = {
     ('freestreamVelocity-UStartLimitedRealizableKE', 'U_outlet'): RKE,
     ('freestreamVelocity-UStartLimitedRealizableKE', 'U_outlet_nutzg'): RKE,
     ('freestreamVelocity-realizableKE', 'U_top'): RKE,
-    ('inletOutlet-UStartLimited', 'U_outlet'): sst_start('outlet', 'inletOutlet'),
-    ('inletOutlet-UStartLimited', 'U_outlet_nutzg'): sst_start('outlet', 'inletOutlet'),
+    ('inletOutlet-UStartLimited', 'U_outlet'): sst_u('outlet', 'inletOutlet'),
+    ('inletOutlet-UStartLimited', 'U_outlet_nutzg'): sst_u('outlet', 'inletOutlet'),
     ('inletOutlet-UStartLimitedRealizableKE', 'U_outlet'): RKE,
     ('inletOutlet-UStartLimitedRealizableKE', 'U_outlet_nutzg'): RKE,
     ('inletOutlet-UStartRealizableKE', 'U_outlet_backflow'): RKE,
@@ -157,7 +192,7 @@ REFUSED_UNDER = {
     ('permeableAlphaPressureInletOutletVelocity', 'U_inlet'):
         off('U', 'inlet', 'permeableAlphaPressureInletOutletVelocity'),
     ('pressureInletOutletParSlipVelocity', 'U_inlet'): off('U', 'inlet', 'pressureInletOutletParSlipVelocity'),
-    ('pressureInletOutletVelocity', 'U_top'): sst_start('top', 'pressureInletOutletVelocity'),
+    ('pressureInletOutletVelocity', 'U_top'): off('U', 'top', 'pressureInletOutletVelocity'),
     ('pressureInletOutletVelocity-realizableKE', 'U_top'): RKE,
     ('realizableKECoeffs-flat', 'flat'): RKE,
     ('realizableKECoeffs-wallKappaE', 'model_kappa_E'): RKE,
@@ -172,9 +207,9 @@ REFUSED_UNDER = {
     ('uniformDensityHydrostaticPressure_skew', 'p_outlet'): off('p', 'outlet', 'uniformDensityHydrostaticPressure'),
     ('uniformDensityHydrostaticPressure_skew', 'p_outlet_relaxed'):
         off('p', 'outlet', 'uniformDensityHydrostaticPressure'),
-    ('uniformFixedGradient', 'U_outlet'): held('U', 'outlet', 'uniformFixedGradient'),
+    ('uniformFixedGradient', 'U_outlet'): held_off('U', 'outlet', 'uniformFixedGradient'),
     ('uniformFixedGradient', 'p_inlet'): held('p', 'inlet', 'uniformFixedGradient'),
-    ('uniformFixedGradient-UHeldRealizableKE', 'U_outlet'): held('U', 'outlet', 'uniformFixedGradient'),
+    ('uniformFixedGradient-UHeldRealizableKE', 'U_outlet'): held_off('U', 'outlet', 'uniformFixedGradient'),
     ('uniformInletOutlet', 'U_inlet'): off('U', 'inlet', 'uniformInletOutlet'),
     ('uniformMixed', 'p_inlet'): held('p', 'inlet', 'uniformMixed'),
     ('uniformMixed', 'p_inlet_gradient'): held('p', 'inlet', 'uniformMixed'),
@@ -217,6 +252,38 @@ REFUSED_UNDER.update({
     ('outletInlet-startAtOutletValue', 'U_outlet'): oi_start('U', 'outlet'),
     ('outletInlet-UStartPatternKey', 'U_outlet'): oi_start('U', 'outlet'),
     ('realizableKE-calculatedNutPatternKey', 'nut_io'): RKE,
+    ('solverNorm-scalarTransport', 's'): function_object('s1', 'scalarTransport'),
+    ('omegaZeroGradient-nutkWall', 'omega_top'): wall_second('omega', 'zeroGradient'),
+    ('omegaFixedValue-nutkWall', 'omega_top'): wall_second('omega', 'fixedValue'),
+    ('epsilonZeroGradient-nutkWall', 'epsilon_top'): wall_second('epsilon', 'zeroGradient'),
+    ('epsilonFixedValue-nutkWall', 'epsilon_top'): wall_second('epsilon', 'fixedValue'),
+    ('inletOutlet-UStartKE', 'U_outlet_value'): sst_start('outlet', 'inletOutlet'),
+    ('inletOutlet-UStartKE', 'U_outlet_backflow'): sst_start('outlet', 'inletOutlet'),
+    ('inletOutlet-UStartLaminar', 'U_outlet_value'): sst_start('outlet', 'inletOutlet'),
+    ('inletOutlet-UStartLaminar', 'U_outlet_backflow'): sst_start('outlet', 'inletOutlet'),
+    ('outletInlet-UStartLaminar', 'U_outlet'): oi_start('U', 'outlet'),
+    ('outletInlet-UStartLaminar', 'U_outlet_novalue'): oi_start('U', 'outlet'),
+    ('zeroGradient-nutWallSA', 'nut_top'): "nut patch 'top' is `zeroGradient` on a wall under SpalartAllmaras",
+    ('fixedValue-nutWallSAValue', 'nut_top'): "nut patch 'top' is `fixedValue` on a wall under SpalartAllmaras with a "
+                                              "value or nuTilda off zero",
+    ('nutLowReWallFunction-omegaFixedValueWalls', 'lowRe_walls'):
+        wall_second('omega', 'fixedValue', 'nutLowReWallFunction'),
+    ('inletOutlet-UAtCellsSST', 'U_outlet_cells'): sst_u('outlet', 'inletOutlet'),
+    ('pressureInletOutletVelocity-UAtCellsKE', 'U_top_cells'): off('U', 'top', 'pressureInletOutletVelocity'),
+    ('pressureInletOutletVelocity-UAtCellsLaminar', 'U_top_cells'): off('U', 'top', 'pressureInletOutletVelocity'),
+    ('atmBoundaryLayerInletVelocity-initABLFalseKE', 'U_inlet'):
+        abl('U', 'atmBoundaryLayerInletVelocity', ' at initABL false'),
+    ('atmBoundaryLayerInletVelocity-initABLFalseLaminar', 'U_inlet'):
+        abl('U', 'atmBoundaryLayerInletVelocity', ' at initABL false'),
+    ('atmBoundaryLayerInletK-initABLFalseVelocityKE', 'epsilon_inlet'):
+        abl('U', 'atmBoundaryLayerInletVelocity', " beside k's `atmBoundaryLayerInletK` at initABL false"),
+    ('atmBoundaryLayerInletK-initABLFalseOnlySST', 'k_inlet'):
+        abl('k', 'atmBoundaryLayerInletK', ' at initABL false under kOmegaSST'),
+    ('atmBoundaryLayerInletOmega-initABLFalseBesideK', 'omega_inlet'):
+        abl('omega', 'atmBoundaryLayerInletOmega', " at initABL false beside k's `atmBoundaryLayerInletK`"),
+    ('atmBoundaryLayerInletVelocity-SA', 'U_inlet'): abl('U', 'atmBoundaryLayerInletVelocity', ' under SpalartAllmaras'),
+    ('atmBoundaryLayerInletEpsilon-initABLFalseWithoutK', 'epsilon_inlet'):
+        abl('U', 'atmBoundaryLayerInletVelocity', " beside epsilon's `atmBoundaryLayerInletEpsilon` at initABL false"),
 })
 
 # the start is right, a restart from brae's own write starts the face off its freestreamValue
@@ -393,6 +460,79 @@ def b_spalding_coeffs_sa(fx, base):
     return [rows.arm('nut_walls', 'nut', rows.walls(fx)[0], e, w)], sa_extra(fx)
 
 
+def b_second_on_wall(field, entry):
+    def b(fx, base):
+        """the top wall noSlip, k and nut the fixture's wall functions (kqRWallFunction, nutkWallFunction), its %s %s
+        (a fixedValue at 100 times the inlet's). Wrong: %sWallFunction"""
+        k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+        v = omega if field == 'omega' else epsilon
+        return [rows.arm(field + '_top', field, 'top', [(field, 'top', entry % (100 * v) if '%' in entry else entry)],
+                         [(field, 'top', 'type %sWallFunction; value uniform %r;' % (field, v))])]
+    b.__doc__ = b.__doc__ % (field, entry.split(';')[0], field)
+    return b
+
+
+def b_io_cells(fx, base):
+    """U's outlet inletOutlet, inletValue 0, its `value` the cells' (the speed). Wrong: fixedValue 0"""
+    io = 'type inletOutlet; inletValue uniform (0 0 0); value uniform (%r 0 0);' % rows.u_speed(fx)
+    return [rows.arm('U_outlet_cells', 'U', 'outlet', [('U', 'outlet', io)],
+                     [('U', 'outlet', 'type fixedValue; value uniform (0 0 0);')])]
+
+
+def b_piov_cells(fx, base):
+    """rows_vrow.py's pressureInletOutletVelocity on the opened top, its `value` the cells' (the speed). Wrong:
+    inletOutlet with a zero inletValue"""
+    e = rows.freestream_top(fx, base, 'type pressureInletOutletVelocity; value uniform (%r 0 0);' % rows.u_speed(fx),
+                            rows_vrow.top_pressure(fx))
+    w = [('U', 'top', 'type inletOutlet; inletValue uniform (0 0 0); value uniform (0 0 0);')]
+    return [rows.arm('U_top_cells', 'U', 'top', e, w, {'top': 'patch'})]
+
+
+def b_lowre_walls(fx, base):
+    """both walls low-Re: k fixedValue 1e-10, omega fixedValue 100 times the inlet's, nut nutLowReWallFunction. Wrong:
+    the fixture's wall functions"""
+    k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+    e, w = [], []
+    for p in rows.walls(fx):
+        e += [('k', p, 'type fixedValue; value uniform 1e-10;'), ('omega', p, 'type fixedValue; value uniform %r;'
+                                                                   % (100 * omega)),
+              ('nut', p, 'type nutLowReWallFunction; value uniform 0;')]
+        w += [(f, p, base[f]['patches'][p]) for f in ('k', 'omega', 'nut')]
+    return [rows.arm('lowRe_walls', 'nut', 'top', e, w)]
+
+
+ABL_KIND = {'U': 'atmBoundaryLayerInletVelocity', 'k': 'atmBoundaryLayerInletK', 'omega': 'atmBoundaryLayerInletOmega',
+            'epsilon': 'atmBoundaryLayerInletEpsilon'}
+
+
+def b_abl_set(inits, gate, sa=False):
+    """rows.py's atmospheric profile on the inlet of the fields named, each with initABL as given and the fixture's
+    uniform inlet value, the others the fixture's. Wrong: the gated field fixedValue at that value"""
+    def b(fx, base):
+        e = []
+        for f, on in inits.items():
+            init = '' if on else ' initABL false;'
+            e.append((f, 'inlet', 'type %s; %s%s value %s;' % (ABL_KIND[f], rows.ABL % rows.u_speed(fx), init,
+                                                               rows.base_value(base, f, 'inlet'))))
+        w = [(gate, 'inlet', 'type fixedValue; value %s;' % rows.base_value(base, gate, 'inlet'))]
+        if sa:
+            spal = [('nut', p, SPAL) for p in rows.walls(fx)]
+            return [rows.arm(gate + '_inlet', gate, 'inlet', spal + e, spal + w)], sa_extra(fx)
+        return [rows.arm(gate + '_inlet', gate, 'inlet', e, w)]
+    b.__doc__ = b_abl_set.__doc__.replace('as given', ' '.join('%s %s' % (f, 'true' if on else 'false')
+                                                                 for f, on in inits.items()))
+    return b
+
+
+def b_ufg_u_novalue(fx, base):
+    """U's outlet uniformFixedGradient without `value`, the gradient a fifth of the speed, restarted from each code's
+    own write. Wrong: zeroGradient"""
+    gu = 0.2 * rows.u_speed(fx)
+    return [rows.arm('U_outlet', 'U', 'outlet',
+                     [('U', 'outlet', 'type uniformFixedGradient; uniformGradient uniform (%r 0 0);' % gu)],
+                     [('U', 'outlet', 'type zeroGradient;')])]
+
+
 S = 'simpleFoam'
 CALC = 'type calculated; value uniform 0;'
 FIXED0 = 'type fixedValue; value uniform 0;'
@@ -423,4 +563,38 @@ TYPES = {
     'calculated-nutWallSA': ('ras', b_sa_top(CALC), S, False),
     'fixedValue-nutWallSA': ('ras', b_sa_top(FIXED0), S, False),
     'slip-wallSA': ('ras', b_sa_slip, S, False),
+    'omegaZeroGradient-nutkWall': ('ras', b_second_on_wall('omega', 'type zeroGradient;'), S, False),
+    'omegaFixedValue-nutkWall': ('ras', b_second_on_wall('omega', 'type fixedValue; value uniform %r;'), S, False),
+    'epsilonZeroGradient-nutkWall': ('ke', b_second_on_wall('epsilon', 'type zeroGradient;'), S, False),
+    'epsilonFixedValue-nutkWall': ('ke', b_second_on_wall('epsilon', 'type fixedValue; value uniform %r;'), S, False),
+    'inletOutlet-UStartKE': ('ke', rows_rkeheld.b_inlet_outlet_start, S, False),
+    'inletOutlet-UStartLaminar': ('lam', rows_rkeheld.b_inlet_outlet_start, S, False),
+    'inletOutlet-UAtCellsKE': ('ke', b_io_cells, S, False),
+    'inletOutlet-UAtCellsLaminar': ('lam', b_io_cells, S, False),
+    'outletInlet-UStartLaminar': ('lam', rows_oistart.b_outlet_inlet_ustart, S, False),
+    'zeroGradient-nutWallSA': ('ras', b_sa_top('type zeroGradient;'), S, False),
+    'uniformFixedGradient-UNoValueRestart': ('ras', b_ufg_u_novalue, S, True),
+    'fixedValue-nutWallSAValue': ('ras', b_sa_top('type fixedValue; value uniform 1e-05;'), S, False),
+    'calculated-nutWallSAValue': ('ras', b_sa_top('type calculated; value uniform 1e-05;'), S, False),
+    'nutLowReWallFunction-omegaFixedValueWalls': ('ras', b_lowre_walls, S, False),
+    'inletOutlet-UAtCellsSST': ('ras', b_io_cells, S, False),
+    'pressureInletOutletVelocity-UAtCellsKE': ('ke', b_piov_cells, S, False),
+    'pressureInletOutletVelocity-UAtCellsLaminar': ('lam', b_piov_cells, S, False),
+    'atmBoundaryLayerInletVelocity-initABLFalseKE': ('ke', b_abl_set({'U': False}, 'U'), S, False),
+    'atmBoundaryLayerInletVelocity-initABLFalseLaminar': ('lam', b_abl_set({'U': False}, 'U'), S, False),
+    'atmBoundaryLayerInletVelocity-KE': ('ke', b_abl_set({'U': True}, 'U'), S, False),
+    'atmBoundaryLayerInletVelocity-Laminar': ('lam', b_abl_set({'U': True}, 'U'), S, False),
+    'atmBoundaryLayerInletVelocity-SA': ('ras', b_abl_set({'U': True}, 'U', sa=True), S, False),
+    'atmBoundaryLayerInletK-initABLFalseVelocityKE': ('ke', b_abl_set({'U': True, 'k': False, 'epsilon': False},
+                                                                      'epsilon'), S, False),
+    'atmBoundaryLayerInletK-initABLFalseOnlyKE': ('ke', b_abl_set({'k': False}, 'k'), S, False),
+    'atmBoundaryLayerInletEpsilon-initABLFalseWithoutK': ('ke', b_abl_set({'U': True, 'epsilon': False}, 'epsilon'), S,
+                                                          False),
+    'atmBoundaryLayerInletK-withVelocityKE': ('ke', b_abl_set({'U': True, 'k': True}, 'k'), S, False),
+    'atmBoundaryLayerInletK-initABLFalseOnlySST': ('ras', b_abl_set({'k': False}, 'k'), S, False),
+    'atmBoundaryLayerInletEpsilon-withK': ('ke', b_abl_set({'k': True, 'epsilon': True}, 'epsilon'), S, False),
+    'atmBoundaryLayerInletOmega-withK': ('ras', b_abl_set({'k': True, 'omega': True}, 'omega'), S, False),
+    'atmBoundaryLayerInletOmega-initABLFalseOnly': ('ras', b_abl_set({'omega': False}, 'omega'), S, False),
+    'atmBoundaryLayerInletOmega-initABLFalseBesideK': ('ras', b_abl_set({'k': True, 'omega': False}, 'omega'), S,
+                                                       False),
 }
