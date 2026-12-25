@@ -11723,6 +11723,20 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceCopy(pcorrStart, pcorr);
             }
+            // Jacobi-PCG whatever the entry names: at pcorrFinal tolerance 0.02 OpenFOAM's GAMG stops 2.7e-5 of U from its
+            // PCG with diagonal, which brae matches to 8e-12
+            const std::string& pcAsked = finalPass ? ctl_.pcorrFinalAsked : ctl_.pcorrAsked;
+            if (!pcAsked.empty())
+            {
+                noticeApproximated(std::string("solvers/") + (finalPass ? "pcorrFinal" : "pcorr") + " solver",
+                                   "case asks " + pcAsked + "; correctPhi solves pcorr with PCG preconditioned with "
+                                   "diagonal (Jacobi-PCG) to the entry's tolerance, relTol, maxIter and minIter"
+                                   + std::string(hasAMI_ && amiNonConforming_
+                                                 ? ", redone with Jacobi-BiCGStab where it stops short across the AMI"
+                                                 : "")
+                                   + ". It stops where OpenFOAM's PCG with diagonal would, not where the named solver "
+                                     "does, so a loose pcorr leaves a different flux");
+            }
             DeviceSolverPerf r = deviceJacobiPCG(pv,
                                                  b,
                                                  pcorr,

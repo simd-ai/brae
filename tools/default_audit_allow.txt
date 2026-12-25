@@ -120,6 +120,8 @@ DeviceSimpleControls ctl correctPhi              # PIMPLE's, read on a MOVING me
 DeviceSimpleControls ctl meshUpdateControl       # same: the mesh-update cadence is the transient driver's
 DeviceSimpleControls ctl meshUpdateInterval      # same
 DeviceSimpleControls ctl moveMeshOuterCorrectors # same (PIMPLE moveMeshOuterCorrectors)
+DeviceSimpleControls ctl pcorrAsked              # same: what pcorr names, for correctPhi's notice on a moving mesh
+DeviceSimpleControls ctl pcorrFinalAsked         # same
 DeviceSimpleControls ctl momentumPredictor       # a PISO/PIMPLE switch: OF's SIMPLE always predicts momentum, so the default `true` IS simpleFoam's behaviour
 DeviceSimpleControls ctl solveFlow               # PIMPLE's `solveFlow no`; SIMPLE has no such entry, and the preflight would report an unread one
 DeviceSimpleControls ctl turbOnFinalIterOnly     # PIMPLE's turbOnFinalIterOnly: the steady loop corrects turbulence every iteration, as OF's simpleFoam does

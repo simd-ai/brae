@@ -854,6 +854,37 @@ try
         ctl.correctPhi = pimpleAlg.correctPhi;
         if (ctl.correctPhi)
             std::printf("  PIMPLE correctPhi on: phi is rebuilt from Uf and projected divergence-free after each mesh move\n");
+        // pcorr's and pcorrFinal's solver, preconditioner and smoother, which correctPhi announces it does not run.
+        // CONTROL BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED=1: not read, no notice.
+        static const bool pcorrUnannounced = std::getenv("BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED") != nullptr;
+        if (ctl.correctPhi && pcorrUnannounced)
+        {
+            std::printf("CONTROL BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED INJECTED: pcorr's solver entries are not read\n");
+        }
+        else if (ctl.correctPhi)
+        {
+            const FoamDict* solvers = fvSolution.subDict("solvers");
+            auto asked = [&](const std::string& f)
+            {
+                const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+                if (!s)
+                {
+                    return std::string();
+                }
+                const std::string solver = s->wordOr("solver", "");
+                const FoamDict* pd = s->subDict("preconditioner");
+                const std::string prec = pd ? pd->wordOr("preconditioner", "") : s->wordOr("preconditioner", "");
+                const std::string smoother = s->wordOr("smoother", "");
+                if (solver == "PCG" && prec == "diagonal")
+                {
+                    return std::string();
+                }
+                return "'" + solver + "'" + (prec.empty() ? std::string() : " with preconditioner '" + prec + "'")
+                     + (smoother.empty() ? std::string() : " with smoother '" + smoother + "'");
+            };
+            ctl.pcorrAsked = asked("pcorr");
+            ctl.pcorrFinalAsked = asked("pcorrFinal");
+        }
     }
     // PREFLIGHT the algorithm block before anything is built. Every control brae intends to honour has
     // been read by this point, so whatever is left in PIMPLE is a control it would ignore -- and an
