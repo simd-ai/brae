@@ -4329,7 +4329,8 @@ inline std::string resolveControlDictEntries(const std::string& text, const std:
     }
 }
 
-inline std::string readFileExpanded(const std::string& path)
+// `resolved` false: fvSchemes and fvSolution with their #include and `$` read, their entries left as written
+inline std::string readFileExpanded(const std::string& path, bool resolved = true)
 {
     std::ifstream f(path);
     std::stringstream ss;
@@ -4340,7 +4341,8 @@ inline std::string readFileExpanded(const std::string& path)
     }
     // an #include is read where it stands (includeEntry.C:130-187), its entries then resolved with the file's own
     const std::string raw = ss.str();
-    return resolveDictEntries(expandDictVariables(expandDictIncludes(raw, path), path), path, hasIncludeDirective(raw));
+    const std::string text = expandDictVariables(expandDictIncludes(raw, path), path);
+    return resolved ? resolveDictEntries(text, path, hasIncludeDirective(raw)) : text;
 }
 
 // A gate's control: whether the variable is set, said once on stdout when it is
@@ -4361,184 +4363,14 @@ inline bool schemeControlOn(
     return true;
 }
 
-// One entry of a dictionary's text as entry::New reads it (entryIO.C): `keyword { ... }` a dictionary, else `keyword
-// tokens ;`, the ';' outside brackets and braces. A `#` directive is kept as its line.
-struct FoamTextEntry
-{
-    std::string key;
-    bool dict = false;
-    std::string text;
-    std::vector<FoamTextEntry> sub;
-    std::size_t from = 0;
-    std::size_t to = 0;
-};
-
-inline bool foamTextEntries(
-    const std::string& s,
-    std::size_t i,
-    std::size_t end,
-    std::vector<FoamTextEntry>& out)
-{
-    auto ws = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
-    auto skipString = [&](std::size_t j)
-    {
-        for (++j; j < end && s[j] != '"'; ++j)
-        {
-            if (s[j] == '\\') ++j;
-        }
-        return j;
-    };
-    while (true)
-    {
-        while (i < end && (ws(s[i]) || s[i] == ';')) ++i;
-        if (i >= end) return true;
-        if (s[i] == '{' || s[i] == '}') return false;
-        FoamTextEntry e;
-        e.from = i;
-        if (s[i] == '#')
-        {
-            while (i < end && s[i] != '\n') ++i;
-            e.key = s.substr(e.from, i - e.from);
-            e.to = i;
-            out.push_back(std::move(e));
-            continue;
-        }
-        if (s[i] == '"')
-        {
-            i = skipString(i);
-            if (i >= end) return false;
-            ++i;
-        }
-        else
-        {
-            while (i < end && !ws(s[i]) && s[i] != '{' && s[i] != '}' && s[i] != ';' && s[i] != '"') ++i;
-        }
-        e.key = s.substr(e.from, i - e.from);
-        while (i < end && ws(s[i])) ++i;
-        int depth = 0;
-        std::size_t j = i;
-        if (i < end && s[i] == '{')
-        {
-            for (; j < end; ++j)
-            {
-                if (s[j] == '"') j = skipString(j);
-                else if (s[j] == '{') ++depth;
-                else if (s[j] == '}' && --depth == 0) break;
-            }
-            if (j >= end || !foamTextEntries(s, i + 1, j, e.sub)) return false;
-            e.dict = true;
-            e.text = s.substr(i + 1, j - i - 1);
-        }
-        else
-        {
-            for (; j < end; ++j)
-            {
-                const char c = s[j];
-                if (c == '"') j = skipString(j);
-                else if (c == '(' || c == '{' || c == '[') ++depth;
-                else if ((c == ')' || c == '}' || c == ']') && --depth < 0) return false;
-                else if (c == ';' && depth == 0) break;
-            }
-            if (j >= end) return false;
-            e.text = s.substr(i, j - i);
-        }
-        i = j + 1;
-        e.to = i;
-        out.push_back(std::move(e));
-    }
-}
-
-// dictionary::merge (dictionary.C:806-850) of `from` into `into`: a dictionary over a dictionary merged, any other entry
-// replacing its namesake, a pattern then searched first (patterns_.push_front, dictionary.C:651-663)
-inline void foamMergeEntries(
-    std::vector<FoamTextEntry>& into,
-    const std::vector<FoamTextEntry>& from)
-{
-    auto name = [](const std::string& k)
-    {
-        return (k.size() > 1 && k.front() == '"' && k.back() == '"') ? k.substr(1, k.size() - 2) : k;
-    };
-    for (const FoamTextEntry& e : from)
-    {
-        auto it = into.end();
-        if (e.key[0] != '#')
-        {
-            it = std::find_if(into.begin(), into.end(), [&](const FoamTextEntry& x)
-                              { return x.key[0] != '#' && name(x.key) == name(e.key); });
-        }
-        if (it == into.end())
-        {
-            into.push_back(e);
-        }
-        else if (it->dict && e.dict)
-        {
-            foamMergeEntries(it->sub, e.sub);
-        }
-        else if (e.key.front() == '"')
-        {
-            into.erase(it);
-            into.push_back(e);
-        }
-        else
-        {
-            *it = e;
-        }
-    }
-}
-
-inline std::string foamEntriesText(
-    const std::vector<FoamTextEntry>& v)
-{
-    std::string o;
-    for (const FoamTextEntry& e : v)
-    {
-        if (e.key[0] == '#') o += e.key + "\n";
-        else if (e.dict) o += e.key + "\n{\n" + foamEntriesText(e.sub) + "}\n";
-        else o += e.key + " " + e.text + ";\n";
-    }
-    return o;
-}
-
-// The text with each top-level dictionary written more than once merged into its first place, as OpenFOAM reads a
-// repeated keyword (entry::globalInputMode MERGE, entry.C:42, entryIO.C:348-351). Text it cannot split is left as it is.
-inline std::string foamMergeRepeatedBlocks(
-    const std::string& text)
-{
-    std::vector<FoamTextEntry> top;
-    if (!foamTextEntries(text, 0, text.size(), top)) return text;
-    std::map<std::string, int> count;
-    for (const FoamTextEntry& e : top)
-    {
-        if (e.dict) ++count[e.key];
-    }
-    std::string out;
-    std::size_t at = 0;
-    std::set<std::string> done;
-    for (const FoamTextEntry& e : top)
-    {
-        if (!e.dict || count[e.key] < 2) continue;
-        out += text.substr(at, e.from - at);
-        at = e.to;
-        if (!done.insert(e.key).second) continue;
-        std::vector<FoamTextEntry> merged;
-        for (const FoamTextEntry& x : top)
-        {
-            if (x.dict && x.key == e.key) foamMergeEntries(merged, x.sub);
-        }
-        out += e.key + "\n{\n" + foamEntriesText(merged) + "}\n";
-    }
-    return done.empty() ? text : out + text.substr(at);
-}
-
-// fvSchemes as readFileExpanded reads it, its repeated blocks merged
+// fvSchemes as OpenFOAM holds it once read: its repeated blocks merged with its other entries by readFileExpanded
+// (dictEntries::Reader, entryIO.C:301-380, dictionary.C:806-848)
 inline std::string readFvSchemesMerged(const std::string& path)
 {
-    const std::string text = readFileExpanded(path);
     // CONTROL BRAE_CONTROL_SCHEME_FIRST_BLOCK_ONLY=1: repeated blocks left apart, each reader taking the first
-    if (schemeControlOn("BRAE_CONTROL_SCHEME_FIRST_BLOCK_ONLY",
-                        "repeated fvSchemes blocks are not merged; a reader takes the first block of a name alone"))
-        return text;
-    return foamMergeRepeatedBlocks(text);
+    const bool firstOnly = schemeControlOn("BRAE_CONTROL_SCHEME_FIRST_BLOCK_ONLY", "repeated fvSchemes blocks are not "
+                                           "merged; a reader takes the first block of a name alone");
+    return readFileExpanded(path, !firstOnly);
 }
 
 } // namespace brae

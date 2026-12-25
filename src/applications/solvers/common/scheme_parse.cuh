@@ -340,8 +340,8 @@ inline bool schemeDivDefaultUntaken()
     return on;
 }
 
-// dictionary::csearch for `name`, no default: the keyword of that text, quoted or not, the last repeat winning
-// (dictionarySearch.C:272-278); then, unless `patterns` is false (keyType::LITERAL), the last matching pattern (:280-300)
+// dictionary::csearch for `name`, no default: the keyword's text, quoted or not, the first, readFileExpanded having
+// resolved repeats (dictionarySearch.C:272-278); then, unless `patterns` is false, the last matching pattern (:280-300)
 inline FvSchemeEntry fvSchemeEntryNamed(
     const std::vector<std::pair<std::string, std::string>>& stmts,
     const std::string& name,
@@ -357,6 +357,7 @@ inline FvSchemeEntry fvSchemeEntryNamed(
             e.found = true;
             e.keyword = s.first;
             e.value = s.second;
+            break;
         }
     }
     if (e.found || asWritten || !patterns)
@@ -437,10 +438,8 @@ inline bool gradEntryIsLeastSquares(
     return false;
 }
 
-// Every block of that name, their bodies one after the other. A dictionary read twice under one keyword is MERGED, the
-// later entries over the earlier ones (entry::globalInputMode is inputMode::MERGE, entry.C:42 and entryIO.C:348-351): a
-// case whose fvSchemes repeats `laplacianSchemes { ... }` has both blocks' entries, and a lookup that takes the LAST
-// statement of a keyword reads what OpenFOAM reads. fvSchemesBlock returns the first block alone.
+// Every block of that name, their bodies one after the other: the one block once readFileExpanded has merged repeated
+// blocks (entryIO.C:345-372), more only where a control left the file as written. fvSchemesBlock returns the first alone.
 inline std::string fvSchemesBlocksMerged(
     const std::string& all,
     const std::string& name)
