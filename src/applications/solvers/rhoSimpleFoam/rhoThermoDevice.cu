@@ -3,6 +3,7 @@
 #include "rhoThermoDevice.cuh"
 #include "thermo_model.cuh"          // thermoCpByCpv
 #include "liquid_thermo.cuh"         // thermo*Of / thermoHeToT: the host step's accessors, BRAE_HD
+#include "device_thermo.cuh"         // throwThermoTStop
 #include "device_blas.cuh"
 #include <climits>
 #include <cstdio>
@@ -256,11 +257,14 @@ __global__ void resetFailSlotsK(int* idx)
     int                          i,
     const DeviceBuffer<scalar>&  he,
     const DeviceBuffer<scalar>&  p,
-    const DeviceBuffer<scalar>&  T)
+    const DeviceBuffer<scalar>&  T,
+    const ThermoCoeffs&          c)
 {
     const double h = he.host()[static_cast<std::size_t>(i)];
     const double pp = p.host()[static_cast<std::size_t>(i)];
     const double t0 = T.host()[static_cast<std::size_t>(i)];
+    // the gas inversion fails only where OpenFOAM's stops (thermoHeToT), and its kernel kept the seed
+    if (c.model != ThermoModel::liquidH2O) throwThermoTStop(std::string(where) + " " + std::to_string(i), h, pp, t0, c);
     char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "brae: rhoSimpleFoam(cuda) thermo.correct() could not invert he -> T at %s %d. "
@@ -330,10 +334,11 @@ const int* thermoFailFlagPtr()
 void thermoThrowIfFailed(
     int                   cellIdx,
     int                   bndIdx,
-    const RhoSolverFields& f)
+    const RhoSolverFields& f,
+    const ThermoCoeffs&   c)
 {
-    if (cellIdx != INT_MAX) throwHeToTFailure("cell", cellIdx, f.he, f.p, f.T);
-    if (bndIdx  != INT_MAX) throwHeToTFailure("boundary face", bndIdx, f.heBnd, f.pBnd, f.TBnd);
+    if (cellIdx != INT_MAX) throwHeToTFailure("cell", cellIdx, f.he, f.p, f.T, c);
+    if (bndIdx  != INT_MAX) throwHeToTFailure("boundary face", bndIdx, f.heBnd, f.pBnd, f.TBnd, c);
 }
 
 

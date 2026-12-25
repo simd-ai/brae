@@ -998,6 +998,8 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (sd->wordOr("solver", "").empty())
                 refuse(std::string("fvSolution solvers' entry for ") + fld + " names no `solver`; OpenFOAM reads the "
                        "word (lduMatrixSolver.C:150) and stops without it, before it finds the matrix diagonal.");
+            // diagonalSolver's base reads `norm` too (lduMatrixSolver.C:187,203): a name outside the three stops
+            readSolverNorm(sd, fld).noNorm();
         }
     }
 

@@ -11,6 +11,7 @@
 #include "solve_vector.cuh"
 #include "pbicgstab.cuh"
 #include "thermo_model.cuh"
+#include "device_thermo.cuh"   // throwThermoTStop: OpenFOAM's stops in the gas inversion
 #include "transport_model.cuh"
 #include "equation_of_state.cuh"
 #include "linearViscousStress_cpp.cuh"   // effectiveFaceViscosity: interpolate with the field own boundary
@@ -143,12 +144,13 @@ void thermoCorrect(
     //
     // THE SEED IS THE CELL'S OWN PREVIOUS T, read before it is overwritten -- OpenFOAM passes
     // `TCells[celli]` as the third argument to THE (heRhoThermo.C:76-82) and its inversion's tolerance is
-    // built once from that seed, so the answer depends on it (liquid_thermo.cuh, thermoHeToT). On the gas
-    // path the closed form ignores it and nothing moves.
+    // built once from that seed, so the answer depends on it (liquid_thermo.cuh, thermoHeToT), on the gas path too.
     const std::size_t nC = f.he.internal.size();
     for (std::size_t c = 0; c < nC; ++c)
     {
         const HeToTResult inv = thermoHeToT(f.he.internal[c], f.p.internal[c], f.T.internal[c], f.thermo);
+        if (inv.stop) throwThermoTStop("cell " + std::to_string(c), f.he.internal[c], f.p.internal[c], f.T.internal[c],
+                                       f.thermo);
         if (!inv.converged) throw heToTFailure(inv, f.he.internal[c], f.p.internal[c], f.T.internal[c],
                                                "cell " + std::to_string(c));
         f.T.internal[c]   = inv.T;
@@ -188,6 +190,8 @@ void thermoCorrect(
                 // Same seed rule as the cells: OpenFOAM passes the face's own current T
                 // (heRhoThermo.C:133), which is what `tb` still holds on this line.
                 const HeToTResult inv = thermoHeToT(hb[i], pb[i], tb[i], f.thermo);
+                if (inv.stop) throwThermoTStop("patch '" + patches[pi].name + "' face " + std::to_string(i), hb[i], pb[i],
+                                               tb[i], f.thermo);
                 if (!inv.converged) throw heToTFailure(inv, hb[i], pb[i], tb[i],
                                                        "patch '" + patches[pi].name + "' face "
                                                        + std::to_string(i));

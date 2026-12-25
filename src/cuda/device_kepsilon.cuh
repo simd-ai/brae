@@ -199,7 +199,12 @@ struct DeviceWallData
     // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
     mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
     bool                 refreshUw = false;
+    // 1/(the wall faces of a cell), the wall functions' corner weight. A cell array, read at the wall cells alone (the
+    // wall-cell kernels' invNw[wcCell[i]]); under BRAE_MEMX_MESH_INVNW_WALLCELL (memory profile m5, or =1) one entry a
+    // WALL CELL, invNw[i] for wcCell[i], and invNwByWallCell set: the same doubles, nWC of them where there were nCells
+    // (128 MiB at 16.7 M cells)
     DeviceBuffer<scalar> invNw;
+    bool                 invNwByWallCell = false;
     // epsilonWallFunction's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per WALL face (from the
     // epsilon patch's entry, WallFunctionCoeffs; item 16h-port). Empty -> the kernels use the
     // model-wide KEpsilonCoeffs values, which is what the legacy drivers still hand them.
@@ -242,6 +247,21 @@ inline bool wallCoeffsModelControl()
         said = true;
         std::printf("  *** CONTROL MODE: the omega and nut wall functions take the model-wide Cmu, kappa, E and beta1 on every "
                     "wall, not their patch's own. This run is deliberately wrong. ***\n");
+    }
+    return on;
+}
+
+// fvm::SuSp(rho*s, x) splits on the sign of rho*s (fvmSup.C:268-270): where rho < 0 the kernels move rho*|s| across
+// after the plain split, which keeps its rounding. CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO=1: s's sign alone
+inline bool suspSplitBeforeRhoControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO INJECTED: k's, epsilon's and omega's SuSp terms "
+                    "split on the sign before rho multiplies, not on the whole coefficient's; wrong where rho < 0\n");
     }
     return on;
 }
@@ -372,7 +392,22 @@ inline DeviceWallData buildDeviceWallData(
     w.wfUwx.copyFrom(wux);
     w.wfUwy.copyFrom(wuy);
     w.wfUwz.copyFrom(wuz);
-    w.invNw.copyFrom(invNw);
+    // every reader of invNw indexes it by invNwByWallCell, so the form covers every case
+    static const bool invNwByWallCell = memx::on("BRAE_MEMX_MESH_INVNW_WALLCELL");
+    if (invNwByWallCell)
+    {
+        std::vector<scalar> invNwWc(wcCell.size());
+        for (std::size_t i = 0; i < wcCell.size(); ++i)
+        {
+            invNwWc[i] = invNw[static_cast<std::size_t>(wcCell[i])];
+        }
+        w.invNw.copyFrom(invNwWc);
+        w.invNwByWallCell = true;
+    }
+    else
+    {
+        w.invNw.copyFrom(invNw);
+    }
     w.isWallCell.copyFrom(isW);
     w.wallW.copyFrom(wallW);
     {

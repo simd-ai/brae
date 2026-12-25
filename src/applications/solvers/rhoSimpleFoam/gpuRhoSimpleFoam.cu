@@ -398,6 +398,7 @@ int main(int argc, char** argv)
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         refuseEnergyTypeOnT(TFd, frozenWho);
+        refuseCalculatedT(TFd, m.patches(), frozenWho);
         if (perStepGuard)
         {
             // the mapped family on U, re-sampled by DeviceSimpleSolver as on simpleFoam's path (updateMappedInlets,
@@ -991,6 +992,47 @@ int main(int argc, char** argv)
                                            "rhoSimpleFoam (default path; the OF-mirror, BRAE_RHOSIMPLEFOAM_MIRROR=1 or "
                                            "cuda, computes leastSquares)");
         }
+        // EEqn.H looks div(phi,he) and div(phi,K|Ekp) up under the energy's own names; OpenFOAM stops at Time = 1 where
+        // no entry or default gives one (schemesLookupDetail.C:76-89). CONTROL BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED=1
+        if (std::getenv("BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED") != nullptr)
+        {
+            std::printf("CONTROL BRAE_CONTROL_ENERGY_DIV_NAME_UNCHECKED INJECTED: div(phi,h|e) and div(phi,K|Ekp) "
+                        "are read under either energy form's names\n");
+        }
+        else
+        {
+            const auto divs = fvSchemesStatements(caseDir, "divSchemes");
+            const std::string form = tc.internalEnergy ? "sensibleInternalEnergy" : "sensibleEnthalpy";
+            // a quoted key is hashed by its own text too, so "div(phi,K)" is found by name first (dictionarySearch.C:272-278,
+            // dictionary.C:684). CONTROL BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED=1: matched as a regex only
+            static const bool quotedUnmatched = [] {
+                const bool on = std::getenv("BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED") != nullptr;
+                if (on) std::printf("CONTROL BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED INJECTED: a quoted divSchemes key "
+                                    "is matched as a regex only, not by its own text\n");
+                return on;
+            }();
+            for (const char* key : tc.internalEnergy ? std::vector<const char*>{"div(phi,e)", "div(phi,Ekp)"}
+                                                     : std::vector<const char*>{"div(phi,h)", "div(phi,K)"})
+            {
+                std::string v = resolveGradSchemeEntry(divs, key);
+                bool named = false;
+                std::string byName;
+                for (const auto& d : divs)
+                {
+                    if (d.first == key || (!quotedUnmatched && d.first == "\"" + std::string(key) + "\""))
+                    {
+                        byName = d.second;   // the last one written, as a repeated keyword replaces the first
+                        named = true;
+                    }
+                }
+                if (named) v = byName;
+                if (v.empty() || v == "none")
+                    throw std::runtime_error("brae: rhoSimpleFoam: fvSchemes divSchemes has no '" + std::string(key)
+                                             + "' entry, which the " + form + " energy equation looks up (EEqn.H); "
+                                             "OpenFOAM stops at Time = 1 on this case. The other energy form's "
+                                             "entries do not stand in for it.");
+            }
+        }
 
         // div(phi,h|e) linearUpwind is HONOURED: measured against OF on the heated duct it agrees to
         // 8.2e-7, i.e. as well as upwind does. An earlier measurement said otherwise (7.1e-2) and was
@@ -1401,6 +1443,23 @@ int main(int argc, char** argv)
                 solver.setFixedBoundaryT(fixMask, tRef);
             }
         }
+        // ...and the faces heRhoThermo::calculate inverts, those whose T patch does not fix its value (heRhoThermo.C:112-136);
+        // calculated and extrapolatedCalculated fix it in OpenFOAM (calculatedFvPatchField.H:158)
+        // TbStart: T_b as read on those faces, the seed of the thermo's construction (thermoConstructBoundary)
+        std::vector<scalar> TbStart;
+        {
+            std::vector<label> inverted;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                const bool fixes = T.boundary[pi]->fixesValue() || T.boundary[pi]->bcCategory() == 2
+                                || dynamic_cast<const ExtrapolatedCalculatedPatchField<scalar>*>(T.boundary[pi].get());
+                inverted.insert(inverted.end(), static_cast<std::size_t>(fvp[pi].size), fixes ? 0 : 1);
+                const std::vector<scalar>& tb = T.boundary[pi]->value();
+                if (tb.size() == static_cast<std::size_t>(fvp[pi].size)) TbStart.insert(TbStart.end(), tb.begin(), tb.end());
+            }
+            if (inverted.size() == static_cast<std::size_t>(dbT.n)) solver.setInvertedBoundaryT(inverted);
+        }
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
@@ -1686,7 +1745,15 @@ int main(int argc, char** argv)
         DeviceThermo& th = solver.thermo();
         th.T.copyFrom(T.internal);
         deviceThermoHeFromT(th, tc, &solver.pDevice());
-        deviceThermoCorrect(th, solver.pDevice(), tc);
+        try
+        {
+            deviceThermoCorrect(th, solver.pDevice(), tc);
+            solver.thermoConstructBoundary(TbStart);
+        }
+        catch (const ThermoTStop& e)
+        {
+            throw std::runtime_error(e.line("rhoSimpleFoam", "the thermo's construction", controlDict.intOr("writePrecision", 6)));
+        }
         // OF createFields.H: `volScalarField rho(IOobject("rho", ...), thermo.rho())`. rho is initialised
         // from thermo.rho() as its OWN statement, because hePsiThermo::calculate never writes a rho --
         // psiThermo has no rho_ field at all. Folding this into the correct() call is what the old
@@ -2244,7 +2311,17 @@ int main(int argc, char** argv)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
             solver.setRadiationTimeIndex(startIndex + static_cast<long>(iter));
-            const DeviceSimpleResidual r = solver.rhoSimpleStep();
+            const DeviceSimpleResidual r = [&]()
+            {
+                try
+                {
+                    return solver.rhoSimpleStep();
+                }
+                catch (const ThermoTStop& e)
+                {
+                    throw std::runtime_error(e.line("rhoSimpleFoam", "Time = " + time.timeName(), timePrecision));
+                }
+            }();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
             printOfResidualLog(iter, r, cumulativeCont);   // no-op unless BRAE_OF_LOG=1

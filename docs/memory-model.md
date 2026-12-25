@@ -32,3 +32,10 @@ and reuses it — a device buffer, the AMG hierarchy, a captured CUDA graph.
 | **LDU + cell-gather, not CSR** | OpenFOAM's format kept; SpMV is one thread per cell | no atomics, no race, **fixed reproducible accumulation order**. cuSPARSE measured and rejected: ~1.3× faster in isolation, **net ~1.25× slower in-solver** — every call must convert LDU→CSR, doubling traffic on a bandwidth-bound kernel, and would not survive graph capture (`validation/perf/spmv_bench.cu`) |
 | **Caches beyond the pool** | AMG hierarchy structure serialized and reloaded warm (simpleFoam writes it by default; `-partition` builds it without solving); V-cycle and PCG body captured as CUDA graphs | same "reuse, don't rebuild" idea — and graph replay needs the stable pointers the pool provides |
 | **The tradeoff** | cell-gather over an unstructured mesh gives irregular neighbour access | inherent to unstructured FV; renumbering improves locality but does not remove it. Gather won because every stage shares LDU addressing — measured, not assumed |
+
+## Memory switches
+
+`src/cuda/memx.cuh` holds the memory switches the device pool, the boundary uploads, the wall data and the AMG read.
+Every public solver runs with all of them off: none sets a memory profile, and `BRAE_MEMX_PROFILE` is `off` unless set.
+A switch decides whether it covers the case before it changes anything, and a forced switch on a case it does not
+cover is refused by name.

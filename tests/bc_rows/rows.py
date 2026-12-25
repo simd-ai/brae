@@ -508,19 +508,29 @@ def b_abl(field):
     return b
 
 
+def v2_turbulent_inlet(fx, a, field, typ):
+    """simpleFoam's BRAE_SIMPLEFOAM_V2 refuses the turbulent inlets by name: it would hold the file's value, where OpenFOAM
+    rebuilds it at every updateCoeffs"""
+    if fx['app'] == 'simpleFoam':
+        a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', r"simpleFoamV2 \(BRAE_SIMPLEFOAM_V2=1\): %s patch 'inlet' is %s, whose "
+                                                    r"inflow value OpenFOAM rebuilds" % (field, typ))
+    return a
+
+
 def b_intensity(fx, base):
     """k from twice the fixture's 5 % intensity. Wrong: fixedValue at the fixture's inlet k"""
-    return [arm('k_inlet', 'k', 'inlet',
+    return [v2_turbulent_inlet(fx, arm('k_inlet', 'k', 'inlet',
                 [('k', 'inlet', 'type turbulentIntensityKineticEnergyInlet; intensity 0.1; value uniform 1;')],
-                [('k', 'inlet', 'type fixedValue; value %s;' % base_value(base, 'k', 'inlet'))])]
+                [('k', 'inlet', 'type fixedValue; value %s;' % base_value(base, 'k', 'inlet'))]),
+                               'k', 'turbulentIntensityKineticEnergyInlet')]
 
 
 def b_mixing_length(field, typ):
     def b(fx, base):
         """the inlet's value from a mixing length 0.05 (the fixture's is 0.035). Wrong: fixedValue at the fixture's"""
-        return [arm(field + '_inlet', field, 'inlet',
+        return [v2_turbulent_inlet(fx, arm(field + '_inlet', field, 'inlet',
                     [(field, 'inlet', 'type %s; mixingLength 0.05; value uniform 1;' % typ)],
-                    [(field, 'inlet', 'type fixedValue; value %s;' % base_value(base, field, 'inlet'))])]
+                    [(field, 'inlet', 'type fixedValue; value %s;' % base_value(base, field, 'inlet'))]), field, typ)]
     return b
 
 

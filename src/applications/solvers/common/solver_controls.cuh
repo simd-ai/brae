@@ -314,6 +314,8 @@ struct DeviceSimpleControls
     bool   pcorrMissing = false;
     bool   pcorrFinalMissing = false;
     SolverNorm normPcorr, normPcorrFinal;
+    // the solver each of the two entries names where it is not PCG with diagonal, which correctPhi runs: its notice
+    std::string pcorrAsked, pcorrFinalAsked;
     bool   maxwell = false;
     scalar maxwellNuM = 0.0;
     scalar maxwellLambda = 0.0;

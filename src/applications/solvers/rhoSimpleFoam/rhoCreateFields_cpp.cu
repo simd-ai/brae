@@ -438,6 +438,7 @@ RhoSimpleFields createFields(
     f.p.evaluateBoundary();
     const FieldData<scalar> tFd = guardRead(readField<scalar>(timeDir + "/T"), "T");
     refuseEnergyTypeOnT(tFd, "rhoSimpleFoam createFields");
+    refuseCalculatedT(tFd, patches, "rhoSimpleFoam createFields");
     f.T = buildField<scalar>(tFd, patches, nC);
     f.T.evaluateBoundary();
 
@@ -804,6 +805,21 @@ RhoSimpleFields createFields(
                 std::printf("  kOmegaSSTCoeffs (case): betaStar=%.4g a1=%.4g gamma1=%.4g beta1=%.4g Prt=%.4g\n",
                             (double)f.sstCoeffs.betaStar, (double)f.sstCoeffs.a1, (double)f.sstCoeffs.gamma1,
                             (double)f.sstCoeffs.beta1, (double)f.Prt);
+            // F3 and decayControl, which neither mirror closure carries; decayControl ran as off. CONTROL
+            // BRAE_CONTROL_RHO_MIRROR_SST_SWITCHES_UNREFUSED=1: not refused here
+            if (f.rasModel == "kOmegaSST")
+            {
+                if (std::getenv("BRAE_CONTROL_RHO_MIRROR_SST_SWITCHES_UNREFUSED"))
+                {
+                    std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_SST_SWITCHES_UNREFUSED INJECTED: decayControl runs as off; "
+                                "this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
+                else
+                {
+                    refuseUncarriedSSTSwitches(ras, "kOmegaSSTCoeffs", "kOmegaSST");
+                }
+            }
             if (f.turbulent)
             {
                 if (f.rasModel != "kEpsilon" && f.rasModel != "kOmegaSST")
