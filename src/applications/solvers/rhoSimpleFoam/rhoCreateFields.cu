@@ -379,14 +379,15 @@ RhoDeviceFields createDeviceFields(
     // of the discretisation and not of where two Krylov solvers stopped:
     //
     //   validation/rhoSST   t=1 and t=20, every field (k omega nut U T p)   <= 1.3e-12
-    //   validation/rhoTI    t=1 and t=20, k/omega/nut                       <= 5.3e-04
+    //   validation/rhoTI    t=1 and t=20, k/omega/nut                       <= 1.4e-12
     //   CONTROL             the LEGACY device closure, same harness         3e+07 x the bound
     //
-    // Four defects closed to get there, each with its own fail-proof measurement in the gate's header:
+    // Five defects closed to get there, each with its own fail-proof measurement in the gate's header:
     // the wall production read a RECOMPUTED nutkWallFunction where omegaWallFunction reads the STORED
     // nut patch value; F1 on a boundary face was the owner cell's instead of the blender evaluated ON
-    // the face; the turbulent inlets never refreshed; and the second-scalar inlet mask only ever matched
-    // mixingLengthEpsilon, so every kOmegaSST case had an empty omega mask.
+    // the face; the turbulent inlets never refreshed; the second-scalar inlet mask only ever matched
+    // mixingLengthEpsilon, so every kOmegaSST case had an empty omega mask; and F1's inletOutlet patch
+    // snGrad read the stored value instead of the coefficients.
     //
     // BRAE_SST_DEVICE is no longer consulted. It is still accepted and ignored, because scripts and
     // benchmark harnesses set it.
@@ -417,12 +418,14 @@ RhoDeviceFields createDeviceFields(
         d.dbK   = buildDeviceBoundary(hf.k, patches, g, /*storedIoSeed=*/true);
         d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
         // F1's patch half takes an inletOutlet face's snGrad from its coefficients (mixedFvPatchField.C:255-262), an
-        // atmBoundaryLayerInlet face's at its constructor's valueFraction 1 until the first switch
-        if (sstModel && !f1SnGradStored())
+        // atmBoundaryLayerInlet face's at its constructor's valueFraction 1 until the first switch; outletInlet holds
+        // its file value until then
+        if (sstModel)
         {
-            seedConstructedFixedFresh(d.dbK, hf.k, patches);
-            seedConstructedFixedFresh(d.dbEps, second, patches);
-            d.f1SnGradFromCoeffs = true;
+            const bool fromCoeffs = !f1SnGradStored();
+            seedConstructedFixedFresh(d.dbK, hf.k, patches, fromCoeffs);
+            seedConstructedFixedFresh(d.dbEps, second, patches, fromCoeffs);
+            d.f1SnGradFromCoeffs = fromCoeffs;
         }
 
         // F1 and F2 read the wall distance per CELL (arg1/arg2 in kOmegaSSTBase.C), which is a
