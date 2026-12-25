@@ -1275,6 +1275,29 @@ void ensurePair(
     col.pairNKey = A.nCyc;
     col.pairAddressingKey = A.addressingId;
 }
+// BRAE_MEMX_GS3_RELEASE: the solve's operands in colour order back to the pool, queued after the scatter that last reads them;
+// each is written whole before it is read in every solve. The residual vectors stay where the colouring asks for them
+void releaseScratch(
+    const DeviceCellColouring& col)
+{
+    if (!gaussSeidelReleaseOperands()) return;
+    col.coeff.release();
+    for (int k = 0; k < COLOUR_GS_MAX_COMPONENTS; ++k)
+    {
+        col.diagP[k].release();
+        col.bP[k].release();
+        col.psiP[k].release();
+        col.saveP[k].release();
+        col.bEffP[k].release();
+        if (!col.writeResidualVector)
+        {
+            col.rP[k].release();
+        }
+    }
+    col.partP.release();
+    col.dRes.release();
+}
+
 }   // namespace
 
 bool deviceColourGaussSeidelFusesResidual(const DeviceCellColouring& colouring)
@@ -1444,6 +1467,7 @@ void deviceColourGaussSeidelFused(
             perf[k] = {0, 0, -nSweeps};
         }
         scatterSwept();
+        releaseScratch(colouring);
         return;
     }
 
@@ -1609,6 +1633,7 @@ void deviceColourGaussSeidelFused(
         }
     }
     scatterSwept();
+    releaseScratch(colouring);
     for (int k = 0; k < nComp; ++k)
     {
         perf[k] = {init[k], fin[k], iter[k]};

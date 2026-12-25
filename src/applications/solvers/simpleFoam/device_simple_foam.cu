@@ -10728,6 +10728,23 @@ void memxSays(
         deviceCopy(phiInt_, phiHi);
         deviceAxpy(-1.0, pfi, phiInt_);
         if (ctl_.nonOrth) deviceAxpy(-1.0, ffcP, phiInt_);   // phi -= faceFluxCorrection (continuity on non-orth faces)
+        // BRAE_MEMX_PSTEP_PMATREL: the flux was the pressure matrix's last reader, and the next corrector assembles all of it again.
+        // The PCG graph that reads these in place is rewritten where they come back elsewhere
+        static const bool memxPmatRel = memx::on("BRAE_MEMX_PSTEP_PMATREL");
+        if (memxPmatRel)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                memxSays("BRAE_MEMX_PSTEP_PMATREL", "the pressure matrix and source go back to the pool after the flux");
+            }
+            pD_.park();
+            pU_.park();
+            pL_.park();
+            diagCp_.park();
+            bp_.park();
+        }
         DeviceBuffer<scalar> pfb;
         deviceMatrixFluxBoundary(dbP_, pIC, pBC, dp_, pfb);
         deviceCopy(phiBnd_, phiHb);
@@ -18978,10 +18995,11 @@ void memxSays(
         // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
         // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
         amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
-        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place
+        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place; the solve runs amgGalerkin first
         pressureAmgMemorySwitches(amg_,
                                   true,
-                                  ctl_.corrScaling);
+                                  ctl_.corrScaling,
+                                  true);
     }
 
 

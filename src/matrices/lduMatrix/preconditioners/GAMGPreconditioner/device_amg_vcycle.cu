@@ -2337,4 +2337,96 @@ void amgValueKey(
     });
 }
 
+// the single-precision values and work vectors, in one fixed order after amgForEachValue's
+template <class Amg, class Visit>
+static void amgForEachValueF(
+    Amg& amg,
+    Visit visit)
+{
+    for (auto* group : {&amg.fDiag, &amg.fUpper, &amg.fLower, &amg.vAxF, &amg.vRF, &amg.vXF, &amg.vBF, &amg.csrVal})
+    {
+        for (auto& x : *group)
+        {
+            visit(x);
+        }
+    }
+}
+
+bool amgSolveValuesParkable(
+    const AMGData& amg,
+    bool corrScaling)
+{
+    return !(amg.saSmooth || amg.gsSmooth || corrScaling || useChebyshev() || useTSGS() || amgCsr64Below() > 0 || amg.keptValid);
+}
+
+std::size_t amgParkSolveValues(
+    AMGData& amg)
+{
+    if (amg.valuesParked) return 0;
+    std::size_t bytes = 0;
+    amg.parkedSizes.clear();
+    amgForEachValue(amg, [&](DeviceBuffer<scalar>& x)
+    {
+        amg.parkedSizes.push_back(x.size());
+        bytes += x.size()*sizeof(scalar);
+        x.park();
+    });
+    amgForEachValueF(amg, [&](DeviceBuffer<float>& x)
+    {
+        amg.parkedSizes.push_back(x.size());
+        bytes += x.size()*sizeof(float);
+        x.park();
+    });
+    // the single-precision copies went with them, and a cycle captured outside the PCG graph names them by address
+    amg.fp32Current = false;
+    amg.fp32Stands = false;
+    amg.valuesParked = true;
+    return bytes;
+}
+
+void amgTakeSolveValues(
+    AMGData& amg)
+{
+    if (!amg.valuesParked) return;
+    std::size_t k = 0;
+    const auto take = [&](auto& x)
+    {
+        if (k >= amg.parkedSizes.size())
+            throw std::logic_error("brae AMG: amgTakeSolveValues: the hierarchy changed shape since its values were parked");
+        const std::size_t n = amg.parkedSizes[k];
+        k += 1;
+        x.resize(n);
+    };
+    amgForEachValue(amg, [&](DeviceBuffer<scalar>& x)
+    {
+        take(x);
+    });
+    amgForEachValueF(amg, [&](DeviceBuffer<float>& x)
+    {
+        take(x);
+    });
+    if (k != amg.parkedSizes.size())
+        throw std::logic_error("brae AMG: amgTakeSolveValues: the hierarchy changed shape since its values were parked");
+    amg.valuesParked = false;
+    // the V-cycle graphs of the plain loop are keyed on the matrix, not on these: captured again
+    if (amg.gcache && amg.gcache->exec) amg.gcache = std::make_unique<AMGGraphCache>();
+    if (amg.gcacheF && amg.gcacheF->exec) amg.gcacheF = std::make_unique<AMGGraphCache>();
+}
+
+void amgMovableBuffers(
+    const AMGData& amg,
+    GraphBuffers& out)
+{
+    amgForEachValue(amg, [&](const DeviceBuffer<scalar>& x)
+    {
+        out.add(x.data(), x.size()*sizeof(scalar));
+    });
+    amgForEachValueF(amg, [&](const DeviceBuffer<float>& x)
+    {
+        out.add(x.data(), x.size()*sizeof(float));
+    });
+    out.add(amg.wA.data(), amg.wA.size()*sizeof(scalar));
+    out.add(amg.rA.data(), amg.rA.size()*sizeof(scalar));
+}
+
 } // namespace brae

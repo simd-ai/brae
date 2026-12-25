@@ -12,16 +12,20 @@
 namespace brae
 {
 
+// `galerkinEverySolve`: the caller runs amgGalerkin before each solve and never lets the coarse matrices stand
 inline void pressureAmgMemorySwitches(
     AMGData& amg,
     bool stableBuffers,
-    bool corrScaling)
+    bool corrScaling,
+    bool galerkinEverySolve = false)
 {
     // each switch's line once, the first time it is taken
     static bool saidFeed = false;
     static bool saidUnread = false;
     static bool saidResidual = false;
     static bool saidRestrict = false;
+    static bool saidValues = false;
+    static bool saidKrylov = false;
     if (memx::eligible("BRAE_MEMX_PRESS_FEED",
                        stableBuffers,
                        "this caller hands its pressure matrix and source in buffers that are new at every solve"))
@@ -71,6 +75,33 @@ inline void pressureAmgMemorySwitches(
                         "once its cache is written (%.1f MB)\n",
                         memx::how("BRAE_MEMX_PAMG_NO_RESTRICT"),
                         static_cast<double>(bytes)/1e6);
+        }
+    }
+    // between two solves: the cycle's values and the PCG's vectors back to the pool, the captured graph rewritten where one
+    // comes back at another address (graph_relocate.cuh)
+    if (memx::eligible("BRAE_MEMX_PAMG3_VALUES",
+                       galerkinEverySolve && amgSolveValuesParkable(amg, corrScaling),
+                       "this caller lets the coarse matrices stand between solves, or a smoother, form or the scaled coarse "
+                       "correction keeps values across them"))
+    {
+        amg.parkValues = true;
+        if (!saidValues && memx::announce("BRAE_MEMX_PAMG3_VALUES"))
+        {
+            saidValues = true;
+            std::printf("brae: memx: BRAE_MEMX_PAMG3_VALUES%s: the pressure cycle's values and work vectors go back to the pool "
+                        "between solves\n",
+                        memx::how("BRAE_MEMX_PAMG3_VALUES"));
+        }
+    }
+    if (memx::on("BRAE_MEMX_PAMG3_KRYLOV"))
+    {
+        amg.parkKrylov = true;
+        if (!saidKrylov && memx::announce("BRAE_MEMX_PAMG3_KRYLOV"))
+        {
+            saidKrylov = true;
+            std::printf("brae: memx: BRAE_MEMX_PAMG3_KRYLOV%s: the pressure PCG's four vectors go back to the pool between "
+                        "solves\n",
+                        memx::how("BRAE_MEMX_PAMG3_KRYLOV"));
         }
     }
     std::fflush(stdout);

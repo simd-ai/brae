@@ -46,13 +46,16 @@ computed value: each has a gate that compares every written file, byte for byte,
 | pressure AMG-PCG work space (`AMG_LEAN_SCRATCH`, `PAMG_RESIDUAL`, `PAMG_NO_RESTRICT`) | on | on | on | on | |
 | finest AMG rows without their source list (`PRESS_FINE_SRC`) | on | on | on | | |
 | PCG graph on the solver's own pressure buffers (`PRESS_FEED`) | on | on | on | | |
+| pressure cycle values between solves (`PAMG3_VALUES`) | on | on | on | | |
+| pressure PCG vectors between solves (`PAMG3_KRYLOV`) | on | on | on | on | |
 | Gauss-Seidel descending walk and residual (`GS_LEAN_LEVELS`, `GS_LEAN_NORM`) | on | on | on | on | on |
+| Gauss-Seidel operands between solves (`GS3_RELEASE`) | on | on | on | on | |
 | unread persistent buffers (`FIELDS_BND_COMP0`, `FIELDS_CONST_DROP`, `FIELDS_ONES_SHARED`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
 | all-zero boundary state arrays as views of one zero block, checked every step (`STORE3_STATE_ZERO`) | on | on | on | | |
 | old levels aged by a swap; second old levels and prevIter released after their last reader (`FIELDS_AGE_SWAP`, `FIELDS_STEP_RELEASE`) | | on | | | |
 | host heap trimmed at the loop's start and after the first step (`HOST_TRIM`) | on | on | on | on | on |
 | turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
-| momentum temporaries, grad(p), the momentum matrix, grad(U) (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
+| momentum temporaries, grad(p), the momentum matrix, grad(U), the pressure matrix after the flux (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
 | grad(U) made once per momentum assembly and shared by its readers (`GRADU_ONCE`, `MOM_DESHELD`, `MOM_GLU`, `MOM3_LAPEARLY`, `MOM_MEMO`) | on | on | on | | |
 
 - `BRAE_MEMX_PROFILE=off` turns every switch off. Use it to rule the switches out when troubleshooting.
@@ -70,3 +73,12 @@ computed value: each has a gate that compares every written file, byte for byte,
   The switch stays off on a mesh with both a cyclic and a cyclicAMI, and on a leastSquares grad(U).
   `BRAE_GRADU_ONCE_CHECK=1` makes every site that takes the tensor form its own as well, and stops the run on one
   differing bit.
+- `PAMG3_*`, `GS3_RELEASE` and `PSTEP_PMATREL` hand buffers that a captured graph names back to the pool between
+  solves. The next solve takes each one back at its old address when that block is still free. If it is not, the nodes
+  that name it are rewritten to the new address in place (`src/cuda/graph_relocate.cuh`), so the graph is not captured
+  again. A graph lists those nodes at its first move, and a later rewrite touches only them.
+- A rewrite costs about 0.7 us for each node it changes. With the defaults, the measured cases rewrite a graph rarely. With
+  `PSTEP_PMATREL` turned off alone, pimpleFoam at 20M cells rewrote two Gauss-Seidel operands at every solve, at 6 ms a
+  step. `BRAE_POOL_STATS=1` shows such rewrites.
+  `BRAE_GRAPH_RELOCATE=0` captures the graph again instead. `BRAE_POOL_STATS=1` prints one `[graph]` line for each
+  rewrite.

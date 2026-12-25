@@ -21,6 +21,7 @@
 #include <vector>
 #include <cstdlib>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 namespace brae {
@@ -193,6 +194,12 @@ static DeviceSolverPerf deviceAMGPCGGraph(
 {
     const int nC = A.nCells;
     amg.corrScaling = false;
+    if (amg.valuesParked)
+        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (BRAE_MEMX_PAMG3_VALUES): amgGalerkin "
+                               "takes them again first");
+    // BRAE_MEMX_PAMG3_KRYLOV: the vectors the last solve parked, back where they were if the pool still holds them free
+    if (amg.wA.size() == 0) amg.wA.resize(nC);
+    if (amg.rA.size() == 0) amg.rA.resize(nC);
     DeviceBuffer<scalar>& wA = amg.wA;
     DeviceBuffer<scalar>& rA = amg.rA;
     // THE FINEST GRID'S ROWS (amgPrepareFineCsr64): made here, outside any capture; their values are filled in the captured prologue
@@ -311,21 +318,48 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     };
     DeviceSolverPerf perf;
     const int epoch = deviceReductionScratchEpoch();
+    // the buffers the graph names that may move, the caller's too when fed. BRAE_CONTROL_PCG_FEED_UNKEYED=1, a test control
+    // read at each call, leaves the caller's out
+    const bool feedUnkeyed = feed && std::getenv("BRAE_CONTROL_PCG_FEED_UNKEYED") != nullptr;
+    auto namedNow = [&]()
+    {
+        GraphBuffers now;
+        now.add(c.pA.data(), c.pA.size()*sizeof(scalar));
+        now.add(c.Ax.data(), c.Ax.size()*sizeof(scalar));
+        amgMovableBuffers(amg, now);
+        if (feed && !feedUnkeyed)
+        {
+            now.add(b.data(), static_cast<std::size_t>(nC)*sizeof(scalar));
+            now.add(A.diag, static_cast<std::size_t>(nC)*sizeof(scalar));
+            if (nF > 0)
+            {
+                now.add(A.upper, static_cast<std::size_t>(nF)*sizeof(scalar));
+            }
+            if (nF > 0 && !oneOff)
+            {
+                now.add(A.lower, static_cast<std::size_t>(nF)*sizeof(scalar));
+            }
+        }
+        return now;
+    };
+    const void* lowerKey = feed ? nullptr : (const void*)sA.lower;
     const bool samePair = c.keyNCyc == A.nCyc && c.keyNAmi == A.nAmi && c.keyJump == (A.cycJump != nullptr)
                        && c.keyAmiJump == (A.amiJump != nullptr)
                        && c.keyCycOwn == (const void*)A.cycOwn && c.keyCycNbr == (const void*)A.cycNbr
                        && c.keyAmiOwn == (const void*)A.amiOwn && c.keyAmiOff == (const void*)A.amiOff
                        && c.keyAmiNbr == (const void*)A.amiNbr && c.keyAmiW == (const void*)A.amiW;
-    if (!c.exec || c.key != psi.data() || c.keyEpoch != epoch
-        || c.keyOwner != (const void*)A.owner || c.keyNC != nC || c.keyNF != nF
-        || c.keyAddressingId != A.addressingId || !samePair || c.keyPairEpoch != amg.pair.epoch
-        // BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED=1, a gate's CONTROL, deliberately wrong: the lower is left out of the
-        // key and a replay reads the other view's (tests/test_amg_one_off_diagonal.cu). Read only when the lower moved.
-        || (c.keyLower != (const void*)sA.lower && !std::getenv("BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED"))
-        || c.keyFeed != feed
-        // BRAE_CONTROL_PCG_FEED_UNKEYED=1, a test control, deliberately wrong: a replay reads a moved buffer
-        || (feed && (c.keyB != (const void*)b.data() || c.keyDiag != (const void*)A.diag
-                     || c.keyUpper != (const void*)A.upper) && !std::getenv("BRAE_CONTROL_PCG_FEED_UNKEYED")))
+    bool capture = !c.exec || c.key != psi.data() || c.keyEpoch != epoch
+                || c.keyOwner != (const void*)A.owner || c.keyNC != nC || c.keyNF != nF
+                || c.keyAddressingId != A.addressingId || !samePair || c.keyPairEpoch != amg.pair.epoch
+                // BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED=1, a gate's CONTROL, deliberately wrong: the lower is left out of the
+                // key and a replay reads the other view's (tests/test_amg_one_off_diagonal.cu). Read only when the lower moved.
+                || ((c.keyLower != lowerKey || c.keyOneOff != oneOff) && !std::getenv("BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED"))
+                || c.keyFeed != feed;
+    if (!capture)
+    {
+        capture = graphRelocate({c.graph, c.body}, c.exec, c.held, namedNow(), "AMG-PCG") == GraphMove::recapture;
+    }
+    if (capture)
     {
         interPhase::Nested timedCapture("AMG-PCG: graph capture");
         // PRE-SIZE everything the capture will touch (the V-cycle scratch, pA/Ax, the reduction
@@ -418,11 +452,12 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         c.keyAddressingId = A.addressingId;
         c.keyNC = nC;
         c.keyNF = nF;
-        c.keyLower = sA.lower;
+        c.keyLower = lowerKey;
+        c.keyOneOff = oneOff;
         c.keyFeed = feed;
-        c.keyB = b.data();
-        c.keyDiag = A.diag;
-        c.keyUpper = A.upper;
+        c.body = body;
+        c.held = namedNow();
+        c.captures += 1;
     }
     cudaCheck(cudaGraphLaunch(c.exec, cudaStreamPerThread), "pcg graph launch");
     // the ONE read: the report OpenFOAM prints, after the whole solve has run on the device
@@ -443,6 +478,18 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     perf.nIterations     = nIter;
     static const bool dbgCyc = std::getenv("BRAE_AMG_CYCLES") != nullptr;
     if (dbgCyc) std::fprintf(stderr, "[AMG] p cycles=%d finalRes=%.3e (device)\n", perf.nIterations, perf.finalResidual);
+    // the read above waited for the graph, and every later use of these blocks is queued after it on this stream
+    if (amg.parkValues)
+    {
+        amgParkSolveValues(amg);
+    }
+    if (amg.parkKrylov)
+    {
+        c.pA.park();
+        c.Ax.park();
+        amg.wA.park();
+        amg.rA.park();
+    }
     return perf;
 }
 
@@ -708,6 +755,17 @@ DeviceSolverPerf deviceAMGPCG(
     }
 #endif
     const int nC = A.nCells;
+    if (amg.valuesParked)
+        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (BRAE_MEMX_PAMG3_VALUES): amgGalerkin "
+                               "takes them again first");
+    // BRAE_MEMX_PAMG3_KRYLOV: a graph solve of this hierarchy parked them, and a V-cycle graph of this loop names their old blocks
+    if (amg.wA.size() == 0 || amg.rA.size() == 0)
+    {
+        amg.wA.resize(nC);
+        amg.rA.resize(nC);
+        if (amg.gcache && amg.gcache->exec) amg.gcache = std::make_unique<AMGGraphCache>();
+        if (amg.gcacheF && amg.gcacheF->exec) amg.gcacheF = std::make_unique<AMGGraphCache>();
+    }
     amg.corrScaling = corrScaling;                             // seen by vcycleAt (scaled prolongation)
     // the finest grid's rows in the plain loop only when its V-cycle is launched: a captured cycle bakes the view it was handed, and
     // its gate (tests/interfoam_write/amg_pcg/captured_cycle_view.sh) holds that cycle's keying on amulKernel's terms

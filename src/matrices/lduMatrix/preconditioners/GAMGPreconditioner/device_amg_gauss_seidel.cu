@@ -13,6 +13,7 @@
 #include "device_blas.cuh"         // deviceCopy / deviceAxpy / deviceSumMagInto
 #include "device_pcg.cuh"          // normFactorOnHost / announceNormFactorMode / deviceReadScalar
 #include "memx.cuh"
+#include "graph_relocate.cuh"
 #include <cuda_runtime.h>
 #include <map>
 #include <stdexcept>
@@ -68,6 +69,24 @@ static bool gsLeanNorm()
                         memx::how("BRAE_MEMX_GS_LEAN_NORM"));
         }
         return lean;
+    }();
+    return on;
+}
+
+// BRAE_MEMX_GS3_RELEASE: a device solve's per-solve operands go back to the pool at its end, each at its address (the level
+// walk's graphs are rewritten where one comes back elsewhere, graph_relocate.cuh; the colour sweep captures none)
+bool gaussSeidelReleaseOperands()
+{
+    static const bool on = []()
+    {
+        const bool release = memx::on("BRAE_MEMX_GS3_RELEASE");
+        if (release && memx::announce("BRAE_MEMX_GS3_RELEASE"))
+        {
+            std::printf("brae: memx: BRAE_MEMX_GS3_RELEASE%s: a device Gauss-Seidel solve's operands in walk order go back to "
+                        "the pool at its end\n",
+                        memx::how("BRAE_MEMX_GS3_RELEASE"));
+        }
+        return release;
     }();
     return on;
 }
@@ -198,10 +217,7 @@ struct GSOperandSet
     GSLevelCoefs lc;                                                           // the coefficients in walk order
     DeviceBuffer<scalar> gsDiag[GS_FUSED_MAX], gsB[GS_FUSED_MAX], Ax[GS_FUSED_MAX], r[GS_FUSED_MAX];
     GSLevelCells cc[GS_FUSED_MAX];                                             // diagonal and source in walk order
-    // The graphs bake these buffers' addresses. A resize that moves one bumps the generation, and every
-    // graph captured against an older generation re-captures.
-    unsigned long long generation = 0;
-    std::vector<const void*> addresses;
+    // The graphs bake these buffers' addresses: a graph whose buffers moved is rewritten in place (gsOperandsNamed)
 };
 static GSOperandSet& gsOperandsFor(
     const DeviceLduView& A)
@@ -234,33 +250,62 @@ static void gsOperandsSize(
         }
     }
 }
-// Called after the level refreshes, which size lc and cc themselves.
-static unsigned long long gsOperandsGeneration(
+static void gsNamed(
+    GraphBuffers& out,
+    const DeviceBuffer<scalar>& x)
+{
+    out.add(x.data(), x.size()*sizeof(scalar));
+}
+// what a graph of `nSlots` components reads of the set, the descending walk's operands only for a symmetric sweep
+static GraphBuffers gsOperandsNamed(
+    const GSOperandSet& s,
+    int nSlots,
+    bool symmetric)
+{
+    GraphBuffers out;
+    gsNamed(out, s.gsUpper);
+    gsNamed(out, s.gsLower);
+    gsNamed(out, s.lc.fwd);
+    if (symmetric)
+    {
+        gsNamed(out, s.lc.bwd);
+    }
+    for (int k = 0; k < nSlots; ++k)
+    {
+        gsNamed(out, s.gsDiag[k]);
+        gsNamed(out, s.gsB[k]);
+        gsNamed(out, s.Ax[k]);
+        gsNamed(out, s.r[k]);
+        gsNamed(out, s.cc[k].fwdDiag);
+        gsNamed(out, s.cc[k].fwdB);
+        if (symmetric)
+        {
+            gsNamed(out, s.cc[k].bwdDiag);
+            gsNamed(out, s.cc[k].bwdB);
+        }
+    }
+    return out;
+}
+// BRAE_MEMX_GS3_RELEASE: the set back to the pool at a solve's end; the next solve sizes it again
+static void gsOperandsPark(
     GSOperandSet& s)
 {
-    std::vector<const void*> a;
-    a.reserve(4 + 8*GS_FUSED_MAX);
-    a.push_back(s.gsUpper.data());
-    a.push_back(s.gsLower.data());
-    a.push_back(s.lc.fwd.data());
-    a.push_back(s.lc.bwd.data());
+    if (!gaussSeidelReleaseOperands()) return;
+    s.gsUpper.park();
+    s.gsLower.park();
+    s.lc.fwd.park();
+    s.lc.bwd.park();
     for (int k = 0; k < GS_FUSED_MAX; ++k)
     {
-        a.push_back(s.gsDiag[k].data());
-        a.push_back(s.gsB[k].data());
-        a.push_back(s.Ax[k].data());
-        a.push_back(s.r[k].data());
-        a.push_back(s.cc[k].fwdDiag.data());
-        a.push_back(s.cc[k].bwdDiag.data());
-        a.push_back(s.cc[k].fwdB.data());
-        a.push_back(s.cc[k].bwdB.data());
+        s.gsDiag[k].park();
+        s.gsB[k].park();
+        s.Ax[k].park();
+        s.r[k].park();
+        s.cc[k].fwdDiag.park();
+        s.cc[k].bwdDiag.park();
+        s.cc[k].fwdB.park();
+        s.cc[k].bwdB.park();
     }
-    if (a != s.addresses)
-    {
-        s.addresses.swap(a);
-        ++s.generation;
-    }
-    return s.generation;
 }
 struct GSGraphCache
 {
@@ -278,8 +323,9 @@ struct GSGraphCache
     scalar tol = -1, relTol = -1;
     int    maxIter = -1, minIter = -1, sweepsPer = -1;
     bool   symmetric = true;
-    const GSOperandSet* ops = nullptr;     // the mesh's operand set the capture baked, and its generation
-    unsigned long long opsGeneration = 0;
+    const GSOperandSet* ops = nullptr;     // the mesh's operand set the capture baked, the WHILE node's body, and what it names
+    cudaGraph_t body = nullptr;
+    GraphBuffers held;
     DeviceBuffer<scalar> gNormF, gInit, gRes;
     DeviceBuffer<int> gIter;
     ~GSGraphCache()
@@ -334,7 +380,6 @@ static void deviceSymGaussSeidelGraph(
     // (16 B a cell and 16 B an internal face of the 80 and 80 a one-component walk adds)
     gsLevelCoefsRefresh(sA, lv, o.lc, symmetric);
     gsLevelCellsRefresh(sA, o.gsB[0], lv, o.cc[0], symmetric);
-    const unsigned long long opsGeneration = gsOperandsGeneration(o);
     DeviceBuffer<scalar>& gsB = o.gsB[0];
     DeviceBuffer<scalar>& Ax = o.Ax[0];
     DeviceBuffer<scalar>& r = gsLeanNorm() ? o.Ax[0] : o.r[0];
@@ -353,17 +398,23 @@ static void deviceSymGaussSeidelGraph(
     if (initRes < tol && minIter <= 0)
     {
         perf = {initRes, initRes, 0};
+        gsOperandsPark(o);
         return;
     }
     cudaMemsetAsync(c.gIter.data(), 0, sizeof(int), cudaStreamPerThread);
     // the reduction scratch is freed and regrown on demand; a graph holding the old pointer must rebuild
     const int epoch = deviceReductionScratchEpoch();
-    const bool recapture = !c.exec || c.key != psi.data() || c.tol != tol || c.relTol != relTol
+    bool recapture = !c.exec || c.key != psi.data() || c.tol != tol || c.relTol != relTol
                         || c.maxIter != maxIter || c.minIter != minIter || c.sweepsPer != sweepsPer
                         || c.symmetric != symmetric || c.scratchEpoch != epoch
                         || c.owner != (const void*)A.owner || c.nC != nC || c.nF != nF
                         || c.addressingId != A.addressingId
-                        || c.ops != &o || c.opsGeneration != opsGeneration;
+                        || c.ops != &o;
+    if (!recapture)
+    {
+        recapture = graphRelocate({c.graph, c.body}, c.exec, c.held, gsOperandsNamed(o, 1, symmetric), "Gauss-Seidel")
+                 == GraphMove::recapture;
+    }
     if (recapture)
     {
         if (c.exec)
@@ -412,7 +463,8 @@ static void deviceSymGaussSeidelGraph(
         c.tol = tol; c.relTol = relTol; c.maxIter = maxIter; c.minIter = minIter;
         c.sweepsPer = sweepsPer; c.symmetric = symmetric;
         c.ops = &o;
-        c.opsGeneration = opsGeneration;
+        c.body = body;
+        c.held = gsOperandsNamed(o, 1, symmetric);
     }
     cudaCheck(cudaGraphLaunch(c.exec, cudaStreamPerThread), "gs graph launch");       // replay: loop runs to its stop on-device
     // read 2 of 2: the report. The host loop paid a blocking read once per sweep.
@@ -427,6 +479,8 @@ static void deviceSymGaussSeidelGraph(
     };
     deviceReadValues(repV, 2);
     perf = {initRes, finalRes, nIter};
+    // the read waited for the graph; every later use of these blocks is queued after it on this stream
+    gsOperandsPark(o);
     if (std::getenv("BRAE_GS_DEBUG"))
         std::printf("    GS[dev] init=%.4e final=%.4e sweeps=%d (relTol=%.2g nSweeps=%d)\n", initRes, finalRes, nIter, relTol, sweepsPer);
 }
@@ -489,8 +543,9 @@ struct GSFusedGraphCache
     scalar tol = -1, relTol = -1;
     int    maxIter = -1, minIter = -1, sweepsPer = -1;
     bool   symmetric = true;
-    const GSOperandSet* ops = nullptr;     // the mesh's operand set the capture baked, and its generation
-    unsigned long long opsGeneration = 0;
+    const GSOperandSet* ops = nullptr;     // the mesh's operand set the capture baked, the WHILE node's body, and what it names
+    cudaGraph_t body = nullptr;
+    GraphBuffers held;
     DeviceBuffer<scalar> gNormF, gInit, gRes, gFinal;                          // [nComp]
     DeviceBuffer<int>    gIter, gActive;                                       // [nComp]
     ~GSFusedGraphCache()
@@ -525,7 +580,9 @@ static void deviceSymGaussSeidelGraphFused(
     cudaMemcpyAsync(o.gsLower.data(), A0.lower, nF*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
     scalar nfH[GS_FUSED_MAX];
     DeviceLduView sA[GS_FUSED_MAX];
+    // the padding zeroed, so no word of the struct but its pointers can read as a device address (graphRelocateStructsOf)
     GSFusedOperands ops;
+    std::memset(static_cast<void*>(&ops), 0, sizeof ops);
     ops.nComp = nComp;
     ops.active = c.gActive.data();
     for (int k = 0; k < nComp; ++k)
@@ -555,7 +612,6 @@ static void deviceSymGaussSeidelGraphFused(
         gsLevelCellsRefresh(sA[k], o.gsB[k], lv, o.cc[k], symmetric);
         ccp[k] = &o.cc[k];
     }
-    const unsigned long long opsGeneration = gsOperandsGeneration(o);
     // every component's initial residual, one read (sync 1 of 2); this also pre-sizes the scratch
     DeviceBuffer<scalar>* rk[GS_FUSED_MAX] = {};
     for (int k = 0; k < nComp; ++k)
@@ -582,7 +638,11 @@ static void deviceSymGaussSeidelGraphFused(
         activeH[k] = (initH[k] < tol && minIter <= 0) ? 0 : 1;      // the scalar graph's early-out, per component
         nActive += activeH[k];
     }
-    if (nActive == 0) return;
+    if (nActive == 0)
+    {
+        gsOperandsPark(o);
+        return;
+    }
     cudaMemcpyAsync(c.gActive.data(), activeH, nComp*sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread);
     cudaMemsetAsync(c.gIter.data(), 0, nComp*sizeof(int), cudaStreamPerThread);
     cudaMemcpyAsync(c.gFinal.data(), c.gInit.data(), nComp*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
@@ -590,8 +650,13 @@ static void deviceSymGaussSeidelGraphFused(
     bool same = c.exec && c.nComp == nComp && c.tol == tol && c.relTol == relTol && c.maxIter == maxIter
              && c.minIter == minIter && c.sweepsPer == sweepsPer && c.symmetric == symmetric
              && c.scratchEpoch == epoch && c.owner == (const void*)A0.owner && c.nC == nC && c.nF == nF
-             && c.addressingId == A0.addressingId && c.ops == &o && c.opsGeneration == opsGeneration;
+             && c.addressingId == A0.addressingId && c.ops == &o;
     for (int k = 0; k < nComp; ++k) same = same && c.psiKey[k] == (const void*)comps[k].psi->data();
+    if (same)
+    {
+        same = graphRelocate({c.graph, c.body}, c.exec, c.held, gsOperandsNamed(o, nComp, symmetric), "fused Gauss-Seidel")
+            != GraphMove::recapture;
+    }
     if (!same)
     {
         if (c.exec)
@@ -643,7 +708,8 @@ static void deviceSymGaussSeidelGraphFused(
         c.tol = tol; c.relTol = relTol; c.maxIter = maxIter; c.minIter = minIter;
         c.sweepsPer = sweepsPer; c.symmetric = symmetric;
         c.ops = &o;
-        c.opsGeneration = opsGeneration;
+        c.body = body;
+        c.held = gsOperandsNamed(o, nComp, symmetric);
     }
     cudaCheck(cudaGraphLaunch(c.exec, cudaStreamPerThread), "gs fused graph launch");
     scalar finH[GS_FUSED_MAX];
@@ -660,6 +726,7 @@ static void deviceSymGaussSeidelGraphFused(
     deviceReadValues(repV, 2*nComp);
     for (int k = 0; k < nComp; ++k)
         if (activeH[k]) perf[k] = {initH[k], finH[k], iterH[k]};
+    gsOperandsPark(o);
 }
 #endif // CUDART_VERSION >= 13000
 
