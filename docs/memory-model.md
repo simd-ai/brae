@@ -35,7 +35,25 @@ and reuses it — a device buffer, the AMG hierarchy, a captured CUDA graph.
 
 ## Memory switches
 
-`src/cuda/memx.cuh` holds the memory switches the device pool, the boundary uploads, the wall data and the AMG read.
-Every public solver runs with all of them off: none sets a memory profile, and `BRAE_MEMX_PROFILE` is `off` unless set.
-A switch decides whether it covers the case before it changes anything, and a forced switch on a case it does not
-cover is refused by name.
+`src/cuda/memx.cuh` holds the memory switches. Every public solver registers the memory profile `single`
+(`src/applications/solvers/common/memory_profile_single.cuh`), so the switches below are on by default. None changes a
+computed value: each has a gate that compares every written file, byte for byte, with the switch off.
+
+| switches | simpleFoam | pimpleFoam | rhoSimpleFoam | interFoam | rhoCentralFoam |
+|---|---|---|---|---|---|
+| device pool on shared slabs (`ALLOC_SPLIT`) | on | on | on | on | on |
+| idle blocks back to the driver at each step's end (`POOL_TRIM`) | | on | | | on |
+| pressure AMG-PCG work space (`AMG_LEAN_SCRATCH`, `PAMG_RESIDUAL`, `PAMG_NO_RESTRICT`) | on | on | on | on | |
+| finest AMG rows without their source list (`PRESS_FINE_SRC`) | on | on | on | | |
+| PCG graph on the solver's own pressure buffers (`PRESS_FEED`) | on | on | on | | |
+| Gauss-Seidel descending walk and residual (`GS_LEAN_LEVELS`, `GS_LEAN_NORM`) | on | on | on | on | on |
+| unread persistent buffers (`FIELDS_*`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
+| turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
+| momentum temporaries, grad(p), the momentum matrix, grad(U) (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
+
+- `BRAE_MEMX_PROFILE=off` turns every switch off. Use it to rule the switches out when troubleshooting.
+- `BRAE_MEMX_<NAME>=0` turns one switch off. `=1` forces one; a forced switch on a case it does not cover is refused by
+  name.
+- A switch decides whether it covers the case before it changes anything. Where it does not (`MOM3_GRADP` on a cyclic or
+  AMI mesh, for example) it stays off and says so.
+- `BRAE_MEMX_VERBOSE=1` prints every switch a run takes.
