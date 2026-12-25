@@ -168,9 +168,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             58-76): refused by name
   fvSolution-scopedKeyword  a quoted keyword holding a `/`, the entry at that path (entryIO.C:286-430):
                             `"divSchemes/div(phi,U)"` upwind, `"relaxationFactors/equations/U" 0.5` (relax), `"SIMPLE/
-                            consistent" no`, `"relaxationFactors/fields/p" 0.3` (newPath, its dictionary made), the path
-                            from inside relaxationFactors (inBlock) and from SIMPLE by `..` (parent), a block at the path
-                            merged (blockValue); pimpleFoam `"PIMPLE/nCorrectors" 1`, and from inside a PIMPLE by `..`.
+                            consistent" no` (p and U relaxed by scoped keywords), `"relaxationFactors/fields/p" 0.3`
+                            (newPath, its dictionary made), the path from inside relaxationFactors (inBlock) and from
+                            SIMPLE by `..` (parent), a block at the path merged (blockValue); pimpleFoam `"PIMPLE/nCorrectors" 1`, and from inside a PIMPLE by `..`.
                             Wrong: the file without it. protect: the replacement under protect, wrong: taken.
                             overwriteBlock: `"relaxationFactors/equations" { U 0.5; }` under overwrite, wrong: merged.
                             madeExists: `"_a/../relaxationFactors/equations/U"`, whose search fails and whose made path
@@ -189,8 +189,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   fvSolution-oneEntrySemicolon  `#default;` and `#overwrite ;`: the `;` skipped, the next entry read under the mode
                             (entryIO.C:40-54). Wrong: the mode spent on the `;`. brace (stop): `#default }`, "Unexpected '}'
                             while reading dictionary entry" (inputMode.C:139-145)
-  fvSolution-caretReference  `tolerance $^_t`, the top level's _t, beside a nearer _t (shadow), and `$^_d;` at a keyword
-                            (dictionarySearch.C:315-350). Wrong: the fixture's tolerance, the nearer _t, no k
+  fvSolution-caretReference  `U $^_u`, the top level's _u, beside a nearer _u (shadow), and `$^_d;` at a keyword
+                            (dictionarySearch.C:315-350). Wrong: the fixture's U, the nearer _u, no k
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -800,8 +800,11 @@ def b_scoped_keyword(fx, base):
         return arms
     half = '"relaxationFactors/equations/U" 0.5;\n'
     eq = 'relaxationFactors { equations { U 0.5; ".*" 0.9; } }\n'
+    # SIMPLE's p unrelaxed under `consistent no` diverges in both codes (rows_smisc.py)
+    stable = '"relaxationFactors/fields/p" 0.3;\n"relaxationFactors/equations/U" 0.7;\n'
     arms += [system_arm('relax', 'U', {'fvSolution': v + half}, {'fvSolution': v}),
-             system_arm('simple', 'U', {'fvSolution': v + '"SIMPLE/consistent" no;\n'}, {'fvSolution': v}),
+             system_arm('simple', 'U', {'fvSolution': v + stable + '"SIMPLE/consistent" no;\n'},
+                        {'fvSolution': v + stable}),
              system_arm('newPath', 'U', {'fvSolution': v + '"relaxationFactors/fields/p" 0.3;\n'}, {'fvSolution': v}),
              system_arm('inBlock', 'U', {'fvSolution': v + 'relaxationFactors { "equations/U" 0.5; }\n'},
                         {'fvSolution': v}),
@@ -829,7 +832,7 @@ def b_scoped_keyword_refused(fx, base):
             refusal_arm('later', {'fvSolution': v + '_u 0.9;\n"/_u" 0.5;\nrelaxationFactors { equations { U $_u; } }\n'},
                         r'`\$_u` names _u, which a scoped keyword writing _u changes before the reference'),
             refusal_arm('body', {'fvSolution': v + '_d { "equations/U" 0.5; }\nrelaxationFactors { $_d; }\n'},
-                        r'`\$_d` substitutes a block whose body holds the scoped keyword "equations/U"'),
+                        r'`\$_d` names _d, which a scoped keyword writing _d/equations/U changes before the reference'),
             stop_arm('nonDictionary', 'U', {'fvSolution': v + '"SIMPLE/consistent/x" 1;\n'},
                      r"Cannot create sub-dictionary entry 'consistent'",
                      'the path runs through the value consistent')]
@@ -894,14 +897,15 @@ def b_one_entry_semicolon(fx, base):
 
 
 def b_caret_reference(fx, base):
-    """`$^name`, the top level's entry (dictionarySearch.C:315-350). Wrong: the nearer entry, or none"""
+    """`$^name`, the top level's entry (dictionarySearch.C:315-350), U's relaxation from it. Wrong: the fixture's U, the
+    nearer _u, no k"""
     v = solution(fx)
-    ptol = '"(p|pFinal)" { solver GAMG; smoother GaussSeidel; tolerance 1e-12;'
     top = lambda t, entry: one(t, 'solvers\n{\n', entry + 'solvers\n{\n')
-    t = top(v, '_t 1e-03;\n')
-    return [system_arm('value', 'p', {'fvSolution': one(t, ptol, ptol.replace('1e-12', '$^_t'))}, {'fvSolution': v}),
-            system_arm('shadow', 'p', {'fvSolution': one(t, ptol, ptol.replace('tolerance 1e-12', '_t 1e-12; tolerance $^_t'))},
-                       {'fvSolution': one(t, ptol, ptol.replace('tolerance 1e-12', '_t 1e-12; tolerance $_t'))}),
+    t = top(v, '_u 0.5;\n')
+    eq = 'relaxationFactors { equations { U 0.9;'
+    near = 'relaxationFactors { _u 0.7; equations { U %s;'
+    return [system_arm('value', 'U', {'fvSolution': one(t, eq, eq.replace('0.9', '$^_u'))}, {'fvSolution': v}),
+            system_arm('shadow', 'U', {'fvSolution': one(t, eq, near % '$^_u')}, {'fvSolution': one(t, eq, near % '$_u')}),
             system_arm('keyword', 'k', {'fvSolution': one(top(v, '_d { k 0.5; }\n'), 'equations { U 0.9;',
                                                           'equations { U 0.9; $^_d;')},
                        {'fvSolution': v})]
