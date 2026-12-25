@@ -535,6 +535,256 @@ void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::s
     }
 }
 
+template <class T>
+T v2CellValue(const FieldData<T>& fd, label c)
+{
+    return (fd.internalUniform || fd.internalField.empty()) ? fd.internalUniformValue
+                                                             : fd.internalField[static_cast<std::size_t>(c)];
+}
+
+// the face's value as OpenFOAM's dictionary constructor leaves it: the `value` entry, else `fallback` (the cells, or the ref)
+template <class T>
+T v2StartValue(const PatchFieldData<T>& b, label i, const T& fallback)
+{
+    if (!b.hasValueEntry)
+    {
+        return fallback;
+    }
+    return (b.valueUniform || b.values.empty()) ? b.uniformValue : b.values[static_cast<std::size_t>(i)];
+}
+
+template <class T>
+T v2RefValue(const PatchFieldData<T>& b, label i)
+{
+    return (b.inletUniform || b.inletValues.empty()) ? b.inletUniformValue : b.inletValues[static_cast<std::size_t>(i)];
+}
+
+inline bool v2Same(scalar a, scalar b)
+{
+    return std::fabs(a - b) <= scalar(1e-12) * std::max(std::fabs(a), std::fabs(b));
+}
+
+inline bool v2Same(const vector& a, const vector& b)
+{
+    return v2Same(a.x, b.x) && v2Same(a.y, b.y) && v2Same(a.z, b.z);
+}
+
+// Does any face start off its cell (withRef: or off its ref slot)? The face's start is the file's value, else the cells
+// (inletOutletFvPatchField.C:81-84, outletInletFvPatchField.C:81-84), else the ref (freestreamVelocity...C:57-60)
+template <class T>
+bool v2StartOff(const FieldData<T>& fd, const PatchFieldData<T>& b, const PatchInfo& p, const std::vector<label>& owner,
+                bool againstCells, bool againstRef, bool refWithoutValue)
+{
+    for (label i = 0; i < p.size; ++i)
+    {
+        const T cell = v2CellValue(fd, owner[static_cast<std::size_t>(p.start + i)]);
+        const T ref = b.hasInletValue ? v2RefValue(b, i) : cell;
+        const T v = v2StartValue(b, i, refWithoutValue ? ref : cell);
+        if ((againstCells && !v2Same(v, cell)) || (againstRef && !v2Same(v, ref)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Conditions simpleFoam's bc rows measured this driver running off OpenFOAM, refused by name; the default path runs each.
+// CONTROL BRAE_CONTROL_V2_UNVALIDATED_UNREFUSED=1: run them, as before
+void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, const FoamDict& turbProps,
+                         const FoamDict& fvSolution, std::vector<std::string>& blockers)
+{
+    if (std::getenv("BRAE_CONTROL_V2_UNVALIDATED_UNREFUSED"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_UNVALIDATED_UNREFUSED INJECTED: the conditions this driver runs off "
+                    "OpenFOAM are run; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+        return;
+    }
+    const std::string tail = "; the default simpleFoam path runs it.";
+    const bool ras = turbProps.wordOr("simulationType", "laminar") == "RAS";
+    const std::string model = ras ? turbulenceModelWord(turbProps.subDict("RAS"), "RASModel") : std::string("laminar");
+    const bool sst = model == "kOmegaSST" || model == "kOmegaSSTLM";
+    const std::string second = sst ? "omega" : "epsilon";
+
+    for (const PatchInfo& p : m.patches())
+    {
+        if (p.type == "wedge")
+        {
+            blockers.push_back("patch `" + p.name + "` is a wedge, which this driver runs off OpenFOAM's rotation of the "
+                               "two sides (wedgeFvPatchField.C:121-165)" + tail);
+        }
+    }
+
+    // fvMatrix::relax returns at a factor <= 0 (fvMatrix.C:1104); a case naming one was measured off OpenFOAM here
+    scalar relaxU = 1.0, relaxP = 1.0;
+    if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
+    {
+        if (const FoamDict* eq = rf->subDict("equations"))
+        {
+            relaxU = eq->scalarOr("U", eq->scalarOr("default", relaxU));
+        }
+        if (const FoamDict* fl = rf->subDict("fields"))
+        {
+            relaxP = fl->scalarOr("p", fl->scalarOr("default", relaxP));
+        }
+    }
+    if (relaxU <= 0.0)
+    {
+        blockers.push_back("relaxationFactors gives U's equation the factor " + std::to_string(relaxU)
+                           + ", which OpenFOAM solves unrelaxed (fvMatrix.C:1104) and this driver runs off it" + tail);
+    }
+
+    const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
+    const std::string dir = caseDir + "/" + resolveStartTime(caseDir, controlDict).name + "/";
+    const auto patchOf = [&](const std::string& name) -> const PatchInfo*
+    {
+        for (const PatchInfo& p : m.patches())
+        {
+            if (p.name == name)
+            {
+                return &p;
+            }
+        }
+        return nullptr;
+    };
+    const auto refuse = [&](const std::string& field, const std::string& patch, const std::string& type,
+                            const std::string& why)
+    {
+        blockers.push_back(field + " patch '" + patch + "' is `" + type + "`" + why + tail);
+    };
+
+    if (fileExists(dir + "U"))
+    {
+        const FieldData<vector> fd = readField<vector>(dir + "U");
+        for (const PatchFieldData<vector>& b : fd.boundary)
+        {
+            const PatchInfo* p = patchOf(b.name);
+            const std::string t = b.genericType.empty() ? b.type : b.genericType;
+            if (t == "fixedNormalInletOutletVelocity" || t == "fixedNormalSlip" || t == "partialSlip"
+                || t == "permeableAlphaPressureInletOutletVelocity" || t == "pressureInletOutletParSlipVelocity"
+                || t == "uniformInletOutlet" || t == "freestream")
+            {
+                refuse("U", b.name, t, ", which this driver runs off OpenFOAM");
+            }
+            else if (b.hasValueEntry && t == "atmBoundaryLayerInletVelocity")
+            {
+                refuse("U", b.name, t, " with a `value` entry, which this driver runs off OpenFOAM");
+            }
+            // their dictionary constructors keep the `value` until the first update (rotatingWallVelocity...C:63,
+            // uniformNormalFixedValue...C:60, uniformMixed...C:111, uniformFixedGradient...C:74); this driver evaluates them
+            else if (b.hasValueEntry && (t == "rotatingWallVelocity" || t == "uniformNormalFixedValue" || t == "uniformMixed"
+                                    || t == "uniformFixedGradient" || t == "cylindricalInletVelocity"
+                                    || t == "swirlInletVelocity"))
+            {
+                refuse("U", b.name, t, " with a `value`, which OpenFOAM keeps until the first update and this driver "
+                                       "replaces at the start");
+            }
+            // valueFraction 0 at construction (outletInletFvPatchField.C:79): this driver starts the face fixedValue
+            else if (t == "outletInlet" && ras && p && v2StartOff(fd, b, *p, m.owner(), true, true, false))
+            {
+                refuse("U", b.name, t, " starting off its cells or its outletValue, where OpenFOAM's start is the value "
+                                       "at valueFraction 0 and this driver's is not");
+            }
+            // ...and the SST's first correctNut reads grad(U) through that start (kOmegaSSTBase.C:130-132)
+            else if (sst && (t == "inletOutlet" || t == "pressureInletOutletVelocity")
+                     && p && v2StartOff(fd, b, *p, m.owner(), true, false, false))
+            {
+                refuse("U", b.name, t, " starting off its cells under " + model + ", whose first grad(U) OpenFOAM takes "
+                                       "at valueFraction 0 and this driver does not");
+            }
+            // valueFraction 1 at construction, on freestreamValue (freestreamVelocityFvPatchVectorField.C:55-60)
+            else if (sst && t == "freestreamVelocity" && p && v2StartOff(fd, b, *p, m.owner(), false, true, true))
+            {
+                refuse("U", b.name, t, " starting off its freestreamValue under " + model + ", whose first grad(U) "
+                                       "OpenFOAM takes from freestreamValue and this driver from the value");
+            }
+        }
+    }
+
+    if (fileExists(dir + "p"))
+    {
+        const FieldData<scalar> fd = readField<scalar>(dir + "p");
+        for (const PatchFieldData<scalar>& b : fd.boundary)
+        {
+            const PatchInfo* p = patchOf(b.name);
+            const std::string t = b.genericType.empty() ? b.type : b.genericType;
+            if (t == "fixedFluxExtrapolatedPressure" || t == "uniformTotalPressure"
+                || t == "uniformDensityHydrostaticPressure")
+            {
+                refuse("p", b.name, t, ", which this driver runs off OpenFOAM");
+            }
+            else if (b.hasValueEntry && (t == "uniformMixed" || t == "uniformFixedGradient"))
+            {
+                refuse("p", b.name, t, " with a `value`, which OpenFOAM keeps until the first update and this driver "
+                                       "replaces at the start");
+            }
+            else if (t == "outletInlet" && p && v2StartOff(fd, b, *p, m.owner(), true, true, false))
+            {
+                refuse("p", b.name, t, " starting off its cells or its outletValue, where OpenFOAM's start is the value "
+                                       "at valueFraction 0 and this driver's is not");
+            }
+            // p.relax() assigns the patches too (GeometricField.C:1089-1095), so a face that turns leaves at the blend
+            else if (t == "outletInlet" && relaxP < 1.0)
+            {
+                refuse("p", b.name, t, " under the p field factor " + std::to_string(relaxP) + ", which this driver runs "
+                                       "off OpenFOAM");
+            }
+        }
+    }
+
+    if (ras && model != "SpalartAllmaras")
+    {
+        for (const std::string& f : {std::string("k"), second})
+        {
+            if (!fileExists(dir + f))
+            {
+                continue;
+            }
+            const FieldData<scalar> fd = readField<scalar>(dir + f);
+            for (const PatchFieldData<scalar>& b : fd.boundary)
+            {
+                const PatchInfo* p = patchOf(b.name);
+                const std::string t = b.genericType.empty() ? b.type : b.genericType;
+                if (t == "freestream")
+                {
+                    refuse(f, b.name, t, ", which this driver runs off OpenFOAM");
+                }
+                else if (b.hasValueEntry && (t == "atmBoundaryLayerInletK" || t == "atmBoundaryLayerInletEpsilon"
+                                        || t == "atmBoundaryLayerInletOmega"))
+                {
+                    refuse(f, b.name, t, " with a `value` entry, which this driver runs off OpenFOAM");
+                }
+                else if (t == "outletInlet" && p && v2StartOff(fd, b, *p, m.owner(), true, true, false))
+                {
+                    refuse(f, b.name, t, " starting off its cells or its outletValue, where OpenFOAM's start is the "
+                                         "value at valueFraction 0 and this driver's is not");
+                }
+                // the viscous branch below yPlusLam, and no G there (epsilonWallFunctionFvPatchScalarField.C:242-247, :338)
+                else if (t == "epsilonWallFunction" && b.epsLowRe)
+                {
+                    refuse(f, b.name, t, " with lowReCorrection, which this driver runs off OpenFOAM");
+                }
+            }
+        }
+    }
+
+    // realizableKE assigns nut = rCmu*k^2/epsilon on every face, rCmu from the patch's own grad(U) (realizableKE.C:83);
+    // this driver gives a calculated patch the cell's
+    if (model == "realizableKE" && fileExists(dir + "nut"))
+    {
+        const FieldData<scalar> fd = readField<scalar>(dir + "nut");
+        for (const PatchFieldData<scalar>& b : fd.boundary)
+        {
+            const PatchInfo* p = patchOf(b.name);
+            if (p && p->type != "wall" && (b.genericType.empty() ? b.type : b.genericType) == "calculated")
+            {
+                refuse("nut", b.name, "calculated", " under realizableKE, whose rCmu*k^2/epsilon on the patch this driver "
+                                              "does not evaluate");
+            }
+        }
+    }
+}
+
 } // namespace
 
 
@@ -1340,6 +1590,7 @@ int runSimpleFoamV2(const std::string& caseDir)
     DeviceBuffer<label>  spaldingIsWall;
     DeviceBuffer<scalar> spaldingY;
     SpaldingFaceControls spaldingControls;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face
+    NutWallFaceCoeffs nutFaceCo;   // each nut wall function patch's own Cmu, kappa, E and nutUBlended's n, per boundary face
     std::string secondField = "epsilon";
     KOmegaSSTCoeffs sstCoeffs;
     KEpsilonCoeffs  keCoeffs;
@@ -1383,21 +1634,22 @@ int runSimpleFoamV2(const std::string& caseDir)
             dsp.kappa = keCoeffs.kappa;
             dsp.E     = keCoeffs.E;
             deviceBoundaryNutSpalding(dbU, bndIsWall, bndY, gf.Ux, gf.Uy, gf.Uz,
-                                      dNut, nu, dsp, nb, spaldingControls, nullptr, nullptr);
+                                      dNut, nu, dsp, nb, spaldingControls, nullptr, nullptr, &nutFaceCo);
         }
         else if (!saModel && v2NutWall == NutWall::Blended)
             deviceBoundaryNutBlended(dbU, bndIsWall, bndY, gf.Ux, gf.Uy, gf.Uz, dNut, nu,
-                                     keCoeffs.kappa, keCoeffs.E, nb, nullptr, nullptr);
+                                     keCoeffs.kappa, keCoeffs.E, nb, nullptr, nullptr, &nutFaceCo);
         else if (!saModel && v2NutWall == NutWall::NutU)
             deviceBoundaryNutU(dbU, bndIsWall, bndY, gf.Ux, gf.Uy, gf.Uz, dNut, nu,
-                               keCoeffs.kappa, keCoeffs.E, nb, nullptr, nullptr);
+                               keCoeffs.kappa, keCoeffs.E, nb, nullptr, nullptr, WallBlender{}, &nutFaceCo);
         else if (!saModel)
         deviceBoundaryNut(dbNut, bndIsWall, bndY, dK, dNut, nu, nb,
                           keCoeffs, atmNutk,
                           /*nuFace*/nullptr,
                           keNut ? &nutCalcMask : nullptr,
                           keNut ? &nutKb : nullptr,
-                          keNut ? &nutEb : nullptr);
+                          keNut ? &nutEb : nullptr,
+                          WallBlender{}, &nutFaceCo);
         // nutLowReWallFunction: calcNut() is Zero UNCONDITIONALLY on every model. The k-based branch
         // above still runs in full so the calculated/inlet faces keep their values; only the WALL faces
         // are then zeroed, which is what OpenFOAM writes there.
@@ -1636,6 +1888,58 @@ int runSimpleFoamV2(const std::string& caseDir)
                         (double)atmNutk.z0, atmNutk.boundNut ? "true" : "false");
         selectNutWall(nutFd, fvp, saModel, saModel ? "SpalartAllmaras" : (sstModel ? "kOmegaSST" : "kEpsilon"),
                       v2NutWall, atmNutk);
+        // each nut wall's own Cmu, kappa, E (wallFunctionCoefficients.C:73-78) and nutUBlended's n, as the default path's;
+        // CONTROL BRAE_CONTROL_V2_NUT_FACE_COEFFS_MODEL=1: the model's on every wall, as before
+        if (std::getenv("BRAE_CONTROL_V2_NUT_FACE_COEFFS_MODEL"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_NUT_FACE_COEFFS_MODEL INJECTED: the nut wall functions take the model's "
+                        "Cmu, kappa and E on every wall; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else if (!saModel)
+        {
+            std::vector<scalar> fCmu25, fKappa, fE, fYpl, fN;
+            WallFunctionCoeffs modelWc;
+            modelWc.Cmu = keCoeffs.Cmu;
+            modelWc.kappa = keCoeffs.kappa;
+            modelWc.E = keCoeffs.E;
+            const scalar modelCmu25 = std::pow(modelWc.Cmu, 0.25);
+            const scalar modelYpl = modelWc.yPlusLam();
+            bool facesAreModel = true;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const WallFunctionCoeffs& nwc = nutF.boundary[pi]->wallCoeffs();
+                const NutWallLawSpec* law = nutF.boundary[pi]->nutWallLaw();
+                const scalar n = (law && law->kind == static_cast<int>(NutWall::Blended)) ? law->blendN : scalar(4);
+                const scalar c25 = std::pow(nwc.Cmu, 0.25);
+                const scalar ypl = nwc.yPlusLam();
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    fCmu25.push_back(c25);
+                    fKappa.push_back(nwc.kappa);
+                    fE.push_back(nwc.E);
+                    fYpl.push_back(ypl);
+                    fN.push_back(n);
+                }
+                if (fvp[pi].size > 0)
+                {
+                    facesAreModel = facesAreModel && c25 == modelCmu25 && nwc.kappa == modelWc.kappa && nwc.E == modelWc.E
+                                    && ypl == modelYpl && n == scalar(4);
+                }
+            }
+            if (!fCmu25.empty() && !facesAreModel)
+            {
+                nutFaceCo.Cmu25.copyFrom(fCmu25);
+                nutFaceCo.kappa.copyFrom(fKappa);
+                nutFaceCo.E.copyFrom(fE);
+                nutFaceCo.yPlusLam.copyFrom(fYpl);
+                nutFaceCo.blendedN.copyFrom(fN);
+            }
+        }
         kF.evaluateBoundary();
         if (!saModel) epsF.evaluateBoundary();
         nutF.evaluateBoundary();
@@ -2765,6 +3069,19 @@ int runSimpleFoamV2(const std::string& caseDir)
             deviceBCValue(dbU.comp[1], gf.Uy, fsUb[1]);
             deviceBCValue(dbU.comp[2], gf.Uz, fsUb[2]);
         };
+    }
+
+    // after every refusal above, so a case they name keeps their message
+    {
+        std::vector<std::string> unvalidated;
+        refuseV2Unvalidated(caseDir, m, turbProps, fvSolution, unvalidated);
+        if (!unvalidated.empty())
+        {
+            std::string msg = "brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1) refuses this case:\n";
+            for (const std::string& b : unvalidated) msg += "  - " + b + "\n";
+            msg += "Unset BRAE_SIMPLEFOAM_V2 to run the default simpleFoam path.";
+            throw std::runtime_error(msg);
+        }
     }
 
     // ---- the SIMPLE loop ---------------------------------------------------------------------

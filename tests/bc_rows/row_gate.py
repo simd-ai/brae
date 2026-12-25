@@ -393,6 +393,14 @@ def main():
                 fb is not None and (arm['patch'] is None or arm['patch'] in fb))
             ok1 = foam(of_r, fx['app'], log=tag + ' OpenFOAM restart')
             ok2 = brae(br_r, tag + ' brae restart')
+            # `restart_refused_under` (VAR, regex): under VAR=1 brae must refuse the restart by name, its first run being right
+            r_under = arm.get('restart_refused_under')
+            if r_under and os.environ.get(r_under[0]) == '1':
+                text = open(os.path.join(br_r, 'brae.log'), errors='replace').read()
+                hit = re.search(r_under[1], text)
+                said = hit.group(0)[:300] if hit else ('brae restarted to step %d' % steps if ok2 else 'brae stopped without it')
+                say('%s: REFUSAL brae refuses the restart and names it' % tag, ok1 and not ok2 and hit is not None, said)
+                continue
             say('%s: RESTART both codes restart from their own write at step %d' % (tag, restart), ok1 and ok2)
             if ok1 and ok2:
                 dr, wr, _ = compare(os.path.join(br_r, t_end), os.path.join(of_r, t_end), names, arm['patch'])
