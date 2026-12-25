@@ -350,6 +350,8 @@ struct AMGData {
     std::vector<DeviceBuffer<float>> fDiag, fUpper, fLower;     // FP32 matrices per grid
     std::vector<DeviceBuffer<float>> vAxF, vRF, vXF, vBF;       // FP32 V-cycle work vectors per grid
     bool fp32Alloc = false;
+    // the V-cycle in FP64 whatever BRAE_AMG_FP32 says, for a caller set before its first solve (amgSinglePrecisionCycle)
+    bool doubleCycle = false;
     // THE FINE COEFFICIENTS THE COARSE MATRICES WERE LAST BUILT FROM (amgGalerkinKept), for a caller whose
     // matrix often comes back the same -- a PISO corrector after the first in a step solves the first one's
     // matrix (amgFineCompare has the measurement). keptDiffers is the comparison's answer on the device.

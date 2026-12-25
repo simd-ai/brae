@@ -3091,6 +3091,15 @@ int runSimpleFoamV2(const std::string& caseDir)
             in.maxIterP = static_cast<int>(sp->scalarOr("maxIter", 1000));
             in.minIterP = static_cast<int>(sp->scalarOr("minIter", 0));
         }
+        // p's V-cycle in double, as OpenFOAM's GAMG runs: the single one rounds a 1e-11 change in the far-field nut on
+        // airFoil2D into 2.8e-08 in U where OpenFOAM moves 1.1e-11. CONTROL BRAE_CONTROL_V2_AMG_FP32=1: single, as before
+        in.amgDoubleCycle = std::getenv("BRAE_CONTROL_V2_AMG_FP32") == nullptr;
+        if (!in.amgDoubleCycle)
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_AMG_FP32 INJECTED: p's AMG V-cycle runs in single precision; this run's "
+                        "numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
         // k and epsilon take their own entry, which in most tutorials is the same regex key as U's.
         // The TRANSPORTED field's own entry, not the literal "k". SpalartAllmaras has no k, so this
         // block was skipped entirely on an SA case and tolerance, relTol and the smoothSolver selection

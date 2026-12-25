@@ -104,6 +104,8 @@ struct StepInput
     // step cannot derive it -- it sees a DeviceMesh, from which a patch TYPE cannot be recovered.
     int    solutionD[3] = {1, 1, 1};
     scalar tolP = 1e-10, relTolP = 0.0;
+    // p's AMG V-cycle in FP64 (AMGData::doubleCycle), set on the hierarchy when it is built
+    bool amgDoubleCycle = false;
     // PER FIELD, because lduMatrix::solver::readControls (lduMatrixSolver.C:190-208) reads minIter and
     // maxIter out of THAT field's own solver sub-dictionary, defaulting to 0 and
     // lduMatrix::defaultMaxIter = 1000 (lduMatrix.H:125). There used to be ONE maxIter here, read from

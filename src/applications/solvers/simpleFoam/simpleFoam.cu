@@ -377,6 +377,7 @@ Residuals simpleStep(
             w.amg = in.amgCacheDir.empty()
                   ? buildAMG(ownInt, neiInt, fw, dm.nCells)
                   : buildOrLoadAMG(ownInt, neiInt, fw, dm.nCells, in.amgCacheDir, true);
+            w.amg.doubleCycle = in.amgDoubleCycle;
             w.amgBuilt = true;
         }
         amgGalerkin(w.amg, diagC, P.upper, P.lower);
