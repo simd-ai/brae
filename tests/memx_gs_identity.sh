@@ -78,7 +78,8 @@ mkdir -p "$S"
 cp -r "$SRC/0" "$SRC/constant" "$SRC/system" "$S/"
 refine "$S/system/blockMeshDict" 5 || { echo "FAIL: refine"; exit 1; }
 ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh"; exit 1; }
-edit "$S/system/controlDict" deltaT 2e-05 endTime 0.0002 adjustTimeStep no writeControl timeStep writeInterval 10 purgeWrite 0
+# the refined mesh diverges at its tenth step of 2e-05 (CFL)
+edit "$S/system/controlDict" deltaT 2e-06 endTime 2e-05 adjustTimeStep no writeControl timeStep writeInterval 10 purgeWrite 0
 # U and UFinal by GaussSeidel, k and epsilon by symGaussSeidel: the case's (U|k|epsilon) entries made explicit
 python3 - "$S/system/fvSolution" << 'PY2'
 import re, sys
