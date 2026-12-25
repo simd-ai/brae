@@ -630,6 +630,48 @@ void readerLegs()
         return readDict(spentNot + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
             ->scalarOr("U", -1) == 0.5;
     });
+    // an #eval's `$_a` expanded where `_r` is read (evalEntry.C:105): 0.5, where the use site's `_a` gives 0.7
+    for (const std::string ev : {"#eval #{ $_a*2 #}", "#eval{ $_a*2 }"})
+    {
+        const std::string shadow = caseWith("p43", {{"fvSolution", SOLUTION + "_a 0.25;\n_r " + ev + ";\n"
+            "relaxationFactors { _a 0.35; equations { \".*\" $_r; } }\n"}});
+        guarded("p43 `$_r` of `_r " + ev + "` beside a nearer `_a`", false, [&]()
+        {
+            return readDict(shadow + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+                ->scalarOr("k", -1) == 0.5;
+        });
+    }
+    // each one-entry mode spent on the next word, and one ending an included file reads nothing (entryIO.C:162-170)
+    const std::string chain = caseWith("p44", {{"fvSolution", SOLUTION + "#default #merge #include \"p44_extra\"\n"},
+                                               {"p44_extra", "relaxationFactors { equations { U 0.5; } }\n"}});
+    guarded("p44 `#default #merge #include` merges the included block", false, [&]()
+    {
+        return readDict(chain + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("U", -1) == 0.5;
+    });
+    const std::string ends = caseWith("p45", {{"fvSolution", SOLUTION + "#include \"p45_extra\"\n"
+                                               "relaxationFactors { equations { U 0.5; } }\n"}, {"p45_extra", "#default\n"}});
+    guarded("p45 an included file ending in `#default` leaves the next block merged", false, [&]()
+    {
+        return readDict(ends + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("U", -1) == 0.5;
+    });
+    // `$_n {` writes the block `_base`, which `$_base;` merges in (entryIO.C:239-256)
+    const std::string named = caseWith("p46", {{"fvSolution", SOLUTION + "_n _base;\n"
+        "relaxationFactors { $_n { equations { k 0.5; } } $_base; }\n"}});
+    guarded("p46 `$_base;` of a block `$_n {` wrote", false, [&]()
+    {
+        return readDict(named + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("k", -1) == 0.5;
+    });
+    const std::string inlineExpr = caseWith("p47", {{"fvSolution", SOLUTION + "_r 1.4;\n"
+        "relaxationFactors { equations { \".*\" ${{ $_r*0.5 }}; } }\n"}});
+    refused("p47 an inline `${{ ... }}`", [&]() { readDict(inlineExpr + "/system/fvSolution"); },
+            "`${{ $_r*0.5 }}` is an inline expression");
+    const std::string braced = caseWith("p48", {{"fvSolution", SOLUTION + "_v 0.5;\n#inputMode protect\n"
+        "relaxationFactors\n{\n    ${_v};\n}\n#inputMode merge\n"}});
+    refused("p48 a `${...}` keyword in a discarded block", [&]() { readDict(braced + "/system/fvSolution"); },
+            "`${_v}` as a keyword in a block #inputMode protect or #default discards");
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
     refused("p27 an #include whose name is not quoted",
