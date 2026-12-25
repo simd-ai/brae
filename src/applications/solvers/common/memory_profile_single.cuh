@@ -47,12 +47,16 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         t["BRAE_MEMX_PSTEP_MOMREL"] = "1";
         t["BRAE_MEMX_PSTEP_GRADU"] = "1";
     }
-    // the pressure AMG-PCG: unread work vectors, residual in place, face restriction, finest rows without their source list
+    // the pressure AMG-PCG: unread work vectors, residual in place, face restriction
     if (solver != "rhoCentralFoam")
     {
         t["BRAE_MEMX_AMG_LEAN_SCRATCH"] = "1";
         t["BRAE_MEMX_PAMG_RESIDUAL"] = "1";
         t["BRAE_MEMX_PAMG_NO_RESTRICT"] = "1";
+    }
+    // ...and the finest rows without their source list. Not interFoam: its 20M-cell step took 2.6 ms longer for 0.9 GiB
+    if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
+    {
         t["BRAE_MEMX_PRESS_FINE_SRC"] = "1";
     }
     // the PCG graph on DeviceSimpleSolver's own pressure buffers, which keep their addresses

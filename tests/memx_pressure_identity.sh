@@ -181,16 +181,19 @@ cached=1
 # the slab stress alone writes other bytes on rhoBox, switches or not (memx_alloc_split_rhobox)
 stressed=1
 [ "$KIND" = rhoBox ] && stressed=0
+# pimpleFoam writes its AMG cache only when asked (gpuPimpleFoam.cu: BRAE_MESH_CACHE), so every pitzDailyT arm asks
+ask=""
+[ "$KIND" = pitzDailyT ] && ask="BRAE_MESH_CACHE=1"
 arms="off on"
 [ "$cached" = 1 ] && arms="$arms warm"
 [ "$stressed" = 1 ] && arms="$arms stress"
 # shellcheck disable=SC2086
-arm off $OFF
-[ "$KIND" = pitzDailyT ] && arm off2 $OFF
-arm on BRAE_MEMX_VERBOSE=1
-[ "$cached" = 1 ] && rearm warm on BRAE_MEMX_VERBOSE=1
-[ "$stressed" = 1 ] && arm stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
-arm control BRAE_CONTROL_AMG_CSR64_STALE=1
+arm off $ask $OFF
+[ "$KIND" = pitzDailyT ] && arm off2 $ask $OFF
+arm on $ask BRAE_MEMX_VERBOSE=1
+[ "$cached" = 1 ] && rearm warm on $ask BRAE_MEMX_VERBOSE=1
+[ "$stressed" = 1 ] && arm stress $ask BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+arm control $ask BRAE_CONTROL_AMG_CSR64_STALE=1
 for a in $arms
 do
     ran "$a" && say "arm $a runs" ok || { say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL; }
@@ -206,10 +209,18 @@ do
         && say "PREMISE  the on arm takes $s; the off arm does not" ok \
         || say "PREMISE  the on arm takes $s; the off arm does not" FAIL
 done
-grep -aq "finest grid's row layout.*without its source list" "$W/on/log.brae" \
-    && ! grep -aq "without its source list" "$W/off/log.brae" \
-    && say "PREMISE  the on arm's finest rows keep no source list (BRAE_MEMX_PRESS_FINE_SRC); the off arm's do" ok \
-    || say "PREMISE  the on arm's finest rows keep no source list (BRAE_MEMX_PRESS_FINE_SRC); the off arm's do" FAIL
+if [ "$KIND" = damBreak ]
+then
+    # interFoam's table leaves BRAE_MEMX_PRESS_FINE_SRC out (memory_profile_single.cuh)
+    ! grep -aq "without its source list" "$W/on/log.brae" \
+        && say "PREMISE  interFoam's finest rows keep their source list (BRAE_MEMX_PRESS_FINE_SRC is not in its table)" ok \
+        || say "PREMISE  interFoam's finest rows keep their source list (BRAE_MEMX_PRESS_FINE_SRC is not in its table)" FAIL
+else
+    grep -aq "finest grid's row layout.*without its source list" "$W/on/log.brae" \
+        && ! grep -aq "without its source list" "$W/off/log.brae" \
+        && say "PREMISE  the on arm's finest rows keep no source list (BRAE_MEMX_PRESS_FINE_SRC); the off arm's do" ok \
+        || say "PREMISE  the on arm's finest rows keep no source list (BRAE_MEMX_PRESS_FINE_SRC); the off arm's do" FAIL
+fi
 if [ "$cached" = 1 ]
 then
     grep -aq "AMG hierarchy:.*\(read from\|is read from\)" "$W/warm/log.brae" \
