@@ -1,7 +1,6 @@
 #pragma once
-// lduMatrix::solver's `norm`, read from the entry of the field it solves (lduMatrixSolver.C:203): `default` and
-// `L1_scaled` divide every residual by one normFactor (:251-264), `none` by 1 (:246-249, :272-273), so the entry's
-// `tolerance` then bounds the unscaled sum of |b - A psi|. Another name stops at the field's solve (Enum.C:258-262).
+// lduMatrix::solver's `norm` (lduMatrixSolver.C:203): default and L1_scaled divide residuals by normFactor
+// (:251-264), none by 1 (:246-249), so tolerance bounds the unscaled |b - A psi|; other names stop (Enum.C:258-262).
 #include "foam_dict.cuh"
 #include <cstdio>
 #include <cstdlib>
