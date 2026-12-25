@@ -50,6 +50,7 @@ computed value: each has a gate that compares every written file, byte for byte,
 | unread persistent buffers (`FIELDS_*`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
 | turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
 | momentum temporaries, grad(p), the momentum matrix, grad(U) (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
+| grad(U) made once per momentum assembly and shared by its readers (`GRADU_ONCE`, `MOM_DESHELD`, `MOM_GLU`, `MOM3_LAPEARLY`, `MOM_MEMO`) | on | on | on | | |
 
 - `BRAE_MEMX_PROFILE=off` turns every switch off. Use it to rule the switches out when troubleshooting.
 - `BRAE_MEMX_<NAME>=0` turns one switch off. `=1` forces one; a forced switch on a case it does not cover is refused by
@@ -57,3 +58,12 @@ computed value: each has a gate that compares every written file, byte for byte,
 - A switch decides whether it covers the case before it changes anything. Where it does not (`MOM3_GRADP` on a cyclic or
   AMI mesh, for example) it stays off and says so.
 - `BRAE_MEMX_VERBOSE=1` prints every switch a run takes.
+- `GRADU_ONCE`: the stress term forms grad(U) once per momentum assembly. DEShybrid's factor, limitedLinearV's limiter,
+  Maxwell's term and the predictor's linearUpwind and non-orthogonal gradients then read that tensor wherever they would form
+  the same bits themselves. That means the same scheme, limiter and patch values. A site whose form differs makes its own:
+  a linearUpwind gradient with another limiter, or a site that re-derives patch values the stress term takes as stored.
+  The non-orthogonal correction takes the tensor only where another reader already holds it through the matrix. On its own
+  it makes its gradient after the matrix, as before.
+  The switch stays off on a mesh with both a cyclic and a cyclicAMI, and on a leastSquares grad(U).
+  `BRAE_GRADU_ONCE_CHECK=1` makes every site that takes the tensor form its own as well, and stops the run on one
+  differing bit.

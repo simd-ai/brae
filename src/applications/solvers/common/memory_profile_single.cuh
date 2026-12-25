@@ -46,6 +46,13 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         // the momentum matrix back after the last pressure corrector's H(), a grad(U) the sources do not read before them
         t["BRAE_MEMX_PSTEP_MOMREL"] = "1";
         t["BRAE_MEMX_PSTEP_GRADU"] = "1";
+        // grad(U) made once a momentum assembly and held for its readers of the same form; the capped laplacian's fluxes folded
+        // early; the closure's grad(U) memo back after its last read
+        t["BRAE_MEMX_GRADU_ONCE"] = "1";
+        t["BRAE_MEMX_MOM_DESHELD"] = "1";
+        t["BRAE_MEMX_MOM_GLU"] = "1";
+        t["BRAE_MEMX_MOM3_LAPEARLY"] = "1";
+        t["BRAE_MEMX_MOM_MEMO"] = "1";
     }
     // the pressure AMG-PCG: unread work vectors, residual in place, face restriction
     if (solver != "rhoCentralFoam")

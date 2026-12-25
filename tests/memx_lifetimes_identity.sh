@@ -7,6 +7,8 @@
 # Arms: off (all four =0), on (the profile), and one control per switch that releases a buffer before its last read; each
 # must stop or write other bytes. pitzDailyLim names limited gradients, so the bare one goes back before the sources.
 # pipeCyclic has a cyclicAMI pair, on which grad(p) is made where it was: the profile says so, a forced =1 is refused.
+# Every arm runs without the held grad(U) (BRAE_MEMX_GRADU_ONCE=0), under which the predictor makes the families these switches
+# release; memx_gradu_identity.sh holds the profile with it to the profile without it.
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailyLim, pitzDailyT, rhoBox or pipeCyclic}"
@@ -85,7 +87,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$st" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env BRAE_MEMX_GRADU_ONCE=0 "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()

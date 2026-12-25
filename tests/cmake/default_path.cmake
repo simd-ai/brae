@@ -134,6 +134,18 @@ foreach(_case pitzDaily pitzDailyLim pitzDailyT rhoBox pipeCyclic)
                          LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 endforeach()
 
+# grad(U) made once a momentum assembly and held for its other sites of the same form writes the same bytes, and under the check
+# every taking site's own gradient is the held one bit for bit. CONTROLS: the first assembly's tensor held across every later U;
+# every gradient family released before the loop that reads the held blocks.
+foreach(_case pitzDaily pitzDailyLim pitzDailyLV pitzDailyLap pitzDailyT chanDES pipeCyclic rhoBox)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memx_gradu_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memx_gradu_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memx_gradu_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
 # The pressure AMG-PCG's memory switches write what the solver wrote without them, and the same AMG cache; CONTROL: the finest rows
 # never filled again.
 foreach(_case pitzDaily pitzDailyT rhoBox damBreak)
