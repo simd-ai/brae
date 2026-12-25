@@ -84,7 +84,8 @@ case $KIND in
             edit "$S/system/controlDict" endTime 20 writeControl timeStep writeInterval 20 purgeWrite 0
             residuals_off "$S/system/fvSolution"
         else
-            edit "$S/system/controlDict" deltaT 2e-05 endTime 0.0002 adjustTimeStep no writeControl timeStep \
+            # 2e-05 diverges at this refinement in every arm (continuity 1e+18 by the ninth step); 5e-06 settles
+            edit "$S/system/controlDict" deltaT 5e-06 endTime 5e-05 adjustTimeStep no writeControl timeStep \
                  writeInterval 10 purgeWrite 0
         fi
         ;;
@@ -180,11 +181,20 @@ grep -aq "brae: NOTICE: memory profile single in force" "$W/split/log.brae" \
     && say "PREMISE  the default arm's log says the profile is in force; the off arm's does not" ok \
     || say "PREMISE  the default arm's log says the profile is in force; the off arm's does not" FAIL
 slabs=$(grep -a "^\[pool\] loop end *slabs" "$W/stress/err.brae" | sed -E 's/.*slabs ([0-9]+),.*/\1/')
-fills=$(grep -a "^\[pool\] loop end *stress:" "$W/stress/err.brae" | sed -E 's/.*stress: ([0-9]+) blocks filled.*/\1/')
-ends=$(grep -a "^\[pool\] loop end *stress:" "$W/stress/err.brae" | sed -E 's/.* ([0-9]+) extents cut from.*/\1/')
-[ "${slabs:-0}" -gt 0 ] && [ "${fills:-0}" -gt 0 ] && [ "${ends:-0}" -gt 0 ] \
-    && say "PREMISE  the slabs serve the case: ${slabs} slabs, ${fills} blocks filled, ${ends} extents cut from the end" ok \
-    || say "PREMISE  the slabs serve the case: '${slabs:-}' slabs, '${fills:-}' blocks filled, '${ends:-}' extents from the end" FAIL
+stress=$(grep -a "^\[pool\] loop end *stress:" "$W/stress/err.brae")
+fills=$(echo "$stress" | sed -E 's/.*stress: ([0-9]+) blocks filled.*/\1/')
+skipped=$(echo "$stress" | sed -E 's/.* ([0-9]+) fills skipped.*/\1/')
+ends=$(echo "$stress" | sed -E 's/.* ([0-9]+) extents cut from.*/\1/')
+if [ "$KIND" = corner ]
+then
+    # the CUDA arm takes every buffer at start-up and gives none back, so no address can move: the stress has nothing to act on
+    what="PREMISE  ${slabs:-?} slabs; the run gives no block back (${fills:-?} filled, ${skipped:-?} skipped, ${ends:-?} moved)"
+    [ "${slabs:-0}" -gt 0 ] && [ "${fills:-x}" = 0 ] && [ "${skipped:-x}" = 0 ] && [ "${ends:-x}" = 0 ] \
+        && say "$what" ok || say "$what" FAIL
+else
+    what="PREMISE  the slabs serve the case: ${slabs:-?} slabs, ${fills:-?} blocks filled, ${ends:-?} extents cut from the end"
+    [ "${slabs:-0}" -gt 0 ] && [ "${fills:-0}" -gt 0 ] && [ "${ends:-0}" -gt 0 ] && say "$what" ok || say "$what" FAIL
+fi
 if [ "$KIND" = pitzDailyT ]
 then
     read -r t n <<< "$(same off off2)"
@@ -206,6 +216,15 @@ then
         || say "CONTROL  extents of half their request: the run ends and $n of $t files differ" FAIL
 else
     say "CONTROL  extents of half their request: the run stops (exit $(cat "$W/control/exit.txt"))" ok
+fi
+# rhoBox is laminar, so nothing writes alphat, which the energy's alphaEff reads: under the stress, alphat left as its
+# block held it (the defect this arm found) must write other bytes
+if [ "$KIND" = rhoBox ]
+then
+    arm unset BRAE_MEMX_ALLOC_SPLIT_STRESS=1 BRAE_CONTROL_THERMO_ALPHAT_UNSET=1
+    read -r t n <<< "$(same off unset)"
+    what="CONTROL  alphat unset under the stress: exit $(cat "$W/unset/exit.txt"), $n of $t files differ"
+    { ! ran unset || [ "$n" != 0 ]; } && say "$what" ok || say "$what" FAIL
 fi
 [ "$fail" = 0 ] && { echo "PASS: memx_alloc_split_identity $KIND"; exit 0; }
 echo "FAIL: memx_alloc_split_identity $KIND"
