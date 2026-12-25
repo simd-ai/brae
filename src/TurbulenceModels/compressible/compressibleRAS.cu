@@ -248,6 +248,7 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     dbOmega_ = buildDeviceBoundary(c.omega, patches, g, /*storedIoSeed=*/true);
     wall_ = buildDeviceWallData(m, g, patches, U, c.wfPatch);
     wfMask_.copyFrom(c.wfMask);
+    wall_.refreshUw = !wallUUnrefreshedControl() && wallVelocityMovesWithCells(U, patches);
     {
         const std::vector<label> fiv = fixedInternalValueCells<scalar>(c.omega.boundary, patches, m.nCells());
         if (!fiv.empty())

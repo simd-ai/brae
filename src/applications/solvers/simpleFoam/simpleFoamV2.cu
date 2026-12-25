@@ -1717,6 +1717,7 @@ int runSimpleFoamV2(const std::string& caseDir)
         std::vector<std::vector<vector>> wallU(fvp.size());
         for (std::size_t pi = 0; pi < fvp.size(); ++pi) wallU[pi] = f.U.boundary[pi]->value();
         wall = buildDeviceWallData(m, g, fvp, wallU);
+        wall.refreshUw = !wallUUnrefreshedControl() && wallVelocityMovesWithCells(f.U, fvp);
         // the walls' own coefficients, as the default path fills them; without, the omega wall function took the model's
         // beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408). CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL=1: without
         if (std::getenv("BRAE_CONTROL_V2_WALL_COEFFS_MODEL"))

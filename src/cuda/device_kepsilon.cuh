@@ -1042,6 +1042,22 @@ void deviceRefreshWallVelocity(
     const DeviceBuffer<scalar>& Uy,
     const DeviceBuffer<scalar>& Uz);
 
+// CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED=1: the build's wall velocity in the wall functions on a wall whose U is not a fixed
+// value, and on every wall under rhoCentralFoam and simpleFoamV2
+inline bool wallUUnrefreshedControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_WALL_U_UNREFRESHED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_WALL_U_UNREFRESHED INJECTED: the wall functions keep the build's wall velocity where "
+                    "U is not a fixed value; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
 // Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), or a
 // fixedShearStress whose value updateCoeffs re-forms from the cells and nuEff (fixedShearStressFvPatchVectorField.C:99-126):
 // the walls whose velocity the snapshot does not hold. MEASURED with the snapshot on a fixedShearStress wall: U on the
@@ -1062,6 +1078,14 @@ inline bool wallVelocityMovesWithCells(
             return true;
         }
         if (dynamic_cast<const FixedShearStressPatchField*>(U.boundary[pi].get()))
+        {
+            return true;
+        }
+        // a wall U that is not a fixed value (zeroGradient, fixedGradient, the mixed family) is evaluated from its cells, so
+        // G0's snGrad moves with them: zeroGradient's is 0 (zeroGradientFvPatchField.H:136-139), not |U_c - U_0|
+        const fvPatchField<vector>* pf = U.boundary[pi].get();
+        if (!dynamic_cast<const NoSlipPatchField<vector>*>(pf) && !dynamic_cast<const FixedValuePatchField<vector>*>(pf)
+            && !wallUUnrefreshedControl())
         {
             return true;
         }
