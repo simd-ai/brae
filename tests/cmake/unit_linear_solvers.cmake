@@ -76,6 +76,18 @@ add_test(NAME gs_fused_identity
          COMMAND ${PROJECT_SOURCE_DIR}/tests/gs_fused_identity.sh)
 set_tests_properties(gs_fused_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+# The device Gauss-Seidel loop's memory switches: the level set grown in place, the residuals in the product's vector
+add_executable(test_gs_lean_levels ${PROJECT_SOURCE_DIR}/tests/test_gs_lean_levels.cu)
+target_include_directories(test_gs_lean_levels PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_gs_lean_levels PRIVATE brae_core)
+add_test(NAME gs_lean_levels COMMAND test_gs_lean_levels ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+
+# ...and on pimpleFoam's pitzDaily, GaussSeidel U then symGaussSeidel k and epsilon: the written files the switches' off arm's
+add_test(NAME memx_gs_identity
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/memx_gs_identity.sh $<TARGET_FILE:brae>)
+set_tests_properties(memx_gs_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "slow"
+                     ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 add_test(NAME gs_level_gather_identity
          COMMAND ${PROJECT_SOURCE_DIR}/tests/gs_level_gather_identity.sh)
 set_tests_properties(gs_level_gather_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)

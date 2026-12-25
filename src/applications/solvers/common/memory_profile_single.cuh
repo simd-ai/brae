@@ -60,6 +60,9 @@ inline std::map<std::string, std::string> memoryProfileSingle(
     {
         t["BRAE_MEMX_PRESS_FEED"] = "1";
     }
+    // the device Gauss-Seidel loop: the descending walk only where swept, the residuals in the product's vector
+    t["BRAE_MEMX_GS_LEAN_LEVELS"] = "1";
+    t["BRAE_MEMX_GS_LEAN_NORM"] = "1";
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
         return t;

@@ -12,6 +12,7 @@
 #include "device_ldu.cuh"          // DeviceLduView / deviceAmul
 #include "device_blas.cuh"         // deviceCopy / deviceAxpy / deviceSumMagInto
 #include "device_pcg.cuh"          // normFactorOnHost / announceNormFactorMode / deviceReadScalar
+#include "memx.cuh"
 #include <cuda_runtime.h>
 #include <map>
 #include <stdexcept>
@@ -24,6 +25,90 @@
 #include <chrono>
 
 namespace brae {
+
+// BRAE_MEMX_GS_LEAN_LEVELS: a GaussSeidel solve's level set holds the ascending walk only; a symGaussSeidel solve on
+// the same mesh grows the descending one in place, the buffers already held staying where they are
+static bool gsLeanLevels()
+{
+    static const bool lean = memx::on("BRAE_MEMX_GS_LEAN_LEVELS");
+    return lean;
+}
+static GSLevelParts gsSolveParts(
+    bool symmetric)
+{
+    const bool lean = gsLeanLevels();
+    static bool said = false;
+    if (lean && !symmetric && !said)
+    {
+        said = true;
+        if (memx::announce("BRAE_MEMX_GS_LEAN_LEVELS"))
+        {
+            std::printf("brae: memx: BRAE_MEMX_GS_LEAN_LEVELS%s: a GaussSeidel solve's level set holds its ascending walk "
+                        "only\n",
+                        memx::how("BRAE_MEMX_GS_LEAN_LEVELS"));
+        }
+    }
+    GSLevelParts parts;
+    parts.backward = symmetric || !lean;
+    return parts;
+}
+
+// BRAE_MEMX_GS_LEAN_NORM: the device loop forms its residuals in the product's vector and keeps no residual vector
+static bool gsLeanNorm()
+{
+    static const bool on = []()
+    {
+        const bool lean = memx::eligible("BRAE_MEMX_GS_LEAN_NORM",
+                                         !deviceResidualAsAmul(),
+                                         "the loop residual as source - A psi (BRAE_CONTROL_DEVICE_GS_RESIDUAL_AMUL) reads both");
+        if (lean && memx::announce("BRAE_MEMX_GS_LEAN_NORM"))
+        {
+            std::printf("brae: memx: BRAE_MEMX_GS_LEAN_NORM%s: the device smoothSolver loop's residuals are formed in its "
+                        "product's vector\n",
+                        memx::how("BRAE_MEMX_GS_LEAN_NORM"));
+        }
+        return lean;
+    }();
+    return on;
+}
+
+// r = b - A x in the product's vector: the copy-and-axpy's b + (-1) A x, the same bits
+__global__
+void gsResidualInPlaceK(
+    int n,
+    const scalar* __restrict__ b,
+    scalar* ax)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        ax[i] = b[i] - ax[i];
+    }
+}
+
+// the initial residual into r, or in place in Ax under BRAE_MEMX_GS_LEAN_NORM (r is then Ax)
+static void gsInitialResidual(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& psi,
+    const DeviceBuffer<scalar>& b,
+    DeviceBuffer<scalar>& Ax,
+    DeviceBuffer<scalar>& r)
+{
+    deviceAmul(A, psi, Ax);
+    if (&r == &Ax)
+    {
+        // TEST CONTROL BRAE_CONTROL_GS_LEAN_NORM_SKIP, deliberately wrong: the initial residual left as A psi
+        static const bool skip = std::getenv("BRAE_CONTROL_GS_LEAN_NORM_SKIP") != nullptr;
+        const int n = static_cast<int>(Ax.size());
+        if (n > 0 && !skip)
+        {
+            gsResidualInPlaceK<<<nBlocks(n), TPB, 0, cudaStreamPerThread>>>(n, b.data(), Ax.data());
+        }
+        return;
+    }
+    deviceCopy(r, b);
+    deviceAxpy(-1.0, Ax, r);
+}
 
 // greedy multicolor coloring -- built by the AMG hierarchy (device_amg.cu); shared with the GS solver's cache.
 Coloring greedyColor(const std::vector<label>& owner, const std::vector<label>& nei, int nC);
@@ -139,7 +224,14 @@ static void gsOperandsSize(
         s.gsDiag[k].resize(nC);
         s.gsB[k].resize(nC);
         s.Ax[k].resize(nC);
-        s.r[k].resize(nC);
+        if (gsLeanNorm())
+        {
+            s.r[k] = DeviceBuffer<scalar>();
+        }
+        else
+        {
+            s.r[k].resize(nC);
+        }
     }
 }
 // Called after the level refreshes, which size lc and cc themselves.
@@ -216,7 +308,7 @@ static void deviceSymGaussSeidelGraph(
     bool symmetric,
     DeviceSolverPerf& perf)
 {
-    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A);
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, gsSolveParts(symmetric));
     static auto& cache = *new std::map<const void*, GSGraphCache>();  // leaked (no static-dtor-after-context-teardown hazard)
     GSGraphCache& c = cache[psi.data()];
     cacheStat("gs-graph", cache.size());
@@ -245,11 +337,9 @@ static void deviceSymGaussSeidelGraph(
     const unsigned long long opsGeneration = gsOperandsGeneration(o);
     DeviceBuffer<scalar>& gsB = o.gsB[0];
     DeviceBuffer<scalar>& Ax = o.Ax[0];
-    DeviceBuffer<scalar>& r = o.r[0];
+    DeviceBuffer<scalar>& r = gsLeanNorm() ? o.Ax[0] : o.r[0];
     // initial residual (also PRE-SIZES Ax/r and the reduction scratch, so the capture allocates nothing)
-    deviceAmul(sA, psi, Ax);
-    deviceCopy(r, gsB);
-    deviceAxpy(-1.0, Ax, r);
+    gsInitialResidual(sA, psi, gsB, Ax, r);
     deviceSumMagInto(r, c.gInit.data());
     gsScaleInvK<<<1,1,0,cudaStreamPerThread>>>(c.gInit.data(), c.gNormF.data());     // gInit = sum|r| / normFactor
     scalar initRes;
@@ -421,7 +511,7 @@ static void deviceSymGaussSeidelGraphFused(
     DeviceSolverPerf* perf)
 {
     const DeviceLduView& A0 = *comps[0].A;
-    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A0);
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A0, gsSolveParts(symmetric));
     static auto& cache = *new std::map<const void*, GSFusedGraphCache>();
     GSFusedGraphCache& c = cache[comps[0].psi->data()];
     cacheStat("gs-fused-graph", cache.size());
@@ -467,12 +557,12 @@ static void deviceSymGaussSeidelGraphFused(
     }
     const unsigned long long opsGeneration = gsOperandsGeneration(o);
     // every component's initial residual, one read (sync 1 of 2); this also pre-sizes the scratch
+    DeviceBuffer<scalar>* rk[GS_FUSED_MAX] = {};
     for (int k = 0; k < nComp; ++k)
     {
-        deviceAmul(sA[k], *comps[k].psi, o.Ax[k]);
-        deviceCopy(o.r[k], o.gsB[k]);
-        deviceAxpy(-1.0, o.Ax[k], o.r[k]);
-        deviceSumMagInto(o.r[k], c.gInit.data() + k);
+        rk[k] = gsLeanNorm() ? &o.Ax[k] : &o.r[k];
+        gsInitialResidual(sA[k], *comps[k].psi, o.gsB[k], o.Ax[k], *rk[k]);
+        deviceSumMagInto(*rk[k], c.gInit.data() + k);
     }
     gsScaleInvNK<<<1, 32, 0, cudaStreamPerThread>>>(nComp, c.gInit.data(), c.gNormF.data());
     scalar initH[GS_FUSED_MAX];
@@ -536,9 +626,9 @@ static void deviceSymGaussSeidelGraphFused(
             }
             else
             {
-                deviceResidual(sA[k], *comps[k].psi, o.gsB[k], o.r[k]);
+                deviceResidual(sA[k], *comps[k].psi, o.gsB[k], *rk[k]);
             }
-            deviceSumMagInto(o.r[k], c.gRes.data() + k);
+            deviceSumMagInto(*rk[k], c.gRes.data() + k);
         }
         gsScaleInvNK<<<1, 32, 0, cudaStreamPerThread>>>(nComp, c.gRes.data(), c.gNormF.data());
         gsFusedCondK<<<1, 1, 0, cudaStreamPerThread>>>(c.handle, nComp, c.gRes.data(), tol, c.gInit.data(), relTol,
@@ -1276,7 +1366,10 @@ void announceGsPath(
                     ordinal, nComp, A.nCells, counted ? ", " : "", shape, nComp, reason);
         return;
     }
-    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A);
+    // the least a solve reads; the solve then asks for its own parts
+    GSLevelParts least;
+    least.backward = !gsLeanLevels();
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, least);
     if (counted && (lv.levels() != gsShapeFor(A).levels || lv.maxLevelWidth != gsShapeFor(A).widest))
         throw std::logic_error("deviceSymGaussSeidel: the path rule counted " + std::to_string(gsShapeFor(A).levels)
                                + " levels, widest " + std::to_string(gsShapeFor(A).widest) + ", and the device schedule holds "
@@ -1352,7 +1445,7 @@ void deviceSymGaussSeidelFused(
         {
             announced = true;
             // which walk the mesh takes (device_sym_gauss_seidel.cu: one block when no level outgrows it)
-            const DeviceGaussSeidelLevels& lv = gsLevelsFor(*comps[0].A);
+            const DeviceGaussSeidelLevels& lv = gsLevelsFor(*comps[0].A, gsSolveParts(symmetric));
             std::printf("  symGaussSeidel: fused walk (%d components per level, %d levels, widest %d: %s, %s gather); BRAE_GS_FUSED=0 restores one walk per component\n",
                         nComp, lv.levels(), lv.maxLevelWidth, gsSingleBlockWalk(lv) ? "single-block" : "per-level launches",
                         gsLevelGatherEnabled(lv) ? "level-ordered" : "index");
@@ -1505,12 +1598,13 @@ scalar deviceSymGaussSeidel(
         return p.initialResidual;
     }
 #endif
-    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A);
+    const GSLevelParts parts = gsSolveParts(symmetric);
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, parts);
     // this solve's operands in walk order (item 60b), once here rather than once per sweep
     GSLevelCoefs lc;
     GSLevelCells cc;
-    gsLevelCoefsRefresh(A, lv, lc);
-    gsLevelCellsRefresh(A, b, lv, cc);
+    gsLevelCoefsRefresh(A, lv, lc, parts.backward);
+    gsLevelCellsRefresh(A, b, lv, cc, parts.backward);
     DeviceBuffer<scalar> Ax, r;
     deviceAmul(A, psi, Ax);
     deviceCopy(r, b);
@@ -1561,7 +1655,7 @@ scalar deviceSymGaussSeidel(
             deviceCopy(bPrime, b);
             deviceAxpy(-1.0, Ax, bPrime);
             deviceAxpy(1.0, Aint, bPrime);
-            gsLevelCellsRefresh(Ainternal, bPrime, lv, cc);
+            gsLevelCellsRefresh(Ainternal, bPrime, lv, cc, parts.backward);
             deviceSymGaussSeidelSweepExact(Ainternal, bPrime, psi, lv, symmetric, &lc, &cc);
         }
         sweeps += sweepsPer;

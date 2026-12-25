@@ -424,6 +424,22 @@ void gsLevelsBuild(DeviceGaussSeidelLevels& lv,
         lv.bwdOff = bwdOff;
     }
     const bool newBwd = wantBwd && !lv.hasBackward;
+    // TEST CONTROL BRAE_CONTROL_GS_LEVELS_MOVED, deliberately wrong: a set that grows moves the ascending walk it held,
+    // the old blocks filled with 0xff and freed, so a graph captured on them reads garbage
+    static const bool movedControl = std::getenv("BRAE_CONTROL_GS_LEVELS_MOVED") != nullptr;
+    if (movedControl && newBwd && !fresh)
+    {
+        for (DeviceBuffer<label>* held : {&lv.fwdCells, &lv.fwdOffD, &lv.fwdEntStart, &lv.fwdEntNbr, &lv.fwdEntSrc})
+        {
+            if (held->size() == 0)
+            {
+                continue;
+            }
+            DeviceBuffer<label> copy(held->host());
+            cudaMemset(held->data(), 0xff, held->size()*sizeof(label));
+            *held = std::move(copy);
+        }
+    }
     if (newBwd)
     {
         lv.bwdCells.copyFrom(bwdSeq);
