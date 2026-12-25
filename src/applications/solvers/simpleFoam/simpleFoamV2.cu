@@ -505,6 +505,36 @@ std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, boo
            "GaussSeidel-family smoother, or with PBiCGStab preconditioned as k is";
 }
 
+// OpenFOAM rebuilds these inlets' refValue from U or k, and the model's Cmu, at every updateCoeffs; this driver never
+// updates them. CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED=1: run on the file's value
+void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::string& field)
+{
+    if (std::getenv("BRAE_CONTROL_V2_TURB_INLET_UNREFUSED"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED INJECTED: %s's turbulent inlets hold the file's value; "
+                    "this run's numbers are deliberately wrong\n", field.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    for (const PatchFieldData<scalar>& b : fd.boundary)
+    {
+        const char* where = b.type == "turbulentIntensityKineticEnergyInlet"
+                                ? "turbulentIntensityKineticEnergyInletFvPatchScalarField.C:142"
+                          : b.type == "turbulentMixingLengthFrequencyInlet"
+                                ? "turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-148"
+                          : b.type == "turbulentMixingLengthDissipationRateInlet"
+                                ? "turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:149-159"
+                                : nullptr;
+        if (where)
+        {
+            throw std::runtime_error("brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1): " + field + " patch '" + b.name
+                                     + "' is " + b.type + ", whose inflow value OpenFOAM rebuilds at every updateCoeffs ("
+                                     + where + "); this driver holds the file's value. Refused rather than run on it; "
+                                     "the default simpleFoam path updates it.");
+        }
+    }
+}
+
 } // namespace
 
 
@@ -642,6 +672,26 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                      "OpenFOAM "
                                      "registers 26 incompressible turbulence models (ofscan: impls "
                                      "incompressible::turbulenceModel).");
+            // kOmegaSSTBase's F3 and decayControl (kOmegaSSTBase.C:103-113, :584, :609): this closure carries neither, so
+            // they are refused as on the default path. CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED=1: run as off
+            const bool sstFamily = (model == "kOmegaSST" || model == "kOmegaSSTLM");
+            if (sstFamily && std::getenv("BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED INJECTED: F3 and decayControl run as off; "
+                            "this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else if (sstFamily)
+            {
+                try
+                {
+                    refuseUncarriedSSTSwitches(ras, model + "Coeffs", model);
+                }
+                catch (const std::runtime_error& e)
+                {
+                    r.blockers.push_back(e.what());
+                }
+            }
         }
         else if (simType != "laminar")
         {
@@ -1541,13 +1591,17 @@ int runSimpleFoamV2(const std::string& caseDir)
         const FieldData<scalar> kFd = readField<scalar>(caseDir + "/" + startTime + "/" + firstField);
         refuseFrozenPerStepBC(kFd, firstField, "simpleFoamV2", false);
         refuseFrozenExpressionBC(kFd, firstField, "simpleFoamV2");
+        refuseUnmaintainedTurbulentInlets(kFd, firstField);
         kF   = buildField<scalar>(kFd, fvp, nC);
+        std::vector<scalar> wallCmu, wallKappa, wallE, wallBeta1;   // each wall function patch's own, for the wall data
         if (!saModel)
         {
             const FieldData<scalar> eFd = readField<scalar>(caseDir + "/" + startTime + "/" + secondField);
             refuseFrozenPerStepBC(eFd, secondField, "simpleFoamV2", false);
             refuseFrozenExpressionBC(eFd, secondField, "simpleFoamV2");
+            refuseUnmaintainedTurbulentInlets(eFd, secondField);
             epsF = buildField<scalar>(eFd, fvp, nC);
+            wallFunctionPatchCoeffs(fvp, eFd, epsF, secondField, keCoeffs, wallCmu, wallKappa, wallE, wallBeta1);
         }
         const FieldData<scalar> nutFd = readField<scalar>(caseDir + "/" + startTime + "/nut");
         refuseFrozenPerStepBC(nutFd, "nut", "simpleFoamV2", false);
@@ -1663,6 +1717,36 @@ int runSimpleFoamV2(const std::string& caseDir)
         std::vector<std::vector<vector>> wallU(fvp.size());
         for (std::size_t pi = 0; pi < fvp.size(); ++pi) wallU[pi] = f.U.boundary[pi]->value();
         wall = buildDeviceWallData(m, g, fvp, wallU);
+        // the walls' own coefficients, as the default path fills them; without, the omega wall function took the model's
+        // beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408). CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL=1: without
+        if (std::getenv("BRAE_CONTROL_V2_WALL_COEFFS_MODEL"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL INJECTED: the wall functions take the model's Cmu, kappa, "
+                        "E and beta1, not their patch's; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            fillEpsilonWallCoeffs(wall, fvp, {}, wallCmu, wallKappa, wallE, wallBeta1);
+        }
+        // each epsilon wall's own lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:242, :338, :414), as the
+        // default path fills it; without, every wall ran it off. CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF=1: without
+        if (!saModel && secondField == "epsilon")
+        {
+            if (std::getenv("BRAE_CONTROL_V2_WALL_LOWRE_OFF"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF INJECTED: every epsilon wall function runs "
+                            "lowReCorrection off; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else
+            {
+                std::vector<WallBlender> blenders;
+                std::vector<char> lowRes;
+                wallBlendLists(epsF, false, blenders, lowRes);
+                fillWallBlend(wall, fvp, {}, false, blenders, lowRes);
+            }
+        }
 
         if (sstModel)
         {
@@ -2219,6 +2303,27 @@ int runSimpleFoamV2(const std::string& caseDir)
     // about brae's pressure step, not a fidelity fix, and it is not applied here.
     if (const FoamDict* solvers = fvSolution.subDict("solvers"))
     {
+        // every solve here divides by the normFactor, so `norm none` on a field it solves is refused by name
+        {
+            std::vector<std::string> solved{"p", "U"};
+            if (ras && turbulenceOn)
+            {
+                solved.push_back(saModel ? "nuTilda" : "k");
+                if (!saModel)
+                {
+                    solved.push_back(sstModel ? "omega" : "epsilon");
+                }
+                if (lmModel)
+                {
+                    solved.push_back("ReThetat");
+                    solved.push_back("gammaInt");
+                }
+            }
+            for (const std::string& f : solved)
+            {
+                refuseSolverNormNone(solvers->subDict(f), f, "simpleFoam (V2)");
+            }
+        }
         // subDict resolves OpenFOAM regex keys, so `"(U|k|epsilon|omega|f|v2)"` is found by "U".
         if (const FoamDict* sp = solvers->subDict("p"))
         {

@@ -9,6 +9,7 @@
 #include "kEpsilon_cpp.cuh"
 #include "kOmegaSST_cpp.cuh"
 #include "near_wall_dist.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "nut_wall_function.cuh"
 #include "patch_entry_lookup.cuh"
 #include "scheme_parse.cuh"
@@ -114,6 +115,10 @@ SmoothLinearSolve readClosureSolve(
             "runs on the final outer corrector, where fvMatrix::solve() selects the Final entry, and "
             "OpenFOAM stops without it.");
     SmoothLinearSolve s = SmoothLinearSolve::read(*d);
+    if (required)
+    {
+        refuseSolverNormNone(d, name, "brae interFoam's turbulence closure");
+    }
     if (!s.gaussSeidel() && !(allowPBiCG && s.pbicgDILU()))
         throw std::runtime_error(
             std::string(WHO) + "`solvers/" + name + "` names `solver " + s.solver + "; smoother "
@@ -684,17 +689,19 @@ InterTurbulence readInterTurbulence(
         scalar epsilonMinUnused = 0;
         readTurbulenceMinima(ras, t.sstCoeffs.kMin, epsilonMinUnused, t.sstCoeffs.omegaMin);
         // kOmegaSSTBase.C:408-461. With it the two equations gain beta*sqr(omegaInf) and
-        // betaStar*omegaInf*kInf and the closure here carries neither term.
+        // betaStar*omegaInf*kInf and the closure here carries neither term; at omegaInf 0 both vanish.
         const FoamDict* sstDict = ras->optionalSubDict("kOmegaSSTCoeffs");
         // A REFUSAL A SPELLING COULD WALK PAST: this tested {yes,on,true} and let `decayControl 1;`
         // (and `any`, `t`, `y`) through, so the run silently omitted both decay terms.
-        const bool decay = (sstDict ? sstDict : ras)->switchOr("decayControl", false);
-        if (decay)
+        if (sstDecayUncarried(*(sstDict ? sstDict : ras)))
             throw std::runtime_error(
                 std::string(WHO) + file + " sets `decayControl "
                 + (sstDict ? sstDict : ras)->wordOr("decayControl", "yes") + "`. It adds "
                 "beta*sqr(omegaInf) to the omega equation and betaStar*omegaInf*kInf to k's "
-                "(kOmegaSSTBase.C:574, :594), and kOmegaSST_cpp carries neither.");
+                "(kOmegaSSTBase.C:584, :609), and kOmegaSST_cpp carries neither.");
+        // read, and zeroed when decayControl is off (kOmegaSSTBase.C:463-467)
+        (sstDict ? sstDict : ras)->find("kInf");
+        (sstDict ? sstDict : ras)->find("omegaInf");
         if (t.sstCoeffs.F3)
             throw std::runtime_error(
                 std::string(WHO) + file + " sets `F3 yes`. kOmegaSSTBase multiplies F23 by F3, which "

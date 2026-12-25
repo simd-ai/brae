@@ -1685,7 +1685,7 @@ int main(int argc, char** argv)
                         fvo.hasMomentum ? " momentum" : "",
                         fvo.limUActive ? " limitVelocity" : "");
         }
-        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS);
+        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS, eSolve.norm);
         // the radiation fvOption (radiation.C:48-63): radiationModel::New(T) on constant/radiationProperties; the case's
         // `fields` is not read (fieldNames_ is thermo's he). P1 runs on the device; `none` (and an absent
         // radiationProperties) is noRadiation, whose Sh is zero, so nothing is added. Every other model and submodel is

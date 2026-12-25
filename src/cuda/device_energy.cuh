@@ -89,7 +89,9 @@ void deviceSolveEnergy(
     const DeviceBuffer<label>* implicitOut = nullptr,
     // the equation's fvOptions source on he, added to (diag, source) after the LHS's own and before the relaxation, as
     // `EEqn == fvOptions(rho, he)` places it (rhoSimpleFoam EEqn.H): the radiation fvOption's -Sh. Null: none
-    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource = nullptr);
+    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource = nullptr,
+    // the entry's `norm none`: normFactor 1 (lduMatrixSolver.C:246-249)
+    bool noNorm = false);
 
 // V*div(phi, K) with K = 0.5|U|^2, upwind-interpolated and "bounded" exactly as OF's
 // div(phi,K) bounded Gauss upwind is. OF's rhoSimpleFoam EEqn.H carries this term next to div(phi,he);

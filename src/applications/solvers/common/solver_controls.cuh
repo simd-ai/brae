@@ -10,6 +10,7 @@
 #include "smagorinsky_coeffs.cuh"
 #include "function1.cuh"   // atmWallZ0Time: a table-of-time z0
 #include "deshybrid_coeffs.cuh"
+#include "solver_norm.cuh"   // SolverNorm: each entry's `norm`
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -59,6 +60,7 @@ struct DeviceSimpleControls
         int maxIter = 1000, minIter = 0;
         bool gs = false, gsSymmetric = true;
         int nSweeps = 1;
+        SolverNorm norm;
         std::string refused;
     };
     TransitionSolve reThetatSolve, reThetatSolveFinal, gammaIntSolve, gammaIntSolveFinal;
@@ -74,6 +76,7 @@ struct DeviceSimpleControls
     // filled -- so he solved to 1e-8/0 whatever the case said.
     scalar tolHe = 1e-6, relTolHe = 0.0;
     int    maxIterHe = 1000, minIterHe = 0;
+    SolverNorm normHe;
     // fvSolution's `Final` VARIANTS (solvers.pFinal / UFinal / kFinal ...). PIMPLE spends its early outer
     // correctors getting close and its last one getting the answer, so OF gives the last one its own,
     // tighter settings: pimpleControl::loop calls mesh.data().setFinalIteration(true) on the final outer
@@ -135,6 +138,8 @@ struct DeviceSimpleControls
     int    maxIterK = 1000, minIterK = 0, maxIterKFinal = 1000, minIterKFinal = 0;
     scalar tolEps = 1e-6, relTolEps = 0.0, tolEpsFinal = 1e-6, relTolEpsFinal = 0.0;
     int    maxIterEps = 1000, minIterEps = 0, maxIterEpsFinal = 1000, minIterEpsFinal = 0;
+    // each entry's `norm` (solver_norm.cuh); the k slot is nuTilda's under Spalart-Allmaras
+    SolverNorm normP, normPFinal, normU, normUFinal, normK, normKFinal, normEps, normEpsFinal;
     // TWO flags, because OF selects the Final entry two different ways and the difference is visible in
     // its log on any PISO-mode case (nOuterCorrectors 1, two pressure correctors):
     //
@@ -168,6 +173,10 @@ struct DeviceSimpleControls
     int    uMinIter() const { return finalIter  ? minIterUFinal : minIterU; }
     scalar pTol()     const { return finalInner ? tolPFinal     : tolP; }
     scalar pRelTol()  const { return finalInner ? relTolPFinal  : relTolP; }
+    bool   pNoNorm()  const { return (finalInner ? normPFinal : normP).noNorm(); }
+    bool   uNoNorm()  const { return (finalIter  ? normUFinal : normU).noNorm(); }
+    bool   kNoNorm()  const { return (finalIter  ? normKFinal : normK).noNorm(); }
+    bool   epsNoNorm() const { return (finalIter ? normEpsFinal : normEps).noNorm(); }
     scalar uRelax()   const { return finalIter  ? relaxUFinal   : relaxU; }
     bool   uRelaxed() const { return finalIter  ? relaxEquationUFinal : relaxEquationU; }
     // The factor for a solve that, like fvMatrix::relax(alpha) itself (fvMatrix.C:1104), leaves the
@@ -304,6 +313,9 @@ struct DeviceSimpleControls
     // an entry fvSolution lacks: OpenFOAM stops at the pass that looks it up (solution.C:474-478), so brae refuses there
     bool   pcorrMissing = false;
     bool   pcorrFinalMissing = false;
+    SolverNorm normPcorr, normPcorrFinal;
+    // the solver each of the two entries names where it is not PCG with diagonal, which correctPhi runs: its notice
+    std::string pcorrAsked, pcorrFinalAsked;
     bool   maxwell = false;
     scalar maxwellNuM = 0.0;
     scalar maxwellLambda = 0.0;
@@ -332,6 +344,7 @@ struct DeviceSimpleControls
     scalar tolSigma = 1e-6, relTolSigma = 0.0, tolSigmaFinal = 1e-6, relTolSigmaFinal = 0.0;
     int    maxIterSigma = 1000, minIterSigma = 0, maxIterSigmaFinal = 1000, minIterSigmaFinal = 0;
     bool   sigmaFinalMissing = false;
+    SolverNorm normSigma, normSigmaFinal;
     // its solver: smoothSolver + a GaussSeidel-family smoother, which one, and nSweeps (sigma, sigmaFinal)
     bool   gsSigmaSym = true, gsSigmaFinal = false, gsSigmaSymFinal = true;
     int    nSweepsSigma = 1, nSweepsSigmaFinal = 1;

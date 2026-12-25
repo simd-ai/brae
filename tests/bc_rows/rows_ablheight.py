@@ -9,9 +9,10 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    value at z = d; k with C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2),
                                    :238-254), as k is height-constant at C1 0. Wrong: the field's profile with z - d
                                    clamped at 0, an inletOutlet on those values. The velocity's row runs kEpsilon, and
-                                   kOmegaSST on pimpleFoam only (-belowDSST): once the lowest face flows out, simpleFoam's
-                                   kOmegaSST run amplifies round-off: OpenFOAM against itself started 1e-12 apart is
-                                   2.4e-09 apart at step 20 (1.0e-13 at d 0, 4.4e-13 under kEpsilon)
+                                   kOmegaSST as -belowDSST (interFoam too), simpleFoam's with p solved tighter (TIGHT_P,
+                                   below)
+  atmBoundaryLayerInletK-belowDAll every entry with d 0.02, k's with C1 0.5. Wrong: every profile clamped as above.
+                                   simpleFoam's row runs TIGHT_P and stops at step STEPS_ALL (below)
   atmBoundaryLayerInlet*-belowDminusZ0
                                    refusal: the field's entry with d 0.03, the lowest face's z - d + z0 -0.004375, the
                                    others at d 0. OpenFOAM v2412 measured there: U, k and epsilon NaN on the face (the
@@ -30,7 +31,17 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    rows.py's atmospheric inlet run to step 10 and restarted, each code from its own write,
                                    that write's field patch (initABL false) set to the fixture's uniform inlet value
                                    (the velocity's under kOmegaSST, -initABLFalseRestartSST). Wrong: fixedValue at that
-                                   value
+                                   value. interFoam runs omega's two and k's under kOmegaSST (-initABLFalseSST): F1's
+                                   patch snGrad is (refValue - cell) deltaCoeffs, k's at its constructor's valueFraction
+                                   1 and omega's after its switch, not the stored value's (mixedFvPatchField.C:255-262)
+
+simpleFoam's kOmegaSST run with the lowest face below d flows out of that face (U -1033 there at step 1) and carries
+where a linear solve stops forward. OpenFOAM against itself with only its p solver changed, GAMG to PCG-DIC at the
+fixture's tolerances, is 1.05e-08 apart at step 20 with the velocity's d 0.02 and 1.00e-07 with every entry's, where
+brae is 1.08e-08 and 1.37e-07 from OpenFOAM, step for step the same growth (a hundredfold at step 3 in both). With p
+solved by PCG-DIC to 1e-14 in both codes brae is 2.35e-10 and 1.68e-08 at step 20, and 2.38e-10 at step 8 with every
+entry's; OpenFOAM's PCG-DIC there against its GAMG (stalled near 3e-13) is 4.69e-10, 1.49e-08 and 2.07e-10.
+pimpleFoam's rows keep the fixture's solves: brae 4.6e-12 with every entry's, OpenFOAM's GAMG against PCG-DIC 4.9e-12
 
 rows.py reads TYPES here (unit_types).
 """
@@ -90,6 +101,44 @@ def b_below(field):
                 e.append((f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet'))))
         return [rows.arm(field + '_inlet', field, 'inlet', e, [(field, 'inlet', clamped(field, uref, D_BELOW, c1))])]
     return b
+
+
+# simpleFoam's p solve in the kOmegaSST rows below d (module doc): PCG-DIC, which reaches it in at most 80 iterations
+# there where GAMG stalls near 3e-13; and the step every entry's row stops at
+TIGHT_P = '1e-14'
+STEPS_ALL = 8
+
+
+def tight_p(fx, arms):
+    """the arms, their wrong forms too, with the fixture's fvSolution but p solved by PCG-DIC to TIGHT_P"""
+    s = fixtures.solution(fx, None, 'PCG')
+    assert s.count('tolerance 1e-12;') == 1, 'the fixture\'s p tolerance moved'
+    s = s.replace('tolerance 1e-12;', 'tolerance %s;' % TIGHT_P)
+    for a in arms:
+        a['system'] = dict(a.get('system') or {}, fvSolution=s)
+    return arms
+
+
+def b_below_sst(fx, base):
+    """the velocity's atmospheric profile with d 0.02, the lowest face below d, the others at d 0, under kOmegaSST
+    (simpleFoam's p solved to TIGHT_P). Wrong: the profile with z - d clamped at 0"""
+    arms = b_below('U')(fx, base)
+    return arms if fx['transient'] else tight_p(fx, arms)
+
+
+def b_below_all(fx, base):
+    """every entry's atmospheric profile with d 0.02, the lowest face below d, k's with C1 0.5 (simpleFoam's p solved
+    to TIGHT_P, STEPS_ALL steps). Wrong: every profile with z - d clamped at 0"""
+    uref = rows.u_speed(fx)
+    e, w = [], []
+    for f, t in KIND.items():
+        if f in base:
+            c1 = C1_K if f == 'k' else 0.0
+            abl = UREF_ZREF_Z0 % (uref, D_BELOW, ' C1 %r;' % c1 if c1 else '')
+            e.append((f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet'))))
+            w.append((f, 'inlet', clamped(f, uref, D_BELOW, c1)))
+    arms = [rows.arm('k_inlet', 'k', 'inlet', e, w)]
+    return arms if fx['transient'] else (tight_p(fx, arms), {'steps': STEPS_ALL})
 
 
 def b_init_false(field):
@@ -154,8 +203,9 @@ SP = 'simpleFoam pimpleFoam'
 
 TYPES = {
     'atmBoundaryLayerInletVelocity-belowD': ('ke', b_below('U'), SP, False),
-    'atmBoundaryLayerInletVelocity-belowDSST': ('ras', b_below('U'), 'pimpleFoam', False),
+    'atmBoundaryLayerInletVelocity-belowDSST': ('ras', b_below_sst, SP + ' interFoam', False),
     'atmBoundaryLayerInletK-belowD': ('ras', b_below('k'), SP, False),
+    'atmBoundaryLayerInletK-belowDAll': ('ras', b_below_all, SP, False),
     'atmBoundaryLayerInletOmega-belowD': ('ras', b_below('omega'), SP, False),
     'atmBoundaryLayerInletEpsilon-belowD': ('ke', b_below('epsilon'), SP, False),
     'atmBoundaryLayerInletVelocity-belowDminusZ0': ('ras', b_refused('U'), SP, False),
@@ -164,13 +214,13 @@ TYPES = {
     'atmBoundaryLayerInletEpsilon-belowDminusZ0': ('ke', b_refused('epsilon'), SP, False),
     'atmBoundaryLayerInletK-initABLFalse': ('ke', b_init_false('k'), SP, False),
     'atmBoundaryLayerInletEpsilon-initABLFalse': ('ke', b_init_false('epsilon'), SP, False),
-    'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP, False),
+    'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP + ' interFoam', False),
     'atmBoundaryLayerInletVelocity-initABLFalseRestartSST': ('ras', b_restart_off('U'), SP, True),
     'atmBoundaryLayerInletK-initABLFalseRestart': ('ke', b_restart_off('k'), SP, True),
     'atmBoundaryLayerInletEpsilon-initABLFalseRestart': ('ke', b_restart_off('epsilon'), SP, True),
-    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP, True),
+    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP + ' interFoam', True),
     'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP, False),
-    'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP, False),
+    'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP + ' interFoam', False),
 }
 
 # rhoSimpleFoam's forms (the rho fixtures), but the velocity's under kOmegaSST below d, where OpenFOAM stops (-belowDSSTStop)

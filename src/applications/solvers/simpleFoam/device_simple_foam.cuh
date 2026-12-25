@@ -610,8 +610,8 @@ public:
         const std::vector<scalar>& convL,
         const std::vector<scalar>& alphatRead);
     // Energy linear solver from fvSolution solvers.(h|e). Was hardcoded tol=1e-10, relTol=0, BiCGStab.
-    void setEnergySolver(scalar tol, scalar relTol, bool useGS)
-    { eTol_ = tol; eRelTol_ = relTol; eUseGS_ = useGS; }
+    void setEnergySolver(scalar tol, scalar relTol, bool useGS, const SolverNorm& norm = SolverNorm{})
+    { eTol_ = tol; eRelTol_ = relTol; eUseGS_ = useGS; eNorm_ = norm; }
     void setCompressible(
         const ThermoCoeffs& tc,
         const RhoSimpleControls& rc,
@@ -2220,6 +2220,7 @@ private:
     DeviceBuffer<scalar> drAtUFlux_;
     scalar eTol_ = 1e-10, eRelTol_ = 0.0;
     bool   eUseGS_ = false;
+    SolverNorm eNorm_;
     DeviceBuffer<scalar> rhoBnd_, muBnd_, nuWallBnd_;
     // T at boundary faces, refreshed from he_b immediately before the boundary properties that consume
     // it -- OF heRhoThermo::calculate establishes T_b once per patch and then evaluates rho/mu/alphah

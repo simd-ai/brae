@@ -4,6 +4,7 @@
 // a named call, so the G7 goal (device-resident SIMPLE loop, zero copies per iteration) is measurable.
 // The CPU baseline stays the oracle; each GPU kernel is validated against it.
 #include "cf_types.cuh"
+#include "memx.cuh"
 #include <chrono>
 #include <cstdio>
 #include <cuda_runtime.h>
@@ -19,6 +20,8 @@
 #include <execinfo.h>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>      // BRAE_MEMX_ALLOC_*: the switches' values, the trace's phase names
+#include <unistd.h>     // BRAE_MEMX_ALLOC_TRACE: the file of a process with no rank
 
 namespace brae {
 
@@ -77,6 +80,7 @@ public:
             throw std::runtime_error(std::string("brae: BRAE_POOL_KEEP_STEPS=") + e + " is not a count of 1 or more.");
         }
         if (asked > 0) keep_ = static_cast<unsigned long>(asked);
+        readMemx();
     }
     // A REQUEST IS ROUNDED UP TO A SIZE CLASS, and the free list is keyed on the class. Keyed on the exact byte
     // count, a block was reusable only by a request of exactly that size -- right on a mesh that keeps its
@@ -104,7 +108,8 @@ public:
         }
         if (bytes <= base) return base;
         if (base < 1024) return base << 1;
-        const std::size_t step = base >> 3;
+        // BRAE_MEMX_ALLOC_CLASSES=16|32|64 (memory study): that many classes an octave instead of eight
+        const std::size_t step = base >> octaveShift_;
         const std::size_t over = bytes - base;
         if (short_) return base + (over/step)*step;
         return base + ((over + step - 1)/step)*step;
@@ -119,91 +124,78 @@ public:
                 "brae device pool: a request of " + std::to_string(bytes) + " bytes was given the class of "
                 + std::to_string(cls) + ", which is shorter than the buffer it is for.");
         }
+        if (enabled_ && split_ && cls >= splitMin_) return takeExtent(bytes, cls);
+        // the bytes the block holds: its class, or under BRAE_MEMX_ALLOC_FIT a request of 2 MiB or more in whole pages
+        const std::size_t want = blockFor(bytes, cls);
         if (enabled_)
         {
             auto it = free_.find(cls);
             if (it != free_.end() && !it->second.empty())
             {
-                void* p = it->second.back().p;
-                it->second.pop_back();
-                heldBytes_ -= cls;
-                countTake(p, cls, true);
-                return p;
+                std::vector<Idle>& idle = it->second;
+                std::size_t pick = idle.size() - 1;
+                if (fit_)
+                {
+                    // the smallest idle block of the class that holds the request; of equal ones, the last given back
+                    pick = idle.size();
+                    for (std::size_t i = idle.size(); i-- > 0;)
+                    {
+                        if (idle[i].bytes < bytes) continue;
+                        if (pick == idle.size() || idle[i].bytes < idle[pick].bytes) pick = i;
+                    }
+                }
+                if (pick < idle.size())
+                {
+                    void* p = idle[pick].p;
+                    const std::size_t got = idle[pick].bytes;
+                    idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(pick));
+                    heldBytes_ -= got;
+                    if (fit_) blockBytes_[p] = got;
+                    countTake(p, cls, got, bytes, true);
+                    return p;
+                }
             }
         }
-        void* p = nullptr;
-        const auto t0 = std::chrono::steady_clock::now();
-        if (cudaMalloc(&p, cls) != cudaSuccess)
-        {
-            // OUT OF DEVICE MEMORY. Blocks idle in the free list are the pool's, not the run's: hand them back and ask once
-            // more, as a caching allocator must before it gives up. Then say what was asked, where, and what the pool held --
-            // occDrivAerStaticMesh's 65M on one GH200 stopped at step 1 with "pool cudaMalloc: out of memory" and nothing else
-            // (Arrhenius 5115765), 6.0 GB idle in four classes after the set-up (5116453).
-            cudaGetLastError();
-            const std::size_t idleBefore = heldBytes_;
-            releaseIdle();
-            const cudaError_t again = cudaMalloc(&p, cls);
-            if (again != cudaSuccess)
-            {
-                cudaGetLastError();
-                std::size_t freeB = 0, totalB = 0;
-                // cudaMalloc's own error, and cudaMemGetInfo's when it fails too: a run that never had a context (the
-                // first allocation, the device busy or unavailable) may not be out of memory at all, and read "0.000 of 0.000 GB
-                // free" with no cause (GB10, 2026-11-19, a 3-D case started beside a full test suite).
-                const cudaError_t info = cudaMemGetInfo(&freeB, &totalB);
-                cudaGetLastError();
-                char cause[200];
-                if (info == cudaSuccess)
-                    std::snprintf(cause, sizeof cause, "cudaMalloc: %s", cudaGetErrorName(again));
-                else
-                    std::snprintf(cause, sizeof cause, "cudaMalloc: %s; cudaMemGetInfo failed too: %s", cudaGetErrorName(again),
-                                  cudaGetErrorString(info));
-                char use[200];
-                if (stats_)
-                    std::snprintf(use, sizeof use, "%.3f GB in use now, peak in use %.3f GB in '%s'", liveBytes_/1073741824.0,
-                                  peakLive_/1073741824.0, peakPhase_);
-                else
-                    std::snprintf(use, sizeof use, "BRAE_POOL_STATS=1 counts what is in use");
-                char msg[960];
-                std::snprintf(msg, sizeof msg,
-                              "brae device pool: out of device memory asking for %.3f GB in phase '%s': the pool holds %.3f GB "
-                              "(%s; %.3f GB idle handed back first), the device has %.3f of %.3f GB free (%s)",
-                              cls/1073741824.0, phase_, (mallocBytes_ - freedBytes_)/1073741824.0, use,
-                              idleBefore/1073741824.0, freeB/1073741824.0, totalB/1073741824.0, cause);
-                report("at OOM");
-                throw std::runtime_error(msg);
-            }
-            std::fprintf(stderr, "brae device pool: %.3f GB idle handed back to fit a %.3f GB request in phase '%s'\n",
-                         idleBefore/1073741824.0, cls/1073741824.0, phase_);
-        }
-        mallocSeconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        mallocBytes_ += cls;
+        void* p = driverMalloc(want);
+        mallocBytes_ += want;
         ++mallocs_;
         // the footprint only grows here, so its peak is taken here (BRAE_MEMORY_PROBE)
         if (mallocBytes_ - freedBytes_ > peakFootprint_)
         {
             peakFootprint_ = mallocBytes_ - freedBytes_;
         }
-        hist_[cls].first += cls;
+        hist_[cls].first += want;
         ++hist_[cls].second;
-        if (stats_) mallocByPhase_[phase_] += cls;
-        countTake(p, cls, false);
+        if (stats_) mallocByPhase_[phase_] += want;
+        if (fit_) blockBytes_[p] = want;
+        countTake(p, cls, want, bytes, false);
         return p;
     }
     void give(void* p, std::size_t bytes)
     {
         if (!p) return;
-        if (stats_)
+        if (stress_ && bytes) stressFill(p, bytes);
+        const std::size_t cls = classOf(bytes);
+        if (enabled_ && split_ && bytes && cls >= splitMin_)
         {
-            liveBytes_ -= classOf(bytes);
-            --classStat_[classOf(bytes)].live;
-            bigLive_.erase(p);
+            giveExtent(p, bytes, cls);
+            return;
         }
+        std::size_t block = cls;
+        if (fit_)
+        {
+            const auto b = blockBytes_.find(p);
+            if (b != blockBytes_.end())
+            {
+                block = b->second;
+                blockBytes_.erase(b);
+            }
+        }
+        countGive(p, cls, block, bytes);
         if (enabled_ && bytes)
         {
-            const std::size_t cls = classOf(bytes);
-            free_[cls].push_back(Idle{p, step_});
-            heldBytes_ += cls;
+            free_[cls].push_back(Idle{p, step_, block});
+            heldBytes_ += block;
         }
         else
         {
@@ -215,6 +207,7 @@ public:
     void phase(const char* name)
     {
         phase_ = name;
+        if (trace_) tracePhase(name);
         // a class's blocks alive when a phase begins count as that phase's too, though it takes none
         if (stats_)
         {
@@ -259,12 +252,18 @@ public:
                 ++n;
             }
             if (n == 0) continue;
+            std::size_t gone = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                gone += idle[i].bytes;
+            }
             idle.erase(idle.begin(), idle.begin() + static_cast<std::ptrdiff_t>(n));
             if (stats_) classStat_[kv.first].trimmed += n;
-            heldBytes_ -= n*kv.first;
-            freedBytes_ += n*kv.first;
+            heldBytes_ -= gone;
+            freedBytes_ += gone;
             frees_ += n;
         }
+        trimSlabs(false);
         freeSeconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     // every idle block handed back to the driver at once (take's out-of-memory path)
@@ -272,15 +271,18 @@ public:
     {
         for (auto& kv : free_)
         {
+            std::size_t gone = 0;
             for (const Idle& b : kv.second)
             {
                 cudaFree(b.p);
+                gone += b.bytes;
             }
-            freedBytes_ += kv.second.size()*kv.first;
-            heldBytes_ -= kv.second.size()*kv.first;
+            freedBytes_ += gone;
+            heldBytes_ -= gone;
             frees_ += kv.second.size();
             kv.second.clear();
         }
+        trimSlabs(true);
     }
     // what the pool has asked the driver for so far: the calls, the seconds in them, and the bytes idle in the
     // free list -- for a caller that reports them per step (the interFoam device loop, BRAE_INTER_PHASE_TIME)
@@ -406,6 +408,25 @@ public:
             "last taken at start-up %8.3f GB\n",
             when, (mallocBytes_ - freedBytes_)/1073741824.0, liveBytes_/1073741824.0, peakLive_/1073741824.0,
             peakPhase_, idleStartup/1073741824.0);
+        if (split_)
+        {
+            std::size_t slabBytes = 0, freeBytes = 0, largest = 0;
+            for (const auto& kv : slabs_) slabBytes += kv.second;
+            for (const auto& kv : freeExtents_)
+            {
+                freeBytes += kv.first;
+                if (kv.first > largest) largest = kv.first;
+            }
+            std::fprintf(stderr, "[pool] %-10s slabs %zu, %.3f GB; free extents %zu, %.3f GB, the largest %.2f MB; slabs all free %zu\n",
+                         when, slabs_.size(), slabBytes/1073741824.0, freeExtents_.size(), freeBytes/1073741824.0,
+                         largest/1048576.0, wholeFree_.size());
+            if (stress_)
+            {
+                std::fprintf(stderr, "[pool] %-10s stress: %zu blocks filled at their give, %zu fills skipped (a capture or no context), "
+                             "%zu extents cut from a slab's end\n",
+                             when, stressFills_, stressSkipped_, stressFromEnd_);
+            }
+        }
         for (const auto& kv : mallocByPhase_)
         {
             std::fprintf(stderr, "[pool]   cudaMalloc in %-12s %8.3f GB | peak in use in it %8.3f GB\n", kv.first.c_str(),
@@ -454,6 +475,17 @@ public:
         }
         std::fprintf(stderr, "[class] %s: the classes' most alive sum to %.3f GB, cudaMalloc %.3f GB, handed back %.3f GB\n",
                      when, most/1073741824.0, mallocBytes_/1073741824.0, back/1073741824.0);
+        // ...and what the buffers alive at the peak in use asked for: the classes' rounding, and what is left of it once
+        // each is counted in the whole pages cudaMalloc gives a large block (a memory study's figures)
+        std::fprintf(stderr, "[classreq] %s: at the peak in use, blocks %.3f GB, asked %.3f GB, asked in whole pages %.3f GB\n",
+                     when, peakLive_/1073741824.0, peakAsked_/1073741824.0, peakPages_/1073741824.0);
+        for (const auto& kv : v)
+        {
+            const ClassStat& c = kv.second;
+            if (kv.first < (std::size_t(1) << 20) || c.atPeak == 0) continue;
+            std::fprintf(stderr, "[classreq] %10.2f | %5zu at the peak | asked %10.2f MB | rounding %8.2f MB\n", kv.first/1048576.0,
+                         c.atPeak, c.atPeakAsked/1048576.0, (c.atPeak*kv.first - c.atPeakAsked)/1048576.0);
+        }
         // ...and, for the classes of 64 MiB of footprint or more, the most alive in each phase: the phases at the
         // class's most are where a release can lower it
         for (const auto& kv : v)
@@ -555,25 +587,256 @@ private:
     {
         void*         p = nullptr;
         unsigned long step = 0;
+        std::size_t   bytes = 0;   // what the block holds: its class, or its capacity under BRAE_MEMX_ALLOC_FIT
     };
+    // cudaMalloc, and on failure the idle blocks handed back and one more try, then the named error
+    void* driverMalloc(std::size_t bytes)
+    {
+        void* p = nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cudaMalloc(&p, bytes) != cudaSuccess)
+        {
+            // OUT OF DEVICE MEMORY. Blocks idle in the free list are the pool's, not the run's: hand them back and ask once
+            // more, as a caching allocator must before it gives up. Then say what was asked, where, and what the pool held --
+            // occDrivAerStaticMesh's 65M on one GH200 stopped at step 1 with "pool cudaMalloc: out of memory" and nothing else
+            // (Arrhenius 5115765), 6.0 GB idle in four classes after the set-up (5116453).
+            cudaGetLastError();
+            const std::size_t idleBefore = heldBytes_;
+            releaseIdle();
+            const cudaError_t again = cudaMalloc(&p, bytes);
+            if (again != cudaSuccess)
+            {
+                cudaGetLastError();
+                std::size_t freeB = 0, totalB = 0;
+                // cudaMalloc's own error, and cudaMemGetInfo's when it fails too: a run that never had a context (the
+                // first allocation, the device busy or unavailable) may not be out of memory at all, and read "0.000 of 0.000 GB
+                // free" with no cause (GB10, 2026-11-19, a 3-D case started beside a full test suite).
+                const cudaError_t info = cudaMemGetInfo(&freeB, &totalB);
+                cudaGetLastError();
+                char cause[200];
+                if (info == cudaSuccess)
+                    std::snprintf(cause, sizeof cause, "cudaMalloc: %s", cudaGetErrorName(again));
+                else
+                    std::snprintf(cause, sizeof cause, "cudaMalloc: %s; cudaMemGetInfo failed too: %s", cudaGetErrorName(again),
+                                  cudaGetErrorString(info));
+                char use[200];
+                if (stats_)
+                    std::snprintf(use, sizeof use, "%.3f GB in use now, peak in use %.3f GB in '%s'", liveBytes_/1073741824.0,
+                                  peakLive_/1073741824.0, peakPhase_);
+                else
+                    std::snprintf(use, sizeof use, "BRAE_POOL_STATS=1 counts what is in use");
+                char msg[960];
+                std::snprintf(msg, sizeof msg,
+                              "brae device pool: out of device memory asking for %.3f GB in phase '%s': the pool holds %.3f GB "
+                              "(%s; %.3f GB idle handed back first), the device has %.3f of %.3f GB free (%s)",
+                              bytes/1073741824.0, phase_, (mallocBytes_ - freedBytes_)/1073741824.0, use,
+                              idleBefore/1073741824.0, freeB/1073741824.0, totalB/1073741824.0, cause);
+                report("at OOM");
+                throw std::runtime_error(msg);
+            }
+            std::fprintf(stderr, "brae device pool: %.3f GB idle handed back to fit a %.3f GB request in phase '%s'\n",
+                         idleBefore/1073741824.0, bytes/1073741824.0, phase_);
+        }
+        mallocSeconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return p;
+    }
+    static std::size_t pageUp(std::size_t bytes)
+    {
+        return (bytes + kPage - 1)/kPage*kPage;
+    }
+    // BRAE_MEMX_ALLOC_FIT=1: a request of a page or more is given a block of its own size in whole pages, which cudaMalloc
+    // would round it to anyway; below a page, its class
+    std::size_t blockFor(
+        std::size_t bytes,
+        std::size_t cls) const
+    {
+        if (!fit_ || bytes < kPage) return cls;
+        return pageUp(bytes);
+    }
+    // BRAE_MEMX_ALLOC_SPLIT=1: a request whose class is BRAE_MEMX_ALLOC_SPLIT_MIB (32) or more is served from slabs, each one
+    // cudaMalloc of a request in whole pages, cut into extents: the smallest free extent that holds the request is split, and
+    // a given-back extent is merged with the free ones beside it in its slab. A slab with no extent in use goes back to the
+    // driver after `keep` steps idle, as a class's block does
+    void* takeExtent(
+        std::size_t bytes,
+        std::size_t cls)
+    {
+        const std::size_t need = pageUp(bytes);
+        const auto it = freeExtents_.lower_bound(need);
+        if (it != freeExtents_.end())
+        {
+            char* a = it->second;
+            freeExtents_.erase(it);
+            Extent& e = extents_.at(a);
+            // BRAE_MEMX_ALLOC_SPLIT_STRESS: on odd steps the request is cut from the extent's END, so a buffer taken at every
+            // step lands at another address from one step to the next and a cache keyed on an address meets a new one
+            if (stress_ && (step_ & 1) && e.bytes > need)
+            {
+                const std::size_t restBytes = e.bytes - need;
+                char* mine = a + restBytes;
+                char* slab = e.slab;
+                e.bytes = restBytes;
+                freeExtents_.emplace(restBytes, a);
+                extents_[mine] = Extent{need, slab, false};
+                wholeFree_.erase(slab);
+                heldBytes_ -= need;
+                ++stressFromEnd_;
+                countTake(mine, cls, need, bytes, true);
+                return mine;
+            }
+            if (e.bytes > need)
+            {
+                char* rest = a + need;
+                const std::size_t restBytes = e.bytes - need;
+                char* slab = e.slab;
+                e.bytes = need;
+                extents_[rest] = Extent{restBytes, slab, true};
+                freeExtents_.emplace(restBytes, rest);
+            }
+            Extent& mine = extents_.at(a);
+            mine.free = false;
+            wholeFree_.erase(mine.slab);
+            heldBytes_ -= need;
+            countTake(a, cls, need, bytes, true);
+            return a;
+        }
+        char* p = static_cast<char*>(driverMalloc(need));
+        slabs_[p] = need;
+        extents_[p] = Extent{need, p, false};
+        mallocBytes_ += need;
+        ++mallocs_;
+        if (mallocBytes_ - freedBytes_ > peakFootprint_)
+        {
+            peakFootprint_ = mallocBytes_ - freedBytes_;
+        }
+        hist_[cls].first += need;
+        ++hist_[cls].second;
+        if (stats_) mallocByPhase_[phase_] += need;
+        countTake(p, cls, need, bytes, false);
+        return p;
+    }
+    void giveExtent(
+        void* given,
+        std::size_t bytes,
+        std::size_t cls)
+    {
+        char* p = static_cast<char*>(given);
+        auto it = extents_.find(p);
+        if (it == extents_.end() || it->second.free)
+        {
+            throw std::logic_error("brae device pool: a block given back that is no extent in use of a slab");
+        }
+        const std::size_t block = it->second.bytes;
+        char* slab = it->second.slab;
+        countGive(p, cls, block, bytes);
+        it->second.free = true;
+        heldBytes_ += block;
+        // the next extent of the same slab, if free, joins this one
+        auto next = std::next(it);
+        if (next != extents_.end() && next->second.free && next->second.slab == slab && next->first == p + it->second.bytes)
+        {
+            eraseFreeExtent(next->second.bytes, next->first);
+            it->second.bytes += next->second.bytes;
+            extents_.erase(next);
+        }
+        // and this one joins the previous, if free
+        if (it != extents_.begin())
+        {
+            auto prev = std::prev(it);
+            if (prev->second.free && prev->second.slab == slab && prev->first + prev->second.bytes == p)
+            {
+                eraseFreeExtent(prev->second.bytes, prev->first);
+                prev->second.bytes += it->second.bytes;
+                extents_.erase(it);
+                it = prev;
+            }
+        }
+        freeExtents_.emplace(it->second.bytes, it->first);
+        if (it->first == slab && it->second.bytes == slabs_.at(slab)) wholeFree_[slab] = step_;
+    }
+    void eraseFreeExtent(
+        std::size_t bytes,
+        char* at)
+    {
+        auto range = freeExtents_.equal_range(bytes);
+        for (auto i = range.first; i != range.second; ++i)
+        {
+            if (i->second != at) continue;
+            freeExtents_.erase(i);
+            return;
+        }
+        throw std::logic_error("brae device pool: a free extent missing from the size index");
+    }
+    // BRAE_MEMX_ALLOC_SPLIT_STRESS: the bytes a buffer gives back filled with 0xff (a NaN in a double, -1 in a label) on the
+    // thread's stream, after the work queued there: a reader that kept the address past the give, or a resize that counted on
+    // the class handing the same block back with its values, then reads what no field holds. Not while the thread's stream is
+    // being captured, where the fill would become part of the graph, and not after the context has gone (a static buffer's
+    // destructor at exit): a give must not throw
+    void stressFill(
+        void* p,
+        std::size_t bytes)
+    {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+        {
+            cudaGetLastError();
+            ++stressSkipped_;
+            return;
+        }
+        if (cudaMemsetAsync(p, 0xff, bytes, cudaStreamPerThread) != cudaSuccess)
+        {
+            cudaGetLastError();
+            ++stressSkipped_;
+            return;
+        }
+        ++stressFills_;
+    }
+    // the slabs with no extent in use: all of them (`all`, the out-of-memory path) or those idle more than `keep` steps
+    void trimSlabs(bool all)
+    {
+        for (auto w = wholeFree_.begin(); w != wholeFree_.end();)
+        {
+            if (!all && w->second + keep_ >= step_)
+            {
+                ++w;
+                continue;
+            }
+            char* slab = w->first;
+            const std::size_t bytes = slabs_.at(slab);
+            eraseFreeExtent(bytes, slab);
+            extents_.erase(slab);
+            slabs_.erase(slab);
+            cudaFree(slab);
+            heldBytes_ -= bytes;
+            freedBytes_ += bytes;
+            ++frees_;
+            w = wholeFree_.erase(w);
+        }
+    }
     void countTake(
         void* p,
         std::size_t cls,
+        std::size_t block,
+        std::size_t asked,
         bool fromFreeList)
     {
+        if (trace_) traceTake(p, asked, block);
         if (!stats_) return;
-        liveBytes_ += cls;
+        liveBytes_ += block;
+        liveAsked_ += asked;
+        livePages_ += pageUp(asked);
         lastTakePhase_[cls] = phase_;
         ClassStat& c = classStat_[cls];
         ++c.takes;
         if (fromFreeList) ++c.reused;
         if (++c.live > c.maxLive) c.maxLive = c.live;
+        c.liveAsked += asked;
         std::size_t& inPhase = c.maxByPhase[phase_];
         if (c.live > inPhase) inPhase = c.live;
-        if (cls >= big_)
+        if (block >= big_)
         {
             Big& b = bigLive_[p];
-            b.cls = cls;
+            b.cls = block;
             b.phase = phase_;
             b.seq = ++seq_;
             b.nFrames = backtrace(b.frames, 16);
@@ -589,10 +852,151 @@ private:
             peakLive_ = liveBytes_;
             peakPhase_ = phase_;
             peakBig_ = bigLive_;
-            for (auto& kv : classStat_) kv.second.atPeak = kv.second.live;
+            peakAsked_ = liveAsked_;
+            peakPages_ = livePages_;
+            for (auto& kv : classStat_)
+            {
+                kv.second.atPeak = kv.second.live;
+                kv.second.atPeakAsked = kv.second.liveAsked;
+            }
+        }
+    }
+    void countGive(
+        void* p,
+        std::size_t cls,
+        std::size_t block,
+        std::size_t asked)
+    {
+        if (trace_) traceGive(p);
+        if (!stats_) return;
+        liveBytes_ -= block;
+        liveAsked_ -= asked;
+        livePages_ -= pageUp(asked);
+        ClassStat& c = classStat_[cls];
+        --c.live;
+        c.liveAsked -= asked;
+        bigLive_.erase(p);
+    }
+    // BRAE_MEMX_ALLOC_TRACE=<n>: every take and give of the start-up and of the first n steps (a step begins at the phase
+    // 'advance'), one line each, to memx_trace.r<rank>.txt in the working directory: "t <id> <asked> <block>", "g <id>",
+    // "p <phase>" -- the lifetimes, offline (a memory study's tool; it costs a write a take)
+    void tracePhase(const char* name)
+    {
+        if (std::strcmp(name, "advance") == 0 && ++traceSteps_ > traceLimit_)
+        {
+            std::fclose(trace_);
+            trace_ = nullptr;
+            return;
+        }
+        std::fprintf(trace_, "p %s\n", name);
+    }
+    void traceTake(
+        void* p,
+        std::size_t asked,
+        std::size_t block)
+    {
+        const unsigned long long id = ++traceSeq_;
+        traceIds_[p] = id;
+        std::fprintf(trace_, "t %llu %zu %zu\n", id, asked, block);
+    }
+    void traceGive(void* p)
+    {
+        const auto it = traceIds_.find(p);
+        if (it == traceIds_.end()) return;
+        std::fprintf(trace_, "g %llu\n", it->second);
+        traceIds_.erase(it);
+    }
+    static bool memxFlag(const char* name)
+    {
+        const char* v = std::getenv(name);
+        return v && *v && std::strcmp(v, "0") != 0;
+    }
+    // the memory study's switches (BRAE_MEMX_ALLOC_*): FIT, SPLIT and SPLIT_MIB through the memory profile (memx.cuh), the
+    // others off unless set
+    void readMemx()
+    {
+        // the pool controls keep the exact or the short class on purpose: a fitted block or a slab would hide what they test
+        const bool control = exact_ || short_;
+        const std::string controlWhy = "BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS keeps its own block sizes";
+        fit_ = memx::eligible("BRAE_MEMX_ALLOC_FIT", !control, controlWhy);
+        split_ = memx::eligible("BRAE_MEMX_ALLOC_SPLIT", !control, controlWhy);
+        const std::string m = memx::value("BRAE_MEMX_ALLOC_SPLIT_MIB");
+        if (!m.empty())
+        {
+            const long mib = std::atol(m.c_str());
+            if (mib < 2) throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_MIB=" + m + " is not 2 or more.");
+            splitMin_ = static_cast<std::size_t>(mib) << 20;
+        }
+        if (const char* c = std::getenv("BRAE_MEMX_ALLOC_CLASSES"))
+        {
+            const std::string v(c);
+            if (v == "8") octaveShift_ = 3;
+            else if (v == "16") octaveShift_ = 4;
+            else if (v == "32") octaveShift_ = 5;
+            else if (v == "64") octaveShift_ = 6;
+            else throw std::runtime_error("brae: BRAE_MEMX_ALLOC_CLASSES=" + v + " is not 8, 16, 32 or 64.");
+        }
+        if ((fit_ || split_ || octaveShift_ != 3) && (exact_ || short_))
+        {
+            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_FIT, _SPLIT and _CLASSES do not go with BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
+        }
+        stress_ = memxFlag("BRAE_MEMX_ALLOC_SPLIT_STRESS");
+        if (stress_ && !split_)
+        {
+            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_STRESS=1 moves the slabs' extents: it needs BRAE_MEMX_ALLOC_SPLIT=1.");
+        }
+        if (stress_)
+        {
+            std::fprintf(stderr,
+                         "brae device pool: BRAE_MEMX_ALLOC_SPLIT_STRESS=1 (a test of the caches, not a mode to run): every block "
+                         "given back is filled with 0xff bytes, and on odd steps a slab's extent is cut from its end\n");
+        }
+        if (const char* t = std::getenv("BRAE_MEMX_ALLOC_TRACE"))
+        {
+            traceLimit_ = std::strtoul(t, nullptr, 10);
+            const char* r = std::getenv("SLURM_PROCID");
+            if (!r) r = std::getenv("PMI_RANK");
+            if (!r) r = std::getenv("OMPI_COMM_WORLD_RANK");
+            const std::string name = std::string("memx_trace.r") + (r ? r : std::to_string(static_cast<long>(getpid())).c_str()) + ".txt";
+            trace_ = std::fopen(name.c_str(), "w");
+            if (!trace_) throw std::runtime_error("brae: BRAE_MEMX_ALLOC_TRACE: cannot write " + name);
+            std::setvbuf(trace_, nullptr, _IOFBF, std::size_t(1) << 22);
         }
     }
     std::unordered_map<std::size_t, std::vector<Idle>> free_;
+    // the memory study's pool variants (readMemx), all off by default: the page cudaMalloc rounds a large block to, the
+    // fitted blocks' sizes, the slabs and their extents, and the take/give trace
+    static constexpr std::size_t kPage = std::size_t(2) << 20;
+    bool fit_ = false;
+    bool split_ = false;
+    std::size_t splitMin_ = std::size_t(32) << 20;
+    unsigned octaveShift_ = 3;
+    std::unordered_map<void*, std::size_t> blockBytes_;
+    struct Extent
+    {
+        std::size_t bytes = 0;
+        char*       slab = nullptr;
+        bool        free = false;
+    };
+    std::map<char*, Extent> extents_;
+    std::multimap<std::size_t, char*> freeExtents_;
+    std::map<char*, std::size_t> slabs_;
+    std::map<char*, unsigned long> wholeFree_;
+    // BRAE_MEMX_ALLOC_SPLIT_STRESS: the fills made, those skipped under a capture, and the extents cut from a slab's end
+    bool stress_ = false;
+    std::size_t stressFills_ = 0;
+    std::size_t stressSkipped_ = 0;
+    std::size_t stressFromEnd_ = 0;
+    std::FILE* trace_ = nullptr;
+    unsigned long traceLimit_ = 0;
+    unsigned long traceSteps_ = 0;
+    unsigned long long traceSeq_ = 0;
+    std::unordered_map<void*, unsigned long long> traceIds_;
+    // BRAE_POOL_STATS only: the bytes the live buffers asked for, and the same in whole pages, now and at the peak in use
+    std::size_t liveAsked_ = 0;
+    std::size_t livePages_ = 0;
+    std::size_t peakAsked_ = 0;
+    std::size_t peakPages_ = 0;
     std::size_t mallocBytes_ = 0, heldBytes_ = 0, mallocs_ = 0;
     std::size_t frees_ = 0;
     std::size_t freedBytes_ = 0;
@@ -622,6 +1026,8 @@ private:
         std::size_t takes = 0;
         std::size_t reused = 0;
         std::size_t trimmed = 0;
+        std::size_t liveAsked = 0;     // the bytes its live buffers asked for
+        std::size_t atPeakAsked = 0;   // ...at the moment of the peak in use
         std::map<std::string, std::size_t> maxByPhase;   // the most alive while each phase ran
     };
     std::map<std::size_t, ClassStat> classStat_;
@@ -719,34 +1125,85 @@ public:
     DeviceBuffer() = default;
     explicit DeviceBuffer(std::size_t n) { resize(n); }
     explicit DeviceBuffer(const std::vector<T>& h) { resize(h.size()); copyFrom(h); }
-    ~DeviceBuffer() { if (d_) detail::devicePool().give(d_, n_ * sizeof(T)); }
+    ~DeviceBuffer() { if (d_ && !borrowedAs_) detail::devicePool().give(d_, n_ * sizeof(T)); }
 
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    DeviceBuffer(DeviceBuffer&& o) noexcept : d_(o.d_), n_(o.n_) { o.d_ = nullptr; o.n_ = 0; }
-    DeviceBuffer& operator=(DeviceBuffer&& o) noexcept
+    DeviceBuffer(DeviceBuffer&& o) noexcept : d_(o.d_), n_(o.n_), borrowedAs_(o.borrowedAs_)
+    {
+        o.d_ = nullptr;
+        o.n_ = 0;
+        o.borrowedAs_ = nullptr;
+    }
+    DeviceBuffer& operator=(DeviceBuffer&& o)
     {
         if (this != &o)
         {
-            if (d_) detail::devicePool().give(d_, n_ * sizeof(T));
+            if (borrowedAs_ && o.d_) refuseBorrowed("a move of another block into it");
+            if (d_ && !borrowedAs_) detail::devicePool().give(d_, n_ * sizeof(T));
             d_ = o.d_;
             n_ = o.n_;
+            borrowedAs_ = o.borrowedAs_;
             o.d_ = nullptr;
             o.n_ = 0;
+            o.borrowedAs_ = nullptr;
         }
         return *this;
     }
 
+    // A NON-OWNING VIEW of owner's block: the same pointer and length (or a range of it, below), never handed back to the pool. For a member of an
+    // object whose owner is a member of the same object and outlives it by construction. Destruction, release(),
+    // resize(0) and a move of an empty buffer into it DROP the view (null, size 0, nothing handed back); copyFrom, a
+    // resize to another nonzero length and a move of another block into it would write or reallocate the owner's block,
+    // and throw and name the view instead. A write through data() cannot be detected: the site that borrows says why
+    // nothing writes through the view, and why the owner is not written, resized or released while it lives (the owner
+    // is not told). `as` names the view and must outlive it (a string literal, or storage kept as long). The pool's take
+    // and give are not changed.
+    static DeviceBuffer borrow(
+        const DeviceBuffer& owner,
+        const char* as)
+    {
+        return borrow(owner, 0, owner.n_, as);
+    }
+    // the same view of count entries of owner's block from entry offset on
+    static DeviceBuffer borrow(
+        const DeviceBuffer& owner,
+        std::size_t offset,
+        std::size_t count,
+        const char* as)
+    {
+        // a null name would make the view an owner, its destruction a second give of the owner's block
+        if (as == nullptr) throw std::runtime_error("brae: DeviceBuffer::borrow without a name for the view: refused");
+        if (owner.d_ == nullptr || owner.n_ == 0)
+            throw std::runtime_error(std::string("brae: the borrowed device buffer ") + as + " would view an empty buffer: refused");
+        if (offset > owner.n_ || count > owner.n_ - offset)
+            throw std::runtime_error(std::string("brae: the borrowed device buffer ") + as + " would view entries " + std::to_string(offset)
+                                     + " to " + std::to_string(offset) + " + " + std::to_string(count) + " of a buffer of "
+                                     + std::to_string(owner.n_) + ": refused");
+        DeviceBuffer b;
+        b.d_ = owner.d_ + offset;
+        b.n_ = count;
+        b.borrowedAs_ = as;
+        return b;
+    }
+    bool borrowed() const { return borrowedAs_ != nullptr; }
+
+    // the block back to the pool, or a view dropped; the buffer is then empty
+    void release() { resize(0); }
+
     void resize(std::size_t n)
     {
         if (n == n_) return;
-        if (d_) detail::devicePool().give(d_, n_ * sizeof(T));            // return OLD block (OLD n_) to the pool
+        if (borrowedAs_ && n != 0) refuseBorrowed("a resize to another length");
+        if (d_ && !borrowedAs_) detail::devicePool().give(d_, n_ * sizeof(T));   // return OLD block (OLD n_) to the pool
         n_ = n;
         d_ = nullptr;
+        borrowedAs_ = nullptr;
         if (n_) d_ = static_cast<T*>(detail::devicePool().take(n_ * sizeof(T)));
     }
     void copyFrom(const std::vector<T>& h)                                // H2D
     {
+        if (borrowedAs_) refuseBorrowed("copyFrom");
         if (h.size() != n_) resize(h.size());
         cudaCheck(cudaMemcpy(d_, h.data(), n_ * sizeof(T), cudaMemcpyHostToDevice), "H2D");
     }
@@ -762,8 +1219,16 @@ public:
     std::size_t size() const { return n_; }
 
 private:
+    [[noreturn]] void refuseBorrowed(
+        const char* what) const
+    {
+        throw std::runtime_error(std::string("brae: ") + what + " on the borrowed device buffer " + borrowedAs_
+                                 + ", a view of another buffer's block (DeviceBuffer::borrow): refused rather than detached");
+    }
+
     T*          d_ = nullptr;
     std::size_t n_ = 0;
+    const char* borrowedAs_ = nullptr;   // non-null: a view made by borrow(), named
 };
 
 // SEVERAL HOST ARRAYS UP IN ONE TRANSFER: add() names each destination and its host array; flush() packs them into one

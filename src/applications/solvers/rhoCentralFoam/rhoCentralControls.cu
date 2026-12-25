@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "solver_norm.cuh"   // refuseSolverNormNone
 
 namespace brae {
 namespace rhoCentral {
@@ -754,6 +755,7 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
             refuse(std::string("fvSolution smoother `") + c.smoother + "` for " + fld + "; this stage ports "
                    "GaussSeidel and symGaussSeidel.");
         c.symmetric = (c.smoother == "symGaussSeidel");
+        refuseSolverNormNone(sd, fld, "rhoCentralFoam's viscous corrector");
         c.tolerance = sd->scalarOr("tolerance", 1e-6);   // lduMatrixSolver.C readControls
         c.relTol = sd->scalarOr("relTol", 0);
         c.maxIter = static_cast<int>(sd->scalarOr("maxIter", 1000));
@@ -996,6 +998,8 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (sd->wordOr("solver", "").empty())
                 refuse(std::string("fvSolution solvers' entry for ") + fld + " names no `solver`; OpenFOAM reads the "
                        "word (lduMatrixSolver.C:150) and stops without it, before it finds the matrix diagonal.");
+            // diagonalSolver's base reads `norm` too (lduMatrixSolver.C:187,203): a name outside the three stops
+            readSolverNorm(sd, fld).noNorm();
         }
     }
 
