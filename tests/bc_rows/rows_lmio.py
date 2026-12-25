@@ -14,8 +14,12 @@ left it. Wrong: each outlet fixed at that value.
   uniformInletOutlet-transitionOutletLM  a constant uniformInletValue, `value` the cells'
   outletInlet-transitionOutletFlipLM  outletInlet, no `value`, from the flip. Wrong: zeroGradient
 
+On the sheared channel the gradients of the corrected laplacian read each face's stored value, the file's until its
+first evaluate, which the switch leaves (inletOutletFvPatchField.C:124).
+
 CONTROLS BRAE_CONTROL_LM_WRITE_READ_VALUE=1 writes both fields' patches as read, BRAE_CONTROL_LM_IO_AT_MOMENTUM=1
-switches them at the momentum assembly, on the previous iteration's flux, as before.
+switches them at the momentum assembly, on the previous iteration's flux, BRAE_CONTROL_LM_GRAD_AFTER_UPDATE=1 takes
+the gradients from the switched evaluate, each as before.
 
 rows.py reads TYPES here (unit_types).
 """

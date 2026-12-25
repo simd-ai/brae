@@ -3124,9 +3124,12 @@ SimplecSnGrad simplecSnGrad(
                 }
                 if (ctl_.lm && ReThetat && gammaInt)   // kOmegaSSTLM transition fields
                 {
-                    dbReThetat_ = buildDeviceBoundary(*ReThetat, fvp, g);
+                    // an inletOutlet or outletInlet face holds the file's value until its first evaluate (ioStored)
+                    dbReThetat_ = buildDeviceBoundary(*ReThetat, fvp, g, /*storedIoSeed*/true);
+                    seedConstructedFixedFresh(dbReThetat_, *ReThetat, fvp, /*ctorFixed*/false);
                     ReThetat_.copyFrom(ReThetat->internal);
-                    dbGammaInt_ = buildDeviceBoundary(*gammaInt, fvp, g);
+                    dbGammaInt_ = buildDeviceBoundary(*gammaInt, fvp, g, /*storedIoSeed*/true);
+                    seedConstructedFixedFresh(dbGammaInt_, *gammaInt, fvp, /*ctorFixed*/false);
                     gammaInt_.copyFrom(gammaInt->internal);
                     gammaIntEff_.copyFrom(std::vector<scalar>(nC_, 0.0));   // OF kOmegaSSTLM ctor: gammaIntEff_ = Zero (no Pk on iter 1, before correctReThetatGammaInt updates it)
                 }
@@ -4627,6 +4630,28 @@ SimplecSnGrad simplecSnGrad(
                                        omegaFivMask_.size() ? &omegaFivMask_ : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                 {
+                    // the patch values their gradients read, which the switch leaves (inletOutletFvPatchField.C:124).
+                    // CONTROL BRAE_CONTROL_LM_GRAD_AFTER_UPDATE=1: the switched evaluate, as before
+                    static const bool lmGradAfterUpdate = std::getenv("BRAE_CONTROL_LM_GRAD_AFTER_UPDATE") != nullptr;
+                    if (lmGradAfterUpdate)
+                    {
+                        static bool said = false;
+                        if (!said)
+                        {
+                            said = true;
+                            std::printf("CONTROL BRAE_CONTROL_LM_GRAD_AFTER_UPDATE INJECTED: ReThetat's and gammaInt's "
+                                        "gradients read the switched patch values; this run's numbers are deliberately "
+                                        "wrong\n");
+                            std::fflush(stdout);
+                        }
+                    }
+                    const bool lmStored = lmSwitchAtCorrection() && !lmGradAfterUpdate;
+                    DeviceBuffer<scalar> reStored, giStored;
+                    if (lmStored)
+                    {
+                        deviceBCValue(dbReThetat_, ReThetat_, reStored);
+                        deviceBCValue(dbGammaInt_, gammaInt_, giStored);
+                    }
                     // their flux switches, from the flux the last pressure corrector made, as each equation's fvMatrix
                     // runs updateCoeffs (kOmegaSSTLM.C:534, :570; fvMatrix.C:396)
                     if (lmSwitchAtCorrection())
@@ -4696,7 +4721,8 @@ SimplecSnGrad simplecSnGrad(
                                              ctl_.gradULimitK,
                                              // grad(ReThetat), grad(gammaInt) and their linearUpwind's, each its own entry
                                              ctl_.gradReThetatLimitK, ctl_.gradGammaIntLimitK,
-                                             ctl_.gradReThetatLULimitK, ctl_.gradGammaIntLULimitK);
+                                             ctl_.gradReThetatLULimitK, ctl_.gradGammaIntLULimitK,
+                                             lmStored ? &reStored : nullptr, lmStored ? &giStored : nullptr);
                 }
             }
             else

@@ -2096,7 +2096,9 @@ void deviceKOmegaSSTLMCorrect(
     scalar reThetatGradLimitK,
     scalar gammaIntGradLimitK,
     scalar reThetatLULimitK,
-    scalar gammaIntLULimitK)
+    scalar gammaIntLULimitK,
+    const DeviceBuffer<scalar>* reThetatStored,
+    const DeviceBuffer<scalar>* gammaIntStored)
 {
     const int nC = dm.nCells;
     // a caller that hands no entry: the pair's tolerance and relTol, capped at kUnreadEntryMaxIter. The colour rule
@@ -2166,7 +2168,7 @@ void deviceKOmegaSSTLMCorrect(
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, reS.nSweeps, reS.gsSymmetric,
-                               /*boundFloor*/scalar(0.0), reThetatGradLimitK, /*storedBnd*/nullptr, lapLimit);
+                               /*boundFloor*/scalar(0.0), reThetatGradLimitK, reThetatStored, lapLimit);
 
     // gammaInt: DgammaIntEff = nut+nu; reaction = Pgamma+Egamma - Sp(ce1*Pgamma+ce2*Egamma).
     DeviceBuffer<scalar> spG(nC), suG(nC);
@@ -2182,7 +2184,7 @@ void deviceKOmegaSSTLMCorrect(
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, giS.nSweeps, giS.gsSymmetric,
-                               /*boundFloor*/scalar(0.0), gammaIntGradLimitK, /*storedBnd*/nullptr, lapLimit);
+                               /*boundFloor*/scalar(0.0), gammaIntGradLimitK, gammaIntStored, lapLimit);
     gammaIntEff.resize(nC);
     lmGammaEffKernel<<<nBlocks(nC), TPB>>>(nC, gradU.data(), Ux.data(), Uy.data(), Uz.data(), k.data(), omega.data(),
         y.data(), ReThetat.data(), gammaInt.data(), Fth.data(), nu, LM_SMALL, gammaIntEff.data());
