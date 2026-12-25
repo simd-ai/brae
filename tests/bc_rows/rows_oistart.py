@@ -31,8 +31,12 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       (kOmegaSSTBase.C:541, mixedFvPatchField.C:255-262, outletInletFvPatchField.C:124), while its stored
                       value is still the cells'.
                       Wrong: omega zeroGradient on the outlet
+  outletInlet-kFar    (kOmegaSST) k's outlet outletInlet at 100 times its inlet value, every outlet face outflow. Arm
+                      k_outlet: `value` at the inlet value. Arm k_outlet_novalue: no `value`, so the cells'. The stored
+                      start is that value, not the outletValue, until the k equation's switch. Wrong: zeroGradient
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
-                      the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either way
+                      the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
+                      way. rhoSimpleFoam runs omegaSnGrad
 
 rows.py reads TYPES here (unit_types).
 """
@@ -108,6 +112,15 @@ def b_omega_sngrad(fx, base):
     return [rows.arm('omega_outlet', 'omega', 'outlet', edits, [('omega', 'outlet', 'type zeroGradient;')])]
 
 
+def b_k_far(fx, base):
+    """k's outlet outletInlet at 100 times its inlet value, `value` at the inlet value or none. Wrong: zeroGradient"""
+    k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+    oi = 'type outletInlet; outletValue uniform %r;' % (100 * k)
+    wrong = [('k', 'outlet', 'type zeroGradient;')]
+    return [rows.arm('k_outlet', 'k', 'outlet', [('k', 'outlet', oi + ' value uniform %r;' % k)], wrong),
+            rows.arm('k_outlet_novalue', 'k', 'outlet', [('k', 'outlet', oi)], wrong)]
+
+
 def under(model, builder):
     def b(fx, base):
         return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
@@ -121,7 +134,8 @@ TYPES = {
     'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam interFoam', False),
-    'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam interFoam', False),
+    'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
+    'outletInlet-kFar': ('ras', b_k_far, 'simpleFoam rhoSimpleFoam interFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),

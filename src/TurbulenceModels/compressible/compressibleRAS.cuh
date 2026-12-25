@@ -40,6 +40,9 @@ struct Flow
     const DeviceBuffer<scalar>* Ux = nullptr;       // U_
     const DeviceBuffer<scalar>* Uy = nullptr;
     const DeviceBuffer<scalar>* Uz = nullptr;
+    const DeviceBuffer<scalar>* UxB = nullptr;      // U's stored patch values, which validate's grad(U) reads
+    const DeviceBuffer<scalar>* UyB = nullptr;
+    const DeviceBuffer<scalar>* UzB = nullptr;
     const DeviceBuffer<scalar>* mu = nullptr;       // thermo.mu(), cells and patches
     const DeviceBuffer<scalar>* muB = nullptr;
     const DeviceBuffer<scalar>* phiInt = nullptr;   // alphaRhoPhi_: the solver's mass flux

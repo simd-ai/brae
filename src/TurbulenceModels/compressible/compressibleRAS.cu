@@ -113,6 +113,36 @@ __global__ void thermalAlphatKernel(
         control);
 }
 
+// CONTROL BRAE_CONTROL_RCF_F1_SNGRAD_STORED=1: F1's patch half takes k's and omega's stored-value snGrad, as before
+bool f1SnGradStored()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_RCF_F1_SNGRAD_STORED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_RCF_F1_SNGRAD_STORED INJECTED: F1's patch half reads the stored value's "
+                    "snGrad; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_RCF_VALIDATE_GRADU_EVALUATED=1: validate's grad(U) on U's evaluated patch values, as before
+bool validateGradUEvaluated()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_RCF_VALIDATE_GRADU_EVALUATED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_RCF_VALIDATE_GRADU_EVALUATED INJECTED: validate's grad(U) reads U's "
+                    "evaluated patch values; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
 } // namespace
 
 // alphat_.correctBoundaryConditions() at the end of EddyDiffusivity::correctNut (EddyDiffusivity.C:37-40) on the thermal
@@ -246,6 +276,14 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     // holds its file `value` until its first flux switch, as OpenFOAM's construction leaves it
     dbK_ = buildDeviceBoundary(c.k, patches, g, /*storedIoSeed=*/true);
     dbOmega_ = buildDeviceBoundary(c.omega, patches, g, /*storedIoSeed=*/true);
+    // F1's patch half takes an inletOutlet face's snGrad from its coefficients (mixedFvPatchField.C:255-262), an
+    // atmBoundaryLayerInlet face's at its constructor's valueFraction 1 until the first switch
+    if (!f1SnGradStored())
+    {
+        seedConstructedFixedFresh(dbK_, c.k, patches);
+        seedConstructedFixedFresh(dbOmega_, c.omega, patches);
+        in_.f1SnGradFromCoeffs = true;
+    }
     wall_ = buildDeviceWallData(m, g, patches, U, c.wfPatch);
     wfMask_.copyFrom(c.wfMask);
     {
@@ -549,8 +587,12 @@ void KOmegaSST::validate(const Flow& f, const DeviceVectorBoundary& dbU)
 {
     fill(f);
     // correctNut() = correctNut(2*magSqr(symm(fvc::grad(U)))) (kOmegaSSTBase.C)
+    // ...its grad(U) on U's stored patch values (gaussGrad.C:100), which an initABL-false atmBoundaryLayerInletVelocity
+    // keeps at its file value until :232's U.correctBoundaryConditions()
     DeviceBuffer<scalar> gradU, S2;
-    deviceGradU(dm_, dbU, *f.Ux, *f.Uy, *f.Uz, gradU);
+    const DeviceBuffer<scalar>* ub[3] = {f.UxB, f.UyB, f.UzB};
+    const bool stored = f.UxB && f.UyB && f.UzB && !validateGradUEvaluated();
+    deviceGradU(dm_, dbU, *f.Ux, *f.Uy, *f.Uz, gradU, nullptr, nullptr, stored ? ub : nullptr);
     deviceS2(gradU, nC_, S2);
     gpu::kOmegaSSTRAS::correctNut(k_, omega_, nut_, nutB_, &alphat_, &alphatB_, S2, gradU, dm_, dbU, dbK_, dbOmega_, in_);
     correctNutPatches(dbU);

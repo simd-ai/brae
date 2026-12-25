@@ -12,9 +12,13 @@ calculated nut patch takes its S2 from it (kOmegaSST::correctNut). Told the flux
                       the inlet speed OpenFOAM tells the two apart by 2.1e-06 only
   fixedNormalInletOutletVelocity-SST  rows_vwall.py's inlet arms under kOmegaSST: with fixTangentialInflow true every
                       component is fixed on the inflow, and told, the snGrad is normalVelocity's lean times deltaCoeffs
+  inletOutlet-kRestartSST  k's inlet inletOutlet at the inlet k, `value` 1, restarted at step 10: the restart's
+                      constructor leaves valueFraction 0, so F1's patch snGrad of k is 0 there at its first step
+                      (mixedFvPatchField.C:255-262), not the written inflow value's. Wrong: fixedValue at the inlet k
 
 rows.py reads TYPES here (unit_types).
 """
+import fixtures
 import rows
 import rows_vwall
 
@@ -29,7 +33,16 @@ def b_piov_inflow_start(fx, base):
     return [rows.arm('U_top', 'U', 'top', e, [('U', 'top', piov % 0.0)], {'top': 'patch'})]
 
 
+def b_io_k_start(fx, base):
+    """k's inlet inletOutlet at the inlet k, `value` 1. Wrong: fixedValue at the inlet k"""
+    k = fixtures.turbulence_inlet(fx['fluid'])[0]
+    io = 'type inletOutlet; inletValue uniform %r; value uniform 1;' % k
+    wrong = [('k', 'inlet', 'type fixedValue; value uniform %r;' % k)]
+    return [rows.arm('k_inlet', 'k', 'inlet', [('k', 'inlet', io)], wrong)]
+
+
 TYPES = {
     'pressureInletOutletVelocity-inflowStartSST': ('ras', b_piov_inflow_start, 'interFoam', False),
+    'inletOutlet-kRestartSST': ('ras', b_io_k_start, 'interFoam', True),
     'fixedNormalInletOutletVelocity-SST': ('ras', rows_vwall.b_fixed_normal_inlet_outlet, 'interFoam', False),
 }
