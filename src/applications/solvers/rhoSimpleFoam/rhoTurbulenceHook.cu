@@ -197,6 +197,7 @@ void correctTurbulence(
         sstIn.nutWallFace = kin.nutWallFace;
         sstIn.wfBndMask    = kin.wfBndMask;    sstIn.wallYBndFace = kin.wallYBndFace;
         sstIn.f1OneMask    = &dev.f1OneMask;
+        sstIn.f1SnGradFromCoeffs = dev.f1SnGradFromCoeffs;
         // The second-scalar mask encodes 1 = epsilon, 2 = omega, so the kEpsilon buffers serve both.
         sstIn.turbInletOmegaMask = kin.turbInletEpsMask;  sstIn.turbInletOmegaLen = kin.turbInletEpsLen;
         sstIn.turbInletKMask     = kin.turbInletKMask;    sstIn.turbInletKInt     = kin.turbInletKInt;

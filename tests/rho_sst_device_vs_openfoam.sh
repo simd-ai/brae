@@ -20,7 +20,7 @@
 #   ARM 1  rhoSST, device mirror vs OpenFOAM at t=1 and t=20      -> every field at the 1e-11 floor
 #   ARM 2  CONTROL: the LEGACY device SST closure with BRAE_CONTROL_SST_F1_CELL=1 (F1 on the boundary faces
 #          is the adjacent cell's), same harness, same oracle, same bound -> must FAIL
-#   ARM 3  rhoTI (computed turbulent inlets), device vs OpenFOAM  -> k/omega/nut inside 2e-3
+#   ARM 3  rhoTI (computed turbulent inlets), device vs OpenFOAM  -> k/omega/nut at the 1e-11 floor
 #   ARM 4  rhoTI: k's and omega's INLET PATCH VALUES must equal OpenFOAM's -- the direct oracle for
 #          turbulentIntensityKineticEnergyInlet and turbulentMixingLengthFrequencyInlet. At the floor at
 #          t=1, where their inputs are still exact; at the field bound at t=N, where they cannot be
@@ -37,6 +37,8 @@
 #     placeholder 0.1 against OpenFOAM's 9.63471.
 #   the second-scalar inlet mask only ever matched mixingLengthEpsilon, so EVERY kOmegaSST case had an
 #     empty omega mask -> rhoTI omega inlet frozen at 100 against OpenFOAM's 115.47.
+#   F1's patch half read an inletOutlet face's snGrad from its stored value instead of its coefficients
+#     (mixedFvPatchField.C:255-262) -> rhoTI k 2.81e-07, nut 1.14e-05 at t=1, nut 1.70e-04 at t=20 (now 1.4e-12).
 #   ARM 2's control is live, not historical. The legacy binary links the shared driver and closure
 #     (device_simple_foam, deviceKOmegaSSTCorrect), so #205 (rhoSimpleFoam boundary updates at OpenFOAM's
 #     points) moved it onto OpenFOAM too: plain, it reads nut 1.3e-12 at t=20, 0.13 x the bound, and the
@@ -54,7 +56,7 @@ LEGACY="${BUILD:-$ROOT/build}/brae_rhoSimpleFoam_legacy"
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
 N=${N:-20}
 FLOOR=${FLOOR:-1e-11}          # rhoSST: device mirror vs OpenFOAM, every field
-TI_BOUND=${TI_BOUND:-2e-3}     # rhoTI: k/omega/nut, the fixture with computed inlets
+TI_BOUND=${TI_BOUND:-1e-11}    # rhoTI: k/omega/nut, the fixture with computed inlets
 INLET_BOUND=${INLET_BOUND:-1e-12}
 CONTROL_RATIO=${CONTROL_RATIO:-1e3}
 

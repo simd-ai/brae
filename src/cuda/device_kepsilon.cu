@@ -431,7 +431,8 @@ void epsReactionKernel(
     scalar beta,
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
-    const scalar* __restrict__ rho)   // compressible: OF weights EVERY RHS term by alpha*rho
+    const scalar* __restrict__ rho,   // compressible: OF weights EVERY RHS term by alpha*rho
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -440,6 +441,7 @@ void epsReactionKernel(
     //   == C1*alpha*rho*GbyNu*Cmu*k - fvm::SuSp(((2/3)C1 - C3)*alpha*rho*divU, eps)
     //      - fvm::Sp(C2*alpha*rho*eps/k, eps)
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = ((2.0/3.0) * C1 - C3) * divU[c];   // OF SuSp(((2/3)C1 - C3)*divU, eps)
     // RNGkEpsilon.C: the G production alone carries (C1 - R). gByNu IS OF's S2 (= dev(twoSymm(gradU)) &&
     // gradU, the same contraction G/nut is built from), so eta needs nothing the standard path does not
@@ -453,6 +455,11 @@ void epsReactionKernel(
     }
     diag[c]   += rw * V[c] * (C2 * eps[c] / k[c] + fmax(sp, 0.0));
     source[c] += rw * (V[c] * (C1p * Cmu * k[c] * gByNu[c]) - V[c] * fmin(sp, 0.0) * eps[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * eps[c];
+    }
 }
 
 
@@ -466,7 +473,8 @@ void kReactionKernel(
     const scalar* __restrict__ divU,
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
-    const scalar* __restrict__ rho)   // compressible: alpha*rho on every RHS term
+    const scalar* __restrict__ rho,   // compressible: alpha*rho on every RHS term
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -474,9 +482,15 @@ void kReactionKernel(
     // OF kEpsilon.C k equation:
     //   == alpha*rho*G - fvm::SuSp((2/3)*alpha*rho*divU, k) - fvm::Sp(alpha*rho*eps/k, k)
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = (2.0/3.0) * divU[c];
     diag[c]   += rw * V[c] * (eps[c] / k[c] + fmax(sp, 0.0));
     source[c] += rw * (V[c] * G[c] - V[c] * fmin(sp, 0.0) * k[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * k[c];
+    }
 }
 
 
@@ -1283,7 +1297,7 @@ void deviceEpsReaction(
                                                    co.C1, co.C2, co.C3, co.Cmu,
                                                    co.rng ? 1 : 0, co.eta0, co.beta,
                                                    diag.data(), source.data(),
-                                                   rho ? rho->data() : nullptr);
+                                                   rho ? rho->data() : nullptr, suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "epsReaction");
 }
 
@@ -1299,7 +1313,8 @@ void deviceKReaction(
     const DeviceBuffer<scalar>* rho)
 {
     kReactionKernel<<<nBlocks(dm.nCells), TPB>>>(dm.nCells, dm.V.data(), k.data(), eps.data(), G.data(), divU.data(),
-                                                 diag.data(), source.data(), rho ? rho->data() : nullptr);
+                                                 diag.data(), source.data(), rho ? rho->data() : nullptr,
+                                                 suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "kReaction");
 }
 

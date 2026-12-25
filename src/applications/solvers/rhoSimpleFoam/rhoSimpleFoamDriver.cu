@@ -17,6 +17,7 @@
 #include "residual_control.cuh"
 #include "rhoSimpleFoamDriver_cpp.cuh"   // buildStepInput: the SHARED case -> StepInput parse
 #include "rhoThermoDevice.cuh"           // effectiveTransport, device-resident
+#include "device_thermo.cuh"             // ThermoTStop
 #include "rhoTurbulenceHook.cuh"         // correctTurbulence, device-resident
 #include "solution_directions.cuh"       // polyMesh::solutionD(): which U components are solved
 #include "device_mesh.cuh"               // deviceDiv: continuityErrs.H on the device arm
@@ -1276,7 +1277,15 @@ int runMirrorCuda(const std::string& caseDir)
                 {tf + 1,          &thermoBadBnd,  true},
             };
             deviceReadValues(rv2, 4);
-            thermoThrowIfFailed(thermoBadCell, thermoBadBnd, dev.f);
+            try
+            {
+                thermoThrowIfFailed(thermoBadCell, thermoBadBnd, dev.f, hf.thermo);
+            }
+            catch (const ThermoTStop& e)
+            {
+                throw std::runtime_error(e.line("rhoSimpleFoam (mirror, cuda)", "Time = " + WriteControl::timeName(wc.timeValue(iter)),
+                                                ioPrecision()));
+            }
             const scalar sumLocal = hf.deltaT * sumMagR / sumV;
             const scalar global   = hf.deltaT * dotR / sumV;
             cumulativeContErr += global;

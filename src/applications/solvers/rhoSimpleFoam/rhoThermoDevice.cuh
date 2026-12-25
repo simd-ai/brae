@@ -58,7 +58,7 @@ void thermoCorrect(
 // driver reads both entries once per iteration (batched with the continuity report's mailbox read) and
 // calls thermoThrowIfFailed, which raises the same error the inline check used to.
 const int* thermoFailFlagPtr();
-void thermoThrowIfFailed(int cellIdx, int bndIdx, const RhoSolverFields& f);
+void thermoThrowIfFailed(int cellIdx, int bndIdx, const RhoSolverFields& f, const ThermoCoeffs& c);
 
 void updateRho(
     RhoSolverFields&    f,

@@ -106,6 +106,10 @@ struct ThermoCoeffs
     // (nut = 0 -> alphat = 0). NOTE: the Prt inside a 0/alphat wall-function entry is the WALL
     // function's own, applied at walls only -- it is not this one.
     scalar Prt = 1.0;
+
+    // CONTROL BRAE_CONTROL_THERMO_T_CLOSED_FORM=1 (thermo_parse.cuh): he -> T by the closed form, with no seed and so
+    // neither of OpenFOAM's two stops in it (hConstHeToTFrom)
+    bool heToTClosedForm = false;
 };
 
 // Per-cell thermophysical fields, sized nCells. Internal field only -- boundary values live in the

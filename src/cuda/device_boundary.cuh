@@ -12,6 +12,7 @@
 #include "memx.cuh"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <vector>
 
@@ -404,6 +405,50 @@ inline DeviceBoundary buildDeviceBoundary(
     uploadShared(share, db.magSf, ms, "magSf");
     uploadShared(share, db.faceCell, fc, "faceCell");
     return db;
+}
+
+// 2 where the constructor fixes an inletOutlet face (atmBoundaryLayerInletKFvPatchScalarField.C:67-79), 1 on outletInlet,
+// vf 0 (outletInletFvPatchField.C:71-84). CONTROL BRAE_CONTROL_RHO_OUTLETINLET_TURB_START_SEEDED=1 leaves outletInlet out
+inline void seedConstructedFixedFresh(DeviceBoundary& db, const GeometricField<scalar>& f,
+                                      const std::vector<FvPatch>& fvp, bool ctorFixed = true)
+{
+    if (!ioStoredEnabled() || db.ioFresh.size() != static_cast<std::size_t>(db.n))
+    {
+        return;
+    }
+    static const bool oiSeeded = std::getenv("BRAE_CONTROL_RHO_OUTLETINLET_TURB_START_SEEDED") != nullptr;
+    std::vector<label> fr = db.ioFresh.host();
+    std::size_t off = 0;
+    bool any = false;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (isCoupledInterfaceType(fvp[pi].type)) continue;
+        const int cat = fvp[pi].type == "processor" ? 8 : f.boundary[pi]->bcCategory();
+        const label v = (ctorFixed && cat == 3 && f.boundary[pi]->constructedFullyFixed()) ? 2
+                        : (cat == 4 && !oiSeeded) ? 1 : 0;
+        for (label i = 0; i < fvp[pi].size; ++i, ++off)
+        {
+            if (v && off < fr.size()) fr[off] = v;
+        }
+        any = any || (cat == 4 && fvp[pi].size > 0);
+    }
+    if (off != fr.size())
+    {
+        throw std::runtime_error("brae: the construction state has " + std::to_string(off) + " faces for a boundary of "
+                                 + std::to_string(fr.size()) + ".");
+    }
+    if (oiSeeded && any)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_RHO_OUTLETINLET_TURB_START_SEEDED INJECTED: outletInlet's turbulence "
+                        "start is its outletValue; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+    }
+    db.ioFresh.copyFrom(fr);
 }
 
 struct DeviceMesh;
