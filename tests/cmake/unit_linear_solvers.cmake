@@ -277,6 +277,13 @@ target_include_directories(test_pressure_memx PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_pressure_memx PRIVATE brae_core)
 add_test(NAME pressure_memx COMMAND test_pressure_memx ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
+# Captured graphs whose buffers go back to the pool between solves and come back elsewhere: the pressure AMG-PCG, the device
+# Gauss-Seidel loop and the colour sweep keep their bits, the graphs are rewritten in place; control: a move not applied.
+add_executable(test_graph_release ${PROJECT_SOURCE_DIR}/tests/test_graph_release.cu)
+target_include_directories(test_graph_release PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_graph_release PRIVATE brae_core)
+add_test(NAME graph_release COMMAND test_graph_release ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+
 # The AMG's single-precision CSR values gathered through each grid's addressing: the stored source list's
 # bits (BRAE_AMG_CSR_SRC=1 keeps the list), a smaller footprint, and a control that changes the cycle.
 add_test(NAME amg_csr_rows_identity
