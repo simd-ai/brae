@@ -344,7 +344,7 @@ struct Case
     std::vector<std::string> deviceOnlyU;
     // ...and the T patches it updates from another patch (outletMappedUniformInletHeatAddition)
     std::vector<std::string> deviceOnlyT;
-    // T's type on each patch as its dictionary names it, before the build turns some into the fixed value they hold
+    // T's base type on each patch as read, before the build turns some into the fixed value they hold
     std::vector<std::string> Ttype;
 
     // the dictionaries every reader of the case asks its questions of, kept for the unread-entry audit (dict_audit.cuh):

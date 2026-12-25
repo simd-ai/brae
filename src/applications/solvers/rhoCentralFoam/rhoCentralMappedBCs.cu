@@ -645,7 +645,8 @@ MappedPatches::MappedPatches(
             }
             return c;
         }();
-        // ...but a fixedValue, zeroGradient or fixedGradient outlet by its dictionary's type: its Tw.evaluate() is the T it
+        // ...but a fixedValue, zeroGradient or fixedGradient outlet by its base type as read (uniformFixedGradient,
+        // scaledFixedValue and fixedProfile included): its Tw.evaluate() is the T it
         // stores (fvPatchField.C:336-344, zeroGradientFvPatchField.C:96-105, fixedGradientFvPatchField.C:182-195)
         const std::string ot = static_cast<std::size_t>(oi) < cs.Ttype.size() ? cs.Ttype[static_cast<std::size_t>(oi)]
                                                                              : std::string();

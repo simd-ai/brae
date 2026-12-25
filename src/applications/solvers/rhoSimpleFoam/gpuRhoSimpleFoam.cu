@@ -1666,7 +1666,8 @@ int main(int argc, char** argv)
             solver.setMaxwellSlip(std::move(maxwell));
         }
         // outletMappedUniformInletHeatAddition on T (unit MAP2): its faces, its outlet's and the outlet's areas, in the flat
-        // boundary arrays as above; updated where the expressions are (DeviceSimpleSolver::updateTHeatAddition)
+        // boundary arrays as above; updated where the expressions are, or after the thermal patches when its outlet
+        // is an earlier one (DeviceSimpleSolver::updateTHeatAddition)
         {
             std::vector<label> start(fvp.size(), -1);
             label off = 0;

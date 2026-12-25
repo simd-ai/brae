@@ -17216,7 +17216,8 @@ SimplecSnGrad simplecSnGrad(
 
     // outletMappedUniformInletHeatAdditionFvPatchField::updateCoeffs (.C:123-188, src/thermoTools), where rhoSimpleFoam
     // reaches it: the EEqn's fvMatrix constructor, through fixedEnergy's Tw.evaluate() (fixedEnergyFvPatchScalarField.C:
-    // 105-109), once an iteration as the expressions above. With the outlet's net flux above SMALL, the flux-weighted mean
+    // 105-109), once an iteration: with the expressions above, or after updateThermalPatches when an earlier
+    // thermal patch is its outlet. With the outlet's net flux above SMALL, the flux-weighted mean
     // of the outlet's T values plus Q/(gSum(phi)*gAverage(Cp)), clamped to [TMin, TMax]; otherwise the area-weighted mean.
     // The outlet's T values are its patch's as they stand there (below), the flux the solver's own, a mass flux; Q a
     // constant, so Q(average) is Q. Sums in face order as gSum's. CONTROL BRAE_CONTROL_HEAT_ADDITION_FROZEN=1: never
