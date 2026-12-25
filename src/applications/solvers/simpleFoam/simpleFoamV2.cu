@@ -605,6 +605,26 @@ bool v2ValueOffEvaluated(const PatchFieldData<T>& b, const std::vector<T>& evalu
     return false;
 }
 
+// outletInlet's start off its cells, or off its outletValue on a face whose first flux is out, or anywhere unless
+// inflowHeld: an inflow face is zeroGradient at the first update (outletInletFvPatchField.C:124, pos0(phi))
+bool v2OutletInletStartOff(const FieldData<vector>& fd, const PatchFieldData<vector>& b, const FvPatch& p,
+                           bool inflowHeld)
+{
+    for (label i = 0; i < p.size; ++i)
+    {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const vector cell = v2CellValue(fd, p.faceCells[k]);
+        const vector ref = b.hasInletValue ? v2RefValue(b, i) : cell;
+        const vector v = v2StartValue(b, i, cell);
+        const bool out = v.x * p.nf[k].x + v.y * p.nf[k].y + v.z * p.nf[k].z >= scalar(0);
+        if (!v2Same(v, cell) || (!v2Same(v, ref) && (out || !inflowHeld)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // a `value` of zero on every face
 inline bool v2ZeroValue(const PatchFieldData<scalar>& b)
 {
@@ -691,9 +711,14 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     const bool lowReRefused = std::getenv("BRAE_CONTROL_V2_REFUSE_LOWRE") != nullptr;
     // CONTROL BRAE_CONTROL_V2_ABL_BY_CLASS=1: every atmospheric inlet refused
     const bool ablByClass = std::getenv("BRAE_CONTROL_V2_ABL_BY_CLASS") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_OI_INFLOW_REFUSED=1: outletInlet's inflow faces refused off their outletValue too
+    const bool oiInflowRefused = std::getenv("BRAE_CONTROL_V2_OI_INFLOW_REFUSED") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_PIOV_BY_CLASS=1: pressureInletOutletVelocity refused whatever its flux
+    const bool piovByClass = std::getenv("BRAE_CONTROL_V2_PIOV_BY_CLASS") != nullptr;
     for (const char* c : {"BRAE_CONTROL_V2_REFUSAL_EXACT_KEY", "BRAE_CONTROL_V2_START_BY_PRESENCE",
                           "BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO", "BRAE_CONTROL_V2_REFUSE_LOWRE",
-                          "BRAE_CONTROL_V2_ABL_BY_CLASS"})
+                          "BRAE_CONTROL_V2_ABL_BY_CLASS", "BRAE_CONTROL_V2_OI_INFLOW_REFUSED",
+                          "BRAE_CONTROL_V2_PIOV_BY_CLASS"})
     {
         if (std::getenv(c))
         {
@@ -786,7 +811,8 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             const bool wall = p.type == "wall";
             if (t == "fixedNormalInletOutletVelocity" || t == "fixedNormalSlip" || t == "partialSlip"
                 || t == "permeableAlphaPressureInletOutletVelocity" || t == "pressureInletOutletParSlipVelocity"
-                || t == "uniformInletOutlet" || t == "freestream" || t == "pressureInletOutletVelocity")
+                || t == "uniformInletOutlet" || t == "freestream"
+                || (piovByClass && t == "pressureInletOutletVelocity"))
             {
                 refuse("U", p.name, t, ", which this driver runs off OpenFOAM");
             }
@@ -811,16 +837,27 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 refuse("U", p.name, t, " with a `value`, which OpenFOAM keeps until the first update and this driver "
                                        "replaces at the start");
             }
-            // valueFraction 0 at construction (outletInletFvPatchField.C:79): this driver starts the face fixedValue
-            else if (t == "outletInlet" && v2StartOff(fd, b, p, true, true, false))
+            // valueFraction 0 at construction (outletInletFvPatchField.C:79): this driver starts the face fixedValue;
+            // reversed, it runs on OpenFOAM laminar and under kEpsilon (p 1.1e-10) and not under the SST (1.0e-01)
+            else if (t == "outletInlet"
+                     && (oiInflowRefused ? v2StartOff(fd, b, p, true, true, false)
+                                         : v2OutletInletStartOff(fd, b, p, model == "laminar" || model == "kEpsilon")))
             {
                 refuse("U", p.name, t, " starting off its cells or its outletValue, where OpenFOAM's start is the value "
                                        "at valueFraction 0 and this driver's is not");
             }
             // realizableKE's first correctNut takes rCmu from grad(U) through these faces (realizableKE.C:83, :94)
-            else if (rke && (t == "inletOutlet" || t == "outletInlet" || t == "freestreamVelocity"))
+            else if (rke && (t == "inletOutlet" || t == "outletInlet" || t == "pressureInletOutletVelocity"
+                             || t == "freestreamVelocity"))
             {
                 refuse("U", p.name, t, " under realizableKE, which this driver runs off OpenFOAM");
+            }
+            // its value read, at valueFraction 0, is phi's first flux (pressureInletOutletVelocity...C:84, :99); an
+            // inflow face later stops the run, as this driver has no directionMixed update for it
+            else if (t == "pressureInletOutletVelocity" && v2StartOff(fd, b, p, true, false, false))
+            {
+                refuse("U", p.name, t, " starting off its cells, where OpenFOAM's first flux takes that start and this "
+                                       "driver's does not");
             }
             // under the SST it runs off OpenFOAM at its cells too (p 1.9e-04 at step 20 on the bc rows' channel)
             else if (sst && t == "inletOutlet")
@@ -1710,6 +1747,32 @@ int runSimpleFoamV2(const std::string& caseDir)
         pb.resize(dm.nBndFaces, 0.0);
         gf.phiBnd.copyFrom(pb);
     }
+    // pressureInletOutletVelocity runs here as zeroGradient, OpenFOAM's form on outflow only (valueFraction
+    // neg(phi)*(I - nn), pressureInletOutletVelocityFvPatchVectorField.C:180): a face's inflow stops the run
+    std::vector<std::pair<std::size_t, std::size_t>> piovFaces;   // (boundary slot, patch)
+    {
+        std::size_t bi = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type)) continue;
+            const bool piov =
+                dynamic_cast<const PressureInletOutletVelocityPatchField<vector>*>(f.U.boundary[pi].get()) != nullptr;
+            for (label i = 0; i < fvp[pi].size; ++i, ++bi)
+                if (piov) piovFaces.emplace_back(bi, pi);
+        }
+    }
+    const bool piovRunOn = std::getenv("BRAE_CONTROL_V2_UNVALIDATED_UNREFUSED") != nullptr;
+    const auto piovInflowStop = [&](label it)
+    {
+        if (piovFaces.empty() || piovRunOn) return;
+        const std::vector<scalar> pb = gf.phiBnd.host();
+        for (const auto& fp : piovFaces)
+            if (fp.first < pb.size() && pb[fp.first] < scalar(0))
+                throw std::runtime_error("brae (simpleFoam v2): U patch '" + fvp[fp.second].name + "' is "
+                    "`pressureInletOutletVelocity` with an inflow face at iteration " + std::to_string(it) + ", whose "
+                    "directionMixed update this driver does not run; the default simpleFoam path runs it.");
+    };
+    piovInflowStop(0);
 
     const FoamDict turbProps = readDict(caseDir + "/constant/turbulenceProperties");
     const bool ras = (turbProps.wordOr("simulationType", "laminar") == "RAS");
@@ -3481,6 +3544,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             deviceUpdateMixedFreestream(dbU, dbP, gf.phiBnd, gf.Ux, gf.Uy, gf.Uz, nullptr);
 
         residuals = simpleStep(gf, ws, dm, dbU, dbP, in);
+        piovInflowStop(iter);
         // OF prints the TIME NAME (simpleFoam.C:100, runTime.timeName()), not the iteration index. The
         // two coincide only at startTime 0 with deltaT 1 -- which every fixture in validation/ happens
         // to be, so no gate could see this.

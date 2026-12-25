@@ -34,9 +34,12 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
       where the driver takes its wall faces from: refused.
   inletOutlet-UStartKE, inletOutlet-UStartLaminar, outletInlet-UStartLaminar  the start rows under kEpsilon and laminar:
       refused, as under the SST. inletOutlet-UAtCellsKE, inletOutlet-UAtCellsLaminar  the start at the cells: run;
-      inletOutlet-UAtCellsSST refused, the SST's inletOutlet by class.
-  pressureInletOutletVelocity-UAtCellsKE, pressureInletOutletVelocity-UAtCellsLaminar  the top's start at the cells:
-      refused, the class under every model.
+      inletOutlet-UAtCellsSST refused, the SST's inletOutlet by class. outletInlet-UInflow (laminar),
+      outletInlet-UInflowKE  every face inflow off its outletValue: run; outletInlet-UInflowSST refused. CONTROL
+      BRAE_CONTROL_V2_OI_INFLOW_REFUSED=1 refuses the inflow faces too, as before.
+  pressureInletOutletVelocity-UAtCellsKE, -UAtCellsLaminar, -UAtCellsSST  the top's start at the cells, its upstream
+      faces inflow: stopped at the first, the driver having no directionMixed update. -outflowSST, -outflowKE,
+      -outflowLaminar  the outlet, every face outflow: run. CONTROL BRAE_CONTROL_V2_PIOV_BY_CLASS=1 refuses them all.
   zeroGradient-nutWallSA, fixedValue-nutWallSAValue  SpalartAllmaras' top wall nut zeroGradient, or fixedValue 1e-5:
       refused. calculated-nutWallSAValue  calculated with a `value` 1e-5, which the assignment replaces: run.
   uniformFixedGradient-UNoValueRestart  U's outlet without `value`, restarted from each code's own write: run, the
@@ -119,6 +122,7 @@ def fsv_start(patch):
 
 
 ABL = off('U', 'inlet', 'atmBoundaryLayerInletVelocity')
+PIOV_INFLOW = "U patch 'top' is `pressureInletOutletVelocity` with an inflow face at iteration"
 RKE = "nut patch 'inlet' is `calculated` under realizableKE"
 WEDGE = "patch `front` is a wedge"
 P_RELAXED = "p patch 'outlet' is `outletInlet` under the p field factor"
@@ -192,7 +196,7 @@ REFUSED_UNDER = {
     ('permeableAlphaPressureInletOutletVelocity', 'U_inlet'):
         off('U', 'inlet', 'permeableAlphaPressureInletOutletVelocity'),
     ('pressureInletOutletParSlipVelocity', 'U_inlet'): off('U', 'inlet', 'pressureInletOutletParSlipVelocity'),
-    ('pressureInletOutletVelocity', 'U_top'): off('U', 'top', 'pressureInletOutletVelocity'),
+    ('pressureInletOutletVelocity', 'U_top'): "U patch 'top' is `pressureInletOutletVelocity` starting off its cells",
     ('pressureInletOutletVelocity-realizableKE', 'U_top'): RKE,
     ('realizableKECoeffs-flat', 'flat'): RKE,
     ('realizableKECoeffs-wallKappaE', 'model_kappa_E'): RKE,
@@ -263,14 +267,16 @@ REFUSED_UNDER.update({
     ('inletOutlet-UStartLaminar', 'U_outlet_backflow'): sst_start('outlet', 'inletOutlet'),
     ('outletInlet-UStartLaminar', 'U_outlet'): oi_start('U', 'outlet'),
     ('outletInlet-UStartLaminar', 'U_outlet_novalue'): oi_start('U', 'outlet'),
+    ('outletInlet-UInflowSST', 'U_outlet'): oi_start('U', 'outlet'),
     ('zeroGradient-nutWallSA', 'nut_top'): "nut patch 'top' is `zeroGradient` on a wall under SpalartAllmaras",
     ('fixedValue-nutWallSAValue', 'nut_top'): "nut patch 'top' is `fixedValue` on a wall under SpalartAllmaras with a "
                                               "value or nuTilda off zero",
     ('nutLowReWallFunction-omegaFixedValueWalls', 'lowRe_walls'):
         wall_second('omega', 'fixedValue', 'nutLowReWallFunction'),
     ('inletOutlet-UAtCellsSST', 'U_outlet_cells'): sst_u('outlet', 'inletOutlet'),
-    ('pressureInletOutletVelocity-UAtCellsKE', 'U_top_cells'): off('U', 'top', 'pressureInletOutletVelocity'),
-    ('pressureInletOutletVelocity-UAtCellsLaminar', 'U_top_cells'): off('U', 'top', 'pressureInletOutletVelocity'),
+    ('pressureInletOutletVelocity-UAtCellsKE', 'U_top_cells'): PIOV_INFLOW,
+    ('pressureInletOutletVelocity-UAtCellsLaminar', 'U_top_cells'): PIOV_INFLOW,
+    ('pressureInletOutletVelocity-UAtCellsSST', 'U_top_cells'): PIOV_INFLOW,
     ('atmBoundaryLayerInletVelocity-initABLFalseKE', 'U_inlet'):
         abl('U', 'atmBoundaryLayerInletVelocity', ' at initABL false'),
     ('atmBoundaryLayerInletVelocity-initABLFalseLaminar', 'U_inlet'):
@@ -488,6 +494,14 @@ def b_piov_cells(fx, base):
     return [rows.arm('U_top_cells', 'U', 'top', e, w, {'top': 'patch'})]
 
 
+def b_piov_outflow(fx, base):
+    """U's outlet pressureInletOutletVelocity at the cells' speed, every face outflow. Wrong: fixedValue at that
+    speed"""
+    u = 'uniform (%r 0 0)' % rows.u_speed(fx)
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', 'type pressureInletOutletVelocity; value %s;' % u)],
+                     [('U', 'outlet', 'type fixedValue; value %s;' % u)])]
+
+
 def b_lowre_walls(fx, base):
     """both walls low-Re: k fixedValue 1e-10, omega fixedValue 100 times the inlet's, nut nutLowReWallFunction. Wrong:
     the fixture's wall functions"""
@@ -572,6 +586,8 @@ TYPES = {
     'inletOutlet-UAtCellsKE': ('ke', b_io_cells, S, False),
     'inletOutlet-UAtCellsLaminar': ('lam', b_io_cells, S, False),
     'outletInlet-UStartLaminar': ('lam', rows_oistart.b_outlet_inlet_ustart, S, False),
+    'outletInlet-UInflowKE': ('ke', rows_oistart.b_outlet_inlet_uinflow, S, False),
+    'outletInlet-UInflowSST': ('ras', rows_oistart.b_outlet_inlet_uinflow, S, False),
     'zeroGradient-nutWallSA': ('ras', b_sa_top('type zeroGradient;'), S, False),
     'uniformFixedGradient-UNoValueRestart': ('ras', b_ufg_u_novalue, S, True),
     'fixedValue-nutWallSAValue': ('ras', b_sa_top('type fixedValue; value uniform 1e-05;'), S, False),
@@ -580,6 +596,10 @@ TYPES = {
     'inletOutlet-UAtCellsSST': ('ras', b_io_cells, S, False),
     'pressureInletOutletVelocity-UAtCellsKE': ('ke', b_piov_cells, S, False),
     'pressureInletOutletVelocity-UAtCellsLaminar': ('lam', b_piov_cells, S, False),
+    'pressureInletOutletVelocity-UAtCellsSST': ('ras', b_piov_cells, S, False),
+    'pressureInletOutletVelocity-outflowSST': ('ras', b_piov_outflow, S, False),
+    'pressureInletOutletVelocity-outflowKE': ('ke', b_piov_outflow, S, False),
+    'pressureInletOutletVelocity-outflowLaminar': ('lam', b_piov_outflow, S, False),
     'atmBoundaryLayerInletVelocity-initABLFalseKE': ('ke', b_abl_set({'U': False}, 'U'), S, False),
     'atmBoundaryLayerInletVelocity-initABLFalseLaminar': ('lam', b_abl_set({'U': False}, 'U'), S, False),
     'atmBoundaryLayerInletVelocity-KE': ('ke', b_abl_set({'U': True}, 'U'), S, False),
