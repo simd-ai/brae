@@ -103,7 +103,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             "(k|epsilon|xx|yy)" in solvers, then `$_s;` adding a tight "(k|epsilon|yy)", and `U { $yy; }`
                             finds the latter. Wrong: U loose. patternOnly: `U { relTol 0.5; $yy; }` after `$_s;` alone.
                             Wrong: U loose. valueShadow: `_base`'s `relTol $rt` beside a top-level rt 0, copied into a p
-                            that writes rt 0.5; valueParent: into a solvers writing it: relTol 0. Wrong: 0.5.
+                            that writes rt 0.5: relTol 0. Wrong: 0.5. valueParent: `_r { p $uR; }` beside a top-level uR
+                            0.6, copied into fields under a relaxationFactors writing uR 0.9: p 0.6. Wrong: 0.9.
                             copiedReference: `_d { $xx; }`, which OpenFOAM drops there, copied into U beside a loose
                             "(xx|yy)". Wrong: U loose. evalValue: `kRelax #eval{ 0.25*2 }` substituted whole (a guard:
                             develop reads it so). Wrong: 0.7. twice: `$_a; $_b;` both writing uR, the second kept 0.4;
@@ -512,12 +513,13 @@ def b_substituted_read(fx, base):
                            {'fvSolution': v + tight + 'solvers { "(k|epsilon|xx|yy)" { %s } $_s; U { $xx; } }\n' % loose}))
     arms.append(system_arm('patternOnly', 'U', {'fvSolution': v + tight + 'solvers { $_s; U { relTol 0.5; $yy; } }\n'},
                            {'fvSolution': v + 'solvers { U { %s } }\n' % loose}))
-    # valueShadow, valueParent: `relTol $rt` in _base resolved where _base is written, not where it is copied
-    base = '_base { %s }\n' % (p % '$rt')
-    for name, text in (('valueShadow', 'rt 0;\n%ssolvers { p { rt 0.5; %s } }\n'),
-                       ('valueParent', 'rt 0;\n%ssolvers { rt 0.5; p { %s } }\n')):
-        arms.append(system_arm(name, 'p', {'fvSolution': v + text % (base, '$_base;')},
-                               {'fvSolution': v + text % ('', p % '0.5')}))
+    # valueShadow: `relTol $rt` in _base resolved where _base is written, not in the p it is copied into
+    vs = 'rt 0;\n%ssolvers { p { rt 0.5; %s } }\n'
+    arms.append(system_arm('valueShadow', 'p', {'fvSolution': v + vs % ('_base { %s }\n' % (p % '$rt'), '$_base;')},
+                           {'fvSolution': v + vs % ('', p % '0.5')}))
+    # valueParent: `p $uR` in _r, copied into fields under a relaxationFactors writing uR (solvers takes no value)
+    vp = 'uR 0.6;\n_r { p $uR; }\nrelaxationFactors { uR 0.9; fields { %s } }\n'
+    arms.append(system_arm('valueParent', 'p', {'fvSolution': v + vp % '$_r;'}, {'fvSolution': v + vp % 'p 0.9;'}))
     # copiedReference: `$xx` in _d, which OpenFOAM drops where _d is written, not resolved where _d is copied
     cp = '_d { $xx; }\nsolvers { "(xx|yy)" { %s } U { %s %s } }\n'
     arms.append(system_arm('copiedReference', 'U', {'fvSolution': v + cp % (loose, ke % fixtures.TIGHT, '$_d;')},
