@@ -179,6 +179,7 @@ interFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 9.869e-10 (nut 
 interFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 9.505e-10 (nut internal), restart 1.537e-09
 interFoam/oscillatingDisplacement	job 6783729 on c42c7be6: gate 9.055e-13 (Uf internal), restart 6.397e-13
 interFoam/outletInlet	job 6737824 on b3bbe180: gate 5.442e-10 (U internal)
+interFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 2.261e-09 (nut outlet) (worst of 2 arms)
 interFoam/outletInlet-kStart	job 7283932 on ea24d123: gate 8.798e-10 (nut internal)
 interFoam/outletInlet-omegaSnGrad	job 7283932 on ea24d123: gate 1.964e-09 (nut outlet)
 interFoam/outletMappedUniformInlet	job 6824070 on 56ad3eaa: gate 9.189e-10 (U outlet), restart 7.904e-10
@@ -589,6 +590,7 @@ rhoCentralFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 
 rhoCentralFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletOmega	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7291110 on bc6d9f96: gate 1.386e-11 (p internal)
+rhoCentralFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7294128 on e4d13de6: gate 8.356e-12 (p internal), restart 8.358e-12
 rhoCentralFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity-initABLFalseRestartSST	job 7291110 on bc6d9f96: gate 8.356e-12 (p internal), restart 8.360e-12
@@ -860,6 +862,7 @@ rhoSimpleFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 2
 rhoSimpleFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7291110 on bc6d9f96: gate 2.647e-13 (U internal)
+rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7294128 on e4d13de6: gate 2.137e-13 (omega bottom), restart 3.090e-13
 rhoSimpleFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-negativeUref	job 7181186 on 0f1ee2c3: worst 9.970e-13 (k bottom)
@@ -1060,6 +1063,7 @@ rhoSimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 4.954e-13 (
 rhoSimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 2.134e-13 (k internal), restart 3.510e-13
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 2.083e-13 (k top) (worst of 2 arms)
+rhoSimpleFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 2.177e-13 (U internal) (worst of 2 arms)
 rhoSimpleFoam/outletInlet-omegaSnGrad	job 7291110 on bc6d9f96: gate 2.059e-13 (U internal)
 rhoSimpleFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.235e-13 (nut internal) (worst of 2 arms), restart 2.347e-13
 rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (U inlet), restart 2.571e-11
@@ -1372,6 +1376,7 @@ simpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 9.741e-12
 simpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 1.242e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p internal)
 simpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 4.300e-11 (p internal)
+simpleFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 3.969e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 2.730e-12 (p internal)
 simpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 2.709e-11 (nut outlet)
 simpleFoam/outletInlet-kStartLM	job 7236457 on d3dc70c3: gate 9.121e-12 (p internal)
