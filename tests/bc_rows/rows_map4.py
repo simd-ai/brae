@@ -230,11 +230,13 @@ RAMP_EXPR = 'type uniformFixedValue; uniformValue { type expression; expression 
 
 
 def b_heat_ramp_outlet(fx, base):
-    """the outlet's T a table ramp, at the table's start or a `value` off it, and an `expression` ramp. Wrong: the
-    inlet fixed at 300, the same outlet; for the start arm, the outlet's `value` at the table's start"""
+    """the outlet's T a table ramp, at the table's start or a `value` off it, and an `expression` ramp; and the table
+    ramp on `inlet` read by a heat addition on `outlet`, this EEqn's value. Wrong: the heat-addition patch fixed at 300,
+    the same outlet; for the start arm, the outlet's `value` at the table's start"""
     return [heat_outlet(fx, 'T_inlet', RAMP + ' value uniform 300;'),
             heat_outlet(fx, 'T_inlet_start', RAMP + ' value uniform 250;', wrong_outlet=RAMP + ' value uniform 300;'),
-            heat_outlet(fx, 'T_inlet_expression', RAMP_EXPR + ' value uniform 300;')]
+            heat_outlet(fx, 'T_inlet_expression', RAMP_EXPR + ' value uniform 300;'),
+            heat_first(fx, 'T_outlet_first', RAMP + ' value uniform 300;', reverse=False)]
 
 
 # rhoCentralFoam: a uniformFixedGradient or uniformMixed outlet T keeps its `value` until its first update
@@ -250,15 +252,21 @@ def b_heat_value_outlet(fx, base):
     return [heat_outlet(fx, 'T_inlet_ufg', ufg), heat_outlet(fx, 'T_inlet_umx', umx)]
 
 
-# rhoCentralFoam's heat addition on `outlet` reading `inlet`, which comes first: OpenFOAM reads the inlet's T as its own
-# Tw.evaluate() has just set it, which brae does not form; it refuses the order by name
+# rhoCentralFoam's heat addition reading a patch that comes first: OpenFOAM reads that patch's T as its own Tw.evaluate()
+# has just set it, which brae does not form; it refuses the order by name
+def heat_bottom_reading_top(top):
+    """the heat addition on `bottom` reading `top`, a wall before it, whose T is `top`"""
+    heat = ('type outletMappedUniformInletHeatAddition; outletPatch top; Q 3e5; TMin 250; TMax 500; '
+            'value uniform 300;')
+    return [('T', 'bottom', heat), ('T', 'top', top)]
+
+
 def b_heat_first_refused(fx, base):
-    """the heat addition on `outlet` reading `inlet`: brae refuses it by name"""
-    q = 3e5
-    heat = ('type outletMappedUniformInletHeatAddition; outletPatch inlet; Q %r; TMin 250; TMax 500; '
-            'value uniform 300;' % q)
-    a = rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', heat)], [])
-    a['refused'] = r"its outlet 'inlet' does not come after it in the boundary"
+    """the heat addition on `bottom` reading a mixed `top` (fraction 0.3 of 400): brae refuses it by name. OpenFOAM
+    runs it; brae run past the refusal misses OpenFOAM's T on `bottom` by 4e-04"""
+    mx = 'type mixed; refValue uniform 400; refGradient uniform 0; valueFraction uniform 0.3; value uniform 350;'
+    a = rows.arm('T_bottom', 'T', 'bottom', heat_bottom_reading_top(mx), [])
+    a['refused'] = r"its outlet 'top' does not come after it in the boundary"
     return [a]
 
 
