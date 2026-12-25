@@ -1300,8 +1300,10 @@ int main(int argc, char** argv)
                               nullptr, nullptr, nullptr, nullptr, amiNp);
                 if (ctl.lm)   // kOmegaSSTLM transition fields
                 {
-                    writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
-                    writeVolField(wsrc + "gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
+                    writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision,
+                                  solver.ReThetatBoundary());
+                    writeVolField(wsrc + "gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision,
+                                  solver.gammaIntBoundary());
                 }
             }
             if (solver.mvfActive() && !mvfGradientUnread)

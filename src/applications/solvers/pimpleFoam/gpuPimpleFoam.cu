@@ -1973,8 +1973,10 @@ try
             writeVolField(fieldDir + "/nut",        outDir + "/nut",        solver.nut(), fvp, precision, solver.nutBoundary(),
                           nullptr, nullptr, nullptr, nullptr, amiNp);
             if (ctl.lm) {
-                writeVolField(fieldDir + "/ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
-                writeVolField(fieldDir + "/gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
+                writeVolField(fieldDir + "/ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision,
+                              solver.ReThetatBoundary());
+                writeVolField(fieldDir + "/gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision,
+                              solver.gammaIntBoundary());
             }
         }
         if (solver.isCrankNicolson()) {

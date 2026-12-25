@@ -893,6 +893,27 @@ public:
     // nuTilda shares the k slot on the SA path.
     std::vector<scalar> nuTildaBoundary() const { return boundaryOf(dbK_, dk_); }
     std::vector<scalar> kBoundary()   const { return boundaryOf(dbK_,   dk_); }
+    // ReThetat's and gammaInt's patch values as their last evaluate left them, which OpenFOAM writes. CONTROL
+    // BRAE_CONTROL_LM_WRITE_READ_VALUE=1: the values read from the case, as before
+    std::vector<scalar> ReThetatBoundary() const { return lmBoundaryOf(dbReThetat_, ReThetat_); }
+    std::vector<scalar> gammaIntBoundary() const { return lmBoundaryOf(dbGammaInt_, gammaInt_); }
+    std::vector<scalar> lmBoundaryOf(const DeviceBoundary& db, const DeviceBuffer<scalar>& f) const
+    {
+        static const bool readValue = std::getenv("BRAE_CONTROL_LM_WRITE_READ_VALUE") != nullptr;
+        if (readValue)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("CONTROL BRAE_CONTROL_LM_WRITE_READ_VALUE INJECTED: ReThetat and gammaInt are written with the "
+                            "patch values read from the case; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return {};
+        }
+        return boundaryOf(db, f);
+    }
     std::vector<scalar> epsBoundary() const { return boundaryOf(dbEps_, de_); }
     // p's patch values as OpenFOAM writes them. p.relax() is operator==(prevIter() + alpha*(*this - prevIter())), which relaxes
     // the PATCH values with the cells (GeometricField::relax), and nothing evaluates p again before the write: a freestream face
