@@ -30,6 +30,18 @@
 namespace brae {
 
 namespace {
+// how many entries of x are not +0.0, bit for bit (a -0.0 is one)
+__global__
+void stateZeroCountK(
+    long long n,
+    const unsigned long long* __restrict__ x,
+    unsigned long long* __restrict__ count)
+{
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (x[i] != 0ULL) atomicAdd(count, 1ULL);
+}
+
 // kLowReWallFunction's updateCoeffs on each of its faces (kLowReWallFunctionFvPatchScalarField.C:156-192, kLowReWallValue):
 // k's patch value from the face cell's k, y and nu_w, written where the fixedValue's value lives (refValue) and, when the
 // closure reads stored patch values for its gradients, there too (kEqn's gradients read the new value)
@@ -609,10 +621,10 @@ void memxSays(
                 st[j] = held[c][i];
                 fr[j] = 1;
             }
-            db.refGrad.copyFrom(g);
+            writeState(db.refGrad, g);
             db.refValue.copyFrom(r);
-            db.valueFraction.copyFrom(vf);
-            db.ioStored.copyFrom(st);
+            writeState(db.valueFraction, vf);
+            writeState(db.ioStored, st);
             db.ioFresh.copyFrom(fr);
         }
         return true;
@@ -1100,9 +1112,57 @@ void memxSays(
             share->adopt(dm_.bndIsEmpty, "dm_.bndIsEmpty");
             persistAliased_ = true;
         }
+        // BRAE_MEMX_STORE3_STATE_ZERO: all-zero state arrays nothing writes view one zero block (checkStateZero checks it).
+        // Not with a coded or expression condition, whose snippet may write them
+        std::string stateZeroWhy;
+        if (!memxCase.told)
+        {
+            stateZeroWhy = memxUntold;
+        }
+        else if (!staticWhy.empty())
+        {
+            stateZeroWhy = staticWhy;
+        }
+        else if (!share)
+        {
+            stateZeroWhy = "the boundaries are not built through BRAE_MEMX_PERSIST_ALIAS's upload share";
+        }
+        else if (memxCase.coded)
+        {
+            stateZeroWhy = "a coded or expression condition, whose snippet may write the boundary state arrays";
+        }
+        if (memx::eligible("BRAE_MEMX_STORE3_STATE_ZERO", stateZeroWhy.empty(), stateZeroWhy))
+        {
+            std::size_t nb = 0;
+            for (const FvPatch& pt : fvp)
+            {
+                if (!isCoupledInterfaceType(pt.type))
+                {
+                    nb += static_cast<std::size_t>(pt.size);
+                }
+            }
+            if (nb > 0)
+            {
+                stateZero_.resize(nb);
+                cudaCheck(cudaMemset(stateZero_.data(), 0, nb * sizeof(scalar)), "memx state zero block");
+                share->zeroState(stateZero_);
+            }
+        }
+        // a held start value (U, p) and fluxCorrectedVelocity's stored value (U) are written into ioStored after the build,
+        // which the builder's reading of the face types does not see: those fields' state arrays are their own
+        bool uWritesState = false;
+        bool pWritesState = false;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            uWritesState = uWritesState || U.boundary[pi]->startHeldToEvaluate()
+                           || dynamic_cast<const FluxCorrectedVelocityPatchField*>(U.boundary[pi].get()) != nullptr;
+            pWritesState = pWritesState || p.boundary[pi]->startHeldToEvaluate();
+        }
         if (share) share->field("dbU_");
+        if (share && uWritesState) share->ownState();
         dbU_  = buildDeviceVectorBoundary(U, fvp, g, false, share);
         if (share) share->field("dbP_");
+        if (share && pWritesState) share->ownState();
         dbP_  = buildDeviceBoundary(p, fvp, g, false, share);
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
         mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
@@ -3286,7 +3346,15 @@ void memxSays(
         {
             memxSays("BRAE_MEMX_FIELDS_CONST_DROP", "the uniform nu and the zero source are not held as cell arrays");
         }
-        zeroBndU_.copyFrom(std::vector<scalar>(dbU_.n, 0.0));
+        // zeroBndU_ is read, never written: a view of the zero block where there is one
+        if (stateZero_.size() != 0 && stateZero_.size() == static_cast<std::size_t>(dbU_.n))
+        {
+            zeroBndU_ = DeviceBuffer<scalar>::borrow(stateZero_, "zeroBndU_ (a view of the zero state block)");
+        }
+        else
+        {
+            zeroBndU_.copyFrom(std::vector<scalar>(dbU_.n, 0.0));
+        }
         if (&ones_ == &onesOwn_)
         {
             onesOwn_.copyFrom(std::vector<scalar>(nC_, 1.0));    // unit vector for the OF normFactor
@@ -3296,6 +3364,32 @@ void memxSays(
             memxSays("BRAE_MEMX_PERSIST_ALIAS", std::to_string(share->shared()) + " boundary arrays ("
                                                 + std::to_string(share->sharedBytes() >> 20) + " MiB) are views of an earlier "
                                                 "array with the same bytes");
+        }
+        if (stateZero_.size() != 0)
+        {
+            const std::size_t viewBytes = share->zeroSharedBytes()
+                                          + (zeroBndU_.borrowed() ? zeroBndU_.size() * sizeof(scalar) : 0);
+            memxSays("BRAE_MEMX_STORE3_STATE_ZERO", std::to_string(share->zeroShared()) + " boundary state arrays and "
+                                                    "zeroBndU_ (" + std::to_string(viewBytes >> 20) + " MiB) are views of "
+                                                    "one block of zeros (" + std::to_string((stateZero_.size()
+                                                    * sizeof(scalar)) >> 20) + " MiB), checked at every step's end");
+            // CONTROL BRAE_CONTROL_STATE_ZERO_HOST_WRITE=1: a nonzero host write through the first view, which must be
+            // refused by name
+            static const bool hostWrite = std::getenv("BRAE_CONTROL_STATE_ZERO_HOST_WRITE") != nullptr;
+            if (hostWrite)
+            {
+                DeviceBuffer<scalar>* views[] = {&dbP_.p0, &dbP_.refGrad, &dbP_.ioStored, &dbU_.comp[0].refGrad,
+                                                 &dbU_.comp[0].ioStored};
+                for (DeviceBuffer<scalar>* v : views)
+                {
+                    if (v->borrowed())
+                    {
+                        writeState(*v, std::vector<scalar>(v->size(), scalar(1)));
+                    }
+                }
+                throw std::logic_error("brae: BRAE_CONTROL_STATE_ZERO_HOST_WRITE: no state array of p or U is a view of the "
+                                       "zero block here");
+            }
         }
         if (stageDumpActive() && y_.size()) stageDump("stage_y", y_);   // wall distance (SST F1/F2)
         validateTurbulence();                                    // OF turbulenceModel ctor bound() + simpleFoam.C:92 validate()
@@ -5934,7 +6028,7 @@ void memxSays(
             {
                 h[static_cast<std::size_t>(idx[i])] = v[i];
             }
-            buf.copyFrom(h);
+            writeState(buf, h);
         };
         const int nComp = field == 0 ? 3 : 1;
         for (int c = 0; c < nComp; ++c)
@@ -6408,7 +6502,7 @@ void memxSays(
                     if (f >= 0 && f < (label)p0h.size()) p0h[f] = v;
                 }
             }
-            dbP_.p0.copyFrom(p0h);
+            writeState(dbP_.p0, p0h);
         }
         // fanPressure: the fan's operating point depends on the flow it is currently passing, so p0
         // has to be re-derived from THIS step's boundary flux before the total-pressure update runs.
@@ -6466,7 +6560,7 @@ void memxSays(
                     if (f >= 0 && f < (label)p0h.size()) p0h[f] = v;
                 }
             }
-            dbP_.p0.copyFrom(p0h);
+            writeState(dbP_.p0, p0h);
         }
         DeviceBuffer<scalar> ubx, uby, ubz;
         deviceBCValue(dbU_.comp[0], Uk_[0], ubx);
@@ -10951,6 +11045,7 @@ void memxSays(
             res.contLocal  = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 
@@ -13199,9 +13294,13 @@ void memxSays(
                     cudaCheck(cudaMemcpy(b.refValue.data() + e.offset, hc[k].data(), n*sizeof(scalar),
                                          cudaMemcpyHostToDevice),
                               "mappedMixed refValue");
-                    cudaCheck(cudaMemcpy(b.refGrad.data() + e.offset, zero.data(), n*sizeof(scalar),
-                                         cudaMemcpyHostToDevice),
-                              "mappedMixed refGrad");
+                    // zeros: on a view of the zero block nothing to write
+                    if (!b.refGrad.borrowed())
+                    {
+                        cudaCheck(cudaMemcpy(b.refGrad.data() + e.offset, zero.data(), n*sizeof(scalar),
+                                             cudaMemcpyHostToDevice),
+                                  "mappedMixed refGrad");
+                    }
                     cudaCheck(cudaMemcpy(b.valueFraction.data() + e.offset, vf.data(), n*sizeof(scalar),
                                          cudaMemcpyHostToDevice),
                               "mappedMixed valueFraction");
@@ -13897,7 +13996,7 @@ void memxSays(
                         fr[i] = 1;
                     }
                 }
-                db.ioStored.copyFrom(st);
+                writeState(db.ioStored, st);
                 db.ioFresh.copyFrom(fr);
             }
         }
@@ -15229,6 +15328,44 @@ void memxSays(
             deviceCopy(cycFluxUold2_, cyc_.phi);
         }
         deviceCopy(cyc_.phi, keep);
+    }
+
+    void DeviceSimpleSolver::checkStateZero()
+    {
+        if (stateZero_.size() == 0)
+        {
+            return;
+        }
+        // CONTROL BRAE_CONTROL_STATE_ZERO_CORRUPT=1: one entry of the block made nonzero at the second step's end, as a
+        // kernel writing through a view would
+        static const bool corrupt = std::getenv("BRAE_CONTROL_STATE_ZERO_CORRUPT") != nullptr;
+        static int checks = 0;
+        ++checks;
+        if (corrupt && checks == 2)
+        {
+            const scalar one = 1;
+            cudaCheck(cudaMemcpy(stateZero_.data() + stateZero_.size() / 2, &one, sizeof(scalar), cudaMemcpyHostToDevice),
+                      "state zero control");
+        }
+        DeviceBuffer<unsigned long long> count(1);
+        cudaCheck(cudaMemsetAsync(count.data(), 0, sizeof(unsigned long long), cudaStreamPerThread), "state zero check");
+        const long long n = static_cast<long long>(stateZero_.size());
+        stateZeroCountK<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, cudaStreamPerThread>>>(
+            n,
+            reinterpret_cast<const unsigned long long*>(stateZero_.data()),
+            count.data());
+        cudaCheck(cudaGetLastError(), "state zero check");
+        unsigned long long h = 0;
+        cudaCheck(cudaMemcpyAsync(&h, count.data(), sizeof(h), cudaMemcpyDeviceToHost, cudaStreamPerThread),
+                  "state zero check");
+        cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "state zero check");
+        if (h != 0)
+        {
+            throw std::runtime_error(std::string("brae: BRAE_MEMX_STORE3_STATE_ZERO") + memx::how("BRAE_MEMX_STORE3_STATE_ZERO")
+                                     + ": " + std::to_string(h) + " entries of the zero block the boundaries' unwritten state "
+                                     "arrays view are no longer +0.0: a kernel wrote through a view. Refused rather than run "
+                                     "on; BRAE_MEMX_STORE3_STATE_ZERO=0 (or BRAE_MEMX_PROFILE=off) takes the default path");
+        }
     }
 
     bool DeviceSimpleSolver::levelExists(
@@ -18162,6 +18299,7 @@ void memxSays(
             res.contLocal = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 
@@ -18698,6 +18836,7 @@ void memxSays(
             res.contLocal  = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 

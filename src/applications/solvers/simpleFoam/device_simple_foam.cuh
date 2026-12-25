@@ -2180,6 +2180,10 @@ private:
     // nuEff += nu: nuConst_, or the uniform nu while it is not held (BRAE_MEMX_FIELDS_CONST_DROP)
     void addNuConst(
         DeviceBuffer<scalar>& nuEff) const;
+    // BRAE_MEMX_STORE3_STATE_ZERO: the block of zeros the unwritten all-zero boundary state arrays and zeroBndU_ view, and
+    // the check at every step's end that it still holds zeros: a kernel that wrote through a view stops the run by name
+    DeviceBuffer<scalar> stateZero_;
+    void checkStateZero();
     // what BRAE_MEMX_PERSIST_ALIAS, _PCORR and _CODED_CF left out or shared at the build
     bool persistAliased_ = false;
     bool persistPcorr_ = false;

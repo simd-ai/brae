@@ -146,6 +146,12 @@ public:
         const std::string& name)
     {
         field_ = name;
+        ownState_ = false;
+    }
+    // ...whose state arrays an updater writes that the builder's reading of the face types does not see: each its own
+    void ownState()
+    {
+        ownState_ = true;
     }
     // an array already on the device, as the owner a later upload with its bytes views
     void adopt(
@@ -187,7 +193,7 @@ public:
         bool written,
         const std::string& member)
     {
-        if (!written && zero_.size() != 0 && h.size() == zero_.size() && allPositiveZero(h))
+        if (!written && !ownState_ && zero_.size() != 0 && h.size() == zero_.size() && allPositiveZero(h))
         {
             dst = DeviceBuffer<scalar>::borrow(zero_, keep(field_ + "." + member + " (a view of the zero state block)"));
             zeroShared_ += 1;
@@ -274,9 +280,27 @@ private:
     std::size_t shared_ = 0;
     std::size_t sharedBytes_ = 0;
     DeviceBuffer<scalar> zero_;
+    bool ownState_ = false;
     std::size_t zeroShared_ = 0;
     std::size_t zeroSharedBytes_ = 0;
 };
+
+// a host write of a boundary state array. On a view of the zero block a write that leaves its bytes as they are is
+// skipped; any other write to a view stays copyFrom's refusal
+inline void writeState(
+    DeviceBuffer<scalar>& b,
+    const std::vector<scalar>& h)
+{
+    if (b.borrowed() && h.size() == b.size())
+    {
+        const std::vector<scalar> d = b.host();
+        if (std::memcmp(d.data(), h.data(), h.size() * sizeof(scalar)) == 0)
+        {
+            return;
+        }
+    }
+    b.copyFrom(h);
+}
 
 // a state array from h, through the share's zero block when there is one (DeviceUploadShare::state)
 inline void uploadState(
