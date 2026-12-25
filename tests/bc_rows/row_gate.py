@@ -33,8 +33,9 @@ brae does not honour, which it must not run on without. Only brae runs, on the c
 carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex) makes it a refusal
 arm when the gate runs with that variable at 1, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
 `boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
-mesher's write leaves out. An arm's `brae_first` (an option, -partition) has brae run the case with it before the gate's
-run, which must exit 0 too.
+mesher's write leaves out. An arm's `system_late` (system files) is written over the case after meshing, for a file
+OpenFOAM's mesher cannot read. An arm's `brae_first` (an option, -partition) has brae run the case with it before the
+gate's run, which must exit 0 too.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -228,6 +229,8 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
             print('    %s: the arm\'s boundary edit changed nothing' % name)
             return case, False
         open(path, 'w').write(edited)
+    for f, text in (arm.get('system_late') or {}).items():
+        open(os.path.join(case, 'system', f), 'w').write(text)
     for field, patch, fn in later:
         fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
     for field in sorted({x[0] for x in later}):

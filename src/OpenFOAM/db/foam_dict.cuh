@@ -3292,10 +3292,11 @@ private:
             if (word.empty() || std::count(word.begin(), word.end(), '(') != std::count(word.begin(), word.end(), ')')
                 || e.isDict)
             {
+                const std::string left = word.empty() ? std::string("no keyword")
+                                       : e.isDict ? "a primitive entry `" + word + "` reading the block after it"
+                                                  : "the keyword `" + word + "` with an unclosed `(`";
                 throw std::runtime_error("brae: " + name_ + ": the keyword `" + w + "`: OpenFOAM's word ends at the "
-                                         "`/` (wordI.H:59-71), which leaves " + (word.empty() ? std::string("no keyword")
-                                         : e.isDict ? "a primitive entry `" + word + "` reading the block after it"
-                                                    : "the keyword `" + word + "` with an unclosed `(`")
+                                         "`/` (wordI.H:59-71), which leaves " + left
                                          + " (ISstream.C:590, entryIO.C:265-379). Refused.");
             }
             needed_ = true;
@@ -3996,7 +3997,8 @@ inline bool dictRemoveRefBroad()
 // read as written, as before
 inline bool dictControlScopedUnread()
 {
-    return dictControl("BRAE_CONTROL_DICT_CONTROL_SCOPED_UNREAD", "controlDict's keywords holding a `/` are left as written");
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_SCOPED_UNREAD",
+                       "controlDict's keywords holding a `/` are left as written");
 }
 
 namespace dictEntries
@@ -4047,10 +4049,16 @@ inline std::vector<std::string> slashKeywords(const std::vector<Token>& t)
 
 // the `$` references after `from` in `t` (comments stripped), strings and verbatim blocks aside: each one's words, its
 // `${ }`, `/`, `.`, `:` and `^` taken off
-inline std::vector<std::pair<std::string, std::vector<std::string>>> referencesAfter(const std::string& t,
-                                                                                    std::size_t from)
+struct Reference
 {
-    std::vector<std::pair<std::string, std::vector<std::string>>> out;
+    std::size_t at;
+    std::string text;                  // as written
+    std::vector<std::string> words;
+};
+
+inline std::vector<Reference> referencesAfter(const std::string& t, std::size_t from)
+{
+    std::vector<Reference> out;
     for (std::size_t i = from; i < t.size(); )
     {
         if (t[i] == '"')
@@ -4111,17 +4119,16 @@ inline std::vector<std::pair<std::string, std::vector<std::string>>> referencesA
         {
             words.push_back(w);
         }
-        out.emplace_back(ref, words);
+        out.push_back({i, ref, words});
         i = std::max(j, i + 1);
     }
     return out;
 }
 
-// the names and quoted patterns each #remove in `t` reads (removeEntry.C:60), with where the first one stands
-inline std::vector<std::string> removedNames(const std::string& t, std::size_t& first)
+// the names and quoted patterns each #remove in `t` reads (removeEntry.C:60), each with where its #remove stands
+inline std::vector<std::pair<std::size_t, std::string>> removedNames(const std::string& t)
 {
-    std::vector<std::string> names;
-    first = std::string::npos;
+    std::vector<std::pair<std::size_t, std::string>> names;
     const std::vector<Token> k = tokens(t);
     for (std::size_t i = 0; i + 1 < k.size(); ++i)
     {
@@ -4129,18 +4136,17 @@ inline std::vector<std::string> removedNames(const std::string& t, std::size_t& 
         {
             continue;
         }
-        first = std::min(first, k[i].begin);
         std::size_t j = i + 1;
         if (k[j].text == "(")
         {
             for (++j; j < k.size() && k[j].text != ")"; ++j)
             {
-                names.push_back(k[j].text);
+                names.emplace_back(k[i].begin, k[j].text);
             }
         }
         else
         {
-            names.push_back(k[j].text);
+            names.emplace_back(k[i].begin, k[j].text);
         }
     }
     return names;
@@ -4204,11 +4210,11 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
             const std::size_t at = t.find(scoped);
             for (const auto& r : dictEntries::referencesAfter(t, at == std::string::npos ? 0 : at))
             {
-                for (const std::string& x : r.second)
+                for (const std::string& x : r.words)
                 {
                     if (written.count(x))
                     {
-                        refuse("a `$` reference `" + r.first + "` to what the keyword `" + scoped + "` writes");
+                        refuse("a `$` reference `" + r.text + "` to what the keyword `" + scoped + "` writes");
                     }
                 }
             }
@@ -4225,24 +4231,27 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
     {
         refuse("a `$` substitution and an input mode other than merge");
     }
-    std::size_t removed = std::string::npos;
-    const std::vector<std::string> names = dictEntries::removedNames(t, removed);
-    if (removed == std::string::npos)
+    const auto names = dictEntries::removedNames(t);
+    if (names.empty())
     {
         return;
     }
     if (dictRemoveRefBroad())
     {
-        if (t.find('$', removed) != std::string::npos)
+        if (t.find('$', names.front().first) != std::string::npos)
         {
             refuse("a `$` substitution after a #remove");
         }
         return;
     }
-    for (const auto& r : dictEntries::referencesAfter(t, removed))
+    for (const auto& r : dictEntries::referencesAfter(t, names.front().first))
     {
-        for (const std::string& n : names)
+        for (const auto& [at, n] : names)
         {
+            if (at > r.at)
+            {
+                continue;
+            }
             const bool quoted = n.size() >= 2 && n.front() == '"' && n.back() == '"';
             std::regex re;
             if (quoted)
@@ -4253,14 +4262,14 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
                 }
                 catch (...)
                 {
-                    refuse("a `$` reference `" + r.first + "` after `#remove " + n + "`, a pattern brae cannot compile");
+                    refuse("a `$` reference `" + r.text + "` after `#remove " + n + "`, a pattern brae cannot compile");
                 }
             }
-            for (const std::string& x : r.second)
+            for (const std::string& x : r.words)
             {
                 if (quoted ? std::regex_match(x, re) : x == n)
                 {
-                    refuse("a `$` reference `" + r.first + "` after `#remove " + n + "`, which names it");
+                    refuse("a `$` reference `" + r.text + "` after `#remove " + n + "`, which names it");
                 }
             }
         }

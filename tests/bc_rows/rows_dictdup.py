@@ -200,8 +200,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   controlDict-scopedKeyword  `"/deltaT" 1;` and `"./deltaT" 1;` after deltaT 2 with no directive beside them; before:
                             an unquoted `deltaT/x 2;` before deltaT (a guard). Wrong: deltaT 2. unquotedAfter: `deltaT/x
                             2;` after deltaT, reference: `$deltaT` after `"/deltaT" 1;`, refused by name
-  controlDict-refusalNarrowed  a `$` after a #remove naming an entry still there (removeOther) or inside a string
-                            (string), and `${{ expr }}` read or unread (inline, inlineReference, inlineUnread): read as
+  controlDict-refusalNarrowed  a `$` after a #remove naming an entry still there (removeOther, removeLater) or inside a
+                            string (string), and `${{ expr }}` read or unread (inline, inlineReference, inlineUnread): read as
                             OpenFOAM does. Wrong: deltaT 2. removed, removedPattern: `$_x` after a #remove naming it,
                             where OpenFOAM stops, refused by name
   controlDict-executableBlock  lumpedPointMotion's `${_${FOAM_EXECUTABLE}};` and `#remove` in controlDict, the `_<solver>`
@@ -444,6 +444,13 @@ def refusal_arm(name, system, refused):
     a = rows.arm(name, 'k', None, [], [])
     a['system'] = system
     a['refused'] = refused
+    return a
+
+
+def late_refusal_arm(name, system, refused):
+    """a refusal arm whose system files are written after meshing: ones blockMesh stops on, as the solver would"""
+    a = refusal_arm(name, {}, refused)
+    a['system_late'] = system
     return a
 
 
@@ -991,35 +998,39 @@ def b_control_scoped(fx, base):
     `"./deltaT" 1;` after `deltaT 2;` replace it (entryIO.C:286-379, dictionarySearch.C:179-260). before: an unquoted
     `deltaT/x 2;` before `deltaT 1;`, whose word ends at the `/` (wordI.H:59-71) and which deltaT replaces (a guard).
     Wrong: deltaT 2. Refused by name: unquotedAfter, an unquoted `deltaT/x 2;` after deltaT, which leaves OpenFOAM's
-    deltaT `/ x 2`; reference, a `$deltaT` after `"/deltaT" 1;`, which brae substitutes before it reads the keyword"""
+    deltaT `/ x 2`, where blockMesh stops ("Wrong token type - expected scalar value, ... punctuation '/'"), so the file
+    is written after meshing; reference, a `$deltaT` after `"/deltaT" 1;`, which brae substitutes before it reads the
+    keyword"""
     c, wrong = control_base(fx)
     at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
     return [system_arm('top', 'U', at('deltaT 2;\n"/deltaT" 1;\n'), {'controlDict': wrong}),
             system_arm('relative', 'U', at('deltaT 2;\n"./deltaT" 1;\n'), {'controlDict': wrong}),
             system_arm('before', 'U', at('deltaT/x 2;\ndeltaT 1;\n'), {'controlDict': wrong}),
-            refusal_arm('unquotedAfter', at('deltaT 1;\ndeltaT/x 2;\n'),
-                        r"the keyword `deltaT/x`: OpenFOAM's word ends at the `/`"),
+            late_refusal_arm('unquotedAfter', at('deltaT 1;\ndeltaT/x 2;\n'),
+                             r"the keyword `deltaT/x`: OpenFOAM's word ends at the `/`"),
             refusal_arm('reference', at('deltaT 2;\n"/deltaT" 1;\n_w $deltaT;\n'),
                         r'a `\$` reference `\$deltaT` to what the keyword `"/deltaT"` writes')]
 
 
 def b_control_narrowed(fx, base):
     """controlDict forms read as OpenFOAM reads them: removeOther, a `$` after a #remove naming an entry still there;
-    string, one inside a string; inline, inlineReference: `${{ expr }}` evaluated where its entry is read (evalEntry.C:
+    removeLater, a `$_x` after `#remove _a` and before `#remove _x`, read before _x is taken; string, one inside a string; inline, inlineReference: `${{ expr }}` evaluated where its entry is read (evalEntry.C:
     88-105), and inlineUnread, in an entry no solver reads. Wrong: deltaT 2. Refused by name: removed, removedPattern, a
     `$` naming an entry a #remove before it took away, where OpenFOAM stops (removeEntry.C:54-87, primitiveEntry.C:
-    139-167)"""
+    139-167; blockMesh: "Illegal dictionary entry or environment variable name _x"), written after meshing"""
     c, wrong = control_base(fx)
     at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
     return [system_arm('removeOther', 'U', at('_d 1;\n_x 1;\n#remove _x;\ndeltaT $_d;\n'), {'controlDict': wrong}),
+            system_arm('removeLater', 'U', at('_a 1;\n#remove _a\n_x 1;\ndeltaT $_x;\n#remove _x\n'),
+                       {'controlDict': wrong}),
             system_arm('string', 'U', at('_x 1;\n#remove _x\ndeltaT 1;\n_s "$_x/a";\n'), {'controlDict': wrong}),
             system_arm('inline', 'U', at('deltaT ${{ 3 - 2 }};\n'), {'controlDict': wrong}),
             system_arm('inlineReference', 'U', at('_d 0.5;\ndeltaT ${{ 2*$_d }};\n'), {'controlDict': wrong}),
             system_arm('inlineUnread', 'U', {'controlDict': c + '_n ${{ 2*5 }};\n'}, {'controlDict': wrong}),
-            refusal_arm('removed', at('_x 1;\n#remove _x\ndeltaT $_x;\n'),
-                        r'a `\$` reference `\$_x` after `#remove _x`, which names it'),
-            refusal_arm('removedPattern', at('_x 1;\n#remove "_.*"\ndeltaT ${_x};\n'),
-                        r'a `\$` reference `\$\{_x\}` after `#remove "_\.\*"`, which names it')]
+            late_refusal_arm('removed', at('_x 1;\n#remove _x\ndeltaT $_x;\n'),
+                             r'a `\$` reference `\$_x` after `#remove _x`, which names it'),
+            late_refusal_arm('removedPattern', at('_x 1;\n#remove "_.*"\ndeltaT ${_x};\n'),
+                             r'a `\$` reference `\$\{_x\}` after `#remove "_\.\*"`, which names it')]
 
 
 def b_control_executable(fx, base):

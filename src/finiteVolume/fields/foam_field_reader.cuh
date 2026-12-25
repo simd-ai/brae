@@ -3994,7 +3994,7 @@ struct FieldEntryChecks
     std::string path;
     std::string mode;                                           // a directive under which a repeat reads otherwise
     std::vector<std::string> repeats;                           // keywords written more than once
-    std::map<std::string, std::vector<std::string>> patches;    // each patch entry's tokens, as first written
+    std::map<std::string, std::pair<std::size_t, std::size_t>> patches;   // each patch entry's tokens, first written
 
     static bool unrefused()
     {
@@ -4066,11 +4066,13 @@ struct FieldEntryChecks
             mode = t;
         }
     }
-    // a patch entry read, its tokens `body`
-    void patch(const std::string& name, const std::vector<std::string>& body)
+    // a patch entry read, its tokens from `from` to the cursor
+    void patch(const std::string& name, const TokenStream& ts, std::size_t from)
     {
-        for (const std::string& w : body)
+        const std::size_t to = ts.position();
+        for (std::size_t i = from; i < to; ++i)
         {
+            const std::string& w = ts.tokenAt(i);
             if (w.size() > 1 && w[0] == '#')
             {
                 refuse("`" + w + "` in boundaryField/" + name);
@@ -4079,10 +4081,16 @@ struct FieldEntryChecks
         const auto it = patches.find(name);
         if (it == patches.end())
         {
-            patches.emplace(name, body);
+            patches.emplace(name, std::make_pair(from, to));
             return;
         }
-        if (it->second != body)
+        const auto [a, b] = it->second;
+        bool same = b - a == to - from;
+        for (std::size_t k = 0; same && k < to - from; ++k)
+        {
+            same = ts.tokenAt(a + k) == ts.tokenAt(from + k);
+        }
+        if (!same)
         {
             refuse("boundaryField/" + name + " written twice, which OpenFOAM merges (dictionary.C:806-848) where brae "
                    "takes the first");
@@ -4148,7 +4156,7 @@ inline FieldData<T> readField(const std::string& path)
                 p.sourcePath = path;
                 const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);
-                checks.patch(pname, ts.tokensFrom(from));
+                checks.patch(pname, ts, from);
                 fd.boundary.push_back(std::move(p));
             }
             ts.expect("}");
