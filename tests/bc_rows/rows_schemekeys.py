@@ -44,6 +44,8 @@ form is the scheme a lookup that missed the key would take.
   interpRAU, interpRho, interpConsistent, interpDdtCorr
                      a cubic entry for pimpleFoam's interpolate((1|A(U))), rhoSimpleFoam's interpolate(rho), the SIMPLEC
                      interpolate(rAtU - rAU) and ddtCorr's dotInterpolate(S,U_0): refused by name
+  interpDESFactor    kOmegaSSTDDES under DEShybrid, its blending factor's interpolate(DEShybrid:Factor) cubic: refused by
+                     name
   snGradPRegex, snGradPLiteral
                      snGrad(p) uncorrected beside a corrected default, by a pattern and by name (skew mesh); wrong: the
                      entry corrected
@@ -410,6 +412,17 @@ def b_interp_ddtcorr(fx, base):
     return [refusal('interp_ddtCorr', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
 
 
+def b_interp_des(fx, base):
+    """kOmegaSSTDDES under DEShybrid with interpolate(DEShybrid:Factor) cubic, the blending factor's face value
+    (DEShybrid.H:334). Refused by name"""
+    key = 'interpolate(DEShybrid:Factor)'
+    s = sub(interp(fx, '    default linear;\n    %s cubic;\n' % key), 'div(phi,U) Gauss linearUpwind grad(U);',
+            'div(phi,U) Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;')
+    a = refusal('interp_desFactor', s, interp_said(key))
+    a['constant'] = {'turbulenceProperties': DDES}
+    return [a]
+
+
 SNGRAD = 'snGradSchemes { default corrected; }'
 
 
@@ -566,6 +579,7 @@ TYPES = {
     'schemeKey-interpRho': ('any', b_interp_rho, 'rhoSimpleFoam', False),
     'schemeKey-interpConsistent': ('any', b_interp_consistent, 'simpleFoam', False),
     'schemeKey-interpDdtCorr': ('any', b_interp_ddtcorr, 'pimpleFoam', False),
+    'schemeKey-interpDESFactor': ('ras', b_interp_des, 'pimpleFoam', False),
     'schemeKey-snGradPRegex': ('any', b_sngrad_p_regex, 'simpleFoam', False),
     'schemeKey-snGradPLiteral': ('any', b_sngrad_p_literal, 'simpleFoam', False),
     'schemeKey-desDivRegex': ('ras', b_des_div_regex, 'pimpleFoam', False),
