@@ -1088,7 +1088,7 @@ int main(int argc, char** argv)
             std::string block;
             try
             {
-                const std::string text = readFileExpanded(fvs);
+                const std::string text = readFvSchemesMerged(fvs);
                 const std::size_t b = text.find("ddtSchemes");
                 const std::size_t o = (b == std::string::npos) ? b : text.find('{', b);
                 const std::size_t c = (o == std::string::npos) ? o : text.find('}', o);
