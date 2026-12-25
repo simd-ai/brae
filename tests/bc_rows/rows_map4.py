@@ -157,6 +157,34 @@ def b_heat_clip(fx, base):
             rows.arm('T_inlet_TMax', 'T', 'inlet', [('T', 'inlet', head + 'TMax 302; ' + tail)], wrong)]
 
 
+# a mixed-family outlet T: the heat addition reads what the last thermo.correct() kept (heRhoThermo.C:112), the last
+# EEqn's Tw.evaluate(). Wrong: the inlet fixed at 300, the same outlet
+def heat_outlet(fx, name, outlet, reverse=False):
+    q = 1e4 if fx['fluid'] == 'compressible' else 3e5
+    heat = ('type outletMappedUniformInletHeatAddition; outletPatch outlet; Q %r; TMin 250; TMax 500; '
+            'value uniform 300;' % q)
+    a = rows.arm(name, 'T', 'inlet', [('T', 'inlet', heat), ('T', 'outlet', outlet)],
+                 [('T', 'inlet', 'type fixedValue; value uniform 300;'), ('T', 'outlet', outlet)])
+    if reverse:
+        rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
+        a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
+        a['internal'] = {'U': rev}
+    return a
+
+
+def b_heat_io_outlet(fx, base):
+    return [heat_outlet(fx, 'T_inlet', 'type inletOutlet; inletValue uniform 300; value uniform 300;')]
+
+
+def b_heat_mixed_outlet(fx, base):
+    mx = 'type mixed; refValue uniform 350; refGradient uniform 0; valueFraction uniform 0.3; value uniform 300;'
+    return [heat_outlet(fx, 'T_inlet', mx)]
+
+
+def b_heat_oi_outlet_inflow(fx, base):
+    return [heat_outlet(fx, 'T_inlet', 'type outletInlet; outletValue uniform 350;', reverse=True)]
+
+
 # requireMatch false on nearestPatchFaceAMI (mappedPatchBase.C:1069-1076 reads it, calcAMI passes it to the AMI, .C:1132):
 # the outlet laid on the inlet's plane half the height up, so the inlet's upper half overlaps it and the lower half
 # overlaps nothing. A face with no overlap has no weights (faceAreaWeightAMI with requireMatch false keeps it unmatched),
@@ -343,6 +371,10 @@ TYPES = {
     'timeVaryingMappedFixedValue-perturb': ('any', b_tvm_perturb, ALL, True),
     'timeVaryingMappedFixedValue-pointsName': ('any', b_tvm_points_name, ALL, True),
     'outletMappedUniformInletHeatAddition-clip': ('any', b_heat_clip, 'rhoSimpleFoam rhoCentralFoam', True),
+    'outletMappedUniformInletHeatAddition-inletOutletOutlet': ('ras', b_heat_io_outlet, 'rhoSimpleFoam', False),
+    'outletMappedUniformInletHeatAddition-mixedOutlet': ('ras', b_heat_mixed_outlet, 'rhoSimpleFoam', False),
+    'outletMappedUniformInletHeatAddition-outletInletOutletInflow': ('ras', b_heat_oi_outlet_inflow, 'rhoSimpleFoam',
+                                                                     False),
     'mappedField-requireMatchFalse': ('any', b_mapped_field_no_match, ALL, True),
     'mappedMixedField-requireMatchFalse': ('any', b_mapped_mixed_field_no_match, ALL, True),
 }

@@ -11,6 +11,7 @@ the flow through it, and every field (G and qr included) is compared.
 """
 import fixtures
 import rows
+import rows_rhothermo
 import rows_tbaf
 
 
@@ -305,6 +306,31 @@ def b_humidity_qr(fx, base):
     ], plate_extra(fx)
 
 
+def reversed_flow(fx, a):
+    """the arm with the channel's flow reversed, the cells too, so every outlet face is inflow"""
+    rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
+    a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
+    a['internal'] = {'U': rev}
+    return a
+
+
+def b_marshak_oi_inflow(fx, base):
+    """MarshakRadiation under an inflow outletInlet T: T_b is the pre-solve cell (mixedEnergyFvPatchScalarField.C:118).
+    Wrong: T zeroGradient"""
+    oi = 'type outletInlet; outletValue uniform 350;'
+    return [reversed_flow(fx, rows.arm('G_outlet', 'G', 'outlet', [('T', 'outlet', oi), ('G', 'outlet', marshak())],
+                                       [('T', 'outlet', 'type zeroGradient;'), ('G', 'outlet', marshak())]))], extra(fx)
+
+
+def b_marshak_oi_inflow_liquid(fx, base):
+    """the same under squareBendLiq's thermo, outletValue 330. Wrong: T fixed at the outletValue"""
+    oi = 'type outletInlet; outletValue uniform 330;'
+    a = reversed_flow(fx, rows.arm('G_outlet', 'G', 'outlet', [('T', 'outlet', oi), ('G', 'outlet', marshak())],
+                                   [('T', 'outlet', 'type fixedValue; value uniform 330;'), ('G', 'outlet', marshak())]))
+    a['constant'] = {'thermophysicalProperties': rows_rhothermo.LIQUID}
+    return [a], extra(fx)
+
+
 TYPES = {
     'compressible::thermalBaffle1D<hConstSolidThermoPhysics>-qr':
         ('ras', b_tb1d_qr('compressible::thermalBaffle1D<hConstSolidThermoPhysics>'), 'rhoSimpleFoam', True),
@@ -316,6 +342,8 @@ TYPES = {
     'fixedIncidentRadiation': ('ras', b_fixed_incident_radiation, 'rhoSimpleFoam', True),
     'MarshakRadiation': ('ras', b_marshak, 'rhoSimpleFoam', True),
     'MarshakRadiationFixedTemperature': ('ras', b_marshak_fixed_temperature, 'rhoSimpleFoam', True),
+    'MarshakRadiation-outletInletTInflow': ('ras', b_marshak_oi_inflow, 'rhoSimpleFoam', False),
+    'MarshakRadiation-outletInletTInflowLiquid': ('ras', b_marshak_oi_inflow_liquid, 'rhoSimpleFoam', False),
     'radiationP1-coupling': ('ras', b_coupling, 'rhoSimpleFoam', True),
     'radiationP1-laplacianScheme': ('ras', b_laplacian_scheme, 'rhoSimpleFoam', False),
 }
