@@ -9,7 +9,9 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    value at z = d; k with C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2),
                                    :238-254), as k is height-constant at C1 0. Wrong: the field's profile with z - d
                                    clamped at 0, an inletOutlet on those values. The velocity's row runs kEpsilon, and
-                                   kOmegaSST on pimpleFoam only (-belowDSST): once the lowest face flows out, simpleFoam's
+                                   kOmegaSST on pimpleFoam (-belowDSST) and on rhoSimpleFoam to step 4 (-belowDSSTStep4)
+                                   and to OpenFOAM's stop (-belowDSSTStop); on rhoSimpleFoam also kEpsilon at 7 times
+                                   Uref to step 14 (-belowDKEStep14): once the lowest face flows out, simpleFoam's
                                    kOmegaSST run amplifies round-off: OpenFOAM against itself started 1e-12 apart is
                                    2.4e-09 apart at step 20 (1.0e-13 at d 0, 4.4e-13 under kEpsilon)
   atmBoundaryLayerInlet*-belowDminusZ0
@@ -189,9 +191,8 @@ NEGATIVE_T0 = r'Negative initial temperature T0: (?P<value>-?\d+(?:\.\d*)?(?:e[-
 
 
 def b_below_stop(fx, base):
-    """the velocity's atmospheric profile with d 0.02 under kOmegaSST, the lowest face below d, the others at d 0:
-    OpenFOAM v2412 stops at Time = 5 in thermo.correct() with "Negative initial temperature T0: -34.972280349028402",
-    cell 0's T after step 4 seeding species::thermo::T (thermoI.H:55-60). brae must stop there with that message"""
+    """the velocity's profile with d 0.02 under kOmegaSST: OpenFOAM v2412 stops at Time = 5 on cell 0's T after step 4,
+    "Negative initial temperature T0: -34.972280349028402" (thermoI.H:55-60); brae must stop there with that message"""
     arms = b_below('U')(fx, base)
     for a in arms:
         a['stop'] = (NEGATIVE_T0, "species::thermo::T's negative initial temperature, from cell 0's T after step 4")
@@ -200,3 +201,28 @@ def b_below_stop(fx, base):
 
 
 TYPES['atmBoundaryLayerInletVelocity-belowDSSTStop'] = ('ras', b_below_stop, 'rhoSimpleFoam', False)
+
+
+def b_below_step4(fx, base):
+    """the stop row's case to step 4, where cell 0's rho is -6.2: k's and omega's SuSp terms split on the sign of the
+    whole coefficient, rho in it (fvmSup.C:268-270). Wrong: the field's profile with z - d clamped at 0"""
+    return b_below('U')(fx, base), {'steps': 4}
+
+
+TYPES['atmBoundaryLayerInletVelocity-belowDSSTStep4'] = ('ras', b_below_step4, 'rhoSimpleFoam', False)
+
+
+def b_below_ke(fx, base):
+    """the velocity's profile with d 0.02 and Uref 7 times the fixture's under kEpsilon, to step 14, where 14 cells' rho is
+    negative: k's and epsilon's SuSp split on the whole coefficient (fvmSup.C:268-270). Wrong: z - d clamped at 0"""
+    uref = rows.u_speed(fx) * UREF_KE_SCALE
+    e = []
+    for f, t in KIND.items():
+        if f in base:
+            abl = UREF_ZREF_Z0 % ((uref, D_BELOW, '') if f == 'U' else (uref, 0.0, ''))
+            e.append((f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet'))))
+    return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', clamped('U', uref, D_BELOW, 0.0))])], {'steps': 14}
+
+
+UREF_KE_SCALE = 7
+TYPES['atmBoundaryLayerInletVelocity-belowDKEStep14'] = ('ke', b_below_ke, 'rhoSimpleFoam', False)
