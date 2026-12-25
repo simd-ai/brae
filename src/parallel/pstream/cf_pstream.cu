@@ -98,6 +98,8 @@ namespace {
     }
 } // namespace
 
+void (*Pstream::stageHook)(const char* stage) = nullptr;
+
 void Pstream::init(int& argc, char**& argv)
 {
     int already = 0;
@@ -106,6 +108,7 @@ void Pstream::init(int& argc, char**& argv)
         MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &g_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &g_nprocs);
+    if (stageHook) stageHook("mpi");
 
     // Node-local rank/size (ranks sharing this host) -> per-node GPU binding + single-node NVSHMEM auto-config.
     MPI_Comm node;
@@ -114,10 +117,13 @@ void Pstream::init(int& argc, char**& argv)
     MPI_Comm_rank(node, &localRank);
     MPI_Comm_size(node, &localSize);
     MPI_Comm_free(&node);
+    if (stageHook) stageHook("node");
 
     bindRankToDevice(localRank);
+    if (stageHook) stageHook("device");
     configureNvshmemTransport(localSize);   // may MPI_Abort on rank/GPU oversubscription
     bootstrapNvshmem();
+    if (stageHook) stageHook("nvshmem");
     g_init = true;
 }
 

@@ -12,6 +12,7 @@
 // fvMatrixSolve.C:350-353); and the equation's relaxation factor, its name or the equations' `default` (mesh.relaxEquation,
 // solution.C:379-418: 0 when the case names neither, and fvMatrix::relax(0) returns untouched, fvMatrix.C:1104-1107).
 #include "foam_dict.cuh"
+#include "solver_norm.cuh"           // SolverNorm
 #include "brae_notice.cuh"           // noticeIgnored
 #include "scheme_parse.cuh"          // parseFieldDivScheme, parseFieldGradScheme, parseNamedGradScheme, requireUncappedLaplacian
 #include "linear_solver_setup.cuh"   // relaxLookup
@@ -38,6 +39,7 @@ struct TracerSolverControls
     std::string solver;           // the entry's own word, for the notices
     std::string preconditioner;   // a Krylov entry's, "" when it names none
     scalar      relax   = 0.0;    // 0 = the equation is not named under relaxationFactors: no relaxation
+    SolverNorm  norm;             // the entry's `norm` (solver_norm.cuh)
 };
 
 // BRAE_CONTROL_TRACER_TOL_DEFAULT_OLD=1: an entry without a tolerance takes 1e-8, as the OF-mirror's tracer did before
@@ -73,6 +75,7 @@ inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution,
     c.maxIter = static_cast<int>(s->scalarOr("maxIter", static_cast<scalar>(c.maxIter)));
     c.minIter = static_cast<int>(s->scalarOr("minIter", static_cast<scalar>(c.minIter)));
     c.nSweeps = static_cast<int>(s->scalarOr("nSweeps", static_cast<scalar>(c.nSweeps)));
+    c.norm    = readSolverNorm(s, field);
     const std::string solver = s->wordOr("solver", "");
     c.solver = solver;
     if (solver == "smoothSolver")

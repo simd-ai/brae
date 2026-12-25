@@ -19,6 +19,7 @@
 #include "read_surface_field.cuh"
 #include "scheme_parse.cuh"
 #include "patch_set.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1600,6 +1601,15 @@ InterFields buildInterFields(const std::string&          caseDir,
         static const bool alphaNonFinal = std::getenv("BRAE_CONTROL_ALPHA_ENTRY_NON_FINAL") != nullptr;
         const FoamDict* adf = sv ? sv->subDict(f.alphaName + "Final") : nullptr;
         f.aSolveFinal = (adf && !alphaNonFinal) ? SmoothLinearSolve::read(*adf) : f.aSolve;
+        // every interFoam solve divides by the normFactor: `norm none` on a field it solves is refused by name
+        if (f.alphaCtl.MULESCorr)
+        {
+            if (f.pimple.nOuterCorrectors > 1)
+            {
+                refuseSolverNormNone(ad, f.alphaName, "brae interFoam");
+            }
+            refuseSolverNormNone(adf, f.alphaName + "Final", "brae interFoam");
+        }
         if (f.alphaCtl.MULESCorr && !adf)
         {
             throw std::runtime_error(
@@ -1656,6 +1666,10 @@ InterFields buildInterFields(const std::string&          caseDir,
                       "on the last outer corrector, U on the others -- and OpenFOAM stops without it.");
             }
             out = SmoothLinearSolve::read(*d);
+            if (required)
+            {
+                refuseSolverNormNone(d, name, "brae interFoam");
+            }
             if (!out.gaussSeidel())
             {
                 noticeApproximated(std::string("interFoam ") + name + " solve",
@@ -1770,6 +1784,13 @@ InterFields buildInterFields(const std::string&          caseDir,
                     "PCG with DIC is OpenFOAM's own solver here; the difference is where the solve "
                     "stops, which on a VoF case is visible as alpha's over-1 excursion.");
         };
+        // p_rgh.select(finalInnerIter()) (pEqn.H): the base entry on every corrector but the last
+        if (f.pimple.nCorrectors > 1 || f.nNonOrthogonalCorrectors > 0
+            || (f.pimple.finalOnLastPimpleIterOnly && f.pimple.nOuterCorrectors > 1))
+        {
+            refuseSolverNormNone(pr, "p_rgh", "brae interFoam");
+        }
+        refuseSolverNormNone(pf, "p_rghFinal", "brae interFoam");
         f.pSolve = readSolve(*pr, "p_rgh");
         noticeUnported(f.pSolve);
         if (!pf)
@@ -1799,6 +1820,7 @@ InterFields buildInterFields(const std::string&          caseDir,
                     "(CorrectPhi.C:111) solves pcorr with it -- at the start of every case, from "
                     "initCorrectPhi.H -- and OpenFOAM stops without it.");
             }
+            refuseSolverNormNone(d, field, "brae interFoam");
             out = readSolve(*d, field);
             if (!out.pcgDIC() && !out.gamgSolver() && !out.pcgGamg())
             {
@@ -2312,7 +2334,15 @@ InterFields buildInterFields(const std::string&          caseDir,
     f.phi = readPhiIfPresent(startDir, patches, m.nInternalFaces(),
                              fvc::flux(f.U, m, g, patches), &f.phiWasRead);
     // ...AND EVERY PATCH THAT DECIDES INFLOW FROM OUTFLOW BY IT LEARNS IT. See pushFluxToPatches.
-    pushFluxToPatches(f, patches);
+    // U's only at the closing push: validate()'s grad(U) takes the constructor's valueFraction
+    // (atmBoundaryLayerInletVelocityFvPatchVectorField.C:69, inletOutletFvPatchField.C:79)
+    static const bool uToldEarly = std::getenv("BRAE_CONTROL_INTER_VALIDATE_U_TOLD") != nullptr;
+    if (uToldEarly)
+    {
+        std::printf("CONTROL BRAE_CONTROL_INTER_VALIDATE_U_TOLD INJECTED: U's patches learn phi before validate()\n");
+        std::fflush(stdout);
+    }
+    pushFluxToPatches(f, patches, /*uCoefficientsKept=*/!uToldEarly);
 
     // --- the mixture --------------------------------------------------------------------------
     // 2: rho from the RAW alpha, mu and nu from the CLAMPED one -- see two_phase_mixture_cpp.cuh.
