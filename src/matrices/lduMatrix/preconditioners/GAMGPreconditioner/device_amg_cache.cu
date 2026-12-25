@@ -69,6 +69,8 @@ bool sameBuffer(
 }
 AMGData cloneAMG(const AMGData& S)
 {
+    if (S.lean.any())
+        throw std::runtime_error("brae cloneAMG: a lean hierarchy (AMGBuildLean) keeps part of its structure on the host only: build another");
     AMGData A;
     A.nFine = S.nFine;
     A.gsSmooth = S.gsSmooth;
@@ -140,6 +142,8 @@ const char* firstAMGDifference(
     const AMGData& A,
     const AMGData& B)
 {
+    if (A.lean.any() || B.lean.any())
+        throw std::runtime_error("brae firstAMGDifference: a lean hierarchy (AMGBuildLean) keeps part of its structure on the host only");
     if (A.nFine != B.nFine) return "the fine cell count";
     if (A.gsSmooth != B.gsSmooth || A.saSmooth != B.saSmooth) return "the smoother or aggregation mode";
     if (A.level.size() != B.level.size()) return "the number of levels";
@@ -178,6 +182,8 @@ bool writeAMGCache(
     const std::string& path,
     unsigned long long signature)
 {
+    if (A.lean.any())
+        throw std::runtime_error("brae writeAMGCache: a lean hierarchy (AMGBuildLean) keeps part of its structure on the host only");
     const std::string partial = path + ".partial";
     std::FILE* f = std::fopen(partial.c_str(), "wb");
     if (!f) return false;
