@@ -161,9 +161,12 @@ done
 grep -aq "smoothSolver: device loop for field" "$W/on/log.brae" && ! grep -aq "smoothSolver: host smoother" "$W/on/log.brae" \
     && say "PREMISE  every smoothSolver field takes the device loop" ok \
     || say "PREMISE  every smoothSolver field takes the device loop" FAIL
-grep -aq "smoothSolver:  Solving for Ux\|Solving for Ux" "$W/on/log.brae" && grep -aq "Solving for k" "$W/on/log.brae" \
-    && say "PREMISE  U and k are solved" ok \
-    || say "PREMISE  U and k are solved" FAIL
+# brae's pimpleFoam prints one residual line a corrector (Ux Uy ...) and no line a solve: U is solved when that line is there,
+# and k and epsilon when kEpsilon's two fields take the device loop after U's two (the 2-D pitzDaily solves no Uz)
+nloop=$(grep -ac "smoothSolver: device loop for field" "$W/on/log.brae")
+grep -aqE "^ +Ux [0-9]" "$W/on/log.brae" && grep -aq "turbulence=kEpsilon" "$W/on/log.brae" && [ "$nloop" -ge 4 ] \
+    && say "PREMISE  U and k are solved ($nloop fields in the device loop)" ok \
+    || say "PREMISE  U and k are solved ($nloop fields in the device loop)" FAIL
 for v in BRAE_MEMX_GS_LEAN_LEVELS BRAE_MEMX_GS_LEAN_NORM
 do
     grep -aq "brae: memx: $v (memory profile single)" "$W/on/log.brae" && ! grep -aq "$v" "$W/off/log.brae" \
