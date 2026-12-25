@@ -35,6 +35,22 @@ form is the scheme a lookup that missed the key would take.
                      lapQuotedDefault's
   snGradQuoted       snGradSchemes default uncorrected beside a quoted "snGrad(U)" corrected (skew mesh); wrong: snGrad(U)
                      uncorrected
+  interpQuotedDefault, interpRegexAll, interpRegexFlux, interpNamedFlux
+                     a cubic interpolationSchemes entry given by "default", by ".*", by "flux\\(HbyA\\)" and by
+                     flux(HbyA): refused by name, as brae interpolates linearly
+  snGradPRegex, snGradPLiteral
+                     snGrad(p) uncorrected beside a corrected default, by a pattern and by name (skew mesh); wrong: the
+                     entry corrected
+  desDivRegex, desDivDefault
+                     kOmegaSSTDDES's k and omega limitedLinear 1 by one pattern and by `default`; wrong: upwind
+  turbDefaultLUmd, divDefaultLUmd
+                     the closure's, and the momentum's, linearUpwind by `default`, naming a cellMDLimited gradient:
+                     refused by name
+  stressRegex, stressRegexNone
+                     interFoam's explicit stress by its pattern: Gauss cubic refused by name, and Gauss linear under
+                     `default none` run; wrong: the pattern Gauss cubic
+  stressCubic        the explicit stress Gauss cubic, by name, by a pattern and by `default`: refused by name
+  wallDistQuoted     wallDist's "method" keyword quoted, meshWave (skew mesh); wrong: exactDistance
 """
 import fixtures
 import rows
@@ -302,6 +318,169 @@ def b_sngrad_quoted(fx, base):
                 sub(s, old, 'snGradSchemes { default uncorrected; "snGrad(U)" uncorrected; }'))], {'geometry': 'skew'}
 
 
+INTERP = 'interpolationSchemes\n{\n    default linear;\n}'
+
+
+def refusal(name, right, said):
+    """a refusal arm: brae must stop at start-up and its log match `said`"""
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': right}
+    a['refused'] = said
+    return a
+
+
+def interp(fx, body):
+    return sub(schemes(fx), INTERP, 'interpolationSchemes\n{\n%s}' % body)
+
+
+def b_interp_quoted_default(fx, base):
+    """interpolationSchemes' default written "default", cubic: found by its text. OpenFOAM against the same file
+    written linear: 4.8e-03 simpleFoam, 1.6e-03 pimpleFoam, 2.1e-04 rhoSimpleFoam. Refused by name"""
+    return [refusal('interp_quotedDefault', interp(fx, '    "default" cubic;\n'),
+                    r'interpolationSchemes `"default" cubic`')]
+
+
+def b_interp_regex_all(fx, base):
+    """`default linear` and the pattern ".*" cubic, which answers every name. OpenFOAM's response as
+    interpQuotedDefault's. Refused by name"""
+    return [refusal('interp_regexAll', interp(fx, '    default linear;\n    ".*" cubic;\n'),
+                    r'interpolationSchemes `"\.\*" cubic`')]
+
+
+def b_interp_regex_flux(fx, base):
+    """`default linear` and "flux\\(HbyA\\)" cubic, which fvc::flux(HbyA) takes. OpenFOAM against the same file written
+    linear: 1.5e-03 simpleFoam, 2.2e-03 pimpleFoam, 8.6e-05 rhoSimpleFoam. Refused by name"""
+    return [refusal('interp_regexFlux', interp(fx, '    default linear;\n    "flux\\(HbyA\\)" cubic;\n'),
+                    r'interpolationSchemes `"flux\\\(HbyA\\\)" cubic`')]
+
+
+def b_interp_named_flux(fx, base):
+    """`default linear` and flux(HbyA) cubic: OpenFOAM's response as interpRegexFlux's. Refused by name"""
+    return [refusal('interp_namedFlux', interp(fx, '    default linear;\n    flux(HbyA) cubic;\n'),
+                    r'interpolationSchemes `flux\(HbyA\) cubic`')]
+
+
+SNGRAD = 'snGradSchemes { default corrected; }'
+
+
+def b_sngrad_p_regex(fx, base):
+    """snGradSchemes default corrected beside "snGrad\\(p\\)" uncorrected, which the SIMPLEC flux's fvc::snGrad(p) takes
+    (skew mesh). Wrong: the pattern corrected"""
+    s = schemes(fx)
+    return [arm('snGradP_regex', sub(s, SNGRAD, 'snGradSchemes { default corrected; "snGrad\\(p\\)" uncorrected; }'),
+                sub(s, SNGRAD, 'snGradSchemes { default corrected; "snGrad\\(p\\)" corrected; }'))], {'geometry': 'skew'}
+
+
+def b_sngrad_p_literal(fx, base):
+    """snGradSchemes default corrected beside snGrad(p) uncorrected (skew mesh). Wrong: snGrad(p) corrected"""
+    s = schemes(fx)
+    return [arm('snGradP_literal', sub(s, SNGRAD, 'snGradSchemes { default corrected; snGrad(p) uncorrected; }'),
+                sub(s, SNGRAD, 'snGradSchemes { default corrected; snGrad(p) corrected; }'))], {'geometry': 'skew'}
+
+
+DDES = (fixtures.header('dictionary', 'turbulenceProperties')
+        + 'simulationType LES;\nLES { LESModel kOmegaSSTDDES; turbulence on; printCoeffs off; delta cubeRootVol;\n'
+        '    cubeRootVolCoeffs { deltaCoeff 1; } }\n')
+
+
+def des_arm(name, right, wrong):
+    a = arm(name, right, wrong)
+    a['constant'] = {'turbulenceProperties': DDES}
+    return a
+
+
+def b_des_div_regex(fx, base):
+    """kOmegaSSTDDES with one pattern for k and omega, limitedLinear 1. Wrong: upwind"""
+    s = schemes(fx)
+    return [des_arm('des_turbRegex', sub(s, turb_lines(fx), '    %s %s;\n' % (turb_pattern(fx), ll(fx))),
+                    sub(s, turb_lines(fx), '    %s %s;\n' % (turb_pattern(fx), up(fx))))]
+
+
+def b_des_div_default(fx, base):
+    """kOmegaSSTDDES with the closure entries left out and a default limitedLinear 1. Wrong: the default upwind"""
+    s = sub(schemes(fx), turb_lines(fx), '')
+    return [des_arm('des_turbDefault', sub(s, 'default none;', 'default %s;' % ll(fx)),
+                    sub(s, 'default none;', 'default %s;' % up(fx)))]
+
+
+MDLIMITED = 'gradSchemes { default Gauss linear; limited cellMDLimited Gauss linear 1; }'
+MD_SAID = r'limited resolves to `cellMDLimited Gauss linear 1`'
+
+
+def b_turb_default_lu_md(fx, base):
+    """the closure entries left out and a default linearUpwind naming `limited`, a cellMDLimited entry this driver does
+    not compute. OpenFOAM against `limited Gauss linear`: 1.0e-02 simpleFoam, 2.6e-03 pimpleFoam, 6.9e-03 rhoSimpleFoam.
+    Refused by name, as the literal and pattern forms are"""
+    s = sub(sub(schemes(fx), turb_lines(fx), ''), GRAD, MDLIMITED)
+    return [refusal('turb_defaultLUmd', sub(s, 'default none;', 'default %sGauss linearUpwind limited;' % bounded(fx)),
+                    MD_SAID)]
+
+
+def b_div_default_lu_md(fx, base):
+    """the momentum entry left out and a default linearUpwind naming `limited`, a cellMDLimited entry. Refused by name"""
+    key, val = momentum(fx)
+    s = sub(sub(schemes(fx), '    %s %s;\n' % (key, val), ''), GRAD, MDLIMITED)
+    return [refusal('U_defaultLUmd', sub(s, 'default none;', 'default %s;' % sub(val, 'grad(U)', 'limited')), MD_SAID)]
+
+
+STRESS_INTER = 'div(((rho*nuEff)*dev2(T(grad(U)))))'
+
+
+def regex_all(key):
+    """key as a pattern matching only itself"""
+    import re
+    return '"%s"' % re.escape(key).replace('\\,', ',')
+
+
+def b_inter_stress_regex(fx, base):
+    """interFoam's explicit stress given by its pattern, Gauss cubic, beside `default Gauss linear`. OpenFOAM against the
+    pattern written Gauss linear: 5.5e-05. Refused by name"""
+    s = sub(schemes(fx), 'default none;', 'default Gauss linear;')
+    right = sub(s, '%s Gauss linear;' % STRESS_INTER, '%s Gauss cubic;' % regex_all(STRESS_INTER))
+    return [refusal('stress_regex', right, r'viscous stress.s explicit half, `div\(\(\(rho\*nuEff\)\*dev2\(T\(grad\(U\)\)\)'
+                                           r'\)\)`, the scheme `Gauss cubic`')]
+
+
+def b_inter_stress_regex_none(fx, base):
+    """interFoam's explicit stress given by its pattern alone, Gauss linear, under `default none`. Wrong: the pattern
+    Gauss cubic"""
+    s = schemes(fx)
+    return [arm('stress_regexNone', sub(s, '%s Gauss linear;' % STRESS_INTER, '%s Gauss linear;' % regex_all(STRESS_INTER)),
+                sub(s, '%s Gauss linear;' % STRESS_INTER, '%s Gauss cubic;' % regex_all(STRESS_INTER)))]
+
+
+def stress_key(fx):
+    return 'div(((rho*nuEff)*dev2(T(grad(U)))))' if fx['fluid'] == 'compressible' else 'div((nuEff*dev2(T(grad(U)))))'
+
+
+STRESS_SAID = r'to `Gauss cubic` \(%s\)\. This driver forms the explicit viscous stress `Gauss linear`'
+
+
+def b_stress_cubic(fx, base):
+    """the explicit stress Gauss cubic: by its name, by a pattern, and by `default` with no entry of its own. OpenFOAM
+    against Gauss linear: 5.8e-05 simpleFoam, 5.0e-05 pimpleFoam, 2.5e-06 rhoSimpleFoam. Refused by name"""
+    import re
+    key = stress_key(fx)
+    s = schemes(fx)
+    line = '    %s Gauss linear;\n' % key
+    pat = regex_all(key)
+    return [refusal('stress_cubic', sub(s, line, '    %s Gauss cubic;\n' % key), STRESS_SAID % re.escape(key)),
+            refusal('stress_regexCubic', sub(s, line, '    %s Gauss cubic;\n' % pat), STRESS_SAID % re.escape(pat)),
+            refusal('stress_defaultCubic', sub(sub(s, line, ''), 'default none;', 'default Gauss cubic;'),
+                    STRESS_SAID % 'default')]
+
+
+WALLDIST = 'wallDist { method meshWave; }'
+
+
+def b_walldist_quoted(fx, base):
+    """wallDist's method keyword quoted, "method" meshWave: found by its text (a LITERAL search, patchDistMethod.C:67-76),
+    on the skew mesh. Wrong: "method" exactDistance"""
+    s = schemes(fx)
+    return [arm('wallDist_quoted', sub(s, WALLDIST, 'wallDist { "method" meshWave; }'),
+                sub(s, WALLDIST, 'wallDist { "method" exactDistance; }'))], {'geometry': 'skew'}
+
+
 # each row on the solvers whose lookup missed its form, measured on the stack's base
 INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
 ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
@@ -327,4 +506,18 @@ TYPES = {
     'schemeKey-lapRegexNone': ('any', b_lap_regex_none, 'interFoam', False),
     'schemeKey-snGradQuoted': ('any', b_sngrad_quoted, 'rhoCentralFoam', False),
     'schemeKey-reconQuoted': ('any', b_recon_quoted, 'rhoCentralFoam', False),
+    'schemeKey-interpQuotedDefault': ('any', b_interp_quoted_default, INCOMP, False),
+    'schemeKey-interpRegexAll': ('any', b_interp_regex_all, INCOMP, False),
+    'schemeKey-interpRegexFlux': ('any', b_interp_regex_flux, INCOMP, False),
+    'schemeKey-interpNamedFlux': ('any', b_interp_named_flux, INCOMP, False),
+    'schemeKey-snGradPRegex': ('any', b_sngrad_p_regex, 'simpleFoam', False),
+    'schemeKey-snGradPLiteral': ('any', b_sngrad_p_literal, 'simpleFoam', False),
+    'schemeKey-desDivRegex': ('ras', b_des_div_regex, 'pimpleFoam', False),
+    'schemeKey-desDivDefault': ('ras', b_des_div_default, 'pimpleFoam', False),
+    'schemeKey-turbDefaultLUmd': ('ras', b_turb_default_lu_md, INCOMP, False),
+    'schemeKey-divDefaultLUmd': ('ras', b_div_default_lu_md, INCOMP, False),
+    'schemeKey-stressRegex': ('any', b_inter_stress_regex, 'interFoam', False),
+    'schemeKey-stressRegexNone': ('any', b_inter_stress_regex_none, 'interFoam', False),
+    'schemeKey-stressCubic': ('any', b_stress_cubic, INCOMP, False),
+    'schemeKey-wallDistQuoted': ('ras', b_walldist_quoted, INCOMP, False),
 }
