@@ -10,8 +10,13 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
   atmBoundaryLayerInletVelocity-noValue, atmBoundaryLayerInletEpsilon-noValue  rows.py's atmospheric inlet without the
       `value` entries, the form OpenFOAM's initABL takes (atmBoundaryLayerInletVelocityFvPatchVectorField.C:71-79). Refused
       under the driver by class.
-  slip-wallSST, slip-wallSSTNutZg  the top wall slip under kOmegaSST, nut calculated (or zeroGradient) there. Refused.
-  calculated-nutWallSST  the top wall noSlip under kOmegaSST, its nut calculated. Refused.
+  slip-wallSST, slip-wallSSTNutZg, slip-wallSSTNutk, slip-wallKE, slip-wallKENutk  the top wall slip under kOmegaSST or
+      kEpsilon, nut calculated (zeroGradient, nutkWallFunction) there. Refused.
+  calculated-nutWallSST, zeroGradient-nutWallSST, fixedValue-nutWallSST, and their kEpsilon rows (KE)  the top wall
+      noSlip, its nut no wall function. Refused.
+  nutkWallFunction-SA, nutLowReWallFunction-SA  SpalartAllmaras with that wall function on both walls. Refused (the
+      default path refuses nutkWallFunction too).
+  calculated-nutWallSA, fixedValue-nutWallSA, slip-wallSA  SpalartAllmaras' top wall with that nut, or slip. Run.
   relaxationFactors-zeroNoSlip  U's equation factor 0 on the fixture's own walls: the driver skips the relaxation as
       fvMatrix.C:1104 does and runs it. CONTROL BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO=1 refuses it, as before.
   inletOutlet-UStartRealizableKE-nutZg  inletOutlet-UStartRealizableKE's arms and one starting at the cells, nut
@@ -33,6 +38,8 @@ import rows_smisc
 import rows_wfcoeff
 
 VAR = 'BRAE_SIMPLEFOAM_V2'
+NUTK = 'type nutkWallFunction; value uniform 0;'
+SPAL = 'type nutUSpaldingWallFunction; value uniform 0;'
 
 
 def off(field, patch, cls):
@@ -57,8 +64,12 @@ def rke_u(patch, cls):
     return "U patch '%s' is `%s` under realizableKE, which this driver runs off OpenFOAM" % (patch, cls)
 
 
-def sst_wall(field, patch, cls):
-    return "%s patch '%s' is `%s` on a wall under kOmegaSST" % (field, patch, cls)
+def sst_wall(field, patch, cls, model='kOmegaSST'):
+    return "%s patch '%s' is `%s` on a wall under %s" % (field, patch, cls, model)
+
+
+def sa_wall_fn(cls):
+    return "nut patch 'top' is `%s` under SpalartAllmaras, which this driver runs as nutUSpaldingWallFunction" % cls
 
 
 def sst_start(patch, cls):
@@ -190,6 +201,16 @@ REFUSED_UNDER.update({
     ('slip-wallSST', 'U_top'): sst_wall('U', 'top', 'slip'),
     ('slip-wallSSTNutZg', 'U_top'): sst_wall('U', 'top', 'slip'),
     ('calculated-nutWallSST', 'nut_top'): sst_wall('nut', 'top', 'calculated'),
+    ('zeroGradient-nutWallSST', 'nut_top'): sst_wall('nut', 'top', 'zeroGradient'),
+    ('fixedValue-nutWallSST', 'nut_top'): sst_wall('nut', 'top', 'fixedValue'),
+    ('slip-wallSSTNutk', 'U_top'): sst_wall('U', 'top', 'slip'),
+    ('slip-wallKE', 'U_top'): sst_wall('U', 'top', 'slip', 'kEpsilon'),
+    ('slip-wallKENutk', 'U_top'): sst_wall('U', 'top', 'slip', 'kEpsilon'),
+    ('calculated-nutWallKE', 'nut_top'): sst_wall('nut', 'top', 'calculated', 'kEpsilon'),
+    ('zeroGradient-nutWallKE', 'nut_top'): sst_wall('nut', 'top', 'zeroGradient', 'kEpsilon'),
+    ('fixedValue-nutWallKE', 'nut_top'): sst_wall('nut', 'top', 'fixedValue', 'kEpsilon'),
+    ('nutkWallFunction-SA', 'nut_walls'): sa_wall_fn('nutkWallFunction'),
+    ('nutLowReWallFunction-SA', 'nut_walls'): sa_wall_fn('nutLowReWallFunction'),
     ('inletOutlet-UStartRealizableKE-nutZg', 'U_outlet_value'): rke_u('outlet', 'inletOutlet'),
     ('inletOutlet-UStartRealizableKE-nutZg', 'U_outlet_backflow'): rke_u('outlet', 'inletOutlet'),
     ('inletOutlet-UStartRealizableKE-nutZg', 'U_outlet_cells'): rke_u('outlet', 'inletOutlet'),
@@ -240,11 +261,16 @@ def b_slip_wall(nut_entry):
     return b
 
 
-def b_nut_calculated_wall(fx, base):
-    """the top wall noSlip with its wall functions on k and omega, its nut calculated. Wrong: nutkWallFunction"""
-    p = 'top'
-    return [rows.arm('nut_top', 'nut', p, [('nut', p, 'type calculated; value uniform 0;')],
-                     [('nut', p, 'type nutkWallFunction; value uniform 0;')])]
+def b_nut_wall(entry):
+    def b(fx, base):
+        """the top wall noSlip with its wall functions on k and omega or epsilon, its nut %s. Wrong: nutkWallFunction"""
+        p = 'top'
+        return [rows.arm('nut_top', 'nut', p, [('nut', p, entry)], [('nut', p, NUTK)])]
+    b.__doc__ = b.__doc__ % entry
+    return b
+
+
+b_nut_calculated_wall = b_nut_wall('type calculated; value uniform 0;')
 
 
 def b_relax_zero_noslip(fx, base):
@@ -329,6 +355,36 @@ def sa_extra(fx):
             'fields': fields, 'system': {'fvSchemes': sch, 'fvSolution': sol}, 'compare': ['U', 'p', 'nut', 'nuTilda']}
 
 
+def b_sa_walls(entry, refused=None):
+    def b(fx, base):
+        """SpalartAllmaras, both walls %s. Wrong: nutUSpaldingWallFunction"""
+        a = rows.arm('nut_walls', 'nut', 'top', [('nut', p, entry) for p in rows.walls(fx)],
+                     [('nut', p, SPAL) for p in rows.walls(fx)])
+        if refused:
+            a['refused'] = refused
+        return [a], sa_extra(fx)
+    b.__doc__ = b.__doc__ % entry
+    return b
+
+
+def b_sa_top(entry):
+    def b(fx, base):
+        """SpalartAllmaras, the top wall's nut %s, the bottom's nutUSpaldingWallFunction. Wrong: both Spalding"""
+        w = [('nut', p, SPAL) for p in rows.walls(fx) if p != 'top']
+        return [rows.arm('nut_top', 'nut', 'top', w + [('nut', 'top', entry)], w + [('nut', 'top', SPAL)])], sa_extra(fx)
+    b.__doc__ = b.__doc__ % entry
+    return b
+
+
+def b_sa_slip(fx, base):
+    """SpalartAllmaras, the top wall slip, the rest zeroGradient there and nut calculated, the bottom's nut
+    nutUSpaldingWallFunction. Wrong: the top noSlip, its nut Spalding"""
+    w = [('nut', p, SPAL) for p in rows.walls(fx) if p != 'top']
+    e = rows.open_patch(base, fx, 'top', 'type slip;')
+    return [rows.arm('U_top', 'U', 'top', w + e, w + [('U', 'top', 'type noSlip;'), ('nut', 'top', SPAL)],
+                     {'top': 'wall'})], sa_extra(fx)
+
+
 def b_spalding_coeffs_sa(fx, base):
     """SpalartAllmaras, both walls nutUSpaldingWallFunction at kappa 0.38 and E 8. Wrong: the walls at the defaults, 0.41
     and 9.8, what a port runs that takes the model's"""
@@ -338,6 +394,8 @@ def b_spalding_coeffs_sa(fx, base):
 
 
 S = 'simpleFoam'
+CALC = 'type calculated; value uniform 0;'
+FIXED0 = 'type fixedValue; value uniform 0;'
 TYPES = {
     'atmBoundaryLayerInletVelocity-noValue': ('ras', b_abl_novalue('U'), S, True),
     'atmBoundaryLayerInletEpsilon-noValue': ('ke', b_abl_novalue('epsilon'), S, False),
@@ -351,4 +409,18 @@ TYPES = {
     'outletInlet-UStartPatternKey': ('ras', b_oi_pattern_key, S, False),
     'realizableKE-calculatedNutPatternKey': ('ke', rows_rkeheld.with_rke(b_rke_pattern_nut), S, False),
     'nutUSpaldingWallFunction-coeffsSA': ('ras', b_spalding_coeffs_sa, S, False),
+    'zeroGradient-nutWallSST': ('ras', b_nut_wall('type zeroGradient;'), S, False),
+    'fixedValue-nutWallSST': ('ras', b_nut_wall(FIXED0), S, False),
+    'slip-wallSSTNutk': ('any', b_slip_wall(NUTK), S, False),
+    'slip-wallKE': ('ke', b_slip_wall(CALC), S, False),
+    'slip-wallKENutk': ('ke', b_slip_wall(NUTK), S, False),
+    'calculated-nutWallKE': ('ke', b_nut_wall(CALC), S, False),
+    'zeroGradient-nutWallKE': ('ke', b_nut_wall('type zeroGradient;'), S, False),
+    'fixedValue-nutWallKE': ('ke', b_nut_wall(FIXED0), S, False),
+    'nutkWallFunction-SA': ('ras', b_sa_walls(NUTK, r"0/nut patch '(top|bottom)' asks for nutkWallFunction on "
+                                                    r"SpalartAllmaras"), S, False),
+    'nutLowReWallFunction-SA': ('ras', b_sa_walls('type nutLowReWallFunction; value uniform 0;'), S, False),
+    'calculated-nutWallSA': ('ras', b_sa_top(CALC), S, False),
+    'fixedValue-nutWallSA': ('ras', b_sa_top(FIXED0), S, False),
+    'slip-wallSA': ('ras', b_sa_slip, S, False),
 }

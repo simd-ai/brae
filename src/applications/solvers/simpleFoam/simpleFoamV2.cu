@@ -658,6 +658,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     const std::string model = ras ? turbulenceModelWord(turbProps.subDict("RAS"), "RASModel") : std::string("laminar");
     const bool sst = model == "kOmegaSST" || model == "kOmegaSSTLM";
     const bool rke = model == "realizableKE";
+    const bool sa = model == "SpalartAllmaras";
     const std::string second = sst ? "omega" : "epsilon";
 
     for (const PatchInfo& p : m.patches())
@@ -756,7 +757,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 refuse("U", p.name, t, " starting off its freestreamValue under " + model + ", whose first grad(U) "
                                        "OpenFOAM takes from freestreamValue and this driver from the value");
             }
-            else if (sst && wall && t == "slip")
+            else if (ras && !sa && wall && t == "slip")
             {
                 refuse("U", p.name, t, " on a wall under " + model + ", which this driver runs off OpenFOAM");
             }
@@ -839,28 +840,35 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
         }
     }
 
-    // nut is the model's on a calculated face, realizableKE's rCmu*k^2/epsilon (realizableKE.C:83) and the SST's
-    // a1*k/max(a1*omega, b1*F2*sqrt(S2)) (kOmegaSSTBase.C:123): this driver leaves a wall's out, and realizableKE's on any
-    if ((rke || sst) && fileExists(dir + "nut"))
+    // nut is the model's on every face (kEpsilon.C:45, realizableKE.C:83, kOmegaSSTBase.C:123) before the patch's
+    // condition: this driver gives the k-based models' walls a wall function only, and realizableKE's other faces the cells'
+    if (ras && fileExists(dir + "nut"))
     {
         const FieldData<scalar> fd = readField<scalar>(dir + "nut");
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             const FvPatch& p = fvp[pi];
             const PatchFieldData<scalar>* e = isCoupledInterfaceType(p.type) ? nullptr : v2EntryOf(fd, p, exactKey);
-            if (!e || typeOf(*e) != "calculated")
+            if (!e)
             {
                 continue;
             }
-            if (rke && p.type != "wall")
+            const std::string t = typeOf(*e);
+            if (!sa && p.type == "wall" && !isNutWallFnType(t))
             {
-                refuse("nut", p.name, "calculated", " under realizableKE, whose rCmu*k^2/epsilon on the patch this driver "
-                                              "does not evaluate");
+                refuse("nut", p.name, t, " on a wall under " + model + ", whose nut on a wall without a wall function this "
+                                     "driver does not evaluate");
             }
-            else if (p.type == "wall")
+            else if (rke && p.type != "wall" && t == "calculated")
             {
-                refuse("nut", p.name, "calculated", " on a wall under " + model + ", whose model nut on the wall this "
-                                              "driver does not evaluate");
+                refuse("nut", p.name, t, " under realizableKE, whose rCmu*k^2/epsilon on the patch this driver does not "
+                                     "evaluate");
+            }
+            // OpenFOAM runs each SA wall's own (nutLowRe's zero, nutLowReWallFunctionFvPatchScalarField.C:38-42; nutk's
+            // from SpalartAllmarasBase.C:394-405); this driver runs Spalding's on every wall
+            else if (sa && p.type == "wall" && isNutWallFnType(t) && t != "nutUSpaldingWallFunction")
+            {
+                refuse("nut", p.name, t, " under SpalartAllmaras, which this driver runs as nutUSpaldingWallFunction");
             }
         }
     }
