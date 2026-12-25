@@ -11,6 +11,8 @@
 #include <iterator>
 #include <stdexcept>
 #include <cstdlib>
+#include <cstring>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,12 +32,12 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
     // pimpleFoam runs every ddt term on `default`. A `ddt(U)`, `ddt(k)`, ... entry (or a regex one) with another scheme is
     // one OpenFOAM would run that term on (schemesLookupDetail.C:76-89): it was read past, and the term ran on the default
     // with nothing said. Refused by name. An entry equal to the default changes nothing and is accepted
+    const std::string suffix = "/system/fvSchemes";
+    const std::string caseDir = fvSchemesPath.size() > suffix.size()
+                             && fvSchemesPath.compare(fvSchemesPath.size() - suffix.size(), suffix.size(), suffix) == 0
+                              ? fvSchemesPath.substr(0, fvSchemesPath.size() - suffix.size())
+                              : std::string();
     {
-        const std::string suffix = "/system/fvSchemes";
-        const std::string caseDir = fvSchemesPath.size() > suffix.size()
-                                 && fvSchemesPath.compare(fvSchemesPath.size() - suffix.size(), suffix.size(), suffix) == 0
-                                  ? fvSchemesPath.substr(0, fvSchemesPath.size() - suffix.size())
-                                  : std::string();
         if (!caseDir.empty())
         {
             const std::vector<std::string> off = namedDdtEntriesOffDefault(caseDir);
@@ -52,23 +54,41 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
             }
         }
     }
-    std::ifstream f(fvSchemesPath);
-    if (!f) throw std::runtime_error("cannot read " + fvSchemesPath);
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const std::size_t blk = text.find("ddtSchemes");
-    if (blk == std::string::npos)
-        throw std::runtime_error("fvSchemes has no ddtSchemes block (transient pimpleFoam needs Euler|backward).");
-    std::size_t d = text.find("default", blk);
-    if (d == std::string::npos) throw std::runtime_error("fvSchemes ddtSchemes has no 'default' entry.");
-    d += 7;
-    auto nextWord = [&]()
+    // CONTROL BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN=1: the file as written, its first ddtSchemes, the first `default` after it,
+    // and a coefficient that is not a number read as 1
+    std::vector<std::string> t;
+    if (caseDir.empty() || schemeControlOn("BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN",
+                                           "ddtSchemes.default is read from the raw text's first block, any psi taken"))
     {
-        while (d < text.size() && std::isspace((unsigned char)text[d])) ++d;
-        std::string w;
-        while (d < text.size() && !std::isspace((unsigned char)text[d]) && text[d] != ';') w += text[d++];
-        return w;
-    };
-    std::string w = nextWord();
+        std::ifstream f(fvSchemesPath);
+        if (!f) throw std::runtime_error("cannot read " + fvSchemesPath);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::size_t blk = text.find("ddtSchemes");
+        if (blk == std::string::npos)
+            throw std::runtime_error("fvSchemes has no ddtSchemes block (transient pimpleFoam needs Euler|backward).");
+        std::size_t d = text.find("default", blk);
+        if (d == std::string::npos) throw std::runtime_error("fvSchemes ddtSchemes has no 'default' entry.");
+        std::istringstream in(text.substr(d + 7, text.find(';', d) - d - 7));
+        for (std::string x; in >> x; ) t.push_back(x);
+        if (t.size() > 1 && t[0] == "CrankNicolson")
+        {
+            try { ocCoeff = std::stod(t[1]); } catch (...) {}
+            t.resize(1);
+        }
+    }
+    else
+    {
+        // the merged ddtSchemes `default`, as schemesLookup reads it (comments gone, repeated blocks merged)
+        const std::string blk = fvSchemesBlock(readFvSchemesText(caseDir), "ddtSchemes");
+        if (blk.empty())
+            throw std::runtime_error("fvSchemes has no ddtSchemes block (transient pimpleFoam needs Euler|backward).");
+        const FvSchemeEntry d = fvSchemeEntryNamed(fvSchemesStatementsOf(blk), "default");
+        if (!d.found) throw std::runtime_error("fvSchemes ddtSchemes has no 'default' entry.");
+        std::istringstream in(d.value);
+        for (std::string x; in >> x; ) t.push_back(x);
+    }
+    t.resize(std::max<std::size_t>(t.size(), 2));
+    const std::string w = t[0];
     if (w == "steadyState")
         throw std::runtime_error("fvSchemes ddtSchemes.default = steadyState -> use the steady solver 'brae'.");
     if (w == "bounded")
@@ -76,7 +96,7 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
         // OpenFOAM's boundedDdtScheme wraps the scheme it names and subtracts fvm::Sp(fvc::ddt(one)), which is zero for this
         // incompressible solver: `bounded Euler` is Euler. The word after `bounded` was not read, so `bounded backward` ran
         // Euler under its name; any scheme but Euler after it is refused now.
-        const std::string inner = nextWord();
+        const std::string inner = t[1];
         if (inner != "Euler")
             throw std::runtime_error("fvSchemes ddtSchemes.default 'bounded " + inner + "': only 'bounded Euler' is implemented "
                                      "(it is Euler for this incompressible solver); refused rather than run Euler under its name.");
@@ -86,9 +106,27 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
     if (w == "Euler")    return DdtScheme::Euler;
     if (w == "CrankNicolson")
     {
-        // read the off-centring coefficient (OF "CrankNicolson <ocCoeff>", oc in [0,1]); absent -> pure CN (1).
-        const std::string oc = nextWord();
-        if (!oc.empty()) { try { ocCoeff = std::stod(oc); } catch (...) {} }
+        if (t.size() > 2 || !t[1].empty())
+        {
+            // CrankNicolsonDdtScheme.C:298-321: a number is the coefficient, in [0, 1]; else a Function1 `ocCoeff`
+            const std::string& oc = t[1];
+            char* e = nullptr;
+            const double v = std::strtod(oc.c_str(), &e);
+            if (oc.empty() || !std::strchr("0123456789+-.", oc[0]) || *e != '\0')
+                throw std::runtime_error("fvSchemes ddtSchemes.default `CrankNicolson " + oc + "...`: OpenFOAM reads a "
+                                         "coefficient that is not a number as a Function1 `ocCoeff`, which may vary in time "
+                                         "(CrankNicolsonDdtScheme.C:317-322); pimpleFoam runs a constant one, so it is refused.");
+            if (v < 0 || v > 1)
+                throw std::runtime_error("fvSchemes ddtSchemes.default: Off-centreing coefficient = " + foamScalarName(v)
+                                         + " should be >= 0 and <= 1 (CrankNicolsonDdtScheme.C:303-309)");
+            ocCoeff = v;
+        }
+        else if (!caseDir.empty() && !std::getenv("BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN"))
+        {
+            throw std::runtime_error("fvSchemes ddtSchemes.default `CrankNicolson` with no off-centring coefficient: OpenFOAM's "
+                                     "read of one stops there (attempt to read beyond EOF, CrankNicolsonDdtScheme.C:298); "
+                                     "refused rather than run as CrankNicolson 1.");
+        }
         return DdtScheme::CrankNicolson;
     }
     throw std::runtime_error("fvSchemes ddtSchemes.default '" + w + "' unsupported (Euler|backward|CrankNicolson|steadyState).");
@@ -144,8 +182,14 @@ inline PimpleAlgorithm readPimpleAlgorithm(
         a.correctPhi = dynamicMesh;
         return a;
     }
-    auto yes = [](const std::string& v)
+    // each read as getOrDefault<bool> reads it, through Foam::Switch (Switch.C:87-137, :223-241)
+    // CONTROL BRAE_CONTROL_PIMPLE_SWITCH_HAND=1: every word but no, false, off and 0 read as on
+    const bool hand = schemeControlOn("BRAE_CONTROL_PIMPLE_SWITCH_HAND",
+                                      "PIMPLE switches read as on unless no, false, off or 0");
+    auto yes = [&](const char* key, bool def)
     {
+        if (!hand) return pimple->switchOr(key, def);
+        const std::string v = pimple->wordOr(key, def ? "yes" : "no");
         return !(v == "no" || v == "false" || v == "off" || v == "0");
     };
     a.nOuter = std::max(1, pimple->intOr("nOuterCorrectors", 1));
@@ -157,15 +201,15 @@ inline PimpleAlgorithm readPimpleAlgorithm(
         a.nCorr = std::max(1, pimple->intOr("nCOrrectors", 1));
     }
     // OF pimpleControl.C:55, default true. pEqn.H guards the whole fvc::ddtCorr term with it.
-    a.ddtCorr = yes(pimple->wordOr("ddtCorr", "yes"));
+    a.ddtCorr = yes("ddtCorr", true);
     a.nNonOrth = pimple->intOr("nNonOrthogonalCorrectors", 0);
     // OF assembles UEqn either way (rAU/HbyA come from it) and only skips the SOLVE. Default true, as pimpleControl's.
-    a.momentumPredictor = yes(pimple->wordOr("momentumPredictor", "yes"));
+    a.momentumPredictor = yes("momentumPredictor", true);
     // the PIMPLE loop contract (OF pimpleControl::read): turbOnFinalIterOnly TRUE, solveFlow TRUE, SIMPLErho FALSE
-    a.turbOnFinalIterOnly = yes(pimple->wordOr("turbOnFinalIterOnly", "yes"));
-    a.solveFlow = yes(pimple->wordOr("solveFlow", "yes"));
-    a.simpleRho = yes(pimple->wordOr("SIMPLErho", "no"));
-    a.moveMeshOuterCorrectors = yes(pimple->wordOr("moveMeshOuterCorrectors", "no"));
+    a.turbOnFinalIterOnly = yes("turbOnFinalIterOnly", true);
+    a.solveFlow = yes("solveFlow", true);
+    a.simpleRho = yes("SIMPLErho", false);
+    a.moveMeshOuterCorrectors = yes("moveMeshOuterCorrectors", false);
     // residualControl: outer-loop convergence, read as solutionControl::read(false) reads it (solutionControl.C:54-115): every
     // entry a dictionary (else "Residual data for <name> must be specified as a dictionary"), whose `tolerance` and `relTol`
     // are both required (dictionary::get)
@@ -195,7 +239,7 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     // case (pimpleFoam/laminar/mixerVesselAMI2D staged with staticFvMesh, Arrhenius 5960836), which OpenFOAM runs. CONTROL
     // BRAE_CONTROL_CORRECTPHI_STATIC_UNREAD=1: read on a dynamic mesh only, as before.
     static const bool unreadControl = std::getenv("BRAE_CONTROL_CORRECTPHI_STATIC_UNREAD") != nullptr;
-    const bool correctPhiEntry = (dynamicMesh || !unreadControl) && yes(pimple->wordOr("correctPhi", dynamicMesh ? "yes" : "no"));
+    const bool correctPhiEntry = (dynamicMesh || !unreadControl) && yes("correctPhi", dynamicMesh);
     a.correctPhi = dynamicMesh && correctPhiEntry;
     return a;
 }

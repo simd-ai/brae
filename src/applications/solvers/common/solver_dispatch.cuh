@@ -74,13 +74,13 @@ inline std::string selfExecutableName()
     return ec ? std::string() : self.filename().string();
 }
 
-// ddtSchemes.default as written in system/fvSchemes, "" if the case has no readable ddtSchemes block.
+// ddtSchemes.default in system/fvSchemes, its repeated blocks merged; "" if the case has no readable ddtSchemes block.
 // fvSchemes is not a plain key/value dict (multi-token values, $-vars), so scan the text, bounded by the
 // block's own braces -- an empty ddtSchemes must not pick up the next block's `default`.
 inline std::string readDdtSchemeWord(const std::string& fvSchemesPath)
 {
     std::string text;
-    try { text = readFileExpanded(fvSchemesPath); } catch (...) { return ""; }
+    try { text = readFvSchemesMerged(fvSchemesPath); } catch (...) { return ""; }
     const std::size_t blk = text.find("ddtSchemes");
     if (blk == std::string::npos) return "";
     const std::size_t open = text.find('{', blk);

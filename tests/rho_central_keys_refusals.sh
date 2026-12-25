@@ -9,7 +9,7 @@
 #     coefficient range; linearUpwind's named gradient; a relaxation factor that is not a constant; decayControl
 #     (never read), beside kInf/omegaInf alone, which OpenFOAM zeroes and must run.
 #   shockTube: any solver name on the diagonal rho/rhoU/rhoE solves (was refused unless `diagonal`), a solve entry with
-#     no `solver` (refused, as OpenFOAM stops); a quoted reconstruct key (a regular expression to OpenFOAM) and a pattern;
+#     no `solver` (refused, as OpenFOAM stops); a quoted reconstruct key (found by its text) and a pattern;
 #     upwind reconstruction beside a gradSchemes default brae does not compute (no gradient is formed: runs); the
 #     viscous dotInterpolate(S,tauMC) (never checked); janaf's out-of-range warning (log only).
 #   the unread-entry audit: fvSolution, turbulenceProperties, thermophysicalProperties and fvSchemes each name an
@@ -148,7 +148,7 @@ row diagonal_PCG shock runs - \
 same shock_plain diagonal_PCG
 row diagonal_noSolver shock refused "names no \`solver\`" \
     system/fvSolution '"\(rho\|rhoU\|rhoE\)"\s*\{[^}]*\}' '"(rho|rhoU|rhoE)"\n    {\n        tolerance 1e-6;\n    }'
-row reconstruct_quotedLiteral shock runs "reconstruct: rho linear, T vanLeer, U vanLeerV" \
+row reconstruct_quotedLiteral shock runs "reconstruct: rho Minmod, T vanLeer, U vanLeerV" \
     system/fvSchemes 'reconstruct\(rho\)\s+vanLeer;' '"reconstruct(rho)" Minmod;'
 row reconstruct_pattern shock runs "reconstruct: rho Minmod, T Minmod, U vanLeerV" \
     system/fvSchemes 'reconstruct\(rho\)\s+vanLeer;' '"reconstruct\((rho|T)\)" Minmod;' \

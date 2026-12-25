@@ -42,10 +42,7 @@ constexpr scalar kROOTVSMALL = 1e-150;
 }
 
 // The scheme statement OpenFOAM resolves for `key` in an fvSchemes block (compressibleRAS::ofSchemeStatement): the entry
-// whose keyword IS key, else the last quoted keyword -- a regular expression to OpenFOAM -- that matches it, else
-// `default`. Statement by statement: a keyword like reconstruct(rho) carries parentheses, and the comparison is on the
-// whole keyword, so reconstruct(rho) never answers for reconstruct(rhoU). This used to unquote a quoted keyword and
-// compare it as text, so a pattern answered nothing and a quoted name answered as if it were the name.
+// whose keyword's text is key, quoted or not, else the last quoted keyword whose pattern matches it, else `default`.
 std::string schemeStatement(const std::string& caseDir, const std::string& block, const std::string& key)
 {
     return compressibleRAS::ofSchemeStatement(caseDir, block, key);

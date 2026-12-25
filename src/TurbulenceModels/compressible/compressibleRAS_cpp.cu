@@ -135,59 +135,9 @@ std::vector<scalar> flat(GeometricField<scalar>& f, const std::vector<FvPatch>& 
 
 std::string ofSchemeStatement(const std::string& caseDir, const std::string& block, const std::string& key)
 {
-    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), block);
-    if (!body.empty() && body[0] == '{') body.erase(0, 1);
-    std::string lit, pat, def;
-    bool haveLit = false, havePat = false, haveDef = false;
-    std::size_t a = 0;
-    while (a < body.size())
-    {
-        const std::size_t e = body.find(';', a);
-        const std::string st = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        a = (e == std::string::npos) ? body.size() : e + 1;
-        std::string norm;   // the statement's words, single-spaced
-        for (char ch : st)
-        {
-            const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
-            if (ws) { if (!norm.empty() && norm.back() != ' ') norm += ' '; }
-            else norm += ch;
-        }
-        while (!norm.empty() && norm.front() == ' ') norm.erase(0, 1);
-        while (!norm.empty() && norm.back() == ' ') norm.pop_back();
-        const std::size_t k = norm.find(' ');
-        if (k == std::string::npos) continue;
-        const std::string kw = norm.substr(0, k);
-        const std::string val = norm.substr(k + 1);
-        if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
-        {
-            bool matches = false;
-            try
-            {
-                matches = std::regex_match(key, compileFoamRegex(kw.substr(1, kw.size() - 2)));
-            }
-            catch (...)
-            {
-            }
-            if (matches)
-            {
-                pat = val;   // the LAST matching pattern wins
-                havePat = true;
-            }
-        }
-        else if (kw == key)
-        {
-            lit = val;
-            haveLit = true;
-        }
-        else if (kw == "default")
-        {
-            def = val;
-            haveDef = true;
-        }
-    }
-    if (haveLit) return lit;
-    if (havePat) return pat;
-    return haveDef ? def : std::string();
+    const auto stmts = fvSchemesStatements(caseDir, block.c_str());
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default").value;
 }
 
 Case readCase(const std::string& caseDir, const std::string& startDir, const PrimitiveMesh& m, const FvGeometry& g,

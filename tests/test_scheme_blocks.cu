@@ -222,10 +222,11 @@ int main()
     }
     {
         // ...and the resolved scheme is the DEFAULT's, not a guess: a limitedLinearV default must land on
-        // the limitedLinearV path, with its coefficient.
+        // the limitedLinearV path, with its coefficient. The stress is named: it would take the default too, and
+        // limitedLinearV has no tensor form (limitedLinear.C:38-42)
         const DeviceSimpleControls ctl = parse(tmp + "/d2",
             std::string("gradSchemes { default Gauss linear; }\n")
-            + "divSchemes { default Gauss limitedLinearV 1; }\n"
+            + "divSchemes { default Gauss limitedLinearV 1; div((nuEff*dev2(T(grad(U))))) Gauss linear; }\n"
             + LAP_CORRECTED);
         checkFlag("D2 a limitedLinearV default resolves to limitedLinearV", ctl.divULimitedV, true);
         checkNum("D2 twoByk from the default line", ctl.divUTwoBykV, 2.0);

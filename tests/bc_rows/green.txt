@@ -212,6 +212,18 @@ interFoam/rotatingTotalPressure-tableBounds	job 6892295 on 858c3670: gate 1.209e
 interFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 3.229e-10 (U outlet)
 interFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 3.229e-10 (U outlet)
 interFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.796e-10 (U outlet)
+interFoam/schemeKey-divDefaultTurb	job 7296135 on dbef26f8: gate 8.798e-10 (nut internal)
+interFoam/schemeKey-divDefaultU	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-divQuotedU	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-divRegexU	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-divRegexUDefault	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-gradRegexLiteral	job 7296135 on dbef26f8: gate 8.800e-10 (nut internal)
+interFoam/schemeKey-gradRegexU	job 7296135 on dbef26f8: gate 1.133e-09 (nut internal)
+interFoam/schemeKey-gradTwoRegex	job 7296135 on dbef26f8: gate 1.133e-09 (nut internal)
+interFoam/schemeKey-lapQuotedDefault	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-lapRegexNone	job 7296135 on dbef26f8: gate 3.253e-10 (U outlet)
+interFoam/schemeKey-stressRegex	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+interFoam/schemeKey-stressRegexNone	job 7300982 on 6838282b: gate 3.253e-10 (U outlet)
 interFoam/slip	job 6737824 on b3bbe180: gate 3.221e-10 (U outlet)
 interFoam/solidBodyMotionDisplacement	job 6783729 on c42c7be6: gate 3.156e-12 (U internal), restart 3.679e-12 (worst of 6 arms)
 interFoam/solverNorm-refused	job 7278873 on 8196af0e: 4 refusal arms, brae stops and names each
@@ -479,6 +491,9 @@ pimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 2.079e-11 (p
 pimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 2.010e-11 (p internal), restart 2.010e-11
 pimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 5.305e-12 (p internal), restart 5.305e-12
 pimpleFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 1.292e-11 (p internal), restart 1.292e-11
+pimpleFoam/oscillatingVelocity-cellMotionUBroad	job 7315646 on f0eb9f7a: gate 1.292e-11 (p internal)
+pimpleFoam/oscillatingVelocity-cellMotionURegex	job 7308749 on c0063370: gate 1.292e-11 (p internal)
+pimpleFoam/oscillatingVelocity-ddtCorr	job 7315646 on f0eb9f7a: 2 refusal arms, brae stops and names each
 pimpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 2.518e-11 (p internal)
 pimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 7.285e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-UStartLimited	job 7225028 on f6474871: gate 1.561e-10 (p internal) (worst of 2 arms)
@@ -524,6 +539,59 @@ pimpleFoam/rotatingTotalPressure-tableBounds	job 6892295 on 858c3670: gate 3.776
 pimpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 6.375e-12 (p internal)
 pimpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 6.375e-12 (p internal)
 pimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
+pimpleFoam/schemeKey-cnBare	job 7321292 on e666567e: brae stops where OpenFOAM stops, with its message "attempt to read beyond EOF"
+pimpleFoam/schemeKey-cnRamp	job 7321292 on e666567e: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-cnRange	job 7321292 on e666567e: brae stops where OpenFOAM stops, with its message "Off-centreing coefficient = 1.5 should be >= 0 and <= 1"
+pimpleFoam/schemeKey-ddtComment	job 7321292 on e666567e: gate 2.140e-11 (p internal)
+pimpleFoam/schemeKey-ddtCorrLabel	job 7321292 on e666567e: gate 2.140e-11 (p internal)
+pimpleFoam/schemeKey-ddtCorrOffWords	job 7321292 on e666567e: gate 1.621e-11 (p internal) (worst of 2 arms)
+pimpleFoam/schemeKey-ddtSecondBlockDefault	job 7321292 on e666567e: gate 8.642e-12 (p internal)
+pimpleFoam/schemeKey-ddtSecondBlockNamed	job 7321292 on e666567e: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-desDivDefault	job 7300982 on 6838282b: gate 1.303e-11 (p internal)
+pimpleFoam/schemeKey-desDivRegex	job 7300982 on 6838282b: gate 1.303e-11 (p internal)
+pimpleFoam/schemeKey-desOverridden	job 7321292 on e666567e: gate 5.829e-12 (p internal)
+pimpleFoam/schemeKey-desSecondBlock	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-divDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-divDefaultTurb	job 7296135 on dbef26f8: gate 4.595e-12 (p internal)
+pimpleFoam/schemeKey-divLiteralFirst	job 7296135 on dbef26f8: gate 1.534e-11 (p internal)
+pimpleFoam/schemeKey-divRegexSubst	job 7296135 on dbef26f8: gate 4.595e-12 (p internal)
+pimpleFoam/schemeKey-divRegexTurb	job 7296135 on dbef26f8: gate 4.595e-12 (p internal)
+pimpleFoam/schemeKey-divRegexTurbLiteral	job 7296135 on dbef26f8: gate 1.534e-11 (p internal)
+pimpleFoam/schemeKey-divRegexU	job 7296135 on dbef26f8: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-divRegexUDefault	job 7296135 on dbef26f8: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-divTwoRegex	job 7296135 on dbef26f8: gate 4.595e-12 (p internal)
+pimpleFoam/schemeKey-gradQuotedU	job 7296135 on dbef26f8: gate 5.418e-12 (p internal)
+pimpleFoam/schemeKey-gradRegexLiteral	job 7296135 on dbef26f8: gate 1.619e-11 (p internal)
+pimpleFoam/schemeKey-gradRegexNone	job 7296135 on dbef26f8: gate 5.418e-12 (p internal)
+pimpleFoam/schemeKey-gradRegexU	job 7296135 on dbef26f8: gate 5.418e-12 (p internal)
+pimpleFoam/schemeKey-gradSecondBlockLam	job 7321292 on e666567e: gate 2.830e-10 (p internal)
+pimpleFoam/schemeKey-gradTwoRegex	job 7296135 on dbef26f8: gate 6.472e-12 (p internal)
+pimpleFoam/schemeKey-interpBackwardEuler	job 7308749 on c0063370: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-interpDESFactor	job 7301181 on a7af3077: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpDESUnused	job 7308749 on c0063370: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-interpDdtCorr	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpDdtCorrAdjust	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpDdtCorrAny	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpDdtCorrCN	job 7315646 on f0eb9f7a: 2 refusal arms, brae stops and names each
+pimpleFoam/schemeKey-interpDdtCorrCoeff	job 7315646 on f0eb9f7a: 3 refusal arms, brae stops and names each
+pimpleFoam/schemeKey-interpDdtCorrNames	job 7315646 on f0eb9f7a: 2 refusal arms, brae stops and names each
+pimpleFoam/schemeKey-interpDdtCorrOff	job 7315646 on f0eb9f7a: gate 5.115e-12 (p internal)
+pimpleFoam/schemeKey-interpNamedFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpQuotedDefault	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpRAU	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpRegexAll	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpRegexFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-interpUStatic	job 7308749 on c0063370: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-interpUnreached	job 7300982 on 6838282b: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-interpUnreachedRegex	job 7300982 on 6838282b: gate 1.698e-11 (p internal)
+pimpleFoam/schemeKey-maxwellDivCubic	job 7308749 on c0063370: 2 refusal arms, brae stops and names each
+pimpleFoam/schemeKey-sigmaDefault	job 7308749 on c0063370: gate 8.674e-12 (p internal)
+pimpleFoam/schemeKey-sigmaLinear	job 7308749 on c0063370: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-sigmaRegex	job 7308749 on c0063370: gate 8.674e-12 (p internal)
+pimpleFoam/schemeKey-stressCubic	job 7300982 on 6838282b: 3 refusal arms, brae stops and names each
+pimpleFoam/schemeKey-stressSecondBlock	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-turbDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+pimpleFoam/schemeKey-wallDistQuoted	job 7300982 on 6838282b: gate 2.630e-10 (nut internal)
 pimpleFoam/sixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 2.971e-11 (p internal), restart 2.971e-11
 pimpleFoam/slip	job 6737824 on b3bbe180: gate 9.945e-12 (p internal)
 pimpleFoam/solverNorm	job 7278873 on 8196af0e: gate 1.397e-10 (p internal) (worst of 6 arms)
@@ -815,6 +883,10 @@ rhoCentralFoam/rotatingTotalPressure_psi	job 6737824 on b3bbe180: gate 1.191e-14
 rhoCentralFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 4.663e-14 (p internal)
 rhoCentralFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 4.663e-14 (p internal)
 rhoCentralFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 4.663e-14 (p internal)
+rhoCentralFoam/schemeKey-divQuotedTurb	job 7296135 on dbef26f8: gate 2.473e-12 (k top)
+rhoCentralFoam/schemeKey-lapQuotedDefault	job 7296135 on dbef26f8: gate 1.275e-13 (p internal)
+rhoCentralFoam/schemeKey-reconQuoted	job 7296135 on dbef26f8: gate 1.818e-13 (p internal)
+rhoCentralFoam/schemeKey-snGradQuoted	job 7296135 on dbef26f8: gate 1.275e-13 (p internal)
 rhoCentralFoam/slip	job 6737824 on b3bbe180: gate 1.042e-13 (p internal)
 rhoCentralFoam/solverNorm-refused	job 7288800 on 1a58941d: 4 refusal arms, brae stops and names each
 rhoCentralFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
@@ -1133,7 +1205,9 @@ rhoSimpleFoam/pressureInletVelocity	job 6737824 on b3bbe180: gate 2.931e-12 (p i
 rhoSimpleFoam/pressureNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 2.931e-12 (p internal)
 rhoSimpleFoam/pressurePIDControlInletVelocity	job 6824070 on 56ad3eaa: gate 1.613e-13 (k bottom), restart 1.827e-13
 rhoSimpleFoam/radiationP1-coupling	job 6895860 on ad8803a3: gate 1.999e-13 (k bottom) (worst of 2 arms), restart 2.437e-13
+rhoSimpleFoam/radiationP1-gradSchemeRegex	job 7315646 on f0eb9f7a: 2 refusal arms, brae stops and names each
 rhoSimpleFoam/radiationP1-laplacianScheme	job 6895860 on ad8803a3: gate 2.278e-13 (U internal) (worst of 2 arms)
+rhoSimpleFoam/radiationP1-laplacianSchemeRegex	job 7308749 on c0063370: gate 2.751e-13 (U internal)
 rhoSimpleFoam/relaxationFactors-default	job 6826694 on 08e80fbc: gate 2.013e-13 (U internal) (worst of 4 arms)
 rhoSimpleFoam/relaxationFactors-mixed	job 6892295 on 858c3670: gate 2.014e-11 (U internal)
 rhoSimpleFoam/relaxationFactors-zero	job 6892295 on 858c3670: gate 2.023e-11 (U internal)
@@ -1145,6 +1219,34 @@ rhoSimpleFoam/rotatingTotalPressure_psi	job 6737824 on b3bbe180: gate 3.426e-12 
 rhoSimpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 2.818e-12 (p internal)
 rhoSimpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 2.455e-13 (restart U internal)
 rhoSimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 2.774e-12 (p internal)
+rhoSimpleFoam/schemeKey-divDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-divDefaultTurb	job 7296135 on dbef26f8: gate 2.330e-09 (nut outlet)
+rhoSimpleFoam/schemeKey-divLiteralFirst	job 7296135 on dbef26f8: gate 1.803e-10 (alphat internal)
+rhoSimpleFoam/schemeKey-divRegexSubst	job 7296135 on dbef26f8: gate 2.330e-09 (nut outlet)
+rhoSimpleFoam/schemeKey-divRegexTurb	job 7296135 on dbef26f8: gate 2.330e-09 (nut outlet)
+rhoSimpleFoam/schemeKey-divRegexTurbLiteral	job 7296135 on dbef26f8: gate 1.803e-10 (alphat internal)
+rhoSimpleFoam/schemeKey-divRegexU	job 7296135 on dbef26f8: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-divRegexUDefault	job 7296135 on dbef26f8: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-divTwoRegex	job 7296135 on dbef26f8: gate 2.330e-09 (nut outlet)
+rhoSimpleFoam/schemeKey-gradQuotedU	job 7296135 on dbef26f8: gate 1.452e-13 (k internal)
+rhoSimpleFoam/schemeKey-gradRegexLiteral	job 7296135 on dbef26f8: gate 1.759e-13 (k bottom)
+rhoSimpleFoam/schemeKey-gradRegexNone	job 7296135 on dbef26f8: gate 1.452e-13 (k internal)
+rhoSimpleFoam/schemeKey-gradRegexU	job 7296135 on dbef26f8: gate 1.452e-13 (k internal)
+rhoSimpleFoam/schemeKey-gradTwoRegex	job 7296135 on dbef26f8: gate 1.380e-13 (k internal)
+rhoSimpleFoam/schemeKey-interpConsistentOff	job 7308749 on c0063370: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-interpNamedFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-interpPsiSubsonic	job 7308749 on c0063370: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-interpQuotedDefault	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-interpRegexAll	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-interpRegexFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-interpRho	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-interpRhoRAUConsistent	job 7315646 on f0eb9f7a: gate 5.852e-13 (k bottom)
+rhoSimpleFoam/schemeKey-interpUnreached	job 7300982 on 6838282b: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-interpUnreachedRegex	job 7300982 on 6838282b: gate 1.554e-13 (k internal)
+rhoSimpleFoam/schemeKey-stressCubic	job 7300982 on 6838282b: 3 refusal arms, brae stops and names each
+rhoSimpleFoam/schemeKey-stressSecondBlock	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-turbDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/schemeKey-wallDistQuoted	job 7300982 on 6838282b: gate 1.697e-13 (k internal)
 rhoSimpleFoam/slip	job 6737824 on b3bbe180: gate 2.780e-12 (p internal)
 rhoSimpleFoam/smoluchowskiJumpT	job 6783729 on c42c7be6: gate 2.858e-12 (p internal)
 rhoSimpleFoam/solverNorm	job 7278873 on 8196af0e: gate 2.925e-13 (k bottom) (worst of 5 arms)
@@ -1467,6 +1569,35 @@ simpleFoam/rotatingTotalPressure-tableBounds	job 6892295 on 858c3670: gate 7.726
 simpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 3.441e-12 (p internal)
 simpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 3.441e-12 (p internal)
 simpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 2.157e-12 (p internal)
+simpleFoam/schemeKey-ddtSecondBlockSteady	job 7321292 on e666567e: gate 7.893e-12 (p internal)
+simpleFoam/schemeKey-divDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-divDefaultTurb	job 7296135 on dbef26f8: gate 1.916e-11 (k bottom)
+simpleFoam/schemeKey-divLiteralFirst	job 7296135 on dbef26f8: gate 1.285e-11 (p internal)
+simpleFoam/schemeKey-divRegexSubst	job 7296135 on dbef26f8: gate 1.916e-11 (k bottom)
+simpleFoam/schemeKey-divRegexTurb	job 7296135 on dbef26f8: gate 1.916e-11 (k bottom)
+simpleFoam/schemeKey-divRegexTurbLiteral	job 7296135 on dbef26f8: gate 1.285e-11 (p internal)
+simpleFoam/schemeKey-divRegexU	job 7296135 on dbef26f8: gate 7.893e-12 (p internal)
+simpleFoam/schemeKey-divRegexUDefault	job 7296135 on dbef26f8: gate 7.893e-12 (p internal)
+simpleFoam/schemeKey-divTwoRegex	job 7296135 on dbef26f8: gate 1.916e-11 (k bottom)
+simpleFoam/schemeKey-gradQuotedU	job 7296135 on dbef26f8: gate 3.468e-12 (p internal)
+simpleFoam/schemeKey-gradRegexLiteral	job 7296135 on dbef26f8: gate 9.304e-12 (p internal)
+simpleFoam/schemeKey-gradRegexNone	job 7296135 on dbef26f8: gate 3.468e-12 (p internal)
+simpleFoam/schemeKey-gradRegexU	job 7296135 on dbef26f8: gate 3.468e-12 (p internal)
+simpleFoam/schemeKey-gradSecondBlock	job 7321292 on e666567e: gate 1.691e-11 (p internal)
+simpleFoam/schemeKey-gradTwoRegex	job 7296135 on dbef26f8: gate 9.218e-13 (p internal)
+simpleFoam/schemeKey-interpConsistent	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-interpNamedFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-interpQuotedDefault	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-interpRegexAll	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-interpRegexFlux	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-interpUnreached	job 7300982 on 6838282b: gate 7.893e-12 (p internal)
+simpleFoam/schemeKey-interpUnreachedRegex	job 7300982 on 6838282b: gate 7.893e-12 (p internal)
+simpleFoam/schemeKey-snGradPLiteral	job 7300982 on 6838282b: gate 1.756e-11 (p internal)
+simpleFoam/schemeKey-snGradPRegex	job 7300982 on 6838282b: gate 1.756e-11 (p internal)
+simpleFoam/schemeKey-stressCubic	job 7300982 on 6838282b: 3 refusal arms, brae stops and names each
+simpleFoam/schemeKey-stressSecondBlock	job 7315646 on f0eb9f7a: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-turbDefaultLUmd	job 7300982 on 6838282b: 1 refusal arm, brae stops and names it
+simpleFoam/schemeKey-wallDistQuoted	job 7300982 on 6838282b: gate 1.544e-11 (p internal)
 simpleFoam/slip	job 6737824 on b3bbe180: gate 4.983e-12 (p internal)
 simpleFoam/solverNorm	job 7278873 on 8196af0e: gate 1.223e-11 (p internal) (worst of 4 arms)
 simpleFoam/solverNorm-LM	job 7278873 on 8196af0e: gate 6.506e-12 (p internal) (worst of 3 arms)
