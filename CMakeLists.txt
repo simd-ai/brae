@@ -9,7 +9,7 @@ if(NOT DEFINED CACHE{CMAKE_CUDA_ARCHITECTURES})
         CACHE STRING "CUDA architectures cf is built for" FORCE)
 endif()
 
-project(brae VERSION 0.5.0 LANGUAGES CXX CUDA)
+project(brae VERSION 0.5.1 LANGUAGES CXX CUDA)
 
 # Shared settings and dependencies (cmake/), before any target exists
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
