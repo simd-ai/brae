@@ -913,7 +913,7 @@ void correct(
             k.data(), omega.data(), kbv.data(), obv.data(),
             kgx.data(), kgy.data(), kgz.data(), ogx.data(), ogy.data(), ogz.data(),
             in.yCell->data(), in.nuBndFace->data(),
-            in.co.betaStar, in.co.alphaOmega2, fluxSnGrad(dbK, in.f1SnGradFromCoeffs),
+            in.co.betaStar, in.co.alphaOmega2, fluxSnGrad(dbK, in.f1SnGradFromCoeffs && !in.f1KSnGradStored),
             fluxSnGrad(dbOmega, in.f1SnGradFromCoeffs), F1b.data());
         cudaCheck(cudaGetLastError(), "kOmegaSST F1 boundary");
         // rho*D + mu on the boundary, the dynamic form the laplacian's patch coefficient wants. mu_b is

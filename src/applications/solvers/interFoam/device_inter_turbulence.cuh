@@ -155,7 +155,7 @@ struct DeviceInterTurbulence
     DeviceBuffer<scalar> cnEpsOO;
     label oldStepTimeIndex = -1;
     // the patches hold their constructors' coefficients until the closure's first correct; a rebuild after it
-    // (a topology change) seeds no construction state, and F1 reads the stored values' snGrad from then on
+    // (a topology change) seeds no construction state, and F1 reads k's stored values' snGrad from then on
     bool constructionCoeffs = true;
     bool corrected = false;
 

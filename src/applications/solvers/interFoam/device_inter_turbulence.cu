@@ -1337,7 +1337,8 @@ void deviceCorrectInterTurbulence(
         sin.wallYBndFace = &d.wallYBndFace;
         sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
-        sin.f1SnGradFromCoeffs = d.constructionCoeffs && !interF1SnGradStored();
+        sin.f1SnGradFromCoeffs = !interF1SnGradStored();
+        sin.f1KSnGradStored = !d.constructionCoeffs;
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
         sin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
