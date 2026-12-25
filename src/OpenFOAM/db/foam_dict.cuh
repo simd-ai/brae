@@ -6,6 +6,7 @@
 // Sufficient for reading controlDict / fvSolution / transportProperties / turbulenceProperties.
 #include "foam_token_reader.cuh"
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -175,6 +176,18 @@ struct FoamDict
         if (w == "true" || w == "yes" || w == "on" || w == "any" || w == "1" || w == "t" || w == "y")
         {
             return true;
+        }
+        // a label token is bool(label) (Switch.C:233-236)
+        // CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN=1: a label other than 0 and 1 is an unknown switch
+        const std::size_t s0 = (w[0] == '-' || w[0] == '+') ? 1 : 0;
+        if (w.size() > s0 && w.find_first_not_of("0123456789", s0) == std::string::npos)
+        {
+            static const bool unknown = [] {
+                const bool c = std::getenv("BRAE_CONTROL_SWITCH_LABEL_UNKNOWN") != nullptr;
+                if (c) std::printf("CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN INJECTED: a label switch is unknown\n");
+                return c;
+            }();
+            if (!unknown) return w.find_first_not_of("0", s0) != std::string::npos;
         }
         throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`");
     }
