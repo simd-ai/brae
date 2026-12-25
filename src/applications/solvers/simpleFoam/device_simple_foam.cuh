@@ -1738,6 +1738,36 @@ private:
     DeviceBuffer<scalar> Uold_[3], Uold2_[3];
     // Turbulence old-time levels for the URANS fvm::ddt(k/eps/omega/nuTilda): dk_ (k or nuTilda) + de_ (epsilon or omega).
     DeviceBuffer<scalar> kOld_, kOld2_, e2Old_, e2Old2_;
+    // whether each second old level exists this step, set where advanceTime ages one into place. It is kept apart from the
+    // buffer, which BRAE_MEMX_FIELDS_STEP_RELEASE hands back after the level's last reader and the next ageing takes again
+    struct OldOldLevels
+    {
+        bool U = false;
+        bool phi = false;
+        bool k = false;
+        bool e2 = false;
+    };
+    OldOldLevels old2_;
+    // ...and whether p's prevIter has been stored (each outer iteration's momentum predictor)
+    bool pPrevIterHeld_ = false;
+    // whether a held level exists with n entries (its first level's). One the state holds and the release handed back is
+    // refused by name: a reader after the release would otherwise take the level as absent
+    bool levelExists(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        std::size_t n,
+        const char* what) const;
+    // the level where it is held, else an empty buffer; refused by name as levelExists
+    const DeviceBuffer<scalar>& levelIfHeld(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        const char* what) const;
+    // BRAE_MEMX_FIELDS_STEP_RELEASE (a static mesh, not CrankNicolson): the flow's levels go after the final iteration's
+    // last corrector, the turbulence fields' after its correction
+    bool stepReleaseTaken();
+    int stepRelease_ = -1;   // decided at the first step: -1 not yet, 0 not taken, 1 taken
+    void releaseStepFlowLevels();
+    void releaseStepTurbulenceLevels();
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
@@ -2123,6 +2153,11 @@ private:
     // setOldLevelsRestart was called and the first advanceTime has not run: a level it was not given is copied from the field
     // there
     bool   restartSeedPending_ = false;
+    // ages `older` from `old`: a copy, or under BRAE_MEMX_FIELDS_AGE_SWAP the buffers swapped, the same doubles with one
+    // copy fewer, `old` then empty for its own copy from the field
+    void ageLevel(
+        DeviceBuffer<scalar>& older,
+        DeviceBuffer<scalar>& old);
     DeviceBuffer<scalar> ReThetatOld_, ReThetatOld2_, gammaIntOld_, gammaIntOld2_;   // kOmegaSSTLM transition old-time
     DeviceBuffer<scalar> Uddt0_[3], kddt0_, e2ddt0_, ReThetatddt0_, gammaIntddt0_;   // CrankNicolson stored old ddt (per variable); allocated only for CN
     // Momentum-predictor outputs, shared with the pressure-velocity phase (PIMPLE foundation: solveMomentumPredictor()
@@ -2145,6 +2180,10 @@ private:
     // nuEff += nu: nuConst_, or the uniform nu while it is not held (BRAE_MEMX_FIELDS_CONST_DROP)
     void addNuConst(
         DeviceBuffer<scalar>& nuEff) const;
+    // BRAE_MEMX_STORE3_STATE_ZERO: the block of zeros the unwritten all-zero boundary state arrays and zeroBndU_ view, and
+    // the check at every step's end that it still holds zeros: a kernel that wrote through a view stops the run by name
+    DeviceBuffer<scalar> stateZero_;
+    void checkStateZero();
     // what BRAE_MEMX_PERSIST_ALIAS, _PCORR and _CODED_CF left out or shared at the build
     bool persistAliased_ = false;
     bool persistPcorr_ = false;

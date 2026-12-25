@@ -6,7 +6,11 @@
 #include "device_buffer.cuh"
 #include "memx.cuh"
 
+#include <malloc.h>
+
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -23,6 +27,8 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         {"BRAE_MEMX_ALLOC_SPLIT", "1"},
         {"BRAE_MEMX_ALLOC_SPLIT_MIB", "2"},
     };
+    // the host heap's free pages back to the kernel at the loop's start and after its first step
+    t["BRAE_MEMX_HOST_TRIM"] = "1";
     if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
     {
         // DeviceSimpleSolver's persistent buffers: arrays no reader of the case takes, or that hold a copy of another's bytes.
@@ -37,6 +43,8 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         t["BRAE_MEMX_PERSIST_PCORR"] = "1";
         t["BRAE_MEMX_PERSIST_CODED_CF"] = "1";
         t["BRAE_MEMX_PERSIST_EXTRAP"] = "1";
+        // the boundaries' all-zero state arrays that nothing writes as views of one zero block, checked every step
+        t["BRAE_MEMX_STORE3_STATE_ZERO"] = "1";
         // the turbulence closures' and the scalar transport's temporaries, each back to the pool at its last read
         t["BRAE_MEMX_TURB_RELEASE"] = "1";
         t["BRAE_MEMX_TURB_ASM"] = "1";
@@ -83,6 +91,13 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         // the transient step's end is the pool's step end, as interFoam's device loop has it always: a block or slab idle
         // for BRAE_POOL_KEEP_STEPS steps goes back to the driver
         t["BRAE_MEMX_POOL_TRIM"] = "1";
+        if (solver == "pimpleFoam")
+        {
+            // the old levels aged by swapping buffers; the second old levels and p's prevIter back to the pool after their
+            // last reader in the step, the next step ageing them into place again
+            t["BRAE_MEMX_FIELDS_AGE_SWAP"] = "1";
+            t["BRAE_MEMX_FIELDS_STEP_RELEASE"] = "1";
+        }
         return t;
     }
     throw std::logic_error("brae: no memory profile table for the solver " + solver);
@@ -129,6 +144,61 @@ inline void memxPoolStepEnd()
     }
     said = true;
     detail::devicePool().endOfStep();
+}
+
+// the process's resident set, kB (/proc/self/status VmRSS; 0 where it cannot be read)
+inline long memxResidentKiB()
+{
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line))
+    {
+        if (line.compare(0, 6, "VmRSS:") == 0)
+        {
+            return std::atol(line.c_str() + 6);
+        }
+    }
+    return 0;
+}
+
+// BRAE_MEMX_HOST_TRIM: the host heap's free pages handed back to the kernel (malloc_trim) at `when`. Host memory only: no
+// device buffer and no value moves
+inline void memxHostTrim(
+    const char* when)
+{
+    static const bool on = memx::on("BRAE_MEMX_HOST_TRIM");
+    if (!on)
+    {
+        return;
+    }
+    if (!memx::announce("BRAE_MEMX_HOST_TRIM"))
+    {
+        malloc_trim(0);
+        return;
+    }
+    const long before = memxResidentKiB();
+    const int handed = malloc_trim(0);
+    const long after = memxResidentKiB();
+    std::printf("brae: memx: BRAE_MEMX_HOST_TRIM%s: the host heap trimmed at %s: resident %.1f -> %.1f MiB (%s)\n",
+                memx::how("BRAE_MEMX_HOST_TRIM"),
+                when,
+                static_cast<double>(before) / 1024.0,
+                static_cast<double>(after) / 1024.0,
+                handed != 0 ? "pages handed back" : "nothing to hand back");
+    std::fflush(stdout);
+}
+
+// ...at the loop's start, and at the end of its first step, which frees the set-up's last host arrays: a driver calls this
+// at every step's end
+inline void memxHostTrimAfterFirstStep()
+{
+    static bool done = false;
+    if (done)
+    {
+        return;
+    }
+    done = true;
+    memxHostTrim("the first step's end");
 }
 
 // BRAE_POOL_STATS=1: the part of the driver's loop that runs, for the census's attribution (a string literal)

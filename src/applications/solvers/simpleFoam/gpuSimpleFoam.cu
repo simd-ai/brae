@@ -1360,6 +1360,7 @@ int main(int argc, char** argv)
         // BRAE_POOL_STATS=1: the device pool after start-up, after the first iterations and every 25th -- its
         // footprint, the bytes in use and their peak, and which phase asked the driver for what
         detail::devicePool().report("start-up");
+        memxHostTrim("the loop's start");
         // BRAE_MEMORY_PROBE: the memory the run holds at fixed iterations (solvers/common/memory_probe.cuh)
         MemoryProbe memProbe;
         memProbe.startUp();
@@ -1637,6 +1638,7 @@ int main(int argc, char** argv)
             }
             memProbe.iteration(iter);
             memxPoolStepEnd();
+            memxHostTrimAfterFirstStep();
         }
         // OpenFOAM writes this last step when it is a write time or the run converged (writeAndEnd); brae writes it below whatever
         // the cadence. A functionObject under writeControl writeTime fires on OpenFOAM's writes, so those are what is noted
