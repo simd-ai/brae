@@ -353,12 +353,12 @@ int simpleColourMaxIter(
 ScalarStopRule kStopRule(
     const DeviceSimpleControls& ctl)
 {
-    return ScalarStopRule{ctl.kTol(), ctl.kRelTol(), ctl.kMaxIter(), ctl.kMinIter()};
+    return ScalarStopRule{ctl.kTol(), ctl.kRelTol(), ctl.kMaxIter(), ctl.kMinIter(), ctl.kNoNorm()};
 }
 ScalarStopRule epsStopRule(
     const DeviceSimpleControls& ctl)
 {
-    return ScalarStopRule{ctl.epsTol(), ctl.epsRelTol(), ctl.epsMaxIter(), ctl.epsMinIter()};
+    return ScalarStopRule{ctl.epsTol(), ctl.epsRelTol(), ctl.epsMaxIter(), ctl.epsMinIter(), ctl.epsNoNorm()};
 }
 // BRAE_CONTROL_SA_GRAD_UNLIMITED=1 is the Spalart-Allmaras limiter gate's CONTROL: the case's grad(U) and
 // grad(nuTilda) limiters dropped again, as this driver ran before 2026-10-16 (the boxy5 UAV blew up at -3 to
@@ -4265,7 +4265,8 @@ SimplecSnGrad simplecSnGrad(
                                              : ScalarStopRule{ctl_.sigmaTol(),
                                                               ctl_.sigmaRelTol(),
                                                               ctl_.sigmaMaxIter(),
-                                                              ctl_.sigmaMinIter()};
+                                                              ctl_.sigmaMinIter(),
+                                                              (ctl_.finalIter ? ctl_.normSigmaFinal : ctl_.normSigma).noNorm()};
         // ...and runs the smoother its entry names, symGaussSeidel in both tutorials, in OpenFOAM's cell order, with the
         // entry's nSweeps: every component on its own, as fvMatrix<symmTensor>::solveSegregated solves them. It ran
         // BiCGStab before, whatever the entry said: planarContraction end to end 3.2e-6 off OpenFOAM at 0.01 with every
@@ -4667,7 +4668,7 @@ SimplecSnGrad simplecSnGrad(
                         {
                             throw std::runtime_error("brae: kOmegaSSTLM: " + t.refused + "; refused rather than solved otherwise");
                         }
-                        lmSolve[q] = ScalarSolveSettings{ScalarStopRule{t.tol, t.relTol, t.maxIter, t.minIter}, t.gs,
+                        lmSolve[q] = ScalarSolveSettings{ScalarStopRule{t.tol, t.relTol, t.maxIter, t.minIter, t.norm.noNorm()}, t.gs,
                                                          t.gsSymmetric, t.nSweeps};
                     }
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
@@ -7485,7 +7486,10 @@ SimplecSnGrad simplecSnGrad(
             if (!sd_.valid(kk)) continue;
             // OF residualControl normalisation. The colour rule keeps its own on the device (below) and needs
             // this host copy only for the stage dump's residual.
-            const scalar nf = (colourU_ && !stageDumpActive()) ? scalar(0) : deviceNormFactor(mv, Uk_[kk], b, ones_);
+            // the entry's `norm none`: normFactor 1 (lduMatrixSolver.C:246-249)
+            const bool uNoNorm = ctl_.uNoNorm();
+            const scalar nf = uNoNorm ? scalar(1)
+                            : (colourU_ && !stageDumpActive()) ? scalar(0) : deviceNormFactor(mv, Uk_[kk], b, ones_);
             // The PER-CELL momentum residual, r = b - A*psi, before the solve moves anything.
             //
             // The global initial residual is one number for the whole field, so it can say that brae's
@@ -7510,7 +7514,14 @@ SimplecSnGrad simplecSnGrad(
                 colourDiag[kk] = std::move(diagC);
                 colourB[kk] = std::move(b);
                 colourView[kk] = deviceLduView(dm, colourDiag[kk], mUp, mLo);
-                deviceNormFactorInto(colourView[kk], Uk_[kk], colourB[kk], ones_, colourNf[kk]);
+                if (uNoNorm)
+                {
+                    colourNf[kk].copyFrom(std::vector<scalar>{scalar(1)});
+                }
+                else
+                {
+                    deviceNormFactorInto(colourView[kk], Uk_[kk], colourB[kk], ones_, colourNf[kk]);
+                }
                 colourComp[nColour++] = kk;
                 continue;
             }
@@ -9749,7 +9760,7 @@ SimplecSnGrad simplecSnGrad(
                 {
                     pvc.amiJump = pAmiJump_.data();
                 }
-                const scalar nfp = deviceNormFactor(pvc, dp_, bp_, ones_);
+                const scalar nfp = ctl_.pNoNorm() ? scalar(1) : deviceNormFactor(pvc, dp_, bp_, ones_);
                 // A NON-CONFORMING AMI makes this operator non-self-adjoint (see the constructor), and CG
                 // requires symmetry. Conforming interfaces -- every plain cyclic, and an AMI whose two
                 // sides happen to match 1:1 -- stay on PCG, which is both faster and the path all the
@@ -9840,12 +9851,13 @@ SimplecSnGrad simplecSnGrad(
                 // stalled before printing iteration 1). BiCGStab handles the asymmetry; it is the same
                 // solver brae already uses for every asymmetric scalar transport.
                 const DeviceLduView pv = deviceLduView(dm, diagCp_, pU_, pLower);
-                const scalar nfp = deviceNormFactor(pv, dp_, bp_, ones_);
+                const scalar nfp = ctl_.pNoNorm() ? scalar(1) : deviceNormFactor(pv, dp_, bp_, ones_);
                 pp = deviceJacobiBiCGStab(pv, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.pcgCheckEvery, ctl_.pMinIter());
             }
             else
             {
-                const scalar nfp = deviceNormFactor(deviceLduView(dm,diagCp_,pU_,pLower), dp_, bp_, ones_);
+                const scalar nfp = ctl_.pNoNorm() ? scalar(1)
+                                                  : deviceNormFactor(deviceLduView(dm,diagCp_,pU_,pLower), dp_, bp_, ones_);
                 amgGalerkin(amg_, diagCp_, pU_, pLower);                                    // re-coarsen the pressure matrix
                 pp = deviceAMGPCG(deviceLduView(dm,diagCp_,pU_,pLower), amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.useGraph, ctl_.pcgCheckEvery, ctl_.corrScaling, ctl_.pMinIter());
             }
@@ -11699,7 +11711,8 @@ SimplecSnGrad simplecSnGrad(
                     ? deviceLduViewCyclic(dm, diagC, pcU, pcL, cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data())
                     : deviceLduViewAmi(dm, diagC, pcU, pcL, ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(), ami_.weight.data(), ami_.ifCoeff.data()))
                 : deviceLduView(dm, diagC, pcU, pcL);
-            const scalar nf = deviceNormFactor(pv, pcorr, b, ones_);
+            const bool pcNoNorm = (finalPass ? ctl_.normPcorrFinal : ctl_.normPcorr).noNorm();
+            const scalar nf = pcNoNorm ? scalar(1) : deviceNormFactor(pv, pcorr, b, ones_);
             const scalar pcTol = finalPass ? ctl_.tolPcorrFinal : ctl_.tolPcorr;
             const scalar pcRelTol = finalPass ? ctl_.relTolPcorrFinal : ctl_.relTolPcorr;
             const int pcMaxIter = finalPass ? ctl_.maxIterPcorrFinal : ctl_.maxIterPcorr;
@@ -17386,7 +17399,8 @@ SimplecSnGrad simplecSnGrad(
             fixTActive_ ? &fixTMask_ : nullptr,   // fvOptions fixedTemperatureConstraint (OF eqn.setValues)
             fixTActive_ ? &fixTHe_   : nullptr,   // grad(he) cellLimited coeff, from the gradient linearUpwind names
             heImplicitOut_.size() ? &heImplicitOut_ : nullptr,   // useImplicit's faces (setThermalPatches)
-            radiationSource ? &radiationSource : nullptr);       // the radiation fvOption's -Sh
+            radiationSource ? &radiationSource : nullptr,        // the radiation fvOption's -Sh
+            eNorm_.noNorm());
 
         // the EEqn solve's he.correctBoundaryConditions() evaluates a held T patch's energy face (holdEnergyStart)
         setHeldEnergyFresh(0);

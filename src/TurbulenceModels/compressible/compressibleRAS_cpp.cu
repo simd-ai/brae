@@ -3,6 +3,7 @@
 
 #include "cell_wall_dist.cuh"
 #include "foam_dict.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "near_wall_dist.cuh"
@@ -102,6 +103,7 @@ SolveCtl solveCtl(const FoamDict& fv, const std::string& field)
     const FoamDict* sol = fv.subDict("solvers");
     const FoamDict* e = sol ? sol->subDict(field) : nullptr;   // literal, else the last matching regex key
     if (!e) refuse("fvSolution solvers has no entry for " + field + " (OpenFOAM stops at its first solve).");
+    refuseSolverNormNone(e, field, "this RAS closure");
     if (e->wordOr("solver", "") != "smoothSolver")
         refuse("fvSolution solver for " + field + " is `" + e->wordOr("solver", "") + "`; ported: smoothSolver.");
     const std::string sm = e->wordOr("smoother", "");

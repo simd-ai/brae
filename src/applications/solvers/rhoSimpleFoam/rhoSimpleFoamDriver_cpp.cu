@@ -660,6 +660,7 @@ int runMirror(const std::string& caseDir)
         runsAs.pSolver = "PBiCGStab";
         runsAs.pPrecon = "DILU";
         readLinearSolverControls(fvSolution, secondName, lctl, "SIMPLE", f.heName, runsAs);
+        refuseNormNoneSteady(lctl, secondName, f.heName, "the OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR)");
         in.tolU    = lctl.tolU;    in.relTolU    = lctl.relTolU;    in.maxIterU    = lctl.maxIterU;    in.minIterU    = lctl.minIterU;
         in.tolP    = lctl.tolP;    in.relTolP    = lctl.relTolP;    in.maxIterP    = lctl.maxIterP;    in.minIterP    = lctl.minIterP;
         in.tolHe   = lctl.tolHe;   in.relTolHe   = lctl.relTolHe;   in.maxIterHe   = lctl.maxIterHe;   in.minIterHe   = lctl.minIterHe;

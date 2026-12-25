@@ -1,4 +1,5 @@
 #include "radiationP1_cpp.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 
 #include "fvc.cuh"
 #include "fvm.cuh"
@@ -112,6 +113,7 @@ void readGSolver(
         throw std::runtime_error("brae: " + path + " has no solver entry for G, which P1 solves (P1.C:224); OpenFOAM "
                                  "stops there (`keyword G is undefined`).");
     }
+    refuseSolverNormNone(s, "G", "brae's P1 radiation model");
     n.solver = s->wordOr("solver", "");
     n.preconditioner = s->wordOr("preconditioner", "");
     n.smoother = s->wordOr("smoother", "");

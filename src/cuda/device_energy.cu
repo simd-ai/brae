@@ -494,7 +494,8 @@ void deviceSolveEnergy(
     const DeviceWallData* fixT,
     const DeviceBuffer<scalar>* fixTHe,
     const DeviceBuffer<label>* implicitOut,
-    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource)
+    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource,
+    bool noNorm)
 {
     if (th.n == 0) return;
 
@@ -510,7 +511,7 @@ void deviceSolveEnergy(
     //
     // he's own tolerance and relTol, and the old cap: its maxIter and minIter, which the reader has
     // (DeviceSimpleControls::maxIterHe), are not handed down to here yet (kUnreadEntryMaxIter).
-    const ScalarStopRule heStop{tol, relTol, kUnreadEntryMaxIter, 0};
+    const ScalarStopRule heStop{tol, relTol, kUnreadEntryMaxIter, 0, noNorm};
     deviceSolveScalarTransport(
         dm,
         dbHe,

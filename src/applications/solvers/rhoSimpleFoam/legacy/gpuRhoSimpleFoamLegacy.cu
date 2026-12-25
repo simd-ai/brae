@@ -526,7 +526,7 @@ int main(int argc, char** argv)
                         fvo.hasMomentum ? " momentum" : "",
                         fvo.limUActive ? " limitVelocity" : "");
         }
-        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS);
+        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS, eSolve.norm);
 
         // Seed the thermo: T from the case, he from T, then one thermo.correct() so rho/psi/mu/alpha are
         // consistent before the first momentum predictor, and rhoPrev so the first relax has a partner.

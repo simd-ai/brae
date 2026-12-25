@@ -7855,7 +7855,10 @@ RunReport runInterFoamDevice(
                     // branch and copy k into the old-old level mid-run.
                     if (f.turbulence.on)
                     {
-                        dTurb = buildDeviceInterTurbulence(f.turbulence, f.U, m, g, fvp);
+                        // a change before the closure's first correct still holds the constructors' coefficients
+                        const bool ran = dTurb.corrected || !dTurb.constructionCoeffs;
+                        dTurb = buildDeviceInterTurbulence(f.turbulence, f.U, m, g, fvp, /*constructionState=*/!ran);
+                        dTurb.corrected = ran;
                         // THE OLD-TIME LEVELS ARE SET UNCONDITIONALLY, empty included, and that is not
                         // tidiness. buildDeviceInterTurbulence does ONCE-PER-RUN RESTART WORK -- it calls
                         // seedCnDdt0 twice and readClosureCnOldTime, which seed kOldStep and epsOldStep

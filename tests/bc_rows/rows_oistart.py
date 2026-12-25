@@ -31,6 +31,8 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       (kOmegaSSTBase.C:541, mixedFvPatchField.C:255-262, outletInletFvPatchField.C:124), while its stored
                       value is still the cells'.
                       Wrong: omega zeroGradient on the outlet
+  interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
+                      the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either way
 
 rows.py reads TYPES here (unit_types).
 """
@@ -118,8 +120,8 @@ TYPES = {
     'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
     'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
-    'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
-    'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam interFoam', False),
+    'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam interFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
