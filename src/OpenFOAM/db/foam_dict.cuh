@@ -2275,9 +2275,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     ++own;
                 }
                 const bool inBody = own < useScope.size() || insideQuote(text, i);
-                // controlDict: a value naming an entry by its path (`$a/b`, `${a/b}`, `${/a/b}`, `${../a}`, `$:a.b`), looked up
-                // from the entry's dictionary or the top level (primitiveEntry.C:127-139, dictionarySearch.C:165-350)
-                if (controlDict && !fv && !atEntry && !inBody && !dictControlScopedValueUnread())
+                // a value naming an entry by its path (`$a/b`, `${a/b}`, `${/a/b}`, `${../a}`, `$:a.b`, `$a.b`): controlDict's
+                // looked up as OpenFOAM does (primitiveEntry.C:127-139, dictionarySearch.C:89-350), fvSchemes' and fvSolution's refused
+                if ((controlDict || (fv && !dictUnfollowedUnrefused())) && !atEntry && !inBody
+                    && !dictControlScopedValueUnread())
                 {
                     std::size_t end = i + (brace ? 2 : 1);
                     if (brace)
@@ -2324,12 +2325,25 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                 a = b + 1;
                             }
                         };
+                        const std::size_t dot = spec.find('.');
+                        const auto blockAt = [&](const std::string& under, const std::string& key)
+                        {
+                            return blockPaths.count(under.empty() ? key : under + '/' + key) > 0;
+                        };
+                        // dot-scoped: the first word a dictionary there, else the whole name a literal key
+                        // (dictionarySearch.C:89-150)
                         if ((spec[0] == ':' || spec[0] == '^') && spec.find('/') == std::string::npos
-                            && spec.find('.') != std::string::npos && !scoped.count(spec.substr(1))
-                            && !dictCaretUnread())
+                            && dot != std::string::npos && dot > 1 && !dictCaretUnread()
+                            && (blockAt("", spec.substr(1, dot - 1)) || !scoped.count(spec.substr(1))))
                         {
                             root = form = true;
                             split(spec.substr(1), '.');
+                        }
+                        else if (!fv && spec[0] != ':' && spec[0] != '^' && spec[0] != '.' && spec.find('/') == std::string::npos
+                                 && dot != std::string::npos && blockAt(scopeOf(useScope, useScope.size()), spec.substr(0, dot)))
+                        {
+                            form = true;
+                            split(spec, '.');
                         }
                         else if (spec.find('/') != std::string::npos && spec[0] != ':' && spec[0] != '^')
                         {
@@ -2344,12 +2358,21 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         const auto refuse = [&](const std::string& why)
                         {
-                            return std::runtime_error("brae: controlDict: `" + ref + "` names an entry by its path, " + why
+                            return std::runtime_error("brae: " + (fv ? refuseRepeatsIn : std::string("controlDict")) + ": `" + ref
+                                                      + "` names an entry by its path, " + why
                                                       + ". OpenFOAM looks the path up from the entry's dictionary or the "
                                                       "top level, each part an entry already read, and stops where it "
                                                       "finds none (dictionarySearch.C:165-350, primitiveEntry.C:127-167). "
                                                       "Refused.");
                         };
+                        if (spec.find("..") != std::string::npos && spec.find('/') == std::string::npos)
+                        {
+                            throw refuse("with `..` in a dotted name");
+                        }
+                        if (fv)
+                        {
+                            throw refuse("which brae does not follow in this file");
+                        }
                         if (pass == 0 && writesAt.empty())
                         {
                             writesAt = dictEntries::firstWrites(text);

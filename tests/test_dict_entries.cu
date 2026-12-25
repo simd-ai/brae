@@ -998,6 +998,58 @@ relaxationFactors { equations { "(U|k)" 0.7; "(k|epsilon)" 0.5; } }
 SIMPLE { nNonOrthogonalCorrectors 0; }
 )P";
 
+const char* const T_cdvDotted = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT $times.dt;
+writeInterval 5;
+)P";
+const char* const T_cdvDottedLit = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+times.dt 0.25;
+deltaT $times.dt;
+writeInterval 5;
+)P";
+const char* const T_fsvRoot = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object fvSolution;
+}
+_tol { p 1e-7; }
+solvers
+{
+    p { solver GAMG; smoother GaussSeidel; tolerance ${/_tol/p}; relTol 0.1; }
+    "(U|k|epsilon)" { solver smoothSolver; smoother GaussSeidel; tolerance 1e-5; relTol 0.1; }
+}
+SIMPLE { nNonOrthogonalCorrectors 0; consistent yes; }
+relaxationFactors { equations { U 0.9; ".*" 0.9; } }
+)P";
+
 std::string fileCase(
     const std::string& name,
     const std::string& file,
@@ -1092,6 +1144,21 @@ void pathLegs()
             return readDict(at + "/system/controlDict").scalarOr(std::get<2>(c), -1) == std::get<3>(c);
         });
     }
+    // `$times.dt` dot-scoped, the dictionary times taken before a literal `times.dt`: -entry deltaT 0.5 and 0.5
+    for (const auto& c : {std::make_pair("p64 `$times.dt`", T_cdvDotted),
+                          std::make_pair("p65 `$times.dt` beside a literal `times.dt`", T_cdvDottedLit)})
+    {
+        const std::string at = fileCase(std::string(c.first).substr(0, 3), "controlDict", c.second);
+        guardedTagged(std::string(c.first) + " reads times' dt", values, [&]()
+        {
+            return readDict(at + "/system/controlDict").scalarOr("deltaT", -1) == 0.5;
+        });
+    }
+    // fvSolution's `${/_tol/p}` (-entry solvers/p/tolerance 1e-7): refused, not read as `$`
+    const std::string fvRoot = fileCase("p66", "fvSolution", T_fsvRoot);
+    checkTagged(throwsWith("p66", [&]() { readDict(fvRoot + "/system/fvSolution"); },
+                           "`${/_tol/p}` names an entry by its path"),
+                values, "p66 fvSolution's `${/_tol/p}`: refused");
     const std::string prim = fileCase("p62", "controlDict", T_cdvPrimSlash);
     checkTagged(throwsWith("p62", [&]() { readDict(prim + "/system/controlDict"); },
                            "`$a/2` names an entry by its path, whose part a is no dictionary"),

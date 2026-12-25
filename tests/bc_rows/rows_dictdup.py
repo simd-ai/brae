@@ -224,9 +224,10 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             sub-dictionary's
   fvSolution-scopedPattern  `"relaxationFactors/equations/\\"(U|k)\\"" 0.5;`, a scoped keyword ending in a pattern
                             (entryIO.C:404-416): k 0.5. Wrong: the file without it
-  controlDict-scopedValue   deltaT `$_t/dt`, `${_t/dt}`, `${/_t/dt}`, `${./_t/dt}` and `$:_t.dt`: the entry at the path
-                            (primitiveEntry.C:127-139, dictionarySearch.C:165-350). Wrong: deltaT 2. notDictionary:
-                            `$_d/x` with _d a value, where OpenFOAM stops, refused by name
+  controlDict-scopedValue   deltaT `$_t/dt`, `${_t/dt}`, `${/_t/dt}`, `${./_t/dt}`, `$:_t.dt` and `$_t.dt`: the entry at
+                            the path (primitiveEntry.C:127-139, dictionarySearch.C:89-350). Wrong: deltaT 2.
+                            notDictionary: `$_d/x` with _d a value, where OpenFOAM stops, refused by name
+  fvSolution-scopedValueRefused  `${/_v/u}`, `${../../_v/u}` and `$:_v.u` values in relaxationFactors, refused by name
   controlDict-scopedSubstitution  `${./_t};` and `${/_t/s};` keywords after deltaT 2 add the dictionary's deltaT 1
                             (dictionary.C:415-444). Wrong: deltaT 2
 
@@ -235,8 +236,8 @@ repeatedBlock, repeatedKeyword, inputMode and include types goes red; BRAE_CONTR
 #inputMode and one-entry mode as merge, and inputMode's protect, defaultEntry and warn arms and include's inputMode arm,
 which read alike as written, go red; BRAE_CONTROL_DICT_BLOCK_TEXT_FIND=1 takes a block for the first text holding its
 name, and nestedBlock goes red; BRAE_CONTROL_DICT_SCOPED_PATTERN_REFUSED=1 refuses a scoped keyword ending in a pattern,
-and scopedPattern is refused; BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 leaves controlDict's path values as before,
-and scopedValue goes red; BRAE_CONTROL_DICT_CONTROL_REPEATS_UNREAD=1 reads controlDict's `$` keywords naming a path by
+and scopedPattern is refused; BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 leaves path values as before,
+and scopedValue and scopedValueRefused go red; BRAE_CONTROL_DICT_CONTROL_REPEATS_UNREAD=1 reads controlDict's `$` keywords naming a path by
 the one-level merge, and scopedSubstitution goes red;
 BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on; BRAE_CONTROL_DICT_UNFOLLOWED_
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
@@ -1165,15 +1166,26 @@ def b_scoped_pattern(fx, base):
 
 def b_control_scoped_value(fx, base):
     """controlDict's deltaT a value naming an entry by its path (primitiveEntry.C:127-139, dictionarySearch.C:165-350):
-    unbraced `$_t/dt`, braced `${_t/dt}`, root `${/_t/dt}`, dot `${./_t/dt}`, colon `$:_t.dt`, `_t { dt 1; }` before it.
+    unbraced `$_t/dt`, braced `${_t/dt}`, root `${/_t/dt}`, dot `${./_t/dt}`, colon `$:_t.dt`, dotted `$_t.dt`, `_t { dt 1; }`
+    before it.
     Wrong: deltaT 2. Refused by name: notDictionary, `$_d/x` where _d is a value, where OpenFOAM stops (primitiveEntry.C:
     156-162), written after meshing"""
     c, wrong = control_base(fx)
     at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', '_t { dt 1; }\n' + text)}
     return [system_arm(name, 'U', at('deltaT %s;\n' % ref), {'controlDict': wrong})
             for name, ref in (('unbraced', '$_t/dt'), ('braced', '${_t/dt}'), ('root', '${/_t/dt}'),
-                              ('dot', '${./_t/dt}'), ('colon', '$:_t.dt'))] \
+                              ('dot', '${./_t/dt}'), ('colon', '$:_t.dt'), ('dotted', '$_t.dt'))] \
         + [late_refusal_arm('notDictionary', at('_d 1;\ndeltaT $_d/x;\n'), r'`\$_d/x` names an entry by its path')]
+
+
+def b_scoped_value_refused(fx, base):
+    """fvSolution values naming an entry by its path, which OpenFOAM follows (dictionarySearch.C:165-350): `${/_v/u}`
+    (root), `${../../_v/u}` (parent) and `$:_v.u` (colon) in relaxationFactors, refused by name"""
+    v = solution(fx) + '_v { u 0.5; }\n'
+    path = r'names an entry by its path'
+    return [refusal_arm(name, {'fvSolution': v + 'relaxationFactors { equations { ".*" %s; } }\n' % ref},
+                        re.escape('`%s` ' % ref) + path)
+            for name, ref in (('root', '${/_v/u}'), ('parent', '${../../_v/u}'), ('colon', '$:_v.u'))]
 
 
 def b_control_scoped_substitution(fx, base):
@@ -1227,5 +1239,6 @@ TYPES = {
     'fvSchemes-nestedBlock': ('any', b_nested_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'fvSolution-scopedPattern': ('any', b_scoped_pattern, 'simpleFoam', False),
     'controlDict-scopedValue': ('any', b_control_scoped_value, 'simpleFoam', False),
+    'fvSolution-scopedValueRefused': ('any', b_scoped_value_refused, 'simpleFoam', False),
     'controlDict-scopedSubstitution': ('any', b_control_scoped_substitution, 'simpleFoam', False),
 }
