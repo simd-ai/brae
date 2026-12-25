@@ -123,6 +123,17 @@ foreach(_case pitzDaily pitzDailySST pitzDailyT rhoBox)
                          LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 endforeach()
 
+# The momentum assembly's temporaries, grad(p), the momentum matrix and an unread grad(U) go back at their last read and
+# write the same bytes; a cyclicAMI pair keeps grad(p) where it was, and says so. CONTROLS: each releases a buffer too early.
+foreach(_case pitzDaily pitzDailyLim pitzDailyT rhoBox pipeCyclic)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memx_life_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memx_lifetimes_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memx_life_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
 # THE MESH CACHE ON A MAPPED MESH (tests/bc_rows/defx_mesh_cache.py): a row's case through `brae -case` twice, the mesh
 # cache cold (BRAE_MESH_CACHE=1 writes it) and then warm (the cache read in place of the ASCII mesh), every file written
 # byte-identical and each run within the row's own bound of OpenFOAM: a mappedPatch's offset (simpleFoam/mapped), a

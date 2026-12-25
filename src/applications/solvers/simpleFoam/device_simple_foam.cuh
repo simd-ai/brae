@@ -2132,6 +2132,11 @@ private:
     DeviceBuffer<scalar> mDiagR, mUp, mLo;
     DeviceBuffer<scalar> iC[3], bCb[3], relaxSrc[3];
     DeviceBuffer<scalar> gx, gy, gz;   // gradient workspace: grad(U) in the predictor, reused as grad(p) in the pressure phase
+    // BRAE_MEMX_MOM3_GRADP took this assembly: grad(p) made at the sources and handed back after the pressure phase
+    bool gradPMadeLate_ = false;
+    void releaseGradPAfterPressure();
+    // BRAE_MEMX_PSTEP_MOMREL: the last pressure corrector of an outer iteration hands the momentum matrix back
+    bool memxMomRel() const;
     DeviceBuffer<scalar> ReThetat_, gammaInt_, gammaIntEff_;                   // kOmegaSSTLM transition fields
     DeviceBuffer<scalar> dnutBndWall_;                                          // persistent Spalding wall-nut (SA warm seed)
     DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_, onesOwn_;

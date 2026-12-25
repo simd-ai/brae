@@ -3291,6 +3291,30 @@ void memxSays(
         validateTurbulence();                                    // OF turbulenceModel ctor bound() + simpleFoam.C:92 validate()
     }
 
+    bool DeviceSimpleSolver::memxMomRel() const
+    {
+        static const bool on = memx::on("BRAE_MEMX_PSTEP_MOMREL");
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            memxSays("BRAE_MEMX_PSTEP_MOMREL",
+                     "the momentum matrix goes back to the pool after the last pressure corrector's H()");
+        }
+        return on;
+    }
+
+    void DeviceSimpleSolver::releaseGradPAfterPressure()
+    {
+        if (!gradPMadeLate_)
+        {
+            return;
+        }
+        gx.release();
+        gy.release();
+        gz.release();
+    }
+
     void DeviceSimpleSolver::addNuConst(
         DeviceBuffer<scalar>& nuEff) const
     {
@@ -6524,6 +6548,26 @@ void memxSays(
         // fail-proof has to be able to see. It also matches OpenFOAM when the momentum predictor is off
         // -- solve() is never called, so there are no `Solving for U` lines at all.
         for (int kk = 0; kk < 3; ++kk) res.solvedU[kk] = 0;
+        // BRAE_MEMX_MOM_LIFE: this function's temporaries handed back at their last read
+        static const bool memxLife = memx::on("BRAE_MEMX_MOM_LIFE");
+        static bool memxLifeSaid = false;
+        if (memxLife && !memxLifeSaid)
+        {
+            memxLifeSaid = true;
+            memxSays("BRAE_MEMX_MOM_LIFE", "the momentum assembly's temporaries go back to the pool at their last read");
+        }
+        // BRAE_MEMX_MOM3_GRADP: grad(p) made at the top of the sources instead, its first reader; not across a coupled
+        // interface, whose terms the gradient adds
+        const bool memxGradP = memx::eligible("BRAE_MEMX_MOM3_GRADP", !hasCyclic_ && !hasAMI_,
+                                              "a cyclic or cyclicAMI interface, whose terms grad(p) adds");
+        static bool memxGradPSaid = false;
+        if (memxGradP && !memxGradPSaid)
+        {
+            memxGradPSaid = true;
+            memxSays("BRAE_MEMX_MOM3_GRADP", "grad(p) made where the momentum sources first read it, and released after the "
+                                             "pressure phase");
+        }
+        gradPMadeLate_ = memxGradP;
         // outletMachNumberPressure's old levels from the second iteration of the process on: p and U as the last iteration
         // left them, which UEqn's matrix (U) and constrainPressure (p) store before anything changes either (updateOutletMachP)
         updateOutletMachP(0);
@@ -6958,16 +7002,24 @@ void memxSays(
         DeviceBuffer<scalar>* ddr[3] = { &ddrX, &ddrY, &ddrZ };
         if (stageDumpActive() && stageDumpFirstOnly("ddr")) stageDump3("stage_divDevReff", ddrX, ddrY, ddrZ);
 
-        DeviceBuffer<scalar> pbv;
-        deviceBCValue(dbP_, dp_, pbv);
-        // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
-        if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
-        heldPressureFaces(pbv);   // ...and on the held faces what p.relax() left (setHeldPressureFaces)
-        // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
-        // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
-        deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
-        if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
+        // nothing from here to the sources writes p, its patch values or what they are read from
+        auto makeGradP = [&]()
+        {
+            DeviceBuffer<scalar> pbv;
+            deviceBCValue(dbP_, dp_, pbv);
+            // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
+            if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
+            heldPressureFaces(pbv);   // ...and on the held faces what p.relax() left (setHeldPressureFaces)
+            // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
+            // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
+            deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
+            if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
+            if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
+        };
+        if (!memxGradP)
+        {
+            makeGradP();
+        }
         // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
         // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
         // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
@@ -7185,6 +7237,12 @@ void memxSays(
             interfaceOffDiagSum(ami_, amiSumOff);
             if (ami_.rotational) interfaceScaleImplicit(ami_);   // per-component ifCoeffC[kk] = ifCoeff*forwardT[kk][kk]
         }
+        if (memxLife)
+        {
+            gradUlv.release();
+            cycWsch.release();
+            amiWsch.release();
+        }
         // KEEP THE MOMENTUM INTERFACE COEFFICIENT. cyc_/ami_.ifCoeff is ONE buffer written by two different
         // assemblies: interfaceAssembleMomentum here, and interfaceAssembleLaplacian for the pressure in
         // correctPressureVelocity. UEqn.H() needs the MOMENTUM one (interfaceAddH), and on the first
@@ -7264,6 +7322,14 @@ void memxSays(
         {
             stageDump("stage_mDiag0", mDiag);     // assembled momentum diagonal BEFORE relax (OF D0)
             stageDump("stage_mDiagR", mDiagR);    // ... and AFTER relax (OF D)
+        }
+        // the assembled diagonal and the relaxation's operands have no reader past the relaxed diagonal and delta
+        if (memxLife)
+        {
+            for (DeviceBuffer<scalar>* b : {&mDiag, &r0IC, &r0BC, &r0lIC, &r0lBC, &iCmaxMag, &iCmin, &cycSumOff, &amiSumOff})
+            {
+                b->release();
+            }
         }
         // velocityDampingConstraint: OF fvOptions.constrain(UEqn) runs AFTER UEqn.relax() and adds an implicit diagonal
         // sink (no source) where |U|>UMax. Add to the relaxed diagonal so it feeds the predictor AND rAU/HbyA (= OF A()).
@@ -7461,7 +7527,75 @@ void memxSays(
                 deviceCyclicLapCorrFluxVec(cyc_, nuEff, Up, NOx, NOy, NOz, lapLimitU, lapFfcCycU);
             }
         }
+        // BRAE_MEMX_PSTEP_GRADU: a gradient family the loop's corrections do not read goes back before the loop. The loop
+        // reads the linearUpwind family's (LU) and, unless capped above, the non-orthogonal correction's (NO)
+        static const bool memxGradU = memx::on("BRAE_MEMX_PSTEP_GRADU");
+        if (memxGradU)
+        {
+            const bool luInLoop = ctl_.linearUpwind || ctl_.lust;
+            const bool noInLoop = ctl_.nonOrth && !lapLimitedU;
+            const bool noBase = noInLoop && !sharedNO && !ownNO;
+            const bool luBase = luInLoop && !limitLU;
+            // CONTROL BRAE_CONTROL_PSTEP_GRADU_ALL=1: every family released, those the loop reads included
+            static const bool gradUAll = std::getenv("BRAE_CONTROL_PSTEP_GRADU_ALL") != nullptr;
+            struct Family
+            {
+                const char* name;
+                bool keep;
+                DeviceBuffer<scalar>* x;
+                DeviceBuffer<scalar>* y;
+                DeviceBuffer<scalar>* z;
+            };
+            const Family families[4] = {
+                {"Gauss", (luBase && !luLsq) || (noBase && !noLsq), gUx, gUy, gUz},
+                {"leastSquares", (luBase && luLsq) || (noBase && noLsq), gSx, gSy, gSz},
+                {"limited", (luInLoop && limitLU) || (noInLoop && sharedNO), gLUx, gLUy, gLUz},
+                {"non-orthogonal limited", noInLoop && ownNO, gNOx, gNOy, gNOz},
+            };
+            std::string released;
+            for (const Family& f : families)
+            {
+                if (f.keep && !gradUAll)
+                {
+                    continue;
+                }
+                if (f.x[0].size() > 0)
+                {
+                    released += released.empty() ? f.name : std::string(", ") + f.name;
+                }
+                for (int l = 0; l < 3; ++l)
+                {
+                    f.x[l].release();
+                    f.y[l].release();
+                    f.z[l].release();
+                }
+            }
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                memxSays("BRAE_MEMX_PSTEP_GRADU", "released before the momentum sources, which do not read them: "
+                                                  + (released.empty() ? std::string("none") : released));
+            }
+        }
+        // the loop's unlimited non-orthogonal correction reads the face diffusivity, and across an interface nuEff too
+        const bool nuEffFInLoop = ctl_.nonOrth && !lapLimitedU;
+        const bool nuEffInLoop = nuEffFInLoop && (hasCyclic_ || hasAMI_);
+        if (memxLife && !nuEffFInLoop)
+        {
+            nuEff_f.release();
+        }
+        if (memxLife && !nuEffInLoop)
+        {
+            nuEff.release();
+        }
         detail::devicePool().phase("mom:sources");
+        // CONTROL BRAE_CONTROL_MOM3_GRADP_LATE=1: grad(p) made after the loop that reads it
+        static const bool gradPLate = std::getenv("BRAE_CONTROL_MOM3_GRADP_LATE") != nullptr;
+        if (memxGradP && !gradPLate)
+        {
+            makeGradP();
+        }
         for (int kk = 0; kk < 3; ++kk)   // (#5 OpenMP-parallel momentum was tried + benchmarked -> 136x SLOWER, reverted)
         {
             DeviceBuffer<scalar> dIC,dBC,lIC,lBC;
@@ -7499,8 +7633,22 @@ void memxSays(
                 { DeviceBuffer<scalar> ubv; deviceBCValue(dbU_.comp[kk], Uk_[kk], ubv);
                   stageDump(std::string("stage_Ubnd") + char('0' + kk), ubv); }
             }
+            // CONTROL BRAE_CONTROL_MOM_LIFE_EARLY=1: delta released before the last component reads it
+            static const bool lifeEarly = std::getenv("BRAE_CONTROL_MOM_LIFE_EARLY") != nullptr;
+            if (memxLife && lifeEarly && kk == 2)
+            {
+                delta.release();
+            }
             deviceHadamard(relaxSrc[kk], delta, Uk_[kk]);
             deviceAxpy(1.0, *ddr[kk], relaxSrc[kk]);                                  // += explicit divDevReff stress
+            if (memxLife)
+            {
+                ddr[kk]->release();
+                if (kk == 2)
+                {
+                    delta.release();
+                }
+            }
             // + fvm::ddt(U) SOURCE for this component: rDeltaT*V*(coefft0*Uold - coefft00*Uold2). Into relaxSrc so it
             // feeds BOTH the predictor solve AND H()/HbyA (OF's UEqn.H() includes the ddt source). No-op for SIMPLE.
             // V^{n-1} on the SOURCE, V^n on the diagonal (OF EulerDdtScheme.C:383-388). That pairing
@@ -7559,6 +7707,20 @@ void memxSays(
                     if (hasAMI_)    interfaceAddLapCorr(ami_, kk, nuEff, NOx, NOy, NOz, lc);       // + AMI-face non-orth (rotated tensor stencil)
                 }
                 deviceAxpy(-nonOrthRelaxU, lc, relaxSrc[kk]);
+            }
+            // the corrections read component kk's capped fluxes last, and at the last component DEShybrid's factor
+            // and the face diffusivity
+            if (memxLife)
+            {
+                lapFfcU[kk].release();
+                lapFfcCycU[kk].release();
+                if (kk == 2)
+                {
+                    for (DeviceBuffer<scalar>* b : {&desSigma, &desCycBf, &desAmiBf, &nuEff_f, &nuEff})
+                    {
+                        b->release();
+                    }
+                }
             }
             // Component kk's gradients have no reader past its two corrections above unless an interface term reads
             // every component's (cyclic, AMI). Back in the pool here, they serve the next components' assembly, and
@@ -7739,6 +7901,10 @@ void memxSays(
             else if (kk == 1) { res.Uy = ur; res.UyFinal = uperf.finalResidual; res.UyIters = uperf.nIterations; }
             else              { res.Uz = ur; res.UzFinal = uperf.finalResidual; res.UzIters = uperf.nIterations; }
             res.solvedU[kk] = 1;
+        }
+        if (memxGradP && gradPLate)
+        {
+            makeGradP();
         }
         // ...and with an interface, every component's after the loop: nothing past it reads them (the solve, the
         // boundary correction and the pressure phase read grad(p)), and they were alive through the solve for nothing.
@@ -7984,6 +8150,17 @@ void memxSays(
         DeviceSimpleResidual& res,
         bool releaseMomentumMatrix)
     {
+        // CONTROL BRAE_CONTROL_PSTEP_MOMREL_EARLY=1: the relaxed diagonal released before the fold and H() read it
+        static const bool momRelEarly = std::getenv("BRAE_CONTROL_PSTEP_MOMREL_EARLY") != nullptr;
+        if (momRelEarly && releaseMomentumMatrix && memxMomRel())
+        {
+            mDiagR.release();
+        }
+        if (gradPMadeLate_ && gx.size() == 0)
+        {
+            throw std::logic_error("brae: the pressure phase reads grad(p), which BRAE_MEMX_MOM3_GRADP released after the "
+                                   "last one and no momentum assembly made again: run again with BRAE_MEMX_MOM3_GRADP=0");
+        }
         // Put the momentum interface coefficient back before H() is built: a previous corrector's pressure
         // assembly leaves the LAPLACIAN coefficient in the same buffer (see solveMomentumPredictor).
         if (hasCyclic_ && cycIfCoeffMom_.size() == cyc_.ifCoeff.size()) deviceCopy(cyc_.ifCoeff, cycIfCoeffMom_);
@@ -8168,6 +8345,16 @@ void memxSays(
             for (int kk = 0; kk < 3; ++kk)
             {
                 relaxSrc[kk].resize(0);
+            }
+        }
+        // BRAE_MEMX_PSTEP_MOMREL: the diagonal and the boundary coefficients too, which rAU's fold and H() read last
+        if (releaseMomentumMatrix && memxMomRel())
+        {
+            mDiagR.release();
+            for (int kk = 0; kk < 3; ++kk)
+            {
+                iC[kk].release();
+                bCb[kk].release();
             }
         }
         // Phase 0 stage harness: the MOMENTUM stage's outputs, at the same point OF's pcEqn.H writes them
@@ -10688,6 +10875,7 @@ void memxSays(
         // stop counting toward the pressure phase's peak too. The stress term's workspace goes back at its last use,
         // in the momentum phase.
         correctPressureVelocity(res, /*releaseMomentumMatrix*/ true);
+        releaseGradPAfterPressure();
         const double msP = phaseTime ? phaseMs() : 0.0;
         detail::devicePool().phase("turbulence");
         // The turbulence fields' old levels for their Euler derivative (setSteadyTurbulenceDdt): the fields as the iteration
@@ -17653,7 +17841,10 @@ void memxSays(
             }
         }
 
-        correctPressureVelocity(res);
+        // BRAE_MEMX_PSTEP_MOMREL: the momentum matrix back after H(), as step() hands it back; the next H() is the next
+        // assembly's
+        correctPressureVelocity(res, memxMomRel());
+        releaseGradPAfterPressure();
 
         // P6: p as pressureControl sees it, before any clamping. Dumped unconditionally (not inside the
         // limiter branch) so the trace has the same six stages whether or not limits are configured.
@@ -18314,7 +18505,14 @@ void memxSays(
                 // correctPressureVelocity, which owns that loop.
                 ctl_.finalInner = (pc == nCorr - 1) && (!ctl_.finalOnLastPimpleIterOnly || ctl_.finalIter);
                 ctl_.innerCorrector = pc;   // the flux-conditional patches' lag -- see correctPressureVelocity
-                correctPressureVelocity(res);
+                // BRAE_MEMX_PSTEP_MOMREL: the outer iteration's last corrector hands the momentum matrix back after H(); the
+                // next H() is the next assembly's
+                const bool lastCorrector = pc == nCorr - 1;
+                correctPressureVelocity(res, lastCorrector && memxMomRel());
+                if (lastCorrector)
+                {
+                    releaseGradPAfterPressure();
+                }
             }
             }   // solveFlow
             // OF pimpleFoam.C: `if (pimple.turbCorr()) { laminarTransport.correct(); turbulence->correct(); }`

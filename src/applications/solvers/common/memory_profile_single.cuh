@@ -40,6 +40,12 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         // the turbulence closures' and the scalar transport's temporaries, each back to the pool at its last read
         t["BRAE_MEMX_TURB_RELEASE"] = "1";
         t["BRAE_MEMX_TURB_ASM"] = "1";
+        // the momentum assembly's temporaries at their last read, grad(p) made where the sources first read it
+        t["BRAE_MEMX_MOM_LIFE"] = "1";
+        t["BRAE_MEMX_MOM3_GRADP"] = "1";
+        // the momentum matrix back after the last pressure corrector's H(), a grad(U) the sources do not read before them
+        t["BRAE_MEMX_PSTEP_MOMREL"] = "1";
+        t["BRAE_MEMX_PSTEP_GRADU"] = "1";
     }
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
