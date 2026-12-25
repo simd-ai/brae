@@ -172,3 +172,31 @@ TYPES = {
     'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP, False),
     'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP, False),
 }
+
+# rhoSimpleFoam's forms (the rho fixtures), but the velocity's under kOmegaSST below d, where OpenFOAM stops (-belowDSSTStop)
+RHO_FORMS = ('atmBoundaryLayerInletVelocity-belowD', 'atmBoundaryLayerInletK-belowD', 'atmBoundaryLayerInletOmega-belowD',
+             'atmBoundaryLayerInletEpsilon-belowD', 'atmBoundaryLayerInletVelocity-belowDminusZ0',
+             'atmBoundaryLayerInletK-belowDminusZ0', 'atmBoundaryLayerInletOmega-belowDminusZ0',
+             'atmBoundaryLayerInletEpsilon-belowDminusZ0', 'atmBoundaryLayerInletK-initABLFalse',
+             'atmBoundaryLayerInletEpsilon-initABLFalse', 'atmBoundaryLayerInletOmega-initABLFalse',
+             'atmBoundaryLayerInletVelocity-initABLFalseRestartSST', 'atmBoundaryLayerInletK-initABLFalseRestart',
+             'atmBoundaryLayerInletEpsilon-initABLFalseRestart', 'atmBoundaryLayerInletOmega-initABLFalseRestart',
+             'atmBoundaryLayerInletVelocity-initABLFalseSST', 'atmBoundaryLayerInletK-initABLFalseSST')
+for _t in RHO_FORMS:
+    TYPES[_t] = TYPES[_t][:2] + (TYPES[_t][2] + ' rhoSimpleFoam',) + TYPES[_t][3:]
+
+NEGATIVE_T0 = r'Negative initial temperature T0: (?P<value>-?\d+(?:\.\d*)?(?:e[-+]?\d+)?)'
+
+
+def b_below_stop(fx, base):
+    """the velocity's atmospheric profile with d 0.02 under kOmegaSST, the lowest face below d, the others at d 0:
+    OpenFOAM v2412 stops at Time = 5 in thermo.correct() with "Negative initial temperature T0: -34.972280349028402",
+    cell 0's T after step 4 seeding species::thermo::T (thermoI.H:55-60). brae must stop there with that message"""
+    arms = b_below('U')(fx, base)
+    for a in arms:
+        a['stop'] = (NEGATIVE_T0, "species::thermo::T's negative initial temperature, from cell 0's T after step 4")
+        a['stop_time'] = True
+    return arms
+
+
+TYPES['atmBoundaryLayerInletVelocity-belowDSSTStop'] = ('ras', b_below_stop, 'rhoSimpleFoam', False)
