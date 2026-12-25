@@ -605,6 +605,31 @@ void readerLegs()
         + "_d { kRelax 0.5; #remove kRelax }\nrelaxationFactors { $_d; equations { \".*\" $kRelax; } }\n"}});
     refused("p39 `$kRelax` that a substituted block's #remove drops",
             [&]() { readDict(dropped + "/system/fvSolution"); }, "`$kRelax` names no entry of the dictionaries open");
+    // LES/planeChannel's controlDict: a `#{ ... #}` is one verbatim token (ISstream.C:181-215), foamDictionary -expand 60
+    const std::string channel = caseWith("p40", {{"controlDict",
+        "FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
+        "endTime 180;\ntimeStart #eval #{ 1.0/3.0 * ${/endTime} #};\n"
+        "functions { f1 { type fieldAverage; timeStart $/timeStart; } }\n"}});
+    guarded("p40 `$/timeStart` of an `#eval #{ ... #}` in a function object", false, [&]()
+    {
+        const FoamDict d = readDict(channel + "/system/controlDict");
+        return d.scalarOr("timeStart", -1) == 60 && d.subDict("functions")->subDict("f1")->scalarOr("timeStart", -1) == 60;
+    });
+    const std::string verbatim = caseWith("p41", {{"fvSolution", SOLUTION
+        + "_r #eval #{ 0.25*2 #};\nrelaxationFactors { equations { \".*\" $_r; } }\n"}});
+    guarded("p41 `$_r` of an `#eval #{ ... #}` in fvSolution", false, [&]()
+    {
+        return readDict(verbatim + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("k", -1) == 0.5;
+    });
+    // a directive after a one-entry mode runs under the mode in force (entryIO.C:193-212)
+    const std::string spentNot = caseWith("p42", {{"fvSolution", SOLUTION + "#default #include \"p42_extra\"\n"},
+                                                  {"p42_extra", "relaxationFactors { equations { U 0.5; } }\n"}});
+    guarded("p42 `#default #include` merges the included block", false, [&]()
+    {
+        return readDict(spentNot + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("U", -1) == 0.5;
+    });
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
     refused("p27 an #include whose name is not quoted",

@@ -301,6 +301,10 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
     if (depth > 20 || text.find('#') == std::string::npos) return text;
     std::string out;
     out.reserve(text.size());
+    // a one-entry mode word with only space and comments after it, where in `out`, and its length: an #include after it
+    // runs under the file's mode, the word spent on it (entryIO.C:193-212, inputMode.C:140-187)
+    std::size_t oneEntryAt = std::string::npos;
+    std::size_t oneEntryLen = 0;
     std::size_t i = 0;
     while (i < text.size())
     {
@@ -337,11 +341,13 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             const std::size_t end = (close == std::string::npos) ? text.size() : close + 2;
             out += text.substr(i, end - i);
             i = end;
+            oneEntryAt = std::string::npos;
             continue;
         }
         // ...and neither is one inside a string, nor is a "//" there a comment (`"http://..."`)
         if (text[i] == '"')
         {
+            oneEntryAt = std::string::npos;
             out += text[i++];
             while (i < text.size() && text[i] != '"' && text[i] != '\n')
             {
@@ -362,6 +368,17 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             std::size_t j = i + 1;
             while (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j]))) ++j;
             const std::string dir = text.substr(i + 1, j - i - 1);
+            if ((dir == "default" || dir == "merge" || dir == "overwrite" || dir == "warn" || dir == "error")
+                && !dictOneEntryDirective())
+            {
+                oneEntryAt = out.size();
+                oneEntryLen = j - i;
+                out.append(text, i, j - i);
+                i = j;
+                continue;
+            }
+            const std::size_t spentAt = oneEntryAt;
+            oneEntryAt = std::string::npos;
             // brae does not evaluate #calc/#eval/#codeStream: the raw expression string flows into stod/stoi and is
             // silently mis-parsed (e.g. endTime #calc "1000*2" -> 1000). Fail loud rather than run a wrong control value.
             // #eval / #calc are handled in a LATER pass (expandEvalDirectives), after $macro
@@ -419,6 +436,10 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     const std::size_t e = text.find('"', k + 1);
                     if (e != std::string::npos)
                     {
+                        if (spentAt != std::string::npos)
+                        {
+                            out.replace(spentAt, oneEntryLen, oneEntryLen, ' ');
+                        }
                         const std::string rel = expandEnvVars(text.substr(k + 1, e - k - 1));
                         // #sincludeEtc: #includeEtc's optional form (includeEtcEntry.C:66-80)
                         const bool isEtc    = (dir == "includeEtc" || dir == "sincludeEtc");
@@ -464,6 +485,10 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     }
                 }
             }
+        }
+        if (!std::isspace(static_cast<unsigned char>(text[i])))
+        {
+            oneEntryAt = std::string::npos;
         }
         out += text[i++];
     }

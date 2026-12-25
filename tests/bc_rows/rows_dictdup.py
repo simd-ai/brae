@@ -86,8 +86,7 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             removeEntry.C:60). Wrong: the block not found and the reference dropped
   fvSolution-substitutedEntry top: `$_common;` at the top level, `_common` holding `kRelax 0.5`, then `".*" $kRelax` in
                             relaxationFactors; block: `$_common;` inside relaxationFactors: OpenFOAM finds kRelax where the
-                            substitution put it (dictionary.C:428-436, primitiveEntry.C:127-139). Wrong: 0.7. pimpleFoam's
-                            row is a guard: develop reads both arms so already
+                            substitution put it (dictionary.C:428-436, primitiveEntry.C:127-139). Wrong: 0.7
   fvSolution-oneEntryDropped  #default, #warn, #error or #overwrite before `$_missing;` (default, defaultBraced
                             `${_missing}`, warn, error, overwrite), before an empty `$_d;` (emptyBlock) or a
                             `${_${FOAM_EXECUTABLE}}` the file has no block for (executable), then a second
@@ -117,6 +116,34 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             `$_e` inside it, the block holds; parentPath: `${../_e}`, which brae does not expand, in a
                             file that repeats nothing; leafTwiceProtect: uR written twice under `#inputMode protect`,
                             where OpenFOAM keeps the first: refused by name
+  fvSolution-verbatimValue  `_r #eval #{ 0.25*2 #};` and `".*" $_r` in a second relaxationFactors (top), `$/_r` (root),
+                            `$:_r` (colon), or `_r` and `$_r` inside it (inBlock): OpenFOAM reads `#{ ... #}` as one
+                            verbatim token (ISstream.C:181-215) and substitutes it whole, then evaluates it: 0.5. Wrong: 0.7
+  fvSolution-oneEntryDirective  a directive after #default or #merge runs under the mode in force, the one-entry mode
+                            unspent on it (entryIO.C:193-212). include: `#default #include "fvSolutionExtra"`, the file a
+                            second relaxationFactors, merged. Wrong: the first alone. inputMode: `#default #inputMode
+                            protect` and `_u 1;` before the second block, kept out. Wrong: merged. remove: `#default
+                            #remove U` in a third relaxationFactors' equations, U back to ".*". merge: `#merge #remove k`
+                            after a k 0.5, k back to ".*". Wrong: the entry kept. schemes: `#default #include
+                            "fvSchemesExtra"`, the repeatedBlock arm's second divSchemes, merged. Wrong: the first alone
+  fvSolution-discardedMode  an #inputMode inside a block that #inputMode protect or #default discards as a repeat is not
+                            run (entryIO.C:317-336). default: `#default _b { #inputMode protect }`, then `_x 0.6; _x
+                            0.5;` and `".*" $_x` in a second relaxationFactors: merged, 0.5. Wrong: 0.6. Refused by
+                            name: protect, `_b { #inputMode merge }` repeated under protect, where OpenFOAM keeps the
+                            first _x; doubtful, a `$_d;` before the repeat that could write _b; braceOnLine, `_b {
+                            #inputMode merge }` on one line, where OpenFOAM reads the directive to the line's end, its
+                            `}` too (functionEntry.C:56-62), and stops at the file's end. Each `{`, directive and `}` of
+                            the other arms on its own line
+  fvSolution-scopedNameRefused  names OpenFOAM looks up by scope (dictionarySearch.C:71-260), refused by name: slashValue
+                            `$/_v/u`, slashKeyword `$/_lib/strong;`, relativeKeyword `$_lib/strong;`, dotKeyword
+                            `$_alt.strong;` where `_alt` is a block, dotdotValue `$..r`, schemesSlash `$/_s/conv` in
+                            divSchemes. OpenFOAM's foamDictionary -expand reads each as the scoped entry
+  fvSolution-keywordRefused  a `$` keyword OpenFOAM cannot use. value (stop): `$_x;` naming a value, patternLeaf (stop):
+                            `$_r;` beside a ".*" leaf that matches it first: "Attempt to return primitive entry ... as a
+                            sub-dictionary" (primitiveEntry.C:292-298). namesDictionary (stop): `$_n {` naming a block:
+                            "Attempt to return stream of primitives from a dictionary entry" (dictionaryEntry.C:70-75).
+                            namesExisting: `$_n {` naming equations in a relaxationFactors that holds it, where OpenFOAM
+                            warns "Attempt to add entry", ends the block's read and stops at its `}`: refused by name
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -136,7 +163,11 @@ evalValue, twice and afterSubstitution arms go red and substitutedRefused's patt
 BRAE_CONTROL_DICT_BODY_RAW=1 copies a block's text as written, and substitutedRead's value, copiedReference and
 afterSubstitution arms go red and indirectProtect reads on; BRAE_CONTROL_DICT_REPEAT_REFUSED=1 refuses a value written
 more than once, and substitutedRead's twice, leafTwice and afterSubstitution arms are refused; under
-BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1 every substitutedRefused arm reads on.
+BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1 every substitutedRefused, scopedNameRefused and keywordRefused arm and
+discardedMode's protect, doubtful and braceOnLine arms read on; BRAE_CONTROL_DICT_VERBATIM_SPLIT=1 records `#{ ... #}`
+split at its braces, and verbatimValue is refused; BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE=1 reads the directive after a
+one-entry mode as an entry under it, and oneEntryDirective goes red; BRAE_CONTROL_DICT_DISCARDED_MODE_READ=1 takes the
+mode from the discarded block's #inputMode, and discardedMode's default arm is refused and its protect arm reads on.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -468,7 +499,6 @@ def b_directive_scope(fx, base):
     return arms
 
 
-
 def b_one_entry_dropped(fx, base):
     """#default, #warn, #error, #overwrite and #merge before a `$name;` that adds nothing, then a second block: the mode is
     spent on the reference (inputMode.C:139-187, entryIO.C:265-274) and the second block merges in. Wrong: the mode on
@@ -566,6 +596,110 @@ def b_substituted_refused(fx, base):
                         r'`\$uR` names relaxationFactors/uR, which the file defines more than once')]
 
 
+def b_verbatim_value(fx, base):
+    """`_r #eval #{ 0.25*2 #};` substituted whole, as one verbatim token (ISstream.C:181-215): 0.5. Wrong: 0.7"""
+    v = solution(fx)
+    top = '_r #eval #{ 0.25*2 #};\nrelaxationFactors { equations { ".*" %s; } }\n'
+    arms = []
+    for name, text, ref in (('top', top, '$_r'), ('root', top, '$/_r'), ('colon', top, '$:_r'),
+                            ('inBlock', 'relaxationFactors { _r #eval #{ 0.25*2 #}; equations { ".*" %s; } }\n', '$_r')):
+        arms.append(system_arm(name, 'k', {'fvSolution': v + text % ref}, {'fvSolution': v + text % '0.7'}))
+    return arms
+
+
+def b_one_entry_directive(fx, base):
+    """a directive after #default or #merge runs under the mode in force (entryIO.C:193-212): #include, #inputMode and
+    #remove as without the one-entry mode. Wrong: the one-entry mode on the entry after the directive"""
+    v, first, eq = relaxation(fx)
+    second = 'relaxationFactors { equations { %s } }\n' % eq
+    k = 'relaxationFactors { equations { k 0.5; } }\n'
+    s = schemes(fx)
+    return [system_arm('include', 'U', {'fvSolution': v + '#default #include "fvSolutionExtra"\n',
+                                        'fvSolutionExtra': second}, {'fvSolution': v}),
+            system_arm('inputMode', 'U', {'fvSolution': v + '#default #inputMode protect\n_u 1;\n' + second},
+                       {'fvSolution': v + '_u 1;\n' + second}),
+            system_arm('remove', 'U', {'fvSolution': v + second
+                                       + 'relaxationFactors { equations { #default #remove U } }\n'},
+                       {'fvSolution': v + second}),
+            system_arm('merge', 'k', {'fvSolution': v + k + 'relaxationFactors { equations { #merge #remove k } }\n'},
+                       {'fvSolution': v + k}),
+            system_arm('schemes', 'U', {'fvSchemes': s + '#default #include "fvSchemesExtra"\n',
+                                        'fvSchemesExtra': second_block(fx)}, {'fvSchemes': s})]
+
+
+def b_discarded_mode(fx, base):
+    """an #inputMode in a block #default or protect discards is not run (entryIO.C:317-336), read with the rest of its
+    line (functionEntry.C:56-62): `$_x` after `_x` written twice takes the later under merge. Refused by name: the same
+    under protect, one in a block a substitution could make a repeat or not, one with a brace after it on its line"""
+    v = solution(fx)
+    twice = '_x 0.6;\n_x 0.5;\n'
+    ref = 'relaxationFactors { equations { ".*" %s; } }\n'
+    default = '_b { a 1; }\n#default _b\n{\n    #inputMode protect\n}\n' + twice
+    protect = '_b { a 1; }\n#inputMode protect\n_b\n{\n    #inputMode merge\n}\n' + twice + '#inputMode merge\n'
+    second = ref % '0.5'
+    return [system_arm('default', 'k', {'fvSolution': v + default + ref % '$_x'}, {'fvSolution': v + default + ref % '0.6'}),
+            refusal_arm('protect', {'fvSolution': v + protect + ref % '$_x'},
+                        r'`\$_x` names _x, which the file defines more than once'),
+            refusal_arm('doubtful', {'fvSolution': v + '_d { }\n$_d;\n_b { a 1; }\n#inputMode protect\n'
+                                                   '_b\n{\n    #inputMode merge\n}\n' + second},
+                        r'`#inputMode merge` stands in a block that #inputMode protect or #default may discard'),
+            refusal_arm('braceOnLine', {'fvSolution': v + '_b { a 1; }\n#inputMode protect\n_b { #inputMode merge }\n'
+                                                      + second},
+                        r'`#inputMode merge \}` stands in a block that #inputMode protect or #default discards')]
+
+
+def b_scoped_name_refused(fx, base):
+    """`$a/b`, `$/a/b`, `$a.b` and `$..a`, which OpenFOAM looks up by scope (dictionarySearch.C:71-260): refused by name"""
+    v = solution(fx)
+    key, lu, up = div_u(fx)
+    s = schemes(fx)
+    path = r'names an entry by its path'
+    dotted = r', a dotted name '
+    return [refusal_arm('slashValue', {'fvSolution': v + '_v { u 0.5; }\n'
+                                                      'relaxationFactors { equations { ".*" $/_v/u; } }\n'},
+                        r'`\$/_v/u` ' + path),
+            refusal_arm('slashKeyword', {'fvSolution': v + '_lib { strong { ".*" 0.5; } }\n'
+                                                          'relaxationFactors { equations { $/_lib/strong; } }\n'},
+                        r'`\$/_lib/strong` ' + path),
+            refusal_arm('relativeKeyword', {'fvSolution': v + 'relaxationFactors { equations { '
+                                                             '_lib { strong { ".*" 0.5; } } '
+                                                             '$_lib/strong; } }\n'},
+                        r'`\$_lib/strong` ' + path),
+            refusal_arm('dotKeyword', {'fvSolution': v + 'relaxationFactors { equations { _alt { strong { ".*" 0.5; } } '
+                                                        '$_alt.strong; } }\n'},
+                        r'`\$_alt\.strong`' + dotted),
+            refusal_arm('dotdotValue', {'fvSolution': v + 'relaxationFactors { r 0.5; equations { ".*" $..r; } }\n'},
+                        r'`\$\.\.r`' + dotted),
+            refusal_arm('schemesSlash', {'fvSchemes': s + '_s { conv %s; }\ndivSchemes { %s $/_s/conv; }\n' % (up, key)},
+                        r'`\$/_s/conv` ' + path)]
+
+
+def stop_arm(name, field, system, pattern, what):
+    a = rows.arm(name, field, None, [], [])
+    a['system'] = system
+    a['stop'] = (pattern, what)
+    return a
+
+
+def b_keyword_refused(fx, base):
+    """a `$` keyword naming a value or a pattern leaf, `$n {` naming a block, where OpenFOAM stops, and `$n {` naming an
+    entry the dictionary holds, refused by name"""
+    v = solution(fx)
+    prim = r'Attempt to return primitive entry'
+    return [stop_arm('value', 'k', {'fvSolution': v + '_x 0.5;\nrelaxationFactors { equations { $_x; } }\n'}, prim,
+                     'a keyword substitution of a value takes it as a dictionary'),
+            stop_arm('patternLeaf', 'k', {'fvSolution': v + '_r { k 0.5; }\n'
+                                                            'relaxationFactors { equations { ".*" 0.6; $_r; } '
+                                                            '}\n'}, prim,
+                     'the ".*" leaf matches `_r` first, and a keyword substitution takes it as a dictionary'),
+            stop_arm('namesDictionary', 'k', {'fvSolution': v + '_n { a 1; }\nrelaxationFactors { $_n { ".*" 0.5; } }\n'},
+                     r'Attempt to return stream of primitives from a dictionary entry',
+                     '`$_n {` takes a block name from a dictionary'),
+            refusal_arm('namesExisting', {'fvSolution': v + 'relaxationFactors { equations { U 0.5; } _n equations; '
+                                                           '$_n { k 0.5; } }\n'},
+                        r'`\$_n` before a block names equations, which the dictionary holds already')]
+
+
 TYPES = {
     'fvSchemes-repeatedBlock': ('any', b_repeated_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                                 False),
@@ -580,8 +714,13 @@ TYPES = {
     'fvSchemes-executableBlock': ('any', b_executable_schemes, 'simpleFoam pimpleFoam', False),
     'fvSolution-rootReference': ('any', b_root_reference, 'simpleFoam pimpleFoam', False),
     'fvSolution-directiveScope': ('any', b_directive_scope, 'simpleFoam pimpleFoam', False),
-    'fvSolution-substitutedEntry': ('any', b_substituted_entry, 'simpleFoam pimpleFoam', False),
+    'fvSolution-substitutedEntry': ('any', b_substituted_entry, 'simpleFoam', False),
     'fvSolution-oneEntryDropped': ('any', b_one_entry_dropped, 'simpleFoam', False),
     'fvSolution-substitutedRead': ('any', b_substituted_read, 'simpleFoam', False),
     'fvSolution-substitutedRefused': ('any', b_substituted_refused, 'simpleFoam', False),
+    'fvSolution-verbatimValue': ('any', b_verbatim_value, 'simpleFoam', False),
+    'fvSolution-oneEntryDirective': ('any', b_one_entry_directive, 'simpleFoam', False),
+    'fvSolution-discardedMode': ('any', b_discarded_mode, 'simpleFoam', False),
+    'fvSolution-scopedNameRefused': ('any', b_scoped_name_refused, 'simpleFoam', False),
+    'fvSolution-keywordRefused': ('any', b_keyword_refused, 'simpleFoam', False),
 }
