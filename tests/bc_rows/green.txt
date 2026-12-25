@@ -595,6 +595,10 @@ pimpleFoam/uniformNormalFixedValue-restart	job 7181186 on 0f1ee2c3: worst 1.056e
 pimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 7.236e-13 (p internal), restart 7.205e-13
 pimpleFoam/uniformTotalPressure-tableBounds	job 6892295 on 858c3670: gate 2.232e-12 (p internal), restart 2.227e-12
 pimpleFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.822e-12 (p internal)
+pimpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 2.427e-11 (p internal) (worst of 3 arms)
+pimpleFoam/zeroGradient-UWallLM	job 7299125 on 4b6b0c6b: gate 3.832e-12 (p internal) (worst of 3 arms)
+pimpleFoam/zeroGradient-UWallRealizableKE	job 7299125 on 4b6b0c6b: gate 9.725e-12 (p internal) (worst of 3 arms)
+pimpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 8.279e-12 (p internal) (worst of 3 arms)
 pimpleFoam/zeroGradient-inflowLM	job 7236634 on 955bf8a6: gate 6.914e-12 (p internal) (worst of 2 arms)
 rhoCentralFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.396e-13 (p internal) (worst of 2 arms), restart 1.399e-13
 rhoCentralFoam/activeBaffleVelocity	job 6826694 on 08e80fbc: gate 1.382e-13 (p internal), restart 1.589e-13
@@ -807,6 +811,7 @@ rhoCentralFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 4.663e-14 (p i
 rhoCentralFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 4.663e-14 (p internal)
 rhoCentralFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 4.663e-14 (p internal)
 rhoCentralFoam/slip	job 6737824 on b3bbe180: gate 1.042e-13 (p internal)
+rhoCentralFoam/slip-UWallSST	job 7299125 on 4b6b0c6b: gate 6.792e-14 (p internal) (worst of 2 arms)
 rhoCentralFoam/solverNorm-refused	job 7288800 on 1a58941d: 4 refusal arms, brae stops and names each
 rhoCentralFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
 rhoCentralFoam/solverNorm-refused-velocityMotion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
@@ -862,6 +867,7 @@ rhoCentralFoam/wallHeatTransfer-useImplicit	job 6893220 on ba50bd17: gate 1.118e
 rhoCentralFoam/waveTransmissive	job 6788949 on 7b0709d1: gate 8.143e-14 (p internal) (worst of 2 arms), restart 8.076e-14
 rhoCentralFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.058e-13 (p internal)
 rhoCentralFoam/zeroGradient	job 6737824 on b3bbe180: gate 1.818e-13 (p internal)
+rhoCentralFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 1.303e-13 (p internal)
 rhoSimpleFoam/MarshakRadiation	job 6895860 on ad8803a3: gate 2.193e-13 (k bottom) (worst of 4 arms), restart 2.437e-13
 rhoSimpleFoam/MarshakRadiationFixedTemperature	job 6895860 on ad8803a3: gate 4.290e-13 (U internal) (worst of 2 arms), restart 1.899e-13
 rhoSimpleFoam/RNGkEpsilonCoeffs-flat	job 6892276 on 917e923f: gate 3.927e-13 (epsilon bottom)
@@ -1195,6 +1201,8 @@ rhoSimpleFoam/wallHeatTransfer	job 6783729 on c42c7be6: gate 2.925e-12 (p intern
 rhoSimpleFoam/wallHeatTransfer-useImplicit	job 6893220 on ba50bd17: gate 2.296e-13 (U internal)
 rhoSimpleFoam/wedge	job 6737824 on b3bbe180: gate 2.930e-12 (p internal)
 rhoSimpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 6.280e-13 (alphat outlet)
+rhoSimpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 2.653e-13 (alphat internal)
 simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p internal)
 simpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 3.781e-11 (p internal)
 simpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 9.003e-11 (p internal), restart 9.171e-11
@@ -1515,3 +1523,7 @@ simpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 9.580e-12 (
 simpleFoam/uniformTotalPressure-tableBounds	job 6892295 on 858c3670: gate 3.391e-12 (p internal), restart 3.397e-12
 simpleFoam/wedge	job 6737824 on b3bbe180: gate 9.772e-12 (p internal)
 simpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
+simpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 3.606e-11 (p internal) (worst of 3 arms)
+simpleFoam/zeroGradient-UWallLM	job 7299125 on 4b6b0c6b: gate 6.909e-13 (p internal) (worst of 3 arms)
+simpleFoam/zeroGradient-UWallRealizableKE	job 7299125 on 4b6b0c6b: gate 6.183e-12 (p internal) (worst of 3 arms)
+simpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 9.925e-13 (p internal) (worst of 3 arms)
