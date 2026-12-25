@@ -211,21 +211,36 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     // One off-diagonal handed, one copied: the second copy held the same values for the solver's life, a face
     // field in every phase (208 MiB of boxy5's footprint at 4.94 M cells, the BRAE_POOL_STATS class census).
     const bool oneOff = A.lower == A.upper;
-    c.gB.resize(nC);
-    c.gDiag.resize(nC);
-    c.gUpper.resize(nF);
+    // AMGData::pcgFeed: no copies; the key below holds the caller's addresses instead
+    const bool feed = amg.pcgFeed;
+    if (feed)
+    {
+        c.gB = DeviceBuffer<scalar>();
+        c.gDiag = DeviceBuffer<scalar>();
+        c.gUpper = DeviceBuffer<scalar>();
+        c.gLower = DeviceBuffer<scalar>();
+    }
+    else
+    {
+        c.gB.resize(nC);
+        c.gDiag.resize(nC);
+        c.gUpper.resize(nF);
+    }
     // Grown when a view brings a lower of its own and never given back: a graph captured against gLower may still
     // exist when the next view shares its off-diagonals, and no captured graph may name a freed block. The key
     // below then recaptures that solve against gUpper.
-    if (!oneOff)
+    if (!oneOff && !feed)
     {
         c.gLower.resize(nF);
     }
     cudaMemcpyAsync(c.sNormF.data(), dNormFactor, sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
     // this solve's right-hand side and fine matrix into the graph-referenced buffers (async D2D, no sync)
-    cudaMemcpyAsync(c.gB.data(),     b.data(), (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
-    cudaMemcpyAsync(c.gDiag.data(),  A.diag,   (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
-    if (nF > 0)
+    if (!feed)
+    {
+        cudaMemcpyAsync(c.gB.data(),     b.data(), (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        cudaMemcpyAsync(c.gDiag.data(),  A.diag,   (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+    }
+    if (nF > 0 && !feed)
     {
         cudaMemcpyAsync(c.gUpper.data(), A.upper, (std::size_t)nF*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
         if (!oneOff)
@@ -233,10 +248,14 @@ static DeviceSolverPerf deviceAMGPCGGraph(
             cudaMemcpyAsync(c.gLower.data(), A.lower, (std::size_t)nF*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread);
         }
     }
+    const DeviceBuffer<scalar>& gb = feed ? b : c.gB;
     DeviceLduView sA = A;
-    sA.diag  = c.gDiag.data();
-    sA.upper = c.gUpper.data();
-    sA.lower = oneOff ? c.gUpper.data() : c.gLower.data();
+    if (!feed)
+    {
+        sA.diag  = c.gDiag.data();
+        sA.upper = c.gUpper.data();
+        sA.lower = oneOff ? c.gUpper.data() : c.gLower.data();
+    }
     // the pair's per-solve values into graph-owned buffers, as the matrix above (PCGGraphCache)
     if (A.nCyc > 0)
     {
@@ -302,7 +321,11 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         || c.keyAddressingId != A.addressingId || !samePair || c.keyPairEpoch != amg.pair.epoch
         // BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED=1, a gate's CONTROL, deliberately wrong: the lower is left out of the
         // key and a replay reads the other view's (tests/test_amg_one_off_diagonal.cu). Read only when the lower moved.
-        || (c.keyLower != (const void*)sA.lower && !std::getenv("BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED")))
+        || (c.keyLower != (const void*)sA.lower && !std::getenv("BRAE_CONTROL_PCG_GRAPH_LOWER_UNKEYED"))
+        || c.keyFeed != feed
+        // BRAE_CONTROL_PCG_FEED_UNKEYED=1, a test control, deliberately wrong: a replay reads a moved buffer
+        || (feed && (c.keyB != (const void*)b.data() || c.keyDiag != (const void*)A.diag
+                     || c.keyUpper != (const void*)A.upper) && !std::getenv("BRAE_CONTROL_PCG_FEED_UNKEYED")))
     {
         interPhase::Nested timedCapture("AMG-PCG: graph capture");
         // PRE-SIZE everything the capture will touch (the V-cycle scratch, pA/Ax, the reduction
@@ -314,7 +337,7 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         // RAS/damBreakPorousBaffle, phi 5.6e-03 from OpenFOAM.
         amgFillFineCsr64(amg, sA);
         deviceAmul(sA, psi, c.Ax, /*onField=*/true);
-        deviceCopy(rA, c.gB);
+        deviceCopy(rA, gb);
         deviceAxpy(-1.0, c.Ax, rA);
         deviceSumMagInto(rA, c.sInit.data());
         applyPrec();
@@ -339,7 +362,7 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         // RAS/damBreakPorousBaffle, phi 5.6e-03 from OpenFOAM.
         amgFillFineCsr64(amg, sA);
         deviceAmul(sA, psi, c.Ax, /*onField=*/true);
-        deviceCopy(rA, c.gB);
+        deviceCopy(rA, gb);
         deviceAxpy(-1.0, c.Ax, rA);
         deviceSumMagInto(rA, c.sInit.data());
         gsScaleInvK<<<1,1,0,cudaStreamPerThread>>>(c.sInit.data(), c.sNormF.data());
@@ -396,6 +419,10 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         c.keyNC = nC;
         c.keyNF = nF;
         c.keyLower = sA.lower;
+        c.keyFeed = feed;
+        c.keyB = b.data();
+        c.keyDiag = A.diag;
+        c.keyUpper = A.upper;
     }
     cudaCheck(cudaGraphLaunch(c.exec, cudaStreamPerThread), "pcg graph launch");
     // the ONE read: the report OpenFOAM prints, after the whole solve has run on the device

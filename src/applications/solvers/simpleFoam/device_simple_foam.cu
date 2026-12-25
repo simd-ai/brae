@@ -18,6 +18,7 @@
 #include "brae_notice.cuh"   // never drop an input silently (the ddtCorr scheme gate)
 #include "stage_dump.cuh"   // Phase 0 stage harness (cudafoam/rhosimplefoam-restage-plan.md)
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
+#include "pressure_amg_memx.cuh"   // pressureAmgMemorySwitches: the memory profile's switches on the pressure hierarchy
 #include "foam_dict.cuh"   // compileFoamRegex: PIMPLE residualControl's patterns
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
@@ -18363,6 +18364,10 @@ void memxSays(
         // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
         // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
         amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
+        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place
+        pressureAmgMemorySwitches(amg_,
+                                  true,
+                                  ctl_.corrScaling);
     }
 
 

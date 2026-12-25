@@ -1,6 +1,7 @@
 // One pass of pEqn.H -- see device_inter_pressure_step.cuh for the three placements it owns.
 #include "inter_phase_time.cuh"
 #include "device_inter_pressure_step.cuh"
+#include "pressure_amg_memx.cuh"   // pressureAmgMemorySwitches
 #include "device_fvc_reconstruct.cuh"
 #include "device_blas.cuh"
 #include "device_ldu.cuh"
@@ -1085,6 +1086,10 @@ AMGData& DeviceAmgPcgCache::get(unsigned long long id)
     {
         // the disk cache is the START mesh's: a rebuild after a refinement is another mesh
         amg = deviceAmgPcgHierarchy(*mesh, *geometry, caseDir, !built, memo);
+        // this caller's matrix and source are new at every solve
+        pressureAmgMemorySwitches(amg,
+                                  false,
+                                  amgPcgKnobs().corrScaling);
         built = true;
         addressingId = id;
     }

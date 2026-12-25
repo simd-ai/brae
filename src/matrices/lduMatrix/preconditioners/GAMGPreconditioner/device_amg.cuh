@@ -112,6 +112,11 @@ struct PCGGraphCache {
     // serial graph: entries that differ in them -- interFoam's p_rgh and p_rghFinal, relTol 0.01 and 0 -- then
     // share one captured graph instead of re-capturing at every solve.
     DeviceBuffer<scalar> sCtl;
+    // AMGData::pcgFeed: the caller's buffers the graph was captured on
+    bool keyFeed = false;
+    const void* keyB = nullptr;
+    const void* keyDiag = nullptr;
+    const void* keyUpper = nullptr;
     ~PCGGraphCache();
 };
 
@@ -391,6 +396,18 @@ struct AMGData {
     // amgReleaseValues: the values are with the pool, and the sizes to take them again at, in amgForEachValue's order
     bool valuesReleased = false;
     std::vector<std::size_t> releasedSizes;
+    // the caller's matrix and right-hand side keep their addresses, so the PCG graph reads them in place
+    bool pcgFeed = false;
+    // which cycle's work vectors amgReleasePcgUnreadScratch kept
+    enum class ScratchKept
+    {
+        all,
+        doubleCycle,
+        singleCycle
+    };
+    ScratchKept scratchKept = ScratchKept::all;
+    // the single-precision cycle forms each residual in vAxF: no vRF is made
+    bool residualInProduct = false;
     std::unique_ptr<AMGGraphCache> gcache;                      // cached V-cycle graph (capture once, replay)
     std::unique_ptr<AMGGraphCache> gcacheF;                     // cached FP32 V-cycle graph (#7 mixed precision)
     std::unique_ptr<PCGGraphCache> pcgCache;                    // cached device-resident PCG WHILE-body graph (#6); per-solver lifetime
@@ -645,6 +662,20 @@ void amgFillFineCsr64From(
 // handed back, 0 (nothing released) where a form in force reads vR or vAx after the restriction: the scaled coarse correction, the
 // Chebyshev spectrum estimate, the fused level products, the single-precision cycle
 std::size_t amgReleaseResidualScratch(AMGData& amg);
+// Before the first solve: release the work vectors neither the cycle in force nor deviceAMGPCG reads (`unread`), and form each
+// grid's residual in its product's vector (`residual`). Returns the bytes; a cycle that reads a released vector throws
+bool amgPcgScratchReleasable(
+    const AMGData& amg,
+    bool corrScaling);
+std::size_t amgReleasePcgUnreadScratch(
+    AMGData& amg,
+    bool corrScaling,
+    bool unread,
+    bool residual);
+// Once the disk cache is written: release faceRestrict and faceFlip, which only the cache writer and the clone read.
+// Returns the bytes, 0 for a smoothed hierarchy
+std::size_t amgReleaseFaceRestrict(
+    AMGData& amg);
 // THE VALUES BETWEEN TWO SYSTEMS (device_amg_vcycle.cu), for a caller that, for every system, takes them again (amgTakeValues), runs
 // amgGalerkin and fills the finest rows before any cycle, and keys any graph it captures on amgValueKey: every coarse grid's matrix
 // (cDiag, cUpper, cLower), every grid's rows' values (csr64Val) and every grid's V-cycle work vectors (vAx, vR, vX, vB, vD, vPc), each

@@ -258,6 +258,13 @@ target_include_directories(test_amg_one_off_diagonal PRIVATE ${BRAE_HEADER_DIRS}
 target_link_libraries(test_amg_one_off_diagonal PRIVATE brae_core)
 add_test(NAME amg_one_off_diagonal COMMAND test_amg_one_off_diagonal ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
+# The pressure AMG-PCG's memory switches: the PCG graph on the caller's buffers (with its stale-pointer control), the finest rows
+# without their source list, the unread work vectors and the residual in place, the face restriction released.
+add_executable(test_pressure_memx ${PROJECT_SOURCE_DIR}/tests/test_pressure_memx.cu)
+target_include_directories(test_pressure_memx PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_pressure_memx PRIVATE brae_core)
+add_test(NAME pressure_memx COMMAND test_pressure_memx ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+
 # The AMG's single-precision CSR values gathered through each grid's addressing: the stored source list's
 # bits (BRAE_AMG_CSR_SRC=1 keeps the list), a smaller footprint, and a control that changes the cycle.
 add_test(NAME amg_csr_rows_identity

@@ -47,6 +47,19 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         t["BRAE_MEMX_PSTEP_MOMREL"] = "1";
         t["BRAE_MEMX_PSTEP_GRADU"] = "1";
     }
+    // the pressure AMG-PCG: unread work vectors, residual in place, face restriction, finest rows without their source list
+    if (solver != "rhoCentralFoam")
+    {
+        t["BRAE_MEMX_AMG_LEAN_SCRATCH"] = "1";
+        t["BRAE_MEMX_PAMG_RESIDUAL"] = "1";
+        t["BRAE_MEMX_PAMG_NO_RESTRICT"] = "1";
+        t["BRAE_MEMX_PRESS_FINE_SRC"] = "1";
+    }
+    // the PCG graph on DeviceSimpleSolver's own pressure buffers, which keep their addresses
+    if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
+    {
+        t["BRAE_MEMX_PRESS_FEED"] = "1";
+    }
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
         return t;

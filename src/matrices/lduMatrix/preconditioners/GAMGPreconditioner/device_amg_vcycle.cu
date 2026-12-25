@@ -885,11 +885,12 @@ namespace
 {
 
 // r = b - A x in place in the product's vector: residualT's expression, its operand and its result the same element
+template<class T>
 __global__
 void residualInPlaceT(
     int n,
-    const scalar* __restrict__ b,
-    scalar* ax)
+    const T* __restrict__ b,
+    T* ax)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i < n) ax[i] = b[i] - ax[i];
@@ -1019,6 +1020,9 @@ void vcycleAt(
     static const bool staleStart = std::getenv("BRAE_CONTROL_AMG_FROM_ZERO_STALE") != nullptr;
     const bool jacobiPre = !useChebyshev() && !(asymmetric ? useTSGSAsym() : useTSGS()) && !amg.gsSmooth;
     const bool fromZero = !zeroProduct && g != amg.nLevels() && jacobiPre && nPreSweeps() > 0;
+    if (g < amg.nLevels() && amg.scratchKept == AMGData::ScratchKept::singleCycle)
+        throw std::logic_error("brae AMG: the double cycle on a hierarchy whose double work vectors were released for the "
+                               "single-precision one (amgReleasePcgUnreadScratch)");
     if (!fromZero) zeroT<scalar><<<nBlocks(n),TPB>>>(n, xg.data());
     if (g == amg.nLevels())                                    // coarsest: approximate solve
     {
@@ -1103,7 +1107,7 @@ void vcycleAt(
     if (residualInPlace)
     {
         if (amg.corrScaling) throw std::logic_error("brae AMG: the scaled coarse correction reads the residual's own vector, which was released");
-        residualInPlaceT<<<nBlocks(n),TPB>>>(n, bg.data(), rg);
+        residualInPlaceT<scalar><<<nBlocks(n),TPB>>>(n, bg.data(), rg);
     }
     else
     {
@@ -1138,6 +1142,9 @@ void vcycleAt(
     vcycleAt(g+1, amg, amg.level[g].coarseView(), amg.vB[g+1], amg.vX[g+1], asymmetric);   // recurse to the next coarser grid
     if (amg.corrScaling)
     {
+        if (amg.vPc[g].size() == 0)
+            throw std::logic_error("brae AMG: the scaled coarse correction on a hierarchy whose vPc was released "
+                                   "(amgReleasePcgUnreadScratch)");
         // OF-GAMG-style scaled coarse correction: alpha = (r . A pc)/(A pc . A pc); xg += alpha*pc. The single
         // line-search per level fixes the magnitude of the prolongation. All scalars stay on the device
         // (deviceDotInto/scaleFactorK/AxpyDev) so it adds NO host sync and remains capturable into the V-cycle graph.
@@ -1472,7 +1479,8 @@ static void buildRows64(
     DeviceBuffer<label>& rowD,
     DeviceBuffer<label>& colD,
     DeviceBuffer<label>& srcD,
-    DeviceBuffer<scalar>& valD)
+    DeviceBuffer<scalar>& valD,
+    bool keepSrc = true)
 {
     const std::vector<label> ownerStart = pullLabels(v.ownerStart, v.nCells + 1);
     const std::vector<label> losortStart = pullLabels(v.losortStart, v.nCells + 1);
@@ -1483,7 +1491,14 @@ static void buildRows64(
     amgRows64OnHost(v.nCells, ownerStart, losortStart, losort, nei, owner, row, col, src);
     rowD.copyFrom(row);
     colD.copyFrom(col);
-    srcD.copyFrom(src);
+    if (keepSrc)
+    {
+        srcD.copyFrom(src);
+    }
+    else
+    {
+        srcD = DeviceBuffer<label>();
+    }
     valD.resize(col.size());
 }
 
@@ -1539,6 +1554,29 @@ static bool fineRowsAre(
         && amg.csr64Val[0].size() > 0;
 }
 
+// rows that keep no csr64Src: each row walks the view's faces instead of gathering
+static void fillFineMerged(
+    AMGData& amg,
+    const DeviceLduView& A,
+    const scalar* upper,
+    const scalar* lower)
+{
+    if (A.ownerStart == nullptr || A.losortStart == nullptr || A.losort == nullptr)
+        throw std::runtime_error("brae AMG: BRAE_MEMX_PRESS_FINE_SRC=1: the finest grid is filled from a view with no ownerStart, losortStart "
+                                 "or losort to walk its rows from");
+    csr64MergeK<<<nBlocks(A.nCells),TPB>>>(A.nCells,
+                                           amg.csr64Row[0].data(),
+                                           A.ownerStart,
+                                           A.losortStart,
+                                           A.losort,
+                                           upper,
+                                           lower,
+                                           csr64OwnerFirst(),
+                                           amg.csr64Val[0].data());
+    cudaCheck(cudaGetLastError(), "fine csr64 fill, by row");
+    amg.csr64FineFilled = true;
+}
+
 bool amgPrepareFineCsr64(
     AMGData& amg,
     const DeviceLduView& A)
@@ -1571,14 +1609,18 @@ bool amgPrepareFineCsr64(
             return false;
         }
         const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
-        buildRows64(A, amg.csr64Row[0], amg.csr64Col[0], amg.csr64Src[0], amg.csr64Val[0]);
+        amg.csr64FineMerged = csr64NoSrc(A);
+        buildRows64(A, amg.csr64Row[0], amg.csr64Col[0], amg.csr64Src[0], amg.csr64Val[0], !amg.csr64FineMerged);
         amg.csr64FineKey = A.ownerStart;
         amg.csr64FineCells = A.nCells;
         amg.csr64FineFaces = A.nInternalFaces;
         amg.csr64FineFilled = false;
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-        std::printf("brae AMG: NOTICE: the finest grid's row layout, %d cells, %zu entries, built in %.4f s (BRAE_AMG_FINE_CSR=0: amulKernel)\n",
-                    A.nCells, amg.csr64Val[0].size(), seconds);
+        std::printf("brae AMG: NOTICE: the finest grid's row layout, %d cells, %zu entries%s, built in %.4f s (BRAE_AMG_FINE_CSR=0: amulKernel)\n",
+                    A.nCells,
+                    amg.csr64Val[0].size(),
+                    amg.csr64FineMerged ? " without its source list" : "",
+                    seconds);
     }
     return true;
 }
@@ -1593,8 +1635,10 @@ void amgFillFineCsr64(
     // TEST CONTROL BRAE_CONTROL_AMG_CSR64_STALE: the values filled once and never again (a capture then holds no fill at all)
     if (csr64Stale() && amg.csr64FineFilled) return;
     if (amg.csr64FineMerged)
-        throw std::logic_error("brae AMG: BRAE_MEMX_PRESS_FINE_SRC=1: rows made from the host's addressing keep no csr64Src for "
-                               "amgFillFineCsr64; their fill is amgFillFineCsr64From");
+    {
+        fillFineMerged(amg, A, A.upper, A.lower);
+        return;
+    }
     const int nnz = static_cast<int>(amg.csr64Val[0].size());
     csr64GatherK<<<nBlocks(nnz),TPB>>>(nnz, amg.csr64Src[0].data(), A.upper, A.lower, amg.csr64Val[0].data());
     cudaCheck(cudaGetLastError(), "fine csr64 fill");
@@ -1709,21 +1753,7 @@ void amgFillFineCsr64From(
     if (csr64Stale() && amg.csr64FineFilled) return;
     if (amg.csr64FineMerged)
     {
-        // BRAE_MEMX_PRESS_FINE_SRC
-        if (A.ownerStart == nullptr || A.losortStart == nullptr || A.losort == nullptr)
-            throw std::runtime_error("brae AMG: BRAE_MEMX_PRESS_FINE_SRC=1: the finest grid is filled from a view with no ownerStart, losortStart "
-                                     "or losort to walk its rows from");
-        csr64MergeK<<<nBlocks(A.nCells),TPB>>>(A.nCells,
-                                               amg.csr64Row[0].data(),
-                                               A.ownerStart,
-                                               A.losortStart,
-                                               A.losort,
-                                               upper,
-                                               lower,
-                                               csr64OwnerFirst(),
-                                               amg.csr64Val[0].data());
-        cudaCheck(cudaGetLastError(), "fine csr64 fill from, by row");
-        amg.csr64FineFilled = true;
+        fillFineMerged(amg, A, upper, lower);
         return;
     }
     const int nnz = static_cast<int>(amg.csr64Val[0].size());
@@ -1754,7 +1784,8 @@ void amgCastFP32(
     AMGData& amg,
     const DeviceLduView& A)
 {
-    if (amg.lean.any())
+    // the face restriction released (amgReleaseFaceRestrict) is read by nothing here
+    if (amg.lean.coarseRows || amg.lean.symmetric)
         throw std::runtime_error("brae AMG: the single-precision cycle reads the face addressing a lean hierarchy (AMGBuildLean) does not keep");
     const int G = amg.nLevels();
     if (!amg.fp32Alloc)
@@ -1771,7 +1802,10 @@ void amgCastFP32(
             const DeviceLduView v = (g==0) ? A : amg.level[g-1].coarseView();
             amg.fDiag[g].resize(v.nCells);
             amg.vAxF[g].resize(v.nCells);
-            amg.vRF[g].resize(v.nCells);
+            if (!amg.residualInProduct)
+            {
+                amg.vRF[g].resize(v.nCells);
+            }
             amg.vXF[g].resize(v.nCells);
             amg.vBF[g].resize(v.nCells);
         }
@@ -1945,7 +1979,15 @@ void vcycleAtF(
     amgSplit::lap(g, amgSplit::smoothPre);
     amgSpmvF(amg, g, Ag, xg, amg.vAxF[g].data());
     pairAdd(amg, g, xg, amg.vAxF[g].data());
-    residualT<float><<<nBlocks(n),TPB>>>(n, bg, amg.vAxF[g].data(), amg.vRF[g].data());
+    float* rg = amg.vRF[g].size() == 0 ? amg.vAxF[g].data() : amg.vRF[g].data();
+    if (amg.vRF[g].size() == 0)
+    {
+        residualInPlaceT<float><<<nBlocks(n),TPB>>>(n, bg, rg);
+    }
+    else
+    {
+        residualT<float><<<nBlocks(n),TPB>>>(n, bg, amg.vAxF[g].data(), rg);
+    }
     amgSplit::lap(g, amgSplit::residual);
     const AMGLevel& Lg = amg.level[g];
     const int nc = Lg.nCoarse;
@@ -1955,14 +1997,14 @@ void vcycleAtF(
         {
             zeroT<float><<<nBlocks(nc),TPB>>>(nc, amg.vBF[g+1].data());
             restrictSparseT<float><<<nBlocks(n),TPB>>>(
-                n, Lg.Prow.data(), Lg.Pcol.data(), Lg.PvalF.data(), amg.vRF[g].data(), amg.vBF[g+1].data());
+                n, Lg.Prow.data(), Lg.Pcol.data(), Lg.PvalF.data(), rg, amg.vBF[g+1].data());
         }
         else
         {
             const int nnz = static_cast<int>(Lg.Rval.size());
             float* term = amg.level[g].RtermF.data();
             restrictTermsT<float><<<nBlocks(nnz),TPB>>>(
-                nnz, Lg.Rfine.data(), Lg.RvalF.data(), amg.vRF[g].data(), term);
+                nnz, Lg.Rfine.data(), Lg.RvalF.data(), rg, term);
             restrictSumT<float><<<nBlocks(nc),TPB>>>(
                 nc, amgSaGatherReversed() ? 1 : 0, Lg.Rrow.data(), term, amg.vBF[g+1].data());
         }
@@ -1970,7 +2012,7 @@ void vcycleAtF(
     else
     {
         restrictGatherT<float><<<nBlocks(nc),TPB>>>(
-            nc, Lg.galCellStart.data(), Lg.galCellList.data(), amg.vRF[g].data(), amg.vBF[g+1].data());
+            nc, Lg.galCellStart.data(), Lg.galCellList.data(), rg, amg.vBF[g+1].data());
     }
     amgSplit::lap(g, amgSplit::restriction);
     const DeviceLduView topoC = Lg.coarseView();
@@ -2141,6 +2183,65 @@ std::size_t amgReleaseResidualScratch(AMGData& amg)
     {
         bytes += x.size()*sizeof(scalar);
         x = DeviceBuffer<scalar>();
+    }
+    return bytes;
+}
+
+bool amgPcgScratchReleasable(
+    const AMGData& amg,
+    bool corrScaling)
+{
+    // before the first solve only: a captured graph or the FP32 copy may name a vector after it
+    const bool solved = amg.pcgCache || amg.fp32Alloc || (amg.gcache && amg.gcache->exec) || (amg.gcacheF && amg.gcacheF->exec);
+    if (solved || amg.scratchKept != AMGData::ScratchKept::all) return false;
+    return !(corrScaling || useChebyshev() || useTSGS() || amg.gsSmooth || fusedLevelProducts != 0);
+}
+
+std::size_t amgReleasePcgUnreadScratch(
+    AMGData& amg,
+    bool corrScaling,
+    bool unread,
+    bool residual)
+{
+    if (!amgPcgScratchReleasable(amg, corrScaling) || (!unread && !residual)) return 0;
+    const bool single = amgSinglePrecisionCycle(amg);
+    const int G = amg.nLevels();
+    std::size_t bytes = 0;
+    auto drop = [&bytes](std::vector<DeviceBuffer<scalar>>& v, int g)
+    {
+        if (g >= static_cast<int>(v.size())) return;
+        bytes += v[g].size()*sizeof(scalar);
+        v[g] = DeviceBuffer<scalar>();
+    };
+    for (int g = 0; g <= G; ++g)
+    {
+        if (unread)
+        {
+            drop(amg.vD, g);
+            drop(amg.vPc, g);
+        }
+        if (unread && single && g < G)
+        {
+            // the single-precision cycle reads its own float vectors on every grid but the coarsest
+            drop(amg.vAx, g);
+            drop(amg.vX, g);
+            drop(amg.vB, g);
+        }
+        if ((unread && single) || residual)
+        {
+            drop(amg.vR, g);
+        }
+    }
+    if (unread && !single)
+    {
+        // the finest grid's right-hand side and correction are the PCG's rA and wA
+        drop(amg.vB, 0);
+        drop(amg.vX, 0);
+    }
+    amg.residualInProduct = single && residual;
+    if (unread)
+    {
+        amg.scratchKept = single ? AMGData::ScratchKept::singleCycle : AMGData::ScratchKept::doubleCycle;
     }
     return bytes;
 }

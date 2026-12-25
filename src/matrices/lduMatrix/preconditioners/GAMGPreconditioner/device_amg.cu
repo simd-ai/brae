@@ -1358,6 +1358,21 @@ AMGData buildAMG(
     return buildAMG(fineOwner, fineNei, faceWeights, nFine, smoothedAggregation, AMGBuildLean());
 }
 
+std::size_t amgReleaseFaceRestrict(
+    AMGData& amg)
+{
+    if (amg.saSmooth || amg.lean.faceRestrict) return 0;
+    std::size_t bytes = 0;
+    for (AMGLevel& L : amg.level)
+    {
+        bytes += (L.faceRestrict.size() + L.faceFlip.size())*sizeof(label);
+        L.faceRestrict = DeviceBuffer<label>();
+        L.faceFlip = DeviceBuffer<label>();
+    }
+    amg.lean.faceRestrict = true;
+    return bytes;
+}
+
 namespace
 {
 
