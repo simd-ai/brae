@@ -1626,6 +1626,30 @@ int runSimpleFoamV2(const std::string& caseDir)
         // Running deviceBoundaryNut first would overwrite nb with cell values, destroying the previous
         // WALL nut that Spalding's Newton warm-starts from -- OpenFOAM seeds it from nut_ itself, and
         // seeding from the adjacent cell instead leaves the wall 14% out at convergence.
+        // the first uTau iteration starts from the patch's nut as read (nutUSpaldingWallFunctionFvPatchScalarField.C:135,
+        // nutUBlendedWallFunctionFvPatchScalarField.C:95); CONTROL BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED=1: from zero, as before
+        if (!saModel && (v2NutWall == NutWall::Spalding || v2NutWall == NutWall::Blended)
+            && nb.size() != static_cast<std::size_t>(dm.nBndFaces))
+        {
+            if (std::getenv("BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_WALL_NUT_ZERO_SEED INJECTED: the wall nut iteration starts from zero; "
+                            "this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else
+            {
+                std::vector<scalar> nb0;
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                    const std::vector<scalar>& fb = nutF.boundary[pi]->value();
+                    nb0.insert(nb0.end(), fb.begin(), fb.end());
+                }
+                nb0.resize(dm.nBndFaces, 0.0);
+                nb.copyFrom(nb0);
+            }
+        }
         // The BC's own function, not the k-based one for everything. Each kernel rewrites every WALL
         // face and leaves the rest to the branch below, exactly as the dispatching driver does.
         if (!saModel && v2NutWall == NutWall::Spalding)
