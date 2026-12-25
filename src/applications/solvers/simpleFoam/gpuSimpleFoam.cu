@@ -356,6 +356,7 @@ int main(int argc, char** argv)
         }
         else
         {
+            setExecutableFromControlDict(caseDir + "/system/controlDict");
             setExecutableEnvironment(readDict(caseDir + "/system/controlDict").wordOr("application", ""));
         }
 

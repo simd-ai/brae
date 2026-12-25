@@ -411,6 +411,34 @@ inline bool dictControl(const char* name, const char* what)
     return on;
 }
 
+// CONTROL BRAE_CONTROL_DICT_COMMENT_IN_STRING=1: a `//` or `/*` inside a quoted string starts a comment, as before
+inline bool dictCommentInString()
+{
+    return dictControl("BRAE_CONTROL_DICT_COMMENT_IN_STRING", "a `//` inside a quoted string starts a comment");
+}
+
+// past the quoted string starting at s[i]: its closing `"`, a `\` escaping the next character, or an unescaped newline,
+// where OpenFOAM's string ends (ISstream.C:909-990)
+inline std::size_t quotedStringEnd(const std::string& s, std::size_t i)
+{
+    for (std::size_t j = i + 1; j < s.size(); ++j)
+    {
+        if (s[j] == '\\')
+        {
+            ++j;
+        }
+        else if (s[j] == '"')
+        {
+            return j + 1;
+        }
+        else if (s[j] == '\n')
+        {
+            return j;
+        }
+    }
+    return s.size();
+}
+
 // CONTROL BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1: a keyword `${_${FOAM_EXECUTABLE}}` is left as written, as before
 inline bool dictNestedUnexpanded()
 {
@@ -544,6 +572,12 @@ inline bool dictOneEntrySemicolon()
 inline bool dictScopedKeyFlat()
 {
     return dictControl("BRAE_CONTROL_DICT_SCOPED_KEY_FLAT", "a quoted keyword holding a `/` is a pattern where it stands");
+}
+
+// CONTROL BRAE_CONTROL_DICT_SLASH_KEY_FLAT=1: an unquoted keyword holding a `/` read as one word, as before
+inline bool dictSlashKeyFlat()
+{
+    return dictControl("BRAE_CONTROL_DICT_SLASH_KEY_FLAT", "an unquoted keyword holding a `/` is one word");
 }
 
 // the words a directive reads before the next entry: one for #inputMode, #remove (or a list) and the includes
@@ -713,12 +747,19 @@ inline std::string expandNestedKeywords(const std::string& raw, bool directives)
 // path `$a/b`, a dotted or parent-relative name, a value where a keyword needs a dictionary.
 inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string())
 {
-    // 1. strip comments
+    // 1. strip comments; a `//` in a string is no comment (ISstream.C:909-990)
     std::string raw;
     raw.reserve(rawIn.size());
+    const bool stringsStripped = dictCommentInString();
     for (std::size_t i = 0; i < rawIn.size(); )
     {
-        if (rawIn[i] == '/' && i + 1 < rawIn.size() && rawIn[i + 1] == '/')
+        if (rawIn[i] == '"' && !stringsStripped)
+        {
+            const std::size_t e = quotedStringEnd(rawIn, i);
+            raw.append(rawIn, i, e - i);
+            i = e;
+        }
+        else if (rawIn[i] == '/' && i + 1 < rawIn.size() && rawIn[i + 1] == '/')
         {
             while (i < rawIn.size() && rawIn[i] != '\n') ++i;
         }
@@ -2795,6 +2836,7 @@ struct Entry
     bool opaque = false;   // a `$` substitution the expansion left: written back as it stands
     std::string value;     // the value's text as written
     std::shared_ptr<Node> dict;
+    std::string slashKey;  // an unquoted keyword holding a `/`, as written: this entry is the word before it
 };
 
 struct Node
@@ -2961,6 +3003,7 @@ public:
         {
             throw ParseError{"`" + opaque_ + "`, a `$` reference brae could not expand,", true};
         }
+        refuseSlashKeys(root);
         if (!needed_)
         {
             return s_;
@@ -2985,6 +3028,7 @@ public:
         {
             throw ParseError{"`" + opaque_ + "`, a `$` reference brae could not expand,", true};
         }
+        refuseSlashKeys(root);
         return root;
     }
 
@@ -3046,6 +3090,27 @@ private:
     // the dictionaries being read, the file's top level first: a scoped keyword's `..` and `/` (dictionarySearch.C:
     // 179-260); a block is added to its parent once read (entryIO.C:440-457), so none of these is reachable from the top
     std::vector<Node*> open_;
+
+    // an entry an unquoted `a/b` keyword left in the dictionary read: a primitive `a` holding `/ b ...`, where brae's
+    // readers would take a block or a number from it otherwise than OpenFOAM's (one a later entry replaced is gone)
+    void refuseSlashKeys(const Node& node) const
+    {
+        for (const Entry& e : node.entries)
+        {
+            if (!e.slashKey.empty())
+            {
+                throw std::runtime_error("brae: " + name_ + ": the keyword `" + e.slashKey + "`: OpenFOAM's word ends "
+                                         "at the `/` (wordI.H:59-71), so it reads an entry `" + e.key + "` holding `"
+                                         + e.value + "` (ISstream.C:590), which replaces an entry of that name "
+                                         "(dictionary.C:640-660) and which brae's readers do not read as OpenFOAM's "
+                                         "do. Refused.");
+            }
+            if (e.isDict && e.dict)
+            {
+                refuseSlashKeys(*e.dict);
+            }
+        }
+    }
 
     const std::string& at(std::size_t i) const
     {
@@ -3218,6 +3283,26 @@ private:
         e.pattern = w.size() >= 2 && w.front() == '"' && w.back() == '"';
         e.key = e.pattern ? w.substr(1, w.size() - 2) : w;
         e.isDict = at(p_) == "{";
+        // an unquoted word ends at a `/` (wordI.H:59-71, ISstream.C:829-846): the keyword is the word before it, and
+        // a primitive entry holds the `/` and all after it (ISstream.C:590, entryIO.C:265-379)
+        const std::size_t slash = e.pattern ? std::string::npos : w.find('/');
+        if (slash != std::string::npos && !dictSlashKeyFlat())
+        {
+            const std::string word = w.substr(0, slash);
+            if (word.empty() || std::count(word.begin(), word.end(), '(') != std::count(word.begin(), word.end(), ')')
+                || e.isDict)
+            {
+                throw std::runtime_error("brae: " + name_ + ": the keyword `" + w + "`: OpenFOAM's word ends at the "
+                                         "`/` (wordI.H:59-71), which leaves " + (word.empty() ? std::string("no keyword")
+                                         : e.isDict ? "a primitive entry `" + word + "` reading the block after it"
+                                                    : "the keyword `" + word + "` with an unclosed `(`")
+                                         + " (ISstream.C:590, entryIO.C:265-379). Refused.");
+            }
+            needed_ = true;
+            e.slashKey = w;
+            e.keyText = word;
+            e.key = word;
+        }
         // a quoted keyword holding a `/` names an entry by its path (entryIO.C:286-300)
         const bool path = e.pattern && e.key.find('/') != std::string::npos && !dictScopedKeyFlat();
         bool made = false;
@@ -3283,6 +3368,17 @@ private:
         else
         {
             e.value = value();
+            if (!e.slashKey.empty())
+            {
+                if (e.value.find('{') != std::string::npos)
+                {
+                    throw std::runtime_error("brae: " + name_ + ": the keyword `" + e.slashKey + "`: OpenFOAM's word "
+                                             "ends at the `/` (wordI.H:59-71), and the primitive entry `" + e.key
+                                             + "` it leaves reads a block as its value (primitiveEntryIO.C:120-190). "
+                                             "Refused.");
+                }
+                e.value = e.slashKey.substr(e.slashKey.find('/')) + (e.value.empty() ? "" : " " + e.value);
+            }
         }
         // a scoped keyword read in the block may have written this entry meanwhile, where OpenFOAM's add then fails
         // (dictionary.C:700-707)
@@ -3816,12 +3912,256 @@ inline const std::regex& entryDirective()
     return re;
 }
 
-// controlDict forms refused by name: an inline expression, and beside a directive a `$` under a mode other than merge
-// or after a #remove, which OpenFOAM reads as it reads the file (dictionary.C:428-436, removeEntry.C:54-87)
+// CONTROL BRAE_CONTROL_DICT_INLINE_REFUSED=1: controlDict's `${{ expr }}` refused, as before
+inline bool dictInlineRefused()
+{
+    return dictControl("BRAE_CONTROL_DICT_INLINE_REFUSED", "controlDict's `${{ expr }}` is refused");
+}
+
+// controlDict's `${{ expr }}` outside strings and comments, as the `#eval` it is to OpenFOAM (ISstream.C:246-320,
+// primitiveEntryIO.C:58-76, evalEntry.C:88-105)
+inline std::string controlInlineExpressions(const std::string& text)
+{
+    if (text.find("${{") == std::string::npos || dictInlineRefused())
+    {
+        return text;
+    }
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); )
+    {
+        const char c = text[i];
+        const char d = i + 1 < text.size() ? text[i + 1] : '\0';
+        std::size_t e = i;
+        if (c == '"')
+        {
+            e = quotedStringEnd(text, i);
+        }
+        else if (c == '/' && d == '/')
+        {
+            e = text.find('\n', i);
+        }
+        else if (c == '/' && d == '*')
+        {
+            e = text.find("*/", i + 2);
+            e = e == std::string::npos ? e : e + 2;
+        }
+        else if (c == '#' && d == '{')
+        {
+            e = text.find("#}", i + 2);
+            e = e == std::string::npos ? e : e + 2;
+        }
+        else if (c == '$' && d == '{' && i + 2 < text.size() && text[i + 2] == '{')
+        {
+            int depth = 0;
+            std::size_t j = i + 1;
+            for (; j < text.size(); ++j)
+            {
+                if (text[j] == '{')
+                {
+                    ++depth;
+                }
+                else if (text[j] == '}' && --depth == 0)
+                {
+                    break;
+                }
+            }
+            if (j < text.size() && text[j - 1] == '}')
+            {
+                out += "#eval #{" + text.substr(i + 3, j - 1 - (i + 3)) + "#}";
+                i = j + 1;
+                continue;
+            }
+        }
+        if (e == i)
+        {
+            out += c;
+            ++i;
+            continue;
+        }
+        e = std::min(e, text.size());
+        out.append(text, i, e - i);
+        i = e;
+    }
+    return out;
+}
+
+// CONTROL BRAE_CONTROL_DICT_REMOVE_REF_BROAD=1: any `$` after a #remove in controlDict refused, as before
+inline bool dictRemoveRefBroad()
+{
+    return dictControl("BRAE_CONTROL_DICT_REMOVE_REF_BROAD", "any `$` after a #remove in controlDict is refused");
+}
+
+// CONTROL BRAE_CONTROL_DICT_CONTROL_SCOPED_UNREAD=1: controlDict's `a/b` keywords left where they stand, its entries
+// read as written, as before
+inline bool dictControlScopedUnread()
+{
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_SCOPED_UNREAD", "controlDict's keywords holding a `/` are left as written");
+}
+
+namespace dictEntries
+{
+// the keywords of `t` holding a `/`, quoted or not, a directive's and a `$` reference's aside
+inline std::vector<std::string> slashKeywords(const std::vector<Token>& t)
+{
+    std::vector<std::string> out;
+    bool atKey = true;
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i].text;
+        if (w == "{" || w == "}" || w == ";")
+        {
+            atKey = true;
+            continue;
+        }
+        if (!atKey)
+        {
+            continue;
+        }
+        atKey = false;
+        if (w[0] == '#' && w.size() > 1 && w[1] != '{')
+        {
+            // a directive reads its word or list, then the next entry (inputMode.C:119, removeEntry.C:60)
+            const int n = directiveArgCount(w);
+            if (n == 1 && i + 1 < t.size())
+            {
+                ++i;
+                if (t[i].text == "(")
+                {
+                    while (i + 1 < t.size() && t[i].text != ")")
+                    {
+                        ++i;
+                    }
+                }
+            }
+            atKey = n >= 0;
+            continue;
+        }
+        if (w[0] != '$' && w.find('/') != std::string::npos)
+        {
+            out.push_back(w);
+        }
+    }
+    return out;
+}
+
+// the `$` references after `from` in `t` (comments stripped), strings and verbatim blocks aside: each one's words, its
+// `${ }`, `/`, `.`, `:` and `^` taken off
+inline std::vector<std::pair<std::string, std::vector<std::string>>> referencesAfter(const std::string& t,
+                                                                                    std::size_t from)
+{
+    std::vector<std::pair<std::string, std::vector<std::string>>> out;
+    for (std::size_t i = from; i < t.size(); )
+    {
+        if (t[i] == '"')
+        {
+            i = quotedStringEnd(t, i);
+            continue;
+        }
+        if (t[i] != '$')
+        {
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        if (j < t.size() && t[j] == '{')
+        {
+            int depth = 0;
+            for (; j < t.size(); ++j)
+            {
+                if (t[j] == '{')
+                {
+                    ++depth;
+                }
+                else if (t[j] == '}' && --depth == 0)
+                {
+                    ++j;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            // validVariableChar: a word's characters and `/` (ISstream.C:54-57)
+            while (j < t.size() && !std::isspace(static_cast<unsigned char>(t[j])) && t[j] != '"' && t[j] != '\''
+                   && t[j] != ';' && t[j] != '{' && t[j] != '}')
+            {
+                ++j;
+            }
+        }
+        const std::string ref = t.substr(i, j - i);
+        std::vector<std::string> words;
+        std::string w;
+        for (const char c : ref)
+        {
+            if (c == '$' || c == '{' || c == '}' || c == '/' || c == '.' || c == ':' || c == '^')
+            {
+                if (!w.empty())
+                {
+                    words.push_back(w);
+                }
+                w.clear();
+            }
+            else
+            {
+                w += c;
+            }
+        }
+        if (!w.empty())
+        {
+            words.push_back(w);
+        }
+        out.emplace_back(ref, words);
+        i = std::max(j, i + 1);
+    }
+    return out;
+}
+
+// the names and quoted patterns each #remove in `t` reads (removeEntry.C:60), with where the first one stands
+inline std::vector<std::string> removedNames(const std::string& t, std::size_t& first)
+{
+    std::vector<std::string> names;
+    first = std::string::npos;
+    const std::vector<Token> k = tokens(t);
+    for (std::size_t i = 0; i + 1 < k.size(); ++i)
+    {
+        if (k[i].text != "#remove")
+        {
+            continue;
+        }
+        first = std::min(first, k[i].begin);
+        std::size_t j = i + 1;
+        if (k[j].text == "(")
+        {
+            for (++j; j < k.size() && k[j].text != ")"; ++j)
+            {
+                names.push_back(k[j].text);
+            }
+        }
+        else
+        {
+            names.push_back(k[j].text);
+        }
+    }
+    return names;
+}
+} // namespace dictEntries
+
+// controlDict's `$` where OpenFOAM reads it otherwise than brae's substitution first: under a mode other than merge,
+// naming an entry a #remove took away, or one a `a/b` keyword writes. Refused by name
 inline void refuseControlDictForms(const std::string& text, const std::string& path)
 {
     const std::string t = stripFoamComments(text);
-    const std::size_t inl = t.find("${{");
+    std::size_t inl = t.find("${{");
+    // one inside a string is text (ISstream.C:909-990)
+    for (std::size_t i = 0; inl != std::string::npos && i < inl; )
+    {
+        i = t[i] == '"' ? quotedStringEnd(t, i) : i + 1;
+        if (i > inl)
+        {
+            inl = t.find("${{", i);
+        }
+    }
     if (inl != std::string::npos && !dictUnfollowedUnrefused())
     {
         const std::size_t e = t.find("}}", inl);
@@ -3830,29 +4170,110 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
                                  "(primitiveEntryIO.C:58-76, evalEntry.C:88-105); brae does not evaluate it here. "
                                  "Refused.");
     }
-    if (dictControlDirectivesRead() || dictUnfollowedUnrefused() || !std::regex_search(t, entryDirective()))
+    if (dictControlDirectivesRead() || dictUnfollowedUnrefused())
+    {
+        return;
+    }
+    const auto refuse = [&](const std::string& what)
+    {
+        throw std::runtime_error("brae: " + path + ": the file holds " + what + ", which OpenFOAM reads as it reads "
+                                 "the file (dictionary.C:428-436, entryIO.C:265-379, removeEntry.C:54-87); brae "
+                                 "substitutes first. Refused.");
+    };
+    if (t.find('/') != std::string::npos && t.find('$') != std::string::npos && !dictControlScopedUnread())
+    {
+        for (const std::string& scoped : dictEntries::slashKeywords(dictEntries::tokens(t)))
+        {
+            std::set<std::string> written;
+            std::string w;
+            for (const char c : scoped + "/")
+            {
+                if (c == '/' || c == '"' || c == '.')
+                {
+                    if (!w.empty())
+                    {
+                        written.insert(w);
+                    }
+                    w.clear();
+                }
+                else
+                {
+                    w += c;
+                }
+            }
+            const std::size_t at = t.find(scoped);
+            for (const auto& r : dictEntries::referencesAfter(t, at == std::string::npos ? 0 : at))
+            {
+                for (const std::string& x : r.second)
+                {
+                    if (written.count(x))
+                    {
+                        refuse("a `$` reference `" + r.first + "` to what the keyword `" + scoped + "` writes");
+                    }
+                }
+            }
+        }
+    }
+    if (!std::regex_search(t, entryDirective()))
     {
         return;
     }
     static const std::regex other("#inputMode\\s+(overwrite|protect|warn|error)\\b"
                                   "|(^|[\\s{};])#(default|merge|overwrite|warn|error)\\b");
     static const std::regex keyword("(^|[{};\\n])[ \\t]*\\$");
-    const std::size_t removed = t.find("#remove");
-    const std::size_t after = removed == std::string::npos ? std::string::npos : t.find('$', removed);
-    if ((std::regex_search(t, other) && std::regex_search(t, keyword)) || after != std::string::npos)
+    if (std::regex_search(t, other) && std::regex_search(t, keyword))
     {
-        throw std::runtime_error("brae: " + path + ": the file holds a `$` substitution "
-                                 + std::string(after != std::string::npos ? "after a #remove"
-                                                                          : "and an input mode other than merge")
-                                 + ", which OpenFOAM reads as it reads the file (dictionary.C:428-436, entryIO.C:265-274, "
-                                   "removeEntry.C:54-87); brae substitutes first. Refused.");
+        refuse("a `$` substitution and an input mode other than merge");
+    }
+    std::size_t removed = std::string::npos;
+    const std::vector<std::string> names = dictEntries::removedNames(t, removed);
+    if (removed == std::string::npos)
+    {
+        return;
+    }
+    if (dictRemoveRefBroad())
+    {
+        if (t.find('$', removed) != std::string::npos)
+        {
+            refuse("a `$` substitution after a #remove");
+        }
+        return;
+    }
+    for (const auto& r : dictEntries::referencesAfter(t, removed))
+    {
+        for (const std::string& n : names)
+        {
+            const bool quoted = n.size() >= 2 && n.front() == '"' && n.back() == '"';
+            std::regex re;
+            if (quoted)
+            {
+                try
+                {
+                    re = compileFoamRegex(n.substr(1, n.size() - 2));
+                }
+                catch (...)
+                {
+                    refuse("a `$` reference `" + r.first + "` after `#remove " + n + "`, a pattern brae cannot compile");
+                }
+            }
+            for (const std::string& x : r.second)
+            {
+                if (quoted ? std::regex_match(x, re) : x == n)
+                {
+                    refuse("a `$` reference `" + r.first + "` after `#remove " + n + "`, which names it");
+                }
+            }
+        }
     }
 }
 
-// controlDict's entries as OpenFOAM holds them once read, where it holds an entry directive
+// controlDict's entries as OpenFOAM holds them once read, where it holds an entry directive or a keyword holding a `/`
 inline std::string resolveControlDictEntries(const std::string& text, const std::string& name, bool included)
 {
-    if (dictControlDirectivesRead() || !std::regex_search(text, entryDirective()))
+    if (dictControlDirectivesRead()
+        || (!std::regex_search(text, entryDirective())
+            && (dictControlScopedUnread() || text.find('/') == std::string::npos
+                || dictEntries::slashKeywords(dictEntries::tokens(text)).empty())))
     {
         return text;
     }
@@ -3871,9 +4292,9 @@ inline std::string resolveControlDictEntries(const std::string& text, const std:
             return text;
         }
         throw std::runtime_error("brae: " + name + ": " + e.what + " is a form brae's reading of the file's entries does "
-                                 "not follow, and the file holds an #inputMode, #remove or one-entry mode, which "
-                                 "OpenFOAM runs as it reads (entryIO.C:193-212); read as written, its entries would not "
-                                 "be OpenFOAM's. Refused.");
+                                 "not follow, and the file holds an #inputMode, #remove, one-entry mode or a keyword "
+                                 "holding a `/`, which OpenFOAM runs as it reads (entryIO.C:193-212, 286-379); read as "
+                                 "written, its entries would not be OpenFOAM's. Refused.");
     }
 }
 

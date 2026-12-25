@@ -180,8 +180,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             (stop): `"SIMPLE/consistent/x"`, "Cannot create sub-dictionary entry" (dictionarySearch.C:
                             540-552)
   controlDict-entryDirective  controlDict's deltaT 2 then `#remove deltaT` (and a list), `#inputMode overwrite`, then
-                            deltaT 1; deltaT 1 then deltaT 2 under protect or #default. Wrong: deltaT 2. inline: `deltaT
-                            ${{ 2/2 }}`, protectSubstitution: a `$` keyword under protect, refused by name
+                            deltaT 1; deltaT 1 then deltaT 2 under protect or #default; inline: `deltaT ${{ 2/2 }}`,
+                            evaluated (evalEntry.C:88-105). Wrong: deltaT 2. protectSubstitution: a `$` keyword under
+                            protect, refused by name
   fvSolution-blockTwice     `$_r` naming `_r { U 0.5; }` then `_r { U 0.4; }` (twice), a value then a block (valueFirst),
                             nested blocks merged (nested), the second under overwrite (overwrite), `$_n {` then a literal
                             block of that name (named): OpenFOAM's merged block. Wrong: the first alone. valueLast (stop): a
@@ -191,6 +192,30 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             while reading dictionary entry" (inputMode.C:139-145)
   fvSolution-caretReference  `U $^_u`, the top level's _u, beside a nearer _u (shadow), and `$^_d;` at a keyword
                             (dictionarySearch.C:315-350). Wrong: the fixture's U, the nearer _u, no k
+  fvSolution-oneEntryInclude  `#default;` or `#overwrite ;` before an #include (fvSolution, and fvSchemes): the mode spent
+                            on the #include, its file read under the file's mode (inputMode.C:139-145, includeEntry.C:
+                            146-163). Wrong: the mode on the included file's first entry
+  controlDict-oneEntryInclude  the same in controlDict, `#default;` and `#warn;` before an included `deltaT 1;` after
+                            `deltaT 2;`, and plain `#default` (a guard). Wrong: deltaT 2
+  controlDict-scopedKeyword  `"/deltaT" 1;` and `"./deltaT" 1;` after deltaT 2 with no directive beside them; before:
+                            an unquoted `deltaT/x 2;` before deltaT (a guard). Wrong: deltaT 2. unquotedAfter: `deltaT/x
+                            2;` after deltaT, reference: `$deltaT` after `"/deltaT" 1;`, refused by name
+  controlDict-refusalNarrowed  a `$` after a #remove naming an entry still there (removeOther) or inside a string
+                            (string), and `${{ expr }}` read or unread (inline, inlineReference, inlineUnread): read as
+                            OpenFOAM does. Wrong: deltaT 2. removed, removedPattern: `$_x` after a #remove naming it,
+                            where OpenFOAM stops, refused by name
+  controlDict-executableBlock  lumpedPointMotion's `${_${FOAM_EXECUTABLE}};` and `#remove` in controlDict, the `_<solver>`
+                            block's deltaT 1, read on the dispatch's first read (argList.C:895-896). Wrong: deltaT 2
+  fvSolution-slashKeyword   an unquoted `a/b` keyword, whose word ends at the `/` (wordI.H:59-71): `a` holding `/ b ...`
+                            replaces an entry a (dictionary.C:640-660). replaced: a block after it replaces it in turn.
+                            Wrong: the blocks merged. before: `SIMPLE/consistent no;` before SIMPLE. Wrong: consistent
+                            no. after (SIMPLE, PIMPLE), schemes (divSchemes): left in the dictionary, refused by name
+  fvSolution-commentInString  `"relaxationFactors//equations/U" 0.5;` and `"divSchemes//div(phi,U)"` upwind: a `//` in a
+                            string is no comment (ISstream.C:909-990). Wrong: the file without them
+  zeroU-entryRepeat         0/U's inlet written twice (patchTwice), `#remove bottom` in boundaryField (removePatch) and
+                            `#default internalField` after internalField (defaultInternal), which OpenFOAM resolves as it
+                            reads: refused by name. twiceSame (inlet twice alike) and helper (a top-level `#remove _h`):
+                            read as written (guards). Wrong: inlet at 5 m/s
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -226,7 +251,15 @@ stands, and scopedKeyword goes red and scopedKeywordRefused reads on; BRAE_CONTR
 controlDict's directives as before, and entryDirective goes red; BRAE_CONTROL_DICT_BLOCK_TWICE_REFUSED=1 refuses a block
 written twice for `$name`, and blockTwice is refused; BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1 spends a one-entry mode on
 its `;`, and oneEntrySemicolon goes red; BRAE_CONTROL_DICT_CARET_UNREAD=1 leaves `$^name` as written, and
-caretReference goes red.
+caretReference goes red; BRAE_CONTROL_DICT_INCLUDE_SEMICOLON_SPENDS=1 spends a one-entry mode on a `;` before an
+#include, and oneEntryInclude goes red; BRAE_CONTROL_DICT_CONTROL_SCOPED_UNREAD=1 leaves controlDict's `a/b` keywords
+where they stand, and controlDict-scopedKeyword goes red; BRAE_CONTROL_DICT_INLINE_REFUSED=1 refuses controlDict's
+`${{ }}` and BRAE_CONTROL_DICT_REMOVE_REF_BROAD=1 any `$` after a #remove there, and refusalNarrowed's arms (and
+entryDirective's inline) are refused; BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE=1 leaves FOAM_EXECUTABLE unset for the
+dispatch's read, and controlDict-executableBlock is refused; BRAE_CONTROL_DICT_SLASH_KEY_FLAT=1 reads an unquoted `a/b`
+as one word, and slashKeyword goes red; BRAE_CONTROL_DICT_COMMENT_IN_STRING=1 takes a `//` in a string for a comment,
+and commentInString goes red; BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 reads a field file's repeats and directives as
+they stand, and entryRepeat's refusals read on.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -838,11 +871,17 @@ def b_scoped_keyword_refused(fx, base):
                      'the path runs through the value consistent')]
 
 
-def b_control_directive(fx, base):
-    """controlDict's #remove, #inputMode and one-entry modes, run as OpenFOAM reads (entryIO.C:193-212): deltaT 1.
-    Wrong: deltaT 2. Refused by name: an inline expression, and a `$` substitution under protect"""
+def control_base(fx):
+    """the fixture's controlDict written at run times, and the same with deltaT 2"""
     c = fixtures.control_dict(fx, 20, [20], 1).replace('writeControl timeStep;', 'writeControl runTime;')
-    wrong = one(c, 'deltaT 1;\n', 'deltaT 2;\n')
+    return c, one(c, 'deltaT 1;\n', 'deltaT 2;\n')
+
+
+def b_control_directive(fx, base):
+    """controlDict's #remove, #inputMode and one-entry modes, run as OpenFOAM reads (entryIO.C:193-212): deltaT 1, and
+    inline: `${{ 2/2 }}` evaluated (evalEntry.C:88-105). Wrong: deltaT 2. Refused by name: a `$` substitution under
+    protect"""
+    c, wrong = control_base(fx)
     arms = []
     for name, text in (('remove', 'deltaT 2;\n#remove deltaT\ndeltaT 1;\n'),
                        ('removeList', 'deltaT 2;\n#remove (startTime deltaT)\nstartTime 0;\ndeltaT 1;\n'),
@@ -850,8 +889,8 @@ def b_control_directive(fx, base):
                        ('protect', 'deltaT 1;\n#inputMode protect\ndeltaT 2;\n#inputMode merge\n'),
                        ('default', 'deltaT 1;\n#default deltaT 2;\n')):
         arms.append(system_arm(name, 'U', {'controlDict': one(c, 'deltaT 1;\n', text)}, {'controlDict': wrong}))
-    arms.append(refusal_arm('inline', {'controlDict': one(c, 'deltaT 1;\n', 'deltaT ${{ 2/2 }};\n')},
-                            r'`\$\{\{ 2/2 \}\}` is an inline expression'))
+    arms.append(system_arm('inline', 'U', {'controlDict': one(c, 'deltaT 1;\n', 'deltaT ${{ 2/2 }};\n')},
+                           {'controlDict': wrong}))
     arms.append(refusal_arm('protectSubstitution', {'controlDict': c + '_d { deltaT 2; }\n#inputMode protect\n$_d;\n'},
                             r'holds a `\$` substitution and an input mode other than merge'))
     return arms
@@ -920,6 +959,140 @@ def b_inline_expression_refused(fx, base):
             for name, expr in (('ratio', '$_r/2'), ('product', '$_r*0.5'), ('constant', '0.35*2'))]
 
 
+def b_one_entry_include(fx, base):
+    """`#default;` or `#overwrite ;` before an #include: the keyword read past the `;` (entryIO.C:40-54) is the
+    #include, which spends the mode and reads its file under the file's own (inputMode.C:139-145, includeEntry.C:
+    146-163). Wrong: the mode on the included file's first entry"""
+    v = solution(fx)
+    s = schemes(fx)
+    second = 'relaxationFactors { equations { U 0.5; } }\n'
+    alone = one(v, 'relaxationFactors { equations { U 0.9; ".*" 0.9; } }', second.strip())
+    return [system_arm('default', 'U', {'fvSolution': v + '#default;\n#include "fvSolutionExtra"\n',
+                                        'fvSolutionExtra': second}, {'fvSolution': v}),
+            system_arm('overwrite', 'k', {'fvSolution': v + '#overwrite ;\n#include "fvSolutionExtra"\n',
+                                          'fvSolutionExtra': second}, {'fvSolution': alone}),
+            system_arm('schemes', 'U', {'fvSchemes': s + '#default;\n#include "fvSchemesExtra"\n',
+                                        'fvSchemesExtra': second_block(fx)}, {'fvSchemes': s})]
+
+
+def b_control_one_entry_include(fx, base):
+    """controlDict's `deltaT 2;`, then `#default;` or `#warn;` and an #include holding `deltaT 1;`: the mode is spent on
+    the #include and the included deltaT merges in (entryIO.C:40-54, inputMode.C:139-185): deltaT 1. plain: `#default`
+    without the `;` (a guard). Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    extra = {'controlDictExtra': 'deltaT 1;\n'}
+    return [system_arm(name, 'U', dict(extra, controlDict=wrong + text + '#include "controlDictExtra"\n'),
+                       {'controlDict': wrong})
+            for name, text in (('default', '#default;\n'), ('warn', '#warn;\n'), ('plain', '#default '))]
+
+
+def b_control_scoped(fx, base):
+    """controlDict's keywords holding a `/` with no directive beside them. top: `"/deltaT" 1;` and relative:
+    `"./deltaT" 1;` after `deltaT 2;` replace it (entryIO.C:286-379, dictionarySearch.C:179-260). before: an unquoted
+    `deltaT/x 2;` before `deltaT 1;`, whose word ends at the `/` (wordI.H:59-71) and which deltaT replaces (a guard).
+    Wrong: deltaT 2. Refused by name: unquotedAfter, an unquoted `deltaT/x 2;` after deltaT, which leaves OpenFOAM's
+    deltaT `/ x 2`; reference, a `$deltaT` after `"/deltaT" 1;`, which brae substitutes before it reads the keyword"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
+    return [system_arm('top', 'U', at('deltaT 2;\n"/deltaT" 1;\n'), {'controlDict': wrong}),
+            system_arm('relative', 'U', at('deltaT 2;\n"./deltaT" 1;\n'), {'controlDict': wrong}),
+            system_arm('before', 'U', at('deltaT/x 2;\ndeltaT 1;\n'), {'controlDict': wrong}),
+            refusal_arm('unquotedAfter', at('deltaT 1;\ndeltaT/x 2;\n'),
+                        r"the keyword `deltaT/x`: OpenFOAM's word ends at the `/`"),
+            refusal_arm('reference', at('deltaT 2;\n"/deltaT" 1;\n_w $deltaT;\n'),
+                        r'a `\$` reference `\$deltaT` to what the keyword `"/deltaT"` writes')]
+
+
+def b_control_narrowed(fx, base):
+    """controlDict forms read as OpenFOAM reads them: removeOther, a `$` after a #remove naming an entry still there;
+    string, one inside a string; inline, inlineReference: `${{ expr }}` evaluated where its entry is read (evalEntry.C:
+    88-105), and inlineUnread, in an entry no solver reads. Wrong: deltaT 2. Refused by name: removed, removedPattern, a
+    `$` naming an entry a #remove before it took away, where OpenFOAM stops (removeEntry.C:54-87, primitiveEntry.C:
+    139-167)"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
+    return [system_arm('removeOther', 'U', at('_d 1;\n_x 1;\n#remove _x;\ndeltaT $_d;\n'), {'controlDict': wrong}),
+            system_arm('string', 'U', at('_x 1;\n#remove _x\ndeltaT 1;\n_s "$_x/a";\n'), {'controlDict': wrong}),
+            system_arm('inline', 'U', at('deltaT ${{ 3 - 2 }};\n'), {'controlDict': wrong}),
+            system_arm('inlineReference', 'U', at('_d 0.5;\ndeltaT ${{ 2*$_d }};\n'), {'controlDict': wrong}),
+            system_arm('inlineUnread', 'U', {'controlDict': c + '_n ${{ 2*5 }};\n'}, {'controlDict': wrong}),
+            refusal_arm('removed', at('_x 1;\n#remove _x\ndeltaT $_x;\n'),
+                        r'a `\$` reference `\$_x` after `#remove _x`, which names it'),
+            refusal_arm('removedPattern', at('_x 1;\n#remove "_.*"\ndeltaT ${_x};\n'),
+                        r'a `\$` reference `\$\{_x\}` after `#remove "_\.\*"`, which names it')]
+
+
+def b_control_executable(fx, base):
+    """lumpedPointMotion's `${_${FOAM_EXECUTABLE}};` and `#remove` in controlDict, read with the solver's name on the
+    first read (argList.C:895-896, entryIO.C:222-236): the `_<solver>` block's deltaT 1 over deltaT 2. Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    own = '_%s { deltaT 1; }\n${_${FOAM_EXECUTABLE}};\n#remove _%s\n' % (fx['app'], fx['app'])
+    return [system_arm('own', 'U', {'controlDict': wrong + own}, {'controlDict': wrong})]
+
+
+def b_slash_keyword(fx, base):
+    """an unquoted keyword holding a `/`: OpenFOAM's word ends at the `/` (wordI.H:59-71), and the word before it is a
+    primitive entry holding `/ ...` (ISstream.C:590), which replaces an entry of that name (dictionary.C:640-660).
+    replaced: a block written after it replaces it in turn, so the block before is gone. Wrong: the two blocks merged.
+    before (simpleFoam): `SIMPLE/consistent no;` before SIMPLE, which replaces it. Wrong: consistent no. Refused by name:
+    one no later entry replaces, OpenFOAM's entry a `/ ...` where a block belongs (simpleFoam SIMPLE and divSchemes,
+    pimpleFoam PIMPLE)"""
+    v = solution(fx)
+    said = r"the keyword `%s`: OpenFOAM's word ends at the `/`"
+    if fx['transient']:
+        later = 'PIMPLE { nOuterCorrectors 1; nNonOrthogonalCorrectors 0; pRefCell 0; pRefValue 0; }\n'
+        return [system_arm('replaced', 'U', {'fvSolution': v + 'PIMPLE/x 1;\n' + later}, {'fvSolution': v + later}),
+                refusal_arm('after', {'fvSolution': v + 'PIMPLE/nCorrectors 1;\n'}, said % 'PIMPLE/nCorrectors')]
+    line = 'relaxationFactors { equations { U 0.9; ".*" 0.9; } }'
+    first = one(v, line, 'relaxationFactors { fields { p 0.9; } equations { U 0.9; ".*" 0.9; } }')
+    stable = one(v, line, 'relaxationFactors { fields { p 0.3; } equations { U 0.7; ".*" 0.9; } }')
+    return [system_arm('replaced', 'U', {'fvSolution': first + 'relaxationFactors/x 1;\n' + line + '\n'},
+                       {'fvSolution': first + line + '\n'}),
+            system_arm('before', 'U', {'fvSolution': one(stable, 'SIMPLE {', 'SIMPLE/consistent no;\nSIMPLE {')},
+                       {'fvSolution': one(stable, 'consistent yes;', 'consistent no;')}),
+            refusal_arm('after', {'fvSolution': stable + 'SIMPLE/consistent no;\n'}, said % 'SIMPLE/consistent'),
+            refusal_arm('schemes', {'fvSchemes': schemes(fx) + 'divSchemes/x none;\n'}, said % 'divSchemes/x')]
+
+
+def b_comment_in_string(fx, base):
+    """a `//` inside a quoted keyword is no comment (ISstream.C:909-990): `"relaxationFactors//equations/U" 0.5;` and
+    `"divSchemes//div(phi,U)"` upwind write the entries at those paths (dictionarySearch.C:179-260). Wrong: the file
+    without them"""
+    v = solution(fx)
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    return [system_arm('relax', 'U', {'fvSolution': v + '"relaxationFactors//equations/U" 0.5;\n'}, {'fvSolution': v}),
+            system_arm('div', 'U', {'fvSchemes': s + '"divSchemes//%s" %s;\n' % (key, up)}, {'fvSchemes': s})]
+
+
+def b_field_entries(fx, base):
+    """0/U's repeats and entry directives, which OpenFOAM resolves as it reads and brae's field reader does not, refused
+    by name: patchTwice, inlet written twice, the second at 5 m/s, which OpenFOAM merges in (dictionary.C:806-848);
+    removePatch, `#remove bottom` in boundaryField and bottom written again; defaultInternal, `#default internalField`
+    after internalField, which OpenFOAM keeps out (inputMode.C:139-145). Read as written (guards: develop reads both so):
+    twiceSame, inlet written twice alike; helper, a top-level `#remove` of an entry no reader takes. Wrong: inlet at
+    5 m/s"""
+    u = base['U']
+    inlet = u['patches']['inlet']
+    half = inlet.replace('(10.0 0 0)', '(5.0 0 0)')
+    if half == inlet:
+        raise SystemExit('rows_dictdup: the fixture\'s inlet has no (10.0 0 0)')
+    slow = [('U', 'inlet', half)]
+    twice = rows.arm('patchTwice', 'U', 'inlet', [('U', 'inlet', inlet + ' }\n    inlet\n    { ' + half)], slow)
+    twice['refused'] = r'boundaryField/inlet written twice'
+    removed = rows.arm('removePatch', 'U', 'bottom',
+                       [('U', 'bottom', 'type slip;'),
+                        ('U', 'frontAndBack', 'type empty; }\n    #remove bottom\n    bottom\n    { type noSlip;')], slow)
+    removed['refused'] = r'`#remove` in boundaryField'
+    dflt = rows.arm('defaultInternal', 'U', None, [], slow)
+    dflt['internal'] = {'U': u['internal'] + ';\n#default internalField uniform (5.0 0 0)'}
+    dflt['refused'] = r'`#default` and `internalField` written twice'
+    same = rows.arm('twiceSame', 'U', 'inlet', [('U', 'inlet', inlet + ' }\n    inlet\n    { ' + inlet)], slow)
+    helper = rows.arm('helper', 'U', None, [], slow)
+    helper['internal'] = {'U': u['internal'] + ';\n_h 1;\n#remove _h'}
+    return [twice, removed, dflt, same, helper]
+
+
 TYPES = {
     'fvSchemes-repeatedBlock': ('any', b_repeated_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                                 False),
@@ -951,4 +1124,12 @@ TYPES = {
     'fvSolution-blockTwice': ('any', b_block_twice, 'simpleFoam', False),
     'fvSolution-oneEntrySemicolon': ('any', b_one_entry_semicolon, 'simpleFoam', False),
     'fvSolution-caretReference': ('any', b_caret_reference, 'simpleFoam', False),
+    'fvSolution-oneEntryInclude': ('any', b_one_entry_include, 'simpleFoam', False),
+    'controlDict-oneEntryInclude': ('any', b_control_one_entry_include, 'simpleFoam', False),
+    'controlDict-scopedKeyword': ('any', b_control_scoped, 'simpleFoam', False),
+    'controlDict-refusalNarrowed': ('any', b_control_narrowed, 'simpleFoam', False),
+    'controlDict-executableBlock': ('any', b_control_executable, 'simpleFoam', False),
+    'fvSolution-slashKeyword': ('any', b_slash_keyword, 'simpleFoam pimpleFoam', False),
+    'fvSolution-commentInString': ('any', b_comment_in_string, 'simpleFoam', False),
+    'zeroU-entryRepeat': ('any', b_field_entries, 'simpleFoam', False),
 }

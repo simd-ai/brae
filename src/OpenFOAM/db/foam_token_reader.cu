@@ -493,7 +493,10 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 }
             }
         }
-        if (!std::isspace(static_cast<unsigned char>(text[i])))
+        // the keyword after a one-entry word is read past any `;` (entryIO.C:40-54)
+        if (!std::isspace(static_cast<unsigned char>(text[i]))
+            && (text[i] != ';' || dictControl("BRAE_CONTROL_DICT_INCLUDE_SEMICOLON_SPENDS",
+                                              "a `;` between a one-entry mode and an #include spends the mode")))
         {
             oneEntries.clear();
         }
@@ -514,11 +517,19 @@ std::string stripComments(const std::string& s)
     std::string out;
     out.reserve(s.size());
     enum { CODE, LINE, BLOCK } st = CODE;
+    // a `//` in a string is no comment (ISstream.C:909-990)
+    const bool stringsStripped = s.find('"') == std::string::npos || dictCommentInString();
     for (std::size_t i = 0; i < s.size(); ++i)
     {
         const char c = s[i];
         const char d = (i + 1 < s.size()) ? s[i + 1] : '\0';
-        if (st == CODE)
+        if (st == CODE && c == '"' && !stringsStripped)
+        {
+            const std::size_t e = quotedStringEnd(s, i);
+            out.append(s, i, e - i);
+            i = e - 1;
+        }
+        else if (st == CODE)
         {
             if (c == '/' && d == '/') { st = LINE;  ++i; }
             else if (c == '/' && d == '*') { st = BLOCK; ++i; }
@@ -970,6 +981,7 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    if (control) txt = controlInlineExpressions(txt);
     if (control) refuseControlDictForms(txt, path);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then

@@ -103,6 +103,13 @@ public:
     // the `(` of such a list: for a writer that echoes a dictionary's text, which would otherwise echo the
     // written-out form where OpenFOAM's file holds `N{v}`.
     bool               uniformListAt() const;
+    // the cursor, and the tokens from `from` to it
+    std::size_t              position() const { return pos_; }
+    std::vector<std::string> tokensFrom(std::size_t from) const
+    {
+        return std::vector<std::string>(toks_.begin() + static_cast<std::ptrdiff_t>(std::min(from, pos_)),
+                                        toks_.begin() + static_cast<std::ptrdiff_t>(pos_));
+    }
 
 private:
     std::vector<std::string> toks_;
