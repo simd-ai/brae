@@ -8,6 +8,7 @@ left it. Wrong: each outlet fixed at that value.
                       outflow from the first pEqn on
   inletOutlet-transitionValueFlipLM  the flip with `value` the inletValue, off the cells
   inletOutlet-transitionValueFlipSkewLM, inletOutlet-transitionOutflowSkewLM  the two on the sheared channel
+  inletOutlet-transitionValueSkewLM  `value` the inletValue, every face outflow from the start, on the sheared channel
   inletOutlet-transitionRestartLM  the first row restarted from each code's own write
   freestream-transitionOutletLM, freestream-transitionOutletFlipLM  freestream at the outlet, no `value`, from the start
                       and from the flip
@@ -76,6 +77,11 @@ def b_io_value_flip_skew(fx, base):
     return b_io_value_flip(fx, base), {'geometry': 'skew'}
 
 
+def b_io_value_skew(fx, base):
+    """the outlet inletOutlet, its `value` the inletValue, every face outflow, on the sheared channel. Wrong: fixed"""
+    return outlet_arms(io_value), {'geometry': 'skew'}
+
+
 def b_io_outflow_skew(fx, base):
     """b_io_outflow on the sheared channel. Wrong: fixed"""
     return b_io_outflow(fx, base), {'geometry': 'skew'}
@@ -109,6 +115,7 @@ TYPES = {
     'inletOutlet-transitionValueFlipLM': ('ras', rows_lm.under_lm(b_io_value_flip), SP, False),
     'inletOutlet-transitionValueFlipSkewLM': ('ras', rows_lm.under_lm(b_io_value_flip_skew), SP, False),
     'inletOutlet-transitionOutflowSkewLM': ('ras', rows_lm.under_lm(b_io_outflow_skew), SP, False),
+    'inletOutlet-transitionValueSkewLM': ('ras', rows_lm.under_lm(b_io_value_skew), SP, False),
     'inletOutlet-transitionRestartLM': ('ras', rows_lm.under_lm(b_io_outflow), SP, True),
     'freestream-transitionOutletLM': ('ras', rows_lm.under_lm(b_freestream), SP, False),
     'freestream-transitionOutletFlipLM': ('ras', rows_lm.under_lm(b_freestream_flip), SP, False),
