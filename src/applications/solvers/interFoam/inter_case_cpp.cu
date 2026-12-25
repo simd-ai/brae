@@ -40,7 +40,8 @@ namespace interFoam {
 void pushFluxToPatches(
     InterFields& f,
     const std::vector<FvPatch>& patches,
-    bool uCoefficientsKept)
+    bool uCoefficientsKept,
+    bool uUntold)
 {
     // rhoPhi does not exist yet at the first call, from buildInterFields before the mixture is built;
     // nothing reads a flux that early, and the call that closes buildInterFields hands it over
@@ -59,7 +60,7 @@ void pushFluxToPatches(
         // (inter_velocity_updates_cpp.cuh); its updateFromFlux has no cells and refuses
         const bool parSlip = dynamic_cast<const PressureInletOutletParSlipVelocityPatchField*>(f.U.boundary[pi].get())
                           != nullptr;
-        const bool tellU = !parSlip && (!uCoefficientsKept || f.U.boundary[pi]->updateCoeffsEvaluates());
+        const bool tellU = !uUntold && !parSlip && (!uCoefficientsKept || f.U.boundary[pi]->updateCoeffsEvaluates());
         if (const std::vector<scalar>* q = tellU ? fluxFor(f.U.boundary[pi]->fluxName()) : nullptr)
         {
             f.U.boundary[pi]->updateFromFlux(*q);
@@ -2320,7 +2321,24 @@ InterFields buildInterFields(const std::string&          caseDir,
         std::printf("CONTROL BRAE_CONTROL_INTER_VALIDATE_U_TOLD INJECTED: U's patches learn phi before validate()\n");
         std::fflush(stdout);
     }
-    pushFluxToPatches(f, patches, /*uCoefficientsKept=*/!uToldEarly);
+    // ...nor one whose updateCoeffs evaluates: vf Zero till then (pressureInletOutletVelocityFvPatchVectorField.C:99,
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:78). CONTROL BRAE_CONTROL_INTER_VALIDATE_EVALUATING_U_TOLD=1
+    static const bool evalToldEarly = std::getenv("BRAE_CONTROL_INTER_VALIDATE_EVALUATING_U_TOLD") != nullptr;
+    if (evalToldEarly && !uToldEarly)
+    {
+        for (std::size_t pi = 0; pi < patches.size() && pi < f.U.boundary.size(); ++pi)
+        {
+            if (f.U.boundary[pi]->updateCoeffsEvaluates())
+            {
+                std::printf("CONTROL BRAE_CONTROL_INTER_VALIDATE_EVALUATING_U_TOLD INJECTED: U's patches whose "
+                            "updateCoeffs evaluates learn phi before validate(); this run's numbers are deliberately "
+                            "wrong\n");
+                std::fflush(stdout);
+                break;
+            }
+        }
+    }
+    pushFluxToPatches(f, patches, /*uCoefficientsKept=*/!uToldEarly, /*uUntold=*/!uToldEarly && !evalToldEarly);
 
     // --- the mixture --------------------------------------------------------------------------
     // 2: rho from the RAW alpha, mu and nu from the CLAMPED one -- see two_phase_mixture_cpp.cuh.

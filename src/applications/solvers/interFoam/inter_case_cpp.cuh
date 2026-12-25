@@ -434,10 +434,12 @@ GeometricField<scalar> rhoWithPatchValues(
 //     atmosphere and nCorrectors 1 (the lagged evaluate is then the step's last), kOmegaSST, 20 steps
 //     of 0.01: UEqn.A 3.2e-02 in the atmosphere cells at step 2 (5e-10 elsewhere), U 2.7e-05 and
 //     nut 2.4e-03 against OpenFOAM; the laminar twin, whose closure reads nothing, 8.9e-12.
+// `uUntold`: no U patch is told, for the push before validate(), where no updateCoeffs of U's has run.
 void pushFluxToPatches(
     InterFields& f,
     const std::vector<FvPatch>& patches,
-    bool uCoefficientsKept = false);
+    bool uCoefficientsKept = false,
+    bool uUntold = false);
 
 // ...and the phase field's stored patch values, to the conditions that look ALPHA up (the two
 // permeable-wall ones). pushFluxToPatches ends with it; call it again after any evaluate of alpha's
