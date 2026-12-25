@@ -16,6 +16,8 @@
 #include "nut_wall_function.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace brae {
@@ -658,6 +660,40 @@ void deviceNutSABoundary(const DeviceBuffer<scalar>& nuTildaB, const DeviceBuffe
     saNutFaceKernel<<<nBlocks(n), TPB>>>(n, nuTildaB.data(), nuFace ? nuFace->data() : nullptr,
                                          nu, Cv1, nutB.data());
     cudaCheck(cudaGetLastError(), "SA correctNut (boundary)");
+}
+
+namespace {
+// 1 the face's fixed value, 2 its cell, 3 the ref on an inflow face and the cell elsewhere (1 - pos0(phi))
+__global__
+void saNutPatchKernel(int n, const label* __restrict__ mode, const scalar* __restrict__ ref,
+                      const label* __restrict__ faceCell, const scalar* __restrict__ nutCell,
+                      const scalar* __restrict__ phiB, scalar* __restrict__ nutB)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label m = mode[i];
+    if (m == 1 || (m == 3 && phiB[i] < scalar(0))) nutB[i] = ref[i];
+    else if (m == 2 || m == 3) nutB[i] = nutCell[faceCell[i]];
+}
+} // namespace
+
+void deviceNutSAPatches(const DeviceBuffer<label>& mode, const DeviceBuffer<scalar>& ref,
+                        const DeviceBuffer<label>& faceCell, const DeviceBuffer<scalar>& nutCell,
+                        const DeviceBuffer<scalar>& phiB, DeviceBuffer<scalar>& nutB)
+{
+    const int n = static_cast<int>(nutB.size());
+    if (n == 0) return;
+    if (mode.size() != nutB.size() || ref.size() != nutB.size() || faceCell.size() != nutB.size()
+        || phiB.size() != nutB.size())
+    {
+        throw std::logic_error("deviceNutSAPatches: " + std::to_string(nutB.size()) + " boundary faces, but "
+                               + std::to_string(mode.size()) + " modes, " + std::to_string(ref.size()) + " refs, "
+                               + std::to_string(faceCell.size()) + " cells and " + std::to_string(phiB.size())
+                               + " fluxes");
+    }
+    saNutPatchKernel<<<nBlocks(n), TPB>>>(n, mode.data(), ref.data(), faceCell.data(), nutCell.data(), phiB.data(),
+                                          nutB.data());
+    cudaCheck(cudaGetLastError(), "SA nut patch conditions");
 }
 
 void deviceNutSA(const DeviceBuffer<scalar>& nuTilda, scalar nu, scalar Cv1, DeviceBuffer<scalar>& nut)

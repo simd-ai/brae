@@ -6,6 +6,7 @@
 // Sufficient for reading controlDict / fvSolution / transportProperties / turbulenceProperties.
 #include "foam_token_reader.cuh"
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -224,6 +225,26 @@ struct FoamDict
         return out.empty() ? def : out;
     }
 };
+
+// A function object's `enabled`, read as a Switch (functionObjectList.C:1047), so `none` is false too.
+// CONTROL BRAE_CONTROL_FO_ENABLED_WORDS=1: false only for false, no, off, n and f, as before
+inline bool functionObjectEnabled(const FoamDict& d)
+{
+    if (std::getenv("BRAE_CONTROL_FO_ENABLED_WORDS"))
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_FO_ENABLED_WORDS INJECTED: a function object's `enabled` is false for five "
+                        "words only; this run is deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        const std::string on = d.wordOr("enabled", "true");
+        return !(on == "false" || on == "no" || on == "off" || on == "n" || on == "f");
+    }
+    return d.switchOr("enabled", true);
+}
 
 // Parse a dict body from the token cursor. `top` = file top level (read to EOF); else read to '}'.
 inline FoamDict parseDictBody(TokenStream& ts, bool top)

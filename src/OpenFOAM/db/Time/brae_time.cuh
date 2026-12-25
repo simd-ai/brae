@@ -234,7 +234,7 @@ public:
         {
             const std::string type = s.second.wordOr("type", "");
             const std::string enabled = s.second.wordOr("enabled", "true");
-            if (enabled == "false" || enabled == "no" || enabled == "off" || enabled == "n" || enabled == "f")
+            if (!functionObjectEnabled(s.second))
             {
                 noticeApplied("functions/" + s.first, "enabled " + enabled + ": not constructed, as OpenFOAM does not construct it");
                 continue;

@@ -1195,6 +1195,11 @@ void deviceNutSA(const DeviceBuffer<scalar>& nuTilda, scalar nu, scalar Cv1, Dev
 // per-face nu (mu/rho) on a compressible mesh; nullptr uses the uniform nu.
 void deviceNutSABoundary(const DeviceBuffer<scalar>& nuTildaB, const DeviceBuffer<scalar>* nuFace,
                          scalar nu, scalar Cv1, DeviceBuffer<scalar>& nutB);
+// ...and then the patch's own condition (correctBoundaryConditions, SpalartAllmarasBase.C:166-167), per face mode: 0
+// calculated, keeps the assignment; 1 fixedValue, its ref; 2 zeroGradient, the cell; 3 inletOutlet, the ref on inflow
+void deviceNutSAPatches(const DeviceBuffer<label>& mode, const DeviceBuffer<scalar>& ref,
+                        const DeviceBuffer<label>& faceCell, const DeviceBuffer<scalar>& nutCell,
+                        const DeviceBuffer<scalar>& phiB, DeviceBuffer<scalar>& nutB);
 // ZDES2020 shielding fd from its eight input fields (unit-test/DES hook; the solver path builds the two
 // gradients itself inside deviceSpalartAllmarasCorrect).
 void deviceSAZdesFd(int nC, const DeviceBuffer<scalar>& y, const DeviceBuffer<scalar>& gradU,

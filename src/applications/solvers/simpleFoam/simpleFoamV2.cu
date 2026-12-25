@@ -715,10 +715,12 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     const bool oiInflowRefused = std::getenv("BRAE_CONTROL_V2_OI_INFLOW_REFUSED") != nullptr;
     // CONTROL BRAE_CONTROL_V2_PIOV_BY_CLASS=1: pressureInletOutletVelocity refused whatever its flux
     const bool piovByClass = std::getenv("BRAE_CONTROL_V2_PIOV_BY_CLASS") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_SST_IO_BY_CLASS=1: U's inletOutlet refused under the SST at its inletValue too
+    const bool sstIoByClass = std::getenv("BRAE_CONTROL_V2_SST_IO_BY_CLASS") != nullptr;
     for (const char* c : {"BRAE_CONTROL_V2_REFUSAL_EXACT_KEY", "BRAE_CONTROL_V2_START_BY_PRESENCE",
                           "BRAE_CONTROL_V2_REFUSE_U_RELAX_ZERO", "BRAE_CONTROL_V2_REFUSE_LOWRE",
                           "BRAE_CONTROL_V2_ABL_BY_CLASS", "BRAE_CONTROL_V2_OI_INFLOW_REFUSED",
-                          "BRAE_CONTROL_V2_PIOV_BY_CLASS"})
+                          "BRAE_CONTROL_V2_PIOV_BY_CLASS", "BRAE_CONTROL_V2_SST_IO_BY_CLASS"})
     {
         if (std::getenv(c))
         {
@@ -777,8 +779,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
         for (const auto& s : fns->subs)
         {
             const std::string type = s.second.wordOr("type", "");
-            const std::string on = s.second.wordOr("enabled", "true");
-            if (on == "false" || on == "no" || on == "off" || on == "n" || on == "f")
+            if (!functionObjectEnabled(s.second))
             {
                 continue;
             }
@@ -859,10 +860,11 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
                 refuse("U", p.name, t, " starting off its cells, where OpenFOAM's first flux takes that start and this "
                                        "driver's does not");
             }
-            // under the SST it runs off OpenFOAM at its cells too (p 1.9e-04 at step 20 on the bc rows' channel)
-            else if (sst && t == "inletOutlet")
+            // under the SST a start at its cells but off its inletValue runs off OpenFOAM too (1.9e-04 at step 20)
+            else if (sst && t == "inletOutlet" && (sstIoByClass || v2StartOff(fd, b, p, true, true, false)))
             {
-                refuse("U", p.name, t, " under " + model + ", which this driver runs off OpenFOAM");
+                refuse("U", p.name, t, " under " + model + ", which this driver runs off OpenFOAM starting off its "
+                                       "inletValue or its cells");
             }
             // valueFraction 0 at construction (inletOutletFvPatchField.C:79), which phi's first flux reads (createPhi.H)
             else if (t == "inletOutlet" && v2StartOff(fd, b, p, true, false, false))
@@ -884,7 +886,7 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
     }
 
     // the atmospheric inlets run only where the bc rows measured this driver on OpenFOAM (kEpsilon, kOmegaSST,
-    // laminar): the start of U's beside an epsilon one, U's under kOmegaSST, k's or omega's at initABL false are off it
+    // laminar): U's beside an epsilon one, U's under kOmegaSST, k's or omega's at initABL false under it are off
     if (fileExists(dir + "U"))
     {
         const FieldData<vector> ufd = readField<vector>(dir + "U");
@@ -931,7 +933,8 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             {
                 refuse("U", p.name, typeOf(*ue), off + " under " + model);
             }
-            else if (uA && ((kA && !ke->ablInit) || (sA && !(kA && ke->ablInit && !se->ablInit))))
+            // beside epsilon's at false and k's at true too: 1.2e-03 off with epsilon's value 10 times the inlet's
+            else if (uA && ((kA && !ke->ablInit) || sA))
             {
                 const bool byK = kA && !ke->ablInit;
                 refuse("U", p.name, typeOf(*ue), off + " beside " + (byK ? std::string("k") : second) + "'s `"
@@ -941,9 +944,10 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             {
                 refuse("k", p.name, typeOf(*ke), off + init(false) + " under " + model);
             }
-            if (sst && sA && !se->ablInit && kA)
+            // with k's or alone: 1.4e-07 off with omega's value a hundredth of the inlet's
+            if (sst && sA && !se->ablInit)
             {
-                refuse(second, p.name, typeOf(*se), off + init(false) + " beside k's `" + typeOf(*ke) + "`");
+                refuse(second, p.name, typeOf(*se), off + init(false) + " under " + model);
             }
         }
     }
@@ -1087,6 +1091,15 @@ void refuseV2Unvalidated(const std::string& caseDir, const PrimitiveMesh& m, con
             {
                 refuse("nut", p.name, t, " on a wall under SpalartAllmaras with a value or nuTilda off zero, which "
                                      "OpenFOAM keeps and this driver replaces with nuTilda*fv1");
+            }
+            // off a wall this driver evaluates these after the assignment (deviceNutSAPatches), freestream on its
+            // freestreamValue only (freestreamFvPatchField.C:59-71)
+            else if (sa && p.type != "wall" && t != "calculated" && t != "fixedValue" && t != "zeroGradient"
+                     && t != "symmetry" && t != "symmetryPlane" && t != "empty" && t != "inletOutlet"
+                     && !(t == "freestream" && e->inletKey == "freestreamValue"))
+            {
+                refuse("nut", p.name, t, " under SpalartAllmaras, whose condition after the nut = nuTilda*fv1 assignment "
+                                     "this driver does not evaluate");
             }
         }
     }
@@ -1958,6 +1971,12 @@ int runSimpleFoamV2(const std::string& caseDir)
     // SA's nut = nuTilda*fv1 field assignment, kept apart from nb so nb can carry the previous wall nut
     // into the Spalding warm start.
     DeviceBuffer<scalar> saNutAssigned;
+    // SpalartAllmaras: the mode and ref of each face's own nut condition off a wall (deviceNutSAPatches)
+    DeviceBuffer<label> saNutMode;
+    DeviceBuffer<scalar> saNutRef;
+    bool saNutOwn = false;
+    // CONTROL BRAE_CONTROL_V2_SA_NUT_HELD=1: with no Spalding wall the boundary nut stays as read, as before
+    const bool saNutHeld = std::getenv("BRAE_CONTROL_V2_SA_NUT_HELD") != nullptr;
     auto refreshBoundaryNut = [&]()
     {
         if (keNut)
@@ -2058,6 +2077,15 @@ int runSimpleFoamV2(const std::string& caseDir)
             DeviceBuffer<scalar> ntB;
             deviceBCValue(dbK, dK, ntB);
             deviceNutSABoundary(ntB, nullptr, nu, saCoeffs.Cv1, saNutAssigned);
+            if (saNutOwn)
+            {
+                deviceNutSAPatches(saNutMode, saNutRef, dbK.faceCell, dNut, gf.phiBnd, saNutAssigned);
+            }
+            // with no Spalding wall nothing below writes nb, which held the nut as read (1.0 off on the outlet)
+            if (!hasSpaldingWall && !saNutHeld)
+            {
+                deviceCopy(nb, saNutAssigned);
+            }
         }
 
         // ...and THEN correctBoundaryConditions(): correctNut writes nut_ = nuTilda*fv1, and nuTilda is
@@ -2227,6 +2255,46 @@ int runSimpleFoamV2(const std::string& caseDir)
         refuseFrozenPerStepBC(nutFd, "nut", "simpleFoamV2", false);
         refuseFrozenExpressionBC(nutFd, "nut", "simpleFoamV2");
         nutF = buildField<scalar>(nutFd, fvp, nC);
+        // SpalartAllmaras assigns nut = nuTilda*fv1, then evaluates each patch's condition (SpalartAllmarasBase.C:166-167):
+        // off a wall, fixedValue's value, zeroGradient's cell, and inletOutlet's or freestream's ref on an inflow face
+        if (saModel)
+        {
+            // CONTROL BRAE_CONTROL_V2_SA_NUT_ASSIGNED=1: every face keeps the assignment, as before
+            const bool assignedOnly = std::getenv("BRAE_CONTROL_V2_SA_NUT_ASSIGNED") != nullptr;
+            if (assignedOnly)
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_SA_NUT_ASSIGNED INJECTED: SpalartAllmaras' nut patches keep "
+                            "nuTilda*fv1 whatever their condition; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            if (saNutHeld)
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_SA_NUT_HELD INJECTED: with no Spalding wall SpalartAllmaras' "
+                            "boundary nut stays as read; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            std::vector<label> md;
+            std::vector<scalar> rf;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                const PatchFieldData<scalar>* e = fvp[pi].type == "wall" ? nullptr : findPatchEntry(nutFd.boundary, fvp[pi]);
+                const std::string t = !e ? std::string() : e->genericType.empty() ? e->type : e->genericType;
+                const label m = assignedOnly ? 0 : t == "fixedValue" ? 1
+                                : (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane") ? 2
+                                : (t == "inletOutlet" || t == "freestream") ? 3 : 0;
+                const std::vector<scalar> v = m == 1 ? nutF.boundary[pi]->value()
+                                              : m == 3 ? nutF.boundary[pi]->refValues() : std::vector<scalar>{};
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    md.push_back(m);
+                    rf.push_back(i < static_cast<label>(v.size()) ? v[static_cast<std::size_t>(i)] : scalar(0));
+                    saNutOwn = saNutOwn || m != 0;
+                }
+            }
+            saNutMode.copyFrom(md);
+            saNutRef.copyFrom(rf);
+        }
         // atmNutkWallFunction: the ATMOSPHERIC rough-wall nut, nut = nu*(y+*kappa/log(max(Edash,1+1e-4)) - 1)
         // with Edash built from the surface roughness z0. Running it as the smooth nutkWallFunction is not a
         // small error on a terrain case -- z0 IS the terrain, and the whole boundary layer hangs off it.
