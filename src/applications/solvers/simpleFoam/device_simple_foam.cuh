@@ -2596,10 +2596,14 @@ private:
     bool heldStartPrevIterPending_ = false;   // p's held faces, until the first prevIter store (heldStartPrevIter)
     // holdEnergyStart's faces, released after the first energy solve
     std::vector<label> heldEnergyIdx_;
-    // ...and, under the liquid, T as read on those whose T_b the liquid kernel takes as fixed (holdLiquidTStart)
+    // ...T as read on them (heldTStart_ on heldTStartMask_), and under the liquid the mask of those whose T_b the liquid
+    // kernel takes as fixed (holdLiquidTStart)
+    DeviceBuffer<label>  heldTStartMask_;
+    DeviceBuffer<scalar> heldTStart_;
     DeviceBuffer<label>  liquidTStartMask_;
-    DeviceBuffer<scalar> liquidTStart_;
     void holdLiquidTStart(DeviceBuffer<scalar>& TBnd) const;
+    // every held face's T as read, until the first energy solve
+    void holdHeldTStart(DeviceBuffer<scalar>& TBnd) const;
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
     // (GeometricField::relax assigns the boundary too, `operator==(prevIter() + alpha*(*this - prevIter()))`).
     // The momentum assembly's grad(p) and the velocity correction's read it. pbPrev_ is prevIter()'s, taken

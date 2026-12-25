@@ -15319,22 +15319,44 @@ SimplecSnGrad simplecSnGrad(
         dbHe_.ioStored.copyFrom(st);
         dbHe_.ioFresh.copyFrom(fr);
         heldEnergyIdx_ = idx;
+        if (THeld.size() != idx.size())
+        {
+            return;
+        }
+        // T as read on every held face, what T's patch stores until the first EEqn's evaluate (holdHeldTStart)
+        std::vector<label> all(n, 0);
+        std::vector<scalar> t(n, 0);
+        for (std::size_t i = 0; i < idx.size(); ++i)
+        {
+            const std::size_t j = static_cast<std::size_t>(idx[i]);
+            all[j] = 1;
+            t[j] = THeld[i];
+        }
+        heldTStartMask_.copyFrom(all);
+        heldTStart_.copyFrom(t);
         // the liquid takes T_b = TFix on a fixed-type face (TBoundaryLiquidK), where inletOutlet and outletInlet T keep
         // their stored value until the first EEqn's evaluate (heRhoThermo.C:112): those faces take THeld until then
-        if (tc_.model == ThermoModel::liquidH2O && THeld.size() == idx.size() && TFixMask_.size() == n)
+        if (tc_.model == ThermoModel::liquidH2O && TFixMask_.size() == n)
         {
             const std::vector<label> fix = TFixMask_.host();
             std::vector<label> m(n, 0);
-            std::vector<scalar> t(n, 0);
-            for (std::size_t i = 0; i < idx.size(); ++i)
+            for (const label j : idx)
             {
-                const std::size_t j = static_cast<std::size_t>(idx[i]);
-                m[j] = fix[j];
-                t[j] = THeld[i];
+                m[static_cast<std::size_t>(j)] = fix[static_cast<std::size_t>(j)];
             }
             liquidTStartMask_.copyFrom(m);
-            liquidTStart_.copyFrom(t);
         }
+    }
+
+    void DeviceSimpleSolver::holdHeldTStart(DeviceBuffer<scalar>& TBnd) const
+    {
+        if (heldEnergyIdx_.empty() || heldTStartMask_.size() != TBnd.size())
+        {
+            return;
+        }
+        const int n = static_cast<int>(TBnd.size());
+        takeMaskedK<<<nBlocks(n), TPB>>>(n, heldTStartMask_.data(), heldTStart_.data(), TBnd.data());
+        cudaCheck(cudaGetLastError(), "holdHeldTStart");
     }
 
     // CONTROL BRAE_CONTROL_RHO_LIQUID_T_START_FIXED=1: the liquid's inletOutlet and outletInlet T start at TFix
@@ -15355,7 +15377,7 @@ SimplecSnGrad simplecSnGrad(
             return;
         }
         const int n = static_cast<int>(TBnd.size());
-        takeMaskedK<<<nBlocks(n), TPB>>>(n, liquidTStartMask_.data(), liquidTStart_.data(), TBnd.data());
+        takeMaskedK<<<nBlocks(n), TPB>>>(n, liquidTStartMask_.data(), heldTStart_.data(), TBnd.data());
         cudaCheck(cudaGetLastError(), "holdLiquidTStart");
     }
 
@@ -17052,10 +17074,9 @@ SimplecSnGrad simplecSnGrad(
     // reaches it: the EEqn's fvMatrix constructor, through fixedEnergy's Tw.evaluate() (fixedEnergyFvPatchScalarField.C:
     // 105-109), once an iteration as the expressions above. With the outlet's net flux above SMALL, the flux-weighted mean
     // of the outlet's T values plus Q/(gSum(phi)*gAverage(Cp)), clamped to [TMin, TMax]; otherwise the area-weighted mean.
-    // The outlet's T values are the last thermo.correct()'s (heThermo::calculate sets a non-fixed T_b from he_b), the flux
-    // the solver's own, a mass flux; Q a constant, so Q(average) is Q. Sums in face order as gSum's. CONTROL
-    // BRAE_CONTROL_HEAT_ADDITION_FROZEN=1: never updated, the file's `value` held (the fail-proof of its rows,
-    // tests/bc_rows/rows_map.py)
+    // The outlet's T values are its patch's as they stand there (below), the flux the solver's own, a mass flux; Q a
+    // constant, so Q(average) is Q. Sums in face order as gSum's. CONTROL BRAE_CONTROL_HEAT_ADDITION_FROZEN=1: never
+    // updated, the file's `value` held (the fail-proof of its rows, tests/bc_rows/rows_map.py)
     void DeviceSimpleSolver::updateTHeatAddition()
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_HEAT_ADDITION_FROZEN") != nullptr;
@@ -17063,9 +17084,28 @@ SimplecSnGrad simplecSnGrad(
         {
             return;
         }
-        DeviceBuffer<scalar> Tb;
-        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
-        // a mixed-family outlet T keeps what the last EEqn's Tw.evaluate() gave it (heRhoThermo.C:112), as TBnd_ does.
+        // CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_ORDER_IGNORED=1: every outlet's T held, whatever its patch order
+        static const bool orderIgnored = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_HEAT_ADDITION_T_ORDER_IGNORED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_ORDER_IGNORED INJECTED: the heat addition reads "
+                            "every outlet's T held, whatever its patch order; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        // CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIRST_READ=1: before the first EEqn the outlet's T read as before
+        static const bool firstReadOld = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIRST_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIRST_READ INJECTED: before the first EEqn the heat "
+                            "addition reads the outlet's T as before; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
         // CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_UNHELD=1: the outlet's T from the solved energy, as before
         static const bool unheld = [] {
             const bool c = std::getenv("BRAE_CONTROL_RHO_HEAT_ADDITION_T_UNHELD") != nullptr;
@@ -17078,22 +17118,53 @@ SimplecSnGrad simplecSnGrad(
             return c;
         }();
         static const bool tIoPostSolve = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
-        if (!unheld)
+        // he's patches update in boundary order (fvMatrix.C:396): an outlet before the heat addition has had this EEqn's
+        // Tw.evaluate() (mixedEnergyFvPatchScalarField.C:118), a held start face's too
+        DeviceBuffer<scalar> Tb;
         {
-            holdLiquidTStart(Tb);
+            std::vector<label> fresh;
+            if (!firstReadOld && !unheld && !heldEnergyIdx_.empty()
+                && dbHe_.ioFresh.size() == static_cast<std::size_t>(dbHe_.n))
+            {
+                fresh = dbHe_.ioFresh.host();
+                setHeldEnergyFresh(0);
+            }
+            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
+            if (!fresh.empty())
+            {
+                dbHe_.ioFresh.copyFrom(fresh);
+            }
+        }
+        const std::vector<scalar> tb = Tb.host();
+        // ...one after it the last thermo.correct()'s T (heRhoThermo.C:112), as TBnd_ holds it, and before the first EEqn
+        // the value T's patch stored, which the thermo was built on
+        const auto held = [&](const THeatAdditionPatch& e) {
+            return !unheld && (orderIgnored || e.outletOffset > e.bndOffset);
+        };
+        std::vector<scalar> th;
+        if (std::any_of(tHeat_.begin(), tHeat_.end(), held))
+        {
+            if (firstReadOld)
+            {
+                holdLiquidTStart(Tb);
+            }
+            else
+            {
+                holdHeldTStart(Tb);
+            }
             if (ofUpdatePoints_ && !tIoPostSolve)
             {
                 holdInletOutletT(Tb);
             }
+            th = Tb.host();
         }
-        const std::vector<scalar> tb = Tb.host();
         const std::vector<scalar> phi = phiBnd_.host();
         for (const THeatAdditionPatch& e : tHeat_)
         {
             // the outlet's (constant) Cp on each of its faces (mapped::heatAdditionT averages it as gAverage does)
             const std::vector<scalar> cp(static_cast<std::size_t>(e.outletFaces), tc_.Cp);
-            const scalar T = mapped::heatAdditionT(phi, tb, e.outletOffset, e.outletFaces, e.outletMagSf, cp, e.Q, e.TMin,
-                                                   e.TMax);
+            const scalar T = mapped::heatAdditionT(phi, held(e) ? th : tb, e.outletOffset, e.outletFaces, e.outletMagSf,
+                                                   cp, e.Q, e.TMin, e.TMax);
             setFixedPatchT(static_cast<std::size_t>(e.bndOffset), std::vector<scalar>(static_cast<std::size_t>(e.nFaces), T));
         }
     }
