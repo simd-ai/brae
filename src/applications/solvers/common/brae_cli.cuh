@@ -681,6 +681,7 @@ inline int checkCommand(int argc, char** argv)
         return 3;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, as the solver will have it (argList.C:891-893)
+    setExecutableFromControlDict(caseDir + "/system/controlDict");   // FOAM_EXECUTABLE, as the dispatch sets it (argList.C:895-896)
     CheckReport r;
     FoamDict controlDict;
     const BraeSolver* solver = nullptr;
