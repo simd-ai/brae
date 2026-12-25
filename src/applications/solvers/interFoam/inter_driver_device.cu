@@ -48,6 +48,7 @@
 #include "device_boundary.cuh"
 #include "device_kepsilon.cuh"   // deviceGradU, for the body's shear
 #include "forces_device.cuh"
+#include "memory_profile_single.cuh"   // BRAE_POOL_STATS: the pool census
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -6311,10 +6312,13 @@ RunReport runInterFoamDevice(
         pBFrozen = staticPressureBoundary(f.p_rgh, f.rhoBnd, f.ghfBoundary);
     }
     interPhase::start();
+    poolStatsAt("start-up", false);
     for (label s = 0; s < nSteps; ++s)
     {
         interPhase::mark("0 between steps (clock, write, downloads)");
         if (!(rep.time < endTime - scalar(0.5)*rep.deltaT)) break;   // Time::run(), Time.C:1000
+        if (s > 0) poolStatsAtStepEnd(static_cast<long>(s));
+        poolPhase("step");
         // a step has ended: the pool hands back what has sat idle too long (DevicePool::endOfStep)
         if (s > 0) detail::devicePool().endOfStep();
         // the pool's counters once the first step has asked for every size a fixed mesh needs
@@ -8507,6 +8511,7 @@ RunReport runInterFoamDevice(
 
         rep.steps = s + 1;
         rep.time += rep.deltaT;
+        poolPhase("output");
 
         // runTime.write() (interFoam.C:175): the cells from the device into writer-owned copies, the patch
         // values as the hooks left them on the host. The closure is the exception: its download writes
@@ -8817,6 +8822,7 @@ RunReport runInterFoamDevice(
     if (fieldsOut) *fieldsOut = std::move(f);
     rep.gradUCacheConsumed = dGradUCache.consumed;
     interPhase::mark("0 between steps (clock, write, downloads)");
+    poolStatsAt("loop end", true);
     // THE DEVICE POOL'S OWN ALLOCATIONS AFTER THE FIRST STEP. The pool hands a freed block to the next request of
     // EXACTLY its size, so a mesh that keeps its topology asks the driver for nothing once the first step is
     // done; a mesh that refines changes every size at every change. Charged here so the table shows what that

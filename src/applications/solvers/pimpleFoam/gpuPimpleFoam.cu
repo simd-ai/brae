@@ -71,6 +71,7 @@
 #include <utility>
 #include <vector>
 #include "case_renumbering.cuh"   // BRAE_RENUMBER
+#include "memory_profile_single.cuh"   // the memory switches this solver takes by default; the pool census
 
 using namespace brae;
 
@@ -118,6 +119,8 @@ try
         else if (a[0] != '-')                  caseDir = a;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+    // the memory profile's table for this solver, before the first device buffer
+    registerMemoryProfileSingle("pimpleFoam");
 
     // ---- case dictionaries ----
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
@@ -2221,6 +2224,7 @@ try
         if (timingMaster) std::printf("brae-timing startup %.6f\n", RunTiming::sinceProcessStart());
     }
     interPhase::start();
+    poolStatsAt("start-up", false);
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2498,6 +2502,7 @@ try
         }
         const DeviceSimpleResidual r =
             solver.pimpleStep(deltaT, nOuter, nCorr, anyMotion ? meshUpdate : std::function<void(int)>());
+        poolPhase("output");
         const std::string tn = clock ? clock->timeName() : timeName(t);
         std::printf("Time = %s\n  Ux %.3e  Uy %.3e  Uz %.3e  p %.3e  contLocal %.3e  contGlobal %.3e\n",
                     tn.c_str(), r.Ux, r.Uy, r.Uz, r.p, r.contLocal, r.contGlobal);
@@ -2519,6 +2524,8 @@ try
         }
         const bool isWrite = stepWrites;   // taken before the step; indexDone == startIndex + timeIndex here
         if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
+        poolStatsAtStepEnd(static_cast<long>(timeIndex));
+        memxPoolStepEnd();
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is
@@ -2537,6 +2544,7 @@ try
     }
     // ...only once a step has been taken: a run that took none writes nothing, as OpenFOAM's
     if (timeIndex > 0 && finalName != lastWritten) writeTimeDir(finalName, true);
+    poolStatsAt("loop end", true);
     return 0;
 }
 catch (const std::exception& e)

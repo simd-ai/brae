@@ -1,0 +1,132 @@
+#pragma once
+
+// The memory profile "single" of the standalone solvers: a switch's value where the environment names none.
+// A main registers its table before the first device buffer, since the pool reads its switches when it is made.
+
+#include "device_buffer.cuh"
+#include "memx.cuh"
+
+#include <cstdio>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+namespace brae
+{
+
+inline std::map<std::string, std::string> memoryProfileSingle(
+    const std::string& solver)
+{
+    // the device pool: blocks of 2 MiB or more carved from shared slabs, so the footprint follows the bytes in use at the
+    // peak instead of each size class's own high water. No value computed changes
+    std::map<std::string, std::string> t = {
+        {"BRAE_MEMX_ALLOC_SPLIT", "1"},
+        {"BRAE_MEMX_ALLOC_SPLIT_MIB", "2"},
+    };
+    if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
+    {
+        return t;
+    }
+    if (solver == "pimpleFoam" || solver == "rhoCentralFoam")
+    {
+        // the transient step's end is the pool's step end, as interFoam's device loop has it always: a block or slab idle
+        // for BRAE_POOL_KEEP_STEPS steps goes back to the driver
+        t["BRAE_MEMX_POOL_TRIM"] = "1";
+        return t;
+    }
+    throw std::logic_error("brae: no memory profile table for the solver " + solver);
+}
+
+// the solver's table, then the pool, which reads its switches when it is made; the profile's line (or, forced or under
+// BRAE_MEMX_VERBOSE=1, the pool switches' own) says what the run takes
+inline void registerMemoryProfileSingle(
+    const std::string& solver)
+{
+    memx::setDefaultProfile("single", memoryProfileSingle(solver));
+    const detail::DevicePool& pool = detail::devicePool();
+    if (pool.splitOn() && memx::announce("BRAE_MEMX_ALLOC_SPLIT"))
+    {
+        std::printf("brae: memx: BRAE_MEMX_ALLOC_SPLIT%s: device blocks of %zu MiB or more are extents of shared slabs\n",
+                    memx::how("BRAE_MEMX_ALLOC_SPLIT"),
+                    pool.splitMinBytes() >> 20);
+    }
+    if (pool.fitOn() && memx::announce("BRAE_MEMX_ALLOC_FIT"))
+    {
+        std::printf("brae: memx: BRAE_MEMX_ALLOC_FIT%s: a device block of 2 MiB or more is its request in whole pages\n",
+                    memx::how("BRAE_MEMX_ALLOC_FIT"));
+    }
+    std::fflush(stdout);
+}
+
+// a driver's step has ended. BRAE_MEMX_POOL_TRIM: the pool hands back what has sat idle too long
+// (DevicePool::endOfStep); else only the pool's step count moves, which the stress arm's odd steps read
+inline void memxPoolStepEnd()
+{
+    static const bool on = memx::on("BRAE_MEMX_POOL_TRIM");
+    if (!on)
+    {
+        detail::devicePool().countStep();
+        return;
+    }
+    static bool said = false;
+    if (!said && memx::announce("BRAE_MEMX_POOL_TRIM"))
+    {
+        std::printf("brae: memx: BRAE_MEMX_POOL_TRIM%s: the device pool hands a block idle for BRAE_POOL_KEEP_STEPS steps "
+                    "back to the driver at each step's end\n",
+                    memx::how("BRAE_MEMX_POOL_TRIM"));
+        std::fflush(stdout);
+    }
+    said = true;
+    detail::devicePool().endOfStep();
+}
+
+// BRAE_POOL_STATS=1: the part of the driver's loop that runs, for the census's attribution (a string literal)
+inline void poolPhase(
+    const char* name)
+{
+    detail::DevicePool& pool = detail::devicePool();
+    if (pool.statsOn())
+    {
+        pool.phase(name);
+    }
+}
+
+// ...the pool's census at a step's end, at the steps simpleFoam's driver reports (2, every 25th)
+inline void poolStatsAtStepEnd(
+    long step)
+{
+    detail::DevicePool& pool = detail::devicePool();
+    if (!pool.statsOn())
+    {
+        return;
+    }
+    if (step != 2 && step % 25 != 0)
+    {
+        return;
+    }
+    const std::string when = "step " + std::to_string(step);
+    pool.report(when.c_str());
+    if (step == 2)
+    {
+        pool.reportLive(when.c_str());
+    }
+}
+
+// ...and at the loop's start and end
+inline void poolStatsAt(
+    const char* when,
+    bool classes)
+{
+    detail::DevicePool& pool = detail::devicePool();
+    if (!pool.statsOn())
+    {
+        return;
+    }
+    pool.report(when);
+    if (classes)
+    {
+        pool.reportClasses(when);
+    }
+}
+
+} // namespace brae

@@ -12,6 +12,7 @@
 // device memory. tests/rho_central_sod_vs_openfoam.sh reads them.
 #include "rhoCentralFoam.cuh"
 
+#include "memory_profile_single.cuh"   // the memory switches the CUDA arm takes by default
 #include "start_time.cuh"   // setCaseEnvironment
 
 #include <cstdio>
@@ -98,6 +99,11 @@ int main(int argc, char** argv)
                                          "motionWallStatic or motionPiovStatic.");
             if (control != controlNone)
                 std::fprintf(stderr, "brae rhoCentralFoam: NEGATIVE CONTROL `%s` -- deliberately wrong numerics\n", c);
+        }
+        // the memory profile's table for the CUDA arm, before the first device buffer; the host reference keeps none
+        if (arm == "cuda")
+        {
+            brae::registerMemoryProfileSingle("rhoCentralFoam");
         }
         return runRhoCentralFoam(caseDir, arm == "cuda", control);
     }

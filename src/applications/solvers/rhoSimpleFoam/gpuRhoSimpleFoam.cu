@@ -53,6 +53,7 @@
 #include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "fan_pressure.cuh"           // collectFanPressure: fanPressure's curve and direction (shared with gpuSimpleFoam)
+#include "memory_profile_single.cuh"   // the memory switches this solver takes by default; the pool census
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -304,6 +305,8 @@ int main(int argc, char** argv)
                     "rather than falling through to the pre-mirror driver under a mirror request.");
         }
 
+        // the memory profile's table for this solver, before the first device buffer; the OF-mirror above keeps none
+        registerMemoryProfileSingle("rhoSimpleFoam");
         const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
         mark__("controlDict read");
         const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
@@ -2284,6 +2287,7 @@ int main(int argc, char** argv)
         scalar cumulativeCont = 0;   // OF's "cumulative =" in the continuity-error line
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("rhoSimpleFoam")) return 0;
+        poolStatsAt("start-up", false);
         // runTime.timeIndex() as OpenFOAM carries it across a restart, which the radiation model's solverFreq counts
         // (radiationModel.C:235): the start's index (startIndex above) plus the iterations run. brae's time.timeIndex()
         // counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and 19 where
@@ -2322,6 +2326,9 @@ int main(int argc, char** argv)
                     throw std::runtime_error(e.line("rhoSimpleFoam", "Time = " + time.timeName(), timePrecision));
                 }
             }();
+            poolPhase("output");
+            poolStatsAtStepEnd(static_cast<long>(iter));
+            memxPoolStepEnd();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
             printOfResidualLog(iter, r, cumulativeCont);   // no-op unless BRAE_OF_LOG=1
@@ -2366,6 +2373,7 @@ int main(int argc, char** argv)
             }
         }
         time.end();   // OF Time.C:801 -- final time step
+        poolStatsAt("loop end", true);
         std::printf(converged ? "SIMPLE solution converged in %d iterations\n"
                               : "SIMPLE reached endTime (%d iterations)\n", nIter);
 

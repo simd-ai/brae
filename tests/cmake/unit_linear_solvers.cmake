@@ -119,6 +119,12 @@ add_test(NAME device_memory_flat
          COMMAND ${PROJECT_SOURCE_DIR}/tests/device_memory_flat.sh)
 set_tests_properties(device_memory_flat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
+# The memory profile: registration, BRAE_MEMX_PROFILE=off, refusals and fallbacks; CONTROL: a read before registering.
+add_executable(test_memx_profile ${PROJECT_SOURCE_DIR}/tests/test_memx_profile.cu)
+target_include_directories(test_memx_profile PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_memx_profile PRIVATE brae_core)
+add_test(NAME memx_profile COMMAND test_memx_profile)
+
 add_executable(test_linear_solver_setup ${PROJECT_SOURCE_DIR}/tests/test_linear_solver_setup.cu)
 target_include_directories(test_linear_solver_setup PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_linear_solver_setup PRIVATE brae_core)

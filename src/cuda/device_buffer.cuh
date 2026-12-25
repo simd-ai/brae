@@ -263,6 +263,11 @@ public:
         trimSlabs(false);
         freeSeconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
+    // a step has ended in a loop that keeps every idle block: only the count moves, for the stress arm's odd steps
+    void countStep()
+    {
+        ++step_;
+    }
     // every idle block handed back to the driver at once (take's out-of-memory path)
     void releaseIdle()
     {
@@ -320,6 +325,19 @@ public:
     bool enabled() const
     {
         return enabled_;
+    }
+    // the memory switches the pool took (readMemx), for a driver's notice
+    bool splitOn() const
+    {
+        return enabled_ && split_;
+    }
+    bool fitOn() const
+    {
+        return fit_;
+    }
+    std::size_t splitMinBytes() const
+    {
+        return splitMin_;
     }
     bool exactKeys() const
     {
@@ -647,7 +665,9 @@ private:
         std::size_t bytes,
         std::size_t cls)
     {
-        const std::size_t need = pageUp(bytes);
+        // BRAE_CONTROL_POOL_SPLIT_SHORT=1, a gate's CONTROL, deliberately wrong: an extent of half its request's pages
+        // (a page at least), so a buffer of more than two pages runs into the next one
+        const std::size_t need = splitShort_ ? std::max(kPage, pageUp(bytes)/2/kPage*kPage) : pageUp(bytes);
         const auto it = freeExtents_.lower_bound(need);
         if (it != freeExtents_.end())
         {
@@ -871,6 +891,15 @@ private:
         {
             throw std::runtime_error("brae: BRAE_MEMX_ALLOC_FIT and _SPLIT do not go with BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
         }
+        splitShort_ = std::getenv("BRAE_CONTROL_POOL_SPLIT_SHORT") != nullptr;
+        if (splitShort_ && !split_)
+        {
+            throw std::runtime_error("brae: BRAE_CONTROL_POOL_SPLIT_SHORT=1 shortens the slabs' extents: it needs BRAE_MEMX_ALLOC_SPLIT.");
+        }
+        if (splitShort_)
+        {
+            std::fprintf(stderr, "brae device pool: NEGATIVE CONTROL BRAE_CONTROL_POOL_SPLIT_SHORT=1 -- extents of half their request\n");
+        }
         stress_ = memxFlag("BRAE_MEMX_ALLOC_SPLIT_STRESS");
         if (stress_ && !split_)
         {
@@ -889,6 +918,7 @@ private:
     static constexpr std::size_t kPage = std::size_t(2) << 20;
     bool fit_ = false;
     bool split_ = false;
+    bool splitShort_ = false;
     std::size_t splitMin_ = std::size_t(32) << 20;
     std::unordered_map<void*, std::size_t> blockBytes_;
     struct Extent

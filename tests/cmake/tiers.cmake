@@ -283,6 +283,7 @@ set(BRAE_SMOKE_TESTS
     lust_implicit
     max_delta_xyz
     maxwell_terms
+    memx_profile
     mirror_continuity
     mirror_coverage
     mirror_dict_audit

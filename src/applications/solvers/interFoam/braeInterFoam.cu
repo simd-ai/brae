@@ -197,6 +197,7 @@
 #include "start_time.cuh"
 #include "time_instances.cuh"
 #include "foam_dict.cuh"
+#include "memory_profile_single.cuh"   // the memory switches the device loop takes by default
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -260,6 +261,11 @@ int main(int argc, char** argv)
             throw std::runtime_error(
                 "the option `" + unknownOption + "` is not one this solver takes. It takes `-case <dir>` or a "
                 "bare case directory, and `-device` for the GPU loop.");
+        }
+        // the memory profile's table for the device loop, before the first device buffer; the host loop keeps none
+        if (onDevice)
+        {
+            registerMemoryProfileSingle("interFoam");
         }
         const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
         // THE ENTRIES Time READS, AS Time READS THEM (Time.C:146-190, TimeIO.C:268-356). `deltaT` is

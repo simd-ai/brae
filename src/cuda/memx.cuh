@@ -2,8 +2,8 @@
 
 // Memory switches and the memory profile. A switch named in the environment is taken as set ("1" forces it, "0" or any
 // other value turns it off; a non-boolean switch returns its value). A switch the environment does not name takes its
-// value from the profile (BRAE_MEMX_PROFILE: off or m5), whose table a driver registers with its default before any
-// switch is read; a program that registers none has every switch off unless named.
+// value from the profile, whose name and table a driver registers before any switch is read (BRAE_MEMX_PROFILE: off, or
+// that name); a program that registers none has every switch off unless named.
 // A switch from the profile that does not cover the case falls back to the default path and says so once; a switch
 // forced by the environment on such a case is refused by name.
 
@@ -31,6 +31,9 @@ struct State
     bool read = false;
     int rank = -1;
     std::set<std::string> told;
+    // the profile the driver registered, "" when it registered none
+    std::string name;
+    std::string how;
 };
 
 inline State& state()
@@ -39,20 +42,24 @@ inline State& state()
     return s;
 }
 
-// the profile's table: the switch values a driver registers with setDefaultProfile. No public solver registers one, so
-// in a public solver every switch is off unless the environment names it, whatever BRAE_MEMX_PROFILE says
+// the profile's table: the switch values a driver registers with setDefaultProfile
 inline std::map<std::string, std::string>& profileTable()
 {
     static std::map<std::string, std::string> m;
     return m;
 }
 
+// "off" under BRAE_MEMX_PROFILE=off, else the registered profile's name; BRAE_MEMX_PROFILE naming another profile is
+// refused. A program that registered none has no table: every switch is off, whatever the name
 inline std::string profile()
 {
     const char* e = std::getenv("BRAE_MEMX_PROFILE");
-    const std::string p = e != nullptr ? e : "off";
-    if (p != "off" && p != "m5") throw std::runtime_error("BRAE_MEMX_PROFILE=" + p + ": the profiles are off and m5");
-    return p;
+    const std::string asked = e != nullptr ? e : "";
+    if (asked == "off") return "off";
+    const std::string& own = state().name;
+    if (own.empty()) return asked.empty() ? "off" : asked;
+    if (asked.empty() || asked == own) return own;
+    throw std::runtime_error("BRAE_MEMX_PROFILE=" + asked + ": this program's profiles are off and " + own);
 }
 
 // a driver's own default profile and its table, before it reads any switch (a switch read earlier would have seen the
@@ -62,6 +69,12 @@ inline void setDefaultProfile(
     const std::map<std::string, std::string>& table)
 {
     if (state().read) throw std::logic_error("brae memx: a default profile set after a memory switch was read");
+    if (p == nullptr || *p == 0 || std::string(p) == "off")
+    {
+        throw std::logic_error("brae memx: a default profile needs a name");
+    }
+    state().name = p;
+    state().how = std::string(" (memory profile ") + p + ")";
     profileTable() = table;
     setenv("BRAE_MEMX_PROFILE", p, 0);
     profile();
@@ -76,7 +89,7 @@ inline void setRank(
 inline bool fromProfile(
     const char* name)
 {
-    return std::getenv(name) == nullptr && profile() == "m5" && profileTable().count(name) != 0;
+    return std::getenv(name) == nullptr && profile() != "off" && profileTable().count(name) != 0;
 }
 
 // the environment's value when it names the switch, else the profile's, else ""
@@ -86,7 +99,7 @@ inline std::string value(
     state().read = true;
     const char* e = std::getenv(name);
     if (e != nullptr) return e;
-    if (profile() != "m5") return "";
+    if (profile() == "off") return "";
     const auto it = profileTable().find(name);
     return it == profileTable().end() ? "" : it->second;
 }
@@ -106,11 +119,11 @@ inline bool on(
     return ask(name) != Ask::Off;
 }
 
-// how a switch that is on was asked, for its announce line: "=1" from the environment, else " (memory profile m5)"
+// how a switch that is on was asked, for its announce line: "=1" from the environment, else " (memory profile <name>)"
 inline const char* how(
     const char* name)
 {
-    return ask(name) == Ask::Forced ? "=1" : " (memory profile m5)";
+    return ask(name) == Ask::Forced ? "=1" : state().how.c_str();
 }
 
 // whether a switch that is on prints its own announce line. A forced switch always does. A switch from the profile does
@@ -122,10 +135,11 @@ inline bool announce(
     if (ask(name) == Ask::Forced) return true;
     const char* v = std::getenv("BRAE_MEMX_VERBOSE");
     if (v != nullptr && std::string(v) == "1") return true;
-    if (state().rank <= 0 && state().told.insert("memory profile m5").second)
+    if (state().rank <= 0 && state().told.insert("memory profile " + state().name).second)
     {
-        std::printf("brae: NOTICE: memory profile m5 in force, each switch where its case is covered "
-                    "(BRAE_MEMX_PROFILE=off turns it off, BRAE_MEMX_VERBOSE=1 lists the switches)\n");
+        std::printf("brae: NOTICE: memory profile %s in force, each switch where its case is covered "
+                    "(BRAE_MEMX_PROFILE=off turns it off, BRAE_MEMX_VERBOSE=1 lists the switches)\n",
+                    state().name.c_str());
         std::fflush(stdout);
     }
     return false;
@@ -138,7 +152,7 @@ inline void notice(
 {
     if (state().rank > 0) return;
     if (!state().told.insert(name).second) return;
-    std::printf("brae: NOTICE: %s (memory profile m5) %s\n", name, text.c_str());
+    std::printf("brae: NOTICE: %s%s %s\n", name, state().how.c_str(), text.c_str());
     std::fflush(stdout);
 }
 
@@ -149,7 +163,7 @@ inline void noticeOnRank(
     const std::string& text)
 {
     if (!state().told.insert(name).second) return;
-    std::printf("brae: NOTICE: %s (memory profile m5) on rank %d: %s\n", name, state().rank, text.c_str());
+    std::printf("brae: NOTICE: %s%s on rank %d: %s\n", name, state().how.c_str(), state().rank, text.c_str());
     std::fflush(stdout);
 }
 

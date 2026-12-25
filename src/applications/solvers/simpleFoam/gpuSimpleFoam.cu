@@ -27,6 +27,7 @@
 #include "dict_audit.cuh"
 #include "scheme_parse.cuh"
 #include "linear_solver_setup.cuh"   // readLinearSolverControls (shared with gpuRhoSimpleFoam)   // parseFvSchemesControls: shared fvSchemes div/laplacian scheme parse (steady + transient)
+#include "memory_profile_single.cuh"   // registerMemoryProfileSingle: the memory switches this solver takes by default
 #include "solver_dispatch.cuh"   // dispatchSolver + execSibling: route to the solver / component that owns the work
 #include "brae_cli.cuh"        // brae --version | solvers | capabilities | check | run: the command line
 #include "simpleFoamV2.cuh"      // the rebuilt path + its envelope guard (BRAE_SIMPLEFOAM_V2)
@@ -358,6 +359,8 @@ int main(int argc, char** argv)
             gpu::runSimpleFoamV2(caseDir);
             return 0;
         }
+        // the memory profile's table for this solver, before the first device buffer; the rebuilt driver keeps none
+        registerMemoryProfileSingle("simpleFoam");
 
         // -partition is cf's analogue of OF decomposePar: do the one-time prep (parse mesh + build AMG hierarchy) and
         // persist it to constant/polyMesh/.brae_mesh|amgcache, so the actual run reloads it warm. Forces the cache write.
@@ -1632,6 +1635,7 @@ int main(int argc, char** argv)
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
             memProbe.iteration(iter);
+            memxPoolStepEnd();
         }
         // OpenFOAM writes this last step when it is a write time or the run converged (writeAndEnd); brae writes it below whatever
         // the cadence. A functionObject under writeControl writeTime fires on OpenFOAM's writes, so those are what is noted
