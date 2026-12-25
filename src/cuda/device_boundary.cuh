@@ -9,11 +9,16 @@
 #include "fv_geometry.cuh"
 #include "geometric_field.cuh"
 #include "device_buffer.cuh"
+#include "memx.cuh"
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <list>
 #include <string>
 
 namespace brae {
@@ -123,13 +128,192 @@ inline bool controlMixedValueFractionFreestream()
     return on;
 }
 
+// THE BOUNDARY ARRAYS NOTHING WRITES AFTER THE BUILD, UPLOADED ONCE BY CONTENT (a memory prototype, opt-in by the caller
+// handing one to the builders below): an array with the bytes of one uploaded or adopted through the same share before it
+// is not allocated but made a view of that one's block (DeviceBuffer::borrow). Only faceCell, deltaCoeffs, magSf, the
+// face-type masks and the vector builder's wedge and mirror geometry go through it: every kernel reads them through a
+// const pointer, and the only writer, a moving mesh's geometry refresh (copyFrom), throws on a view. The type, the
+// inletOutlet state, refValue, valueFraction, refGrad and p0 are written per step and are always the field's own. The
+// first upload of each content owns its block: the caller keeps every owner, unwritten, as long as the boundaries built
+// through the share (the share itself may go first; it holds views only). A content is found by its hash and confirmed
+// byte for byte against the owner's device copy, so a -0.0 is never a 0.0.
+class DeviceUploadShare
+{
+public:
+    // the name of the next boundary built through the share, which its views carry
+    void field(
+        const std::string& name)
+    {
+        field_ = name;
+    }
+    // an array already on the device, as the owner a later upload with its bytes views
+    void adopt(
+        const DeviceBuffer<label>& owner,
+        const std::string& as)
+    {
+        if (owner.size()) labels_.push_back({hashOf(owner.host()), DeviceBuffer<label>::borrow(owner, keep(as)), as});
+    }
+    void upload(
+        DeviceBuffer<label>& dst,
+        const std::vector<label>& h,
+        const char* member)
+    {
+        put(labels_, dst, h, member);
+    }
+    void upload(
+        DeviceBuffer<scalar>& dst,
+        const std::vector<scalar>& h,
+        const char* member)
+    {
+        put(scalars_, dst, h, member);
+    }
+    std::size_t shared() const { return shared_; }
+    std::size_t sharedBytes() const { return sharedBytes_; }
+    // THE PER-FIELD STATE ARRAYS ON A BLOCK OF ZEROS (a second memory prototype, opt-in by the caller handing the share one):
+    // `zero` is a block of zeros as long as every boundary built through the share, which the caller owns, never writes and
+    // keeps as long as them. A state array (p0, refGrad, valueFraction, ioStored) whose every face holds +0.0 and which no
+    // updater of its field writes -- `written`, the builder's reading of the field's face types -- is then a view of it, not
+    // an allocation; any other state array is the field's own, as before. A kernel that wrote a view anyway would write every
+    // field's array at once, so the caller checks the block still holds zeros at every step's end and refuses by name if not
+    void zeroState(
+        const DeviceBuffer<scalar>& zero)
+    {
+        zero_ = DeviceBuffer<scalar>::borrow(zero, "the zero state block");
+    }
+    void state(
+        DeviceBuffer<scalar>& dst,
+        const std::vector<scalar>& h,
+        bool written,
+        const std::string& member)
+    {
+        if (!written && zero_.size() != 0 && h.size() == zero_.size() && allPositiveZero(h))
+        {
+            dst = DeviceBuffer<scalar>::borrow(zero_, keep(field_ + "." + member + " (a view of the zero state block)"));
+            zeroShared_ += 1;
+            zeroSharedBytes_ += h.size() * sizeof(scalar);
+            return;
+        }
+        dst.copyFrom(h);
+    }
+    std::size_t zeroShared() const { return zeroShared_; }
+    std::size_t zeroSharedBytes() const { return zeroSharedBytes_; }
+
+private:
+    template <typename T>
+    struct Entry
+    {
+        std::uint64_t hash;
+        DeviceBuffer<T> view;
+        std::string name;
+    };
+    // FNV-1a over the bytes
+    template <typename T>
+    static std::uint64_t hashOf(
+        const std::vector<T>& h)
+    {
+        std::uint64_t x = 1469598103934665603ULL;
+        const unsigned char* b = reinterpret_cast<const unsigned char*>(h.data());
+        const std::size_t n = h.size() * sizeof(T);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            x ^= b[i];
+            x *= 1099511628211ULL;
+        }
+        return x;
+    }
+    // a view's name outlives the share and the view: kept for the process
+    static const char* keep(
+        const std::string& s)
+    {
+        static std::list<std::string> names;
+        names.push_back(s);
+        return names.back().c_str();
+    }
+    template <typename T>
+    void put(
+        std::vector<Entry<T>>& entries,
+        DeviceBuffer<T>& dst,
+        const std::vector<T>& h,
+        const char* member)
+    {
+        const std::string as = field_ + "." + member;
+        const std::uint64_t k = hashOf(h);
+        for (const Entry<T>& e : entries)
+        {
+            if (h.empty() || e.hash != k || e.view.size() != h.size()) continue;
+            const std::vector<T> d = e.view.host();
+            if (std::memcmp(d.data(), h.data(), h.size() * sizeof(T)) != 0) continue;
+            dst = DeviceBuffer<T>::borrow(e.view, keep(as + " (a view of " + e.name + ")"));
+            shared_ += 1;
+            sharedBytes_ += h.size() * sizeof(T);
+            return;
+        }
+        dst.copyFrom(h);
+        if (!h.empty()) entries.push_back({k, DeviceBuffer<T>::borrow(dst, keep(as)), as});
+    }
+
+    // +0.0 on every face, bit for bit (a -0.0 is not one)
+    static bool allPositiveZero(
+        const std::vector<scalar>& h)
+    {
+        const scalar z = 0.0;
+        for (const scalar& v : h)
+        {
+            if (std::memcmp(&v, &z, sizeof(scalar)) != 0) return false;
+        }
+        return true;
+    }
+
+    std::string field_;
+    std::vector<Entry<label>> labels_;
+    std::vector<Entry<scalar>> scalars_;
+    std::size_t shared_ = 0;
+    std::size_t sharedBytes_ = 0;
+    DeviceBuffer<scalar> zero_;
+    std::size_t zeroShared_ = 0;
+    std::size_t zeroSharedBytes_ = 0;
+};
+
+// a state array from h, through the share's zero block when there is one (DeviceUploadShare::state)
+inline void uploadState(
+    DeviceUploadShare* share,
+    DeviceBuffer<scalar>& dst,
+    const std::vector<scalar>& h,
+    bool written,
+    const std::string& member)
+{
+    if (share) share->state(dst, h, written, member);
+    else dst.copyFrom(h);
+}
+
+// whether any face carries the mask
+inline bool anyFace(
+    const std::vector<label>& mask)
+{
+    return std::find_if(mask.begin(), mask.end(), [](label v) { return v != 0; }) != mask.end();
+}
+
+// dst from h, through the share when there is one
+template <typename T>
+inline void uploadShared(
+    DeviceUploadShare* share,
+    DeviceBuffer<T>& dst,
+    const std::vector<T>& h,
+    const char* member)
+{
+    if (share) share->upload(dst, h, member);
+    else dst.copyFrom(h);
+}
+
 inline DeviceBoundary buildDeviceBoundary(
     const GeometricField<scalar>& f,
     const std::vector<FvPatch>& fvp,
     const FvGeometry& g,
     // Seed inletOutlet faces with the field's stored value until the first flux switch (ioStored). ON for
     // the closure fields only -- see DeviceBoundary::ioStored for the two measurements that bound it.
-    bool storedIoSeed = false)
+    bool storedIoSeed = false,
+    // the arrays nothing writes after the build uploaded by content (DeviceUploadShare); null: each its own
+    DeviceUploadShare* share = nullptr)
 {
     std::vector<label> ty, fc, io, oio, mx, fsm, pv, sm, tp, sg, asg, iofr, wfm;
     std::vector<scalar> ref, dc, ms, vf, p0, rg, iost;   // rg = fixedGradient normal gradient (0 elsewhere)
@@ -192,26 +376,33 @@ inline DeviceBoundary buildDeviceBoundary(
     DeviceBoundary db;
     db.n = static_cast<int>(ty.size());
     db.bcType.copyFrom(ty);
-    db.assignableMask.copyFrom(asg);
-    db.wallFunctionMask.copyFrom(wfm);
-    db.ioMask.copyFrom(io);
-    db.oioMask.copyFrom(oio);
-    db.ioStored.copyFrom(iost);
+    uploadShared(share, db.assignableMask, asg, "assignableMask");
+    uploadShared(share, db.wallFunctionMask, wfm, "wallFunctionMask");
+    uploadShared(share, db.ioMask, io, "ioMask");
+    uploadShared(share, db.oioMask, oio, "oioMask");
+    // what writes each state array after the build: ioStored only an inletOutlet / outletInlet face's store; p0 a totalPressure
+    // face's (a fan's jump through copyFrom, which refuses a view); refGrad a fixedFluxPressure face's constrainPressure;
+    // valueFraction a mixed face's freestream update
+    const bool ioWritten = anyFace(io) || anyFace(oio);
+    const bool p0Written = anyFace(tp);
+    const bool refGradWritten = anyFace(sg);
+    const bool vfWritten = anyFace(mx) || anyFace(fsm);
+    uploadState(share, db.ioStored, iost, ioWritten, "ioStored");
     db.ioFresh.copyFrom(iofr);
-    db.mixedMask.copyFrom(mx);
-    db.freestreamMask.copyFrom(fsm);
-    db.piovMask.copyFrom(pv);
-    db.symMask.copyFrom(sm);
-    db.tpMask.copyFrom(tp);
-    db.p0.copyFrom(p0);
-    db.valueFraction.copyFrom(vf);
-    db.refGrad.copyFrom(rg);
-    db.snGradMask.copyFrom(sg);
+    uploadShared(share, db.mixedMask, mx, "mixedMask");
+    uploadShared(share, db.freestreamMask, fsm, "freestreamMask");
+    uploadShared(share, db.piovMask, pv, "piovMask");
+    uploadShared(share, db.symMask, sm, "symMask");
+    uploadShared(share, db.tpMask, tp, "tpMask");
+    uploadState(share, db.p0, p0, p0Written, "p0");
+    uploadState(share, db.valueFraction, vf, vfWritten, "valueFraction");
+    uploadState(share, db.refGrad, rg, refGradWritten, "refGrad");
+    uploadShared(share, db.snGradMask, sg, "snGradMask");
     for (label v : sg) db.nSnGradFaces += v;
     db.refValue.copyFrom(ref);
-    db.deltaCoeffs.copyFrom(dc);
-    db.magSf.copyFrom(ms);
-    db.faceCell.copyFrom(fc);
+    uploadShared(share, db.deltaCoeffs, dc, "deltaCoeffs");
+    uploadShared(share, db.magSf, ms, "magSf");
+    uploadShared(share, db.faceCell, fc, "faceCell");
     return db;
 }
 
@@ -1063,7 +1254,9 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
 }
 
 // the upload half of buildDeviceVectorBoundary, from arrays already built
-inline DeviceVectorBoundary uploadDeviceVectorBoundary(const DeviceVectorBoundaryHost& h)
+inline DeviceVectorBoundary uploadDeviceVectorBoundary(
+    const DeviceVectorBoundaryHost& h,
+    DeviceUploadShare* share = nullptr)   // as buildDeviceBoundary's
 {
     const std::vector<label> (&ty)[3] = h.ty;
     const std::vector<label>& fc = h.fc;
@@ -1115,28 +1308,49 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(const DeviceVectorBoundar
             db.slipRef[k].copyFrom(h.sref[k]);
         }
     }
+    // BRAE_MEMX_FIELDS_BND_COMP0=1: the wedge faces' faceT (9 a face) and the symmetry faces' mirror normal (3 a face) uploaded to
+    // component 0 alone, and only when some face is a wedge or a symmetry face: every reader takes comp[0]'s, behind the face's
+    // own wedgeMask or gradSymMask (device_boundary_flow.cu, device_divdevreff.cu, device_maxwell.cu). The three copies of faceT
+    // are 216 bytes a boundary face; on a mesh with no wedge none of them is read, and comp[1] and comp[2]'s never are
+    static const bool comp0Only = brae::memx::on("BRAE_MEMX_FIELDS_BND_COMP0");
+    const bool anyWedge = std::find_if(wdg.begin(), wdg.end(), [](label w) { return w != 0; }) != wdg.end();
+    const bool anyGradSym = std::find_if(gsm.begin(), gsm.end(), [](label w) { return w != 0; }) != gsm.end();
+    // what writes a component's state arrays after the build (as the scalar builder's): ioStored an inletOutlet / outletInlet
+    // face's store; valueFraction the mixed, freestream, pressureInletOutletVelocity, slip and symmetry and wedge updates and
+    // the transform-slip family's; refGrad no updater of a velocity (a coded mixed condition's snippet does, which the caller
+    // refuses with the zero block)
+    const bool ioWrittenU = anyFace(io) || anyFace(oio);
+    const bool vfWrittenU = anyFace(mx) || anyFace(fsm) || anyFace(pv) || anyFace(sm) || anyFace(wdg) || h.anySlipTransform
+                            || anyPiovRef;
     for (int k = 0; k < 3; ++k)
     {
         db.comp[k].n = db.n;
         db.comp[k].bcType.copyFrom(ty[k]);
-        db.comp[k].ioMask.copyFrom(io);
-        db.comp[k].oioMask.copyFrom(oio);
-        db.comp[k].ioStored.copyFrom(iost[k]);
+        uploadShared(share, db.comp[k].ioMask, io, "ioMask");
+        uploadShared(share, db.comp[k].oioMask, oio, "oioMask");
+        const std::string comp = "comp" + std::to_string(k) + ".";
+        uploadState(share, db.comp[k].ioStored, iost[k], ioWrittenU, comp + "ioStored");
         db.comp[k].ioFresh.copyFrom(iofr);
-        db.comp[k].mixedMask.copyFrom(mx);
-        db.comp[k].freestreamMask.copyFrom(fsm);
-        db.comp[k].piovMask.copyFrom(pv);
-        db.comp[k].symMask.copyFrom(sm);
-        db.comp[k].wedgeMask.copyFrom(wdg);
-        db.comp[k].wedgeT.copyFrom(wdgT);
-        db.comp[k].gradSymMask.copyFrom(gsm);
-        db.comp[k].gradSymN.copyFrom(gsn);
-        db.comp[k].valueFraction.copyFrom(vf[k]);
+        uploadShared(share, db.comp[k].mixedMask, mx, "mixedMask");
+        uploadShared(share, db.comp[k].freestreamMask, fsm, "freestreamMask");
+        uploadShared(share, db.comp[k].piovMask, pv, "piovMask");
+        uploadShared(share, db.comp[k].symMask, sm, "symMask");
+        uploadShared(share, db.comp[k].wedgeMask, wdg, "wedgeMask");
+        if (!comp0Only || (k == 0 && anyWedge))
+        {
+            uploadShared(share, db.comp[k].wedgeT, wdgT, "wedgeT");
+        }
+        uploadShared(share, db.comp[k].gradSymMask, gsm, "gradSymMask");
+        if (!comp0Only || (k == 0 && anyGradSym))
+        {
+            uploadShared(share, db.comp[k].gradSymN, gsn, "gradSymN");
+        }
+        uploadState(share, db.comp[k].valueFraction, vf[k], vfWrittenU, comp + "valueFraction");
         db.comp[k].refValue.copyFrom(ref[k]);
-        db.comp[k].refGrad.copyFrom(rg[k]);
-        db.comp[k].deltaCoeffs.copyFrom(dc);
-        db.comp[k].magSf.copyFrom(ms);
-        db.comp[k].faceCell.copyFrom(fc);
+        uploadState(share, db.comp[k].refGrad, rg[k], false, comp + "refGrad");
+        uploadShared(share, db.comp[k].deltaCoeffs, dc, "deltaCoeffs");
+        uploadShared(share, db.comp[k].magSf, ms, "magSf");
+        uploadShared(share, db.comp[k].faceCell, fc, "faceCell");
     }
     return db;
 }
@@ -1145,9 +1359,10 @@ inline DeviceVectorBoundary buildDeviceVectorBoundary(
     const GeometricField<vector>& f,
     const std::vector<FvPatch>& fvp,
     const FvGeometry& g,
-    bool storedIoSeed = false)   // as the scalar builder's
+    bool storedIoSeed = false,   // as the scalar builder's
+    DeviceUploadShare* share = nullptr)
 {
-    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed));
+    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed), share);
 }
 
 // THE GEOMETRY A MOVING MESH CHANGES in a built boundary, without building it again: every uncoupled patch's faces in
@@ -1429,6 +1644,15 @@ inline void refreshDeviceVectorBoundaryState(
         fromL.push_back(k);
         toL.push_back(&db.comp[k].ioFresh);
         fromL.push_back(3);
+    }
+    // a view of another block (DeviceUploadShare's zero state block) is never written through
+    for (const DeviceBuffer<scalar>* t : toS)
+    {
+        if (t->borrowed())
+        {
+            throw std::runtime_error("brae: refreshDeviceVectorBoundaryState would write a boundary state array that is a view of "
+                                     "another block (a shared zero block): refused");
+        }
     }
     deviceScatterRuns(stageS, nh, runs, toS, fromS);
     deviceScatterRuns(stageL, nh, runs, toL, fromL);
