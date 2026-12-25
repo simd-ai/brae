@@ -1729,6 +1729,24 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             fillEpsilonWallCoeffs(wall, fvp, {}, wallCmu, wallKappa, wallE, wallBeta1);
         }
+        // each epsilon wall's own lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:242, :338, :414), as the
+        // default path fills it; without, every wall ran it off. CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF=1: without
+        if (!saModel && secondField == "epsilon")
+        {
+            if (std::getenv("BRAE_CONTROL_V2_WALL_LOWRE_OFF"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF INJECTED: every epsilon wall function runs "
+                            "lowReCorrection off; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else
+            {
+                std::vector<WallBlender> blenders;
+                std::vector<char> lowRes;
+                wallBlendLists(epsF, false, blenders, lowRes);
+                fillWallBlend(wall, fvp, {}, false, blenders, lowRes);
+            }
+        }
 
         if (sstModel)
         {
