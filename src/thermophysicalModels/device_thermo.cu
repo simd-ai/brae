@@ -523,14 +523,15 @@ void deviceThermoTBoundary(
     }
     if (seeded)
     {
+        // p_b for Es, and for the maxIter message under either form (thermoI.H:76-81)
         DeviceBuffer<scalar> pBnd;
-        const bool needP = c.internalEnergy;
-        if (needP) deviceBCValue(dbP, p, pBnd);
+        const bool haveP = dbP.n == dbHe.n;
+        if (haveP) deviceBCValue(dbP, p, pBnd);
         int* stop = resetThermoStop(1);
-        TBoundaryGasSeededK<<<nBlocks(dbHe.n), TPB>>>(dbHe.n, c, heBnd.data(), needP ? pBnd.data() : nullptr,
+        TBoundaryGasSeededK<<<nBlocks(dbHe.n), TPB>>>(dbHe.n, c, heBnd.data(), haveP ? pBnd.data() : nullptr,
                                                       inverted->data(), TBnd.data(), stop);
         cudaCheck(cudaGetLastError(), "TBoundaryGasSeeded");
-        throwIfThermoStopped(1, heBnd, needP ? pBnd.data() : nullptr, TBnd, c);
+        throwIfThermoStopped(1, heBnd, haveP ? pBnd.data() : nullptr, TBnd, c);
         return;
     }
     TBoundaryGasK<<<nBlocks(dbHe.n), TPB>>>(dbHe.n, c, heBnd.data(), TBnd.data());

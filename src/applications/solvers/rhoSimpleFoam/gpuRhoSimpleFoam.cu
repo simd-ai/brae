@@ -1402,13 +1402,14 @@ int main(int argc, char** argv)
             }
         }
         // ...and the faces heRhoThermo::calculate inverts, those whose T patch does not fix its value (heRhoThermo.C:112-136);
-        // calculated fixes it in OpenFOAM (calculatedFvPatchField.H:158)
+        // calculated and extrapolatedCalculated fix it in OpenFOAM (calculatedFvPatchField.H:158)
         {
             std::vector<label> inverted;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 if (isCoupledInterfaceType(fvp[pi].type)) continue;
-                const bool fixes = T.boundary[pi]->fixesValue() || T.boundary[pi]->bcCategory() == 2;
+                const bool fixes = T.boundary[pi]->fixesValue() || T.boundary[pi]->bcCategory() == 2
+                                || dynamic_cast<const ExtrapolatedCalculatedPatchField<scalar>*>(T.boundary[pi].get());
                 inverted.insert(inverted.end(), static_cast<std::size_t>(fvp[pi].size), fixes ? 0 : 1);
             }
             if (inverted.size() == static_cast<std::size_t>(dbT.n)) solver.setInvertedBoundaryT(inverted);

@@ -68,9 +68,8 @@ void deviceHeRhoThermoCalculate(
     const DeviceBuffer<scalar>& p,
     const ThermoCoeffs& c);
 
-// OF basicThermo::correct() -> calculate(). Dispatches on the thermo type exactly as OF's virtual call
-// does, so a call site reads like the solver line it mirrors (EEqn.H's thermo.correct()). th.T is the seed of the
-// gas inversion, and ThermoTStop is thrown where OpenFOAM's stops.
+// OF basicThermo::correct() -> calculate(), dispatched on the thermo type as OF's virtual call is (EEqn.H's
+// thermo.correct()); th.T seeds the gas inversion, and ThermoTStop is thrown where OpenFOAM's stops.
 void deviceThermoCorrect(
     DeviceThermo& th,
     const DeviceBuffer<scalar>& p,
