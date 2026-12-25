@@ -115,6 +115,66 @@ std::vector<scalar> patchValuesOf(
     return v;
 }
 
+// 2 where the constructor fixes the face (atmBoundaryLayerInletKFvPatchScalarField.C:67-79), 1 on outletInlet, vf 0
+// (outletInletFvPatchField.C:71-84). CONTROL BRAE_CONTROL_INTER_OUTLETINLET_TURB_START_SEEDED=1 leaves outletInlet out
+void seedConstructionFresh(
+    DeviceBoundary& db,
+    const GeometricField<scalar>& f,
+    const std::vector<FvPatch>& patches)
+{
+    if (!ioStoredEnabled() || db.ioFresh.size() != static_cast<std::size_t>(db.n))
+    {
+        return;
+    }
+    static const bool oiSeeded = std::getenv("BRAE_CONTROL_INTER_OUTLETINLET_TURB_START_SEEDED") != nullptr;
+    std::vector<label> fr = db.ioFresh.host();
+    std::size_t off = 0;
+    bool any = false;
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (isCoupledInterfaceType(patches[pi].type)) continue;
+        const int cat = (patches[pi].type == "processor") ? 8 : f.boundary[pi]->bcCategory();
+        const label v = (cat == 3 && f.boundary[pi]->constructedFullyFixed()) ? 2 : (cat == 4 && !oiSeeded) ? 1 : 0;
+        for (label i = 0; i < patches[pi].size; ++i, ++off)
+        {
+            if (v && off < fr.size()) fr[off] = v;
+        }
+        any = any || (cat == 4 && patches[pi].size > 0);
+    }
+    if (off != fr.size())
+    {
+        throw std::runtime_error("brae interFoam (device): the closure's construction state has " + std::to_string(off)
+                                 + " faces for a boundary of " + std::to_string(fr.size()) + ".");
+    }
+    if (oiSeeded && any)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_INTER_OUTLETINLET_TURB_START_SEEDED INJECTED: outletInlet's turbulence "
+                        "start is its outletValue; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+    }
+    db.ioFresh.copyFrom(fr);
+}
+
+// CONTROL BRAE_CONTROL_INTER_F1_SNGRAD_STORED=1: F1's patch half takes the stored value's snGrad, as before
+bool interF1SnGradStored()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_INTER_F1_SNGRAD_STORED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_INTER_F1_SNGRAD_STORED INJECTED: F1's patch half reads the stored value's "
+                    "snGrad; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
 // GeometricField::storeOldTimes for the closure's fields under CrankNicolson: the old-old level is
 // rotated ONCE per time index, and at the first step oldTime().oldTime() is a copy of oldTime() --
 // OpenFOAM creates the missing level lazily. `second` is false under LES kEqn, which solves k alone.
@@ -438,6 +498,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     d.nutBnd.copyFrom(patchValuesOf(t.nut, patches));
     // storedIoSeed: the closure reconstructs an inletOutlet patch's STORED value at its first step
     d.dbK = buildDeviceBoundary(t.k, patches, g, /*storedIoSeed=*/true);
+    seedConstructionFresh(d.dbK, t.k, patches);
     // copiedFixedValue on k: the kOmegaSST closure copies nut's patch values in at the k equation's constructor
     // (KOmegaSSTInput::copiedKMask); the reader builds the patch under kOmegaSST only (readInterTurbulence)
     {
@@ -468,7 +529,11 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             d.copiedKMask.copyFrom(copied);
         }
     }
-    if (!les) d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
+    if (!les)
+    {
+        d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
+        seedConstructionFresh(d.dbEps, second, patches);
+    }
     // nut's own: the closure writes every other kind of face, and this decides the inletOutlet ones
     d.dbNut = buildDeviceBoundary(t.nut, patches, g, /*storedIoSeed=*/false);
     // correctBoundaryConditions on nut, the host closure's own loop (kOmegaSST_cpp.cu:946-984): every
@@ -1269,6 +1334,7 @@ void deviceCorrectInterTurbulence(
         sin.wallYBndFace = &d.wallYBndFace;
         sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
+        sin.f1SnGradFromCoeffs = !interF1SnGradStored();
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
         sin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
