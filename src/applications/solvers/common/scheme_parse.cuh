@@ -512,6 +512,71 @@ inline std::string fvSchemesStatement(const std::string& caseDir, const char* bl
     return e.found ? e.value : fvSchemeEntryNamed(stmts, "default", false).value;
 }
 
+// The statements of every block of that name, as OpenFOAM merges repeated blocks (fvSchemesBlocksMerged)
+inline std::vector<std::pair<std::string, std::string>> fvSchemesStatementsMerged(
+    const std::string& caseDir,
+    const char* block)
+{
+    // CONTROL BRAE_CONTROL_SCHEME_FIRST_BLOCK_ONLY=1: the first block of that name alone
+    if (schemeControlOn("BRAE_CONTROL_SCHEME_FIRST_BLOCK_ONLY",
+                        "the stress, DEShybrid and ddt(U) checks read the first block of each name alone"))
+        return fvSchemesStatements(caseDir, block);
+    return fvSchemesStatementsOf(fvSchemesBlocksMerged(readFvSchemesText(caseDir), block));
+}
+
+// What every match of a quoted keyword's pattern starts with: its text to the first operator, an escape read as the
+// character it escapes, a quantified last character dropped. Empty under a flag or an alternation outside a group.
+inline std::string foamRegexLiteralStart(const std::string& re)
+{
+    if (re.rfind("(?", 0) == 0) return {};
+    int depth = 0;
+    bool inClass = false;
+    for (std::size_t i = 0; i < re.size(); ++i)
+    {
+        const char c = re[i];
+        if (c == '\\') { ++i; continue; }
+        if (inClass) { inClass = c != ']'; continue; }
+        if (c == '[') inClass = true;
+        else if (c == '(') ++depth;
+        else if (c == ')') --depth;
+        else if (c == '|' && depth <= 0) return {};
+    }
+    std::string lit;
+    for (std::size_t i = 0; i < re.size(); ++i)
+    {
+        const char c = re[i];
+        if (c == '\\')
+        {
+            if (i + 1 >= re.size() || std::isalnum(static_cast<unsigned char>(re[i + 1]))) break;
+            lit += re[++i];
+            continue;
+        }
+        if (std::strchr("()[]{}.*+?|^$", c))
+        {
+            if (std::strchr("*+?{", c) && !lit.empty()) lit.pop_back();
+            break;
+        }
+        lit += c;
+    }
+    return lit;
+}
+
+// Whether a pattern may match a name that starts with `prefix`: no, when its literal start departs from it
+inline bool foamRegexMayStartWith(const std::string& re, const std::string& prefix)
+{
+    const std::string lit = foamRegexLiteralStart(re);
+    const std::size_t n = std::min(lit.size(), prefix.size());
+    return lit.compare(0, n, prefix, 0, n) == 0;
+}
+
+// Foam::name(scalar), the stream's six significant digits (Scalar.C:58-64): how a coefficient reads in a field's name
+inline std::string foamScalarName(double v)
+{
+    std::ostringstream o;
+    o << v;
+    return o.str();
+}
+
 inline bool schemeHasWord(const std::string& s, const std::string& w)
 {
     for (std::size_t p = s.find(w); p != std::string::npos; p = s.find(w, p + 1))
@@ -1536,35 +1601,46 @@ inline std::string laminarModelOf(const std::string& caseDir)
     return lam->wordOr("model", lam->wordOr("laminarModel", ""));
 }
 
-// The interpolationSchemes names a solver looks up, as OpenFOAM's schemesLookup debug output prints them, and whether any
-// other `dotInterpolate(S,` key is taken as ddtCorr's (its coefficients vary under backward and CrankNicolson)
+// The interpolationSchemes names a solver looks up, as OpenFOAM's schemesLookup debug output prints them, and the starts
+// of ddtCorr names whose coefficients follow an adjusted step or an unfixed psi (a key that may take one is refused)
 struct InterpolatedNames
 {
     std::vector<std::string> names;
-    bool ddtCorrPrefix = false;
+    std::vector<std::string> ddtCorrPrefixes;
+    bool ddtCorrPatterns = true;   // a pattern that may match a name of such a start refused too
 };
 
 // Each name where the case reaches it: createUfIfPresent.H:38 (Uf on a moving mesh), pimpleFoam pEqn.H:5-26 (ddtCorr,
-// consistent), simpleFoam pEqn.H, rhoSimpleFoam pEqn.H:14-22 (transonic), DEShybrid.H:334, EulerDdtScheme.C:562
+// consistent), simpleFoam pEqn.H, rhoSimpleFoam.C:78-84 (pEqn.H or pcEqn.H), pEqn.H:14-22 (transonic), DEShybrid.H:334
 inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
 {
     std::string app;
+    FoamDict control;
     if (std::ifstream(caseDir + "/system/controlDict"))
     {
-        app = readDict(caseDir + "/system/controlDict").wordOr("application", "");
+        control = readDict(caseDir + "/system/controlDict");
+        app = control.wordOr("application", "");
     }
     // CONTROL BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED=1: every name the solver can look up, whatever the case sets
     const bool ungated = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED",
                                          "every interpolationSchemes name the solver can look up is refused")
                          || (app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam");
+    // CONTROL BRAE_CONTROL_SCHEME_SWITCH_ANY_OFF=1: a setting read true only as yes, on, true, y, t or 1
+    const bool anyOff = schemeControlOn("BRAE_CONTROL_SCHEME_SWITCH_ANY_OFF",
+                                        "the settings that gate interpolation names read `any` as off");
     FoamDict sol;
     if (std::ifstream(caseDir + "/system/fvSolution")) sol = readDict(caseDir + "/system/fvSolution");
+    // Foam::Switch, Switch.C:46-51 and :92-137
     auto on = [&](const char* algo, const char* key, bool dflt)
     {
         if (ungated) return true;
         const FoamDict* a = sol.subDict(algo);
-        const std::string v = a ? a->wordOr(key, dflt ? "yes" : "no") : (dflt ? "yes" : "no");
-        return v == "yes" || v == "on" || v == "true" || v == "y" || v == "t" || v == "1";
+        if (anyOff)
+        {
+            const std::string v = a ? a->wordOr(key, dflt ? "yes" : "no") : (dflt ? "yes" : "no");
+            return v == "yes" || v == "on" || v == "true" || v == "y" || v == "t" || v == "1";
+        }
+        return a ? a->switchOr(key, dflt) : dflt;
     };
     const std::string consistentSimplec = "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))";
     InterpolatedNames out;
@@ -1577,18 +1653,17 @@ inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
     }
     if (app == "rhoSimpleFoam")
     {
-        n = {"flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))"};
-        if (on("SIMPLE", "consistent", false)) n.push_back("interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))");
+        n = {"flux(HbyA)", "interpolate(rho)"};
+        // CONTROL BRAE_CONTROL_SCHEME_RHO_RAU_CONSISTENT=1: pEqn.H's interpolate(rho*rAU) kept under consistent
+        const bool consistent = on("SIMPLE", "consistent", false);
+        if (!consistent || ungated
+            || schemeControlOn("BRAE_CONTROL_SCHEME_RHO_RAU_CONSISTENT",
+                               "rhoSimpleFoam's interpolate((rho*(1|A(U)))) is refused under consistent"))
+            n.push_back("interpolate((rho*(1|A(U))))");
+        if (consistent) n.push_back("interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))");
         if (on("SIMPLE", "transonic", false)) n.insert(n.end(), {"interpolate(thermo:psi)", "interpolate((thermo:psi*p))"});
         return out;
     }
-    // backward's and CrankNicolson's ddtCorr name U's old times with the step's coefficients (backwardDdtScheme.C:767,
-    // CrankNicolsonDdtScheme.C:1312): these are a constant step's
-    const std::vector<std::string> euler = {"dotInterpolate(S,U_0)"};
-    const std::vector<std::string> backward = {"dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
-                                               "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))"};
-    const std::vector<std::string> cn = {"dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
-                                         "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))"};
     n = {"flux(U)", "flux(HbyA)"};
     if (on("PIMPLE", "consistent", false))
         n.push_back("interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))");
@@ -1602,24 +1677,84 @@ inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
     if (on("PIMPLE", "ddtCorr", true))
     {
         n.push_back("interpolate((1|A(U)))");
-        std::string ddt;
+        std::vector<std::string> ddt;
         {
-            std::istringstream in(fvSchemeLookup(fvSchemesStatements(caseDir, "ddtSchemes"), "ddt(U)").value);
-            in >> ddt;
-            if (ddt == "bounded") in >> ddt;
+            std::istringstream in(fvSchemeLookup(fvSchemesStatementsMerged(caseDir, "ddtSchemes"), "ddt(U)").value);
+            for (std::string w; in >> w; ) ddt.push_back(w);
+            if (!ddt.empty() && ddt.front() == "bounded") ddt.erase(ddt.begin());
+            ddt.resize(std::max<std::size_t>(ddt.size(), 2));
         }
-        if (ungated || (ddt != "Euler" && ddt != "backward" && ddt != "CrankNicolson" && ddt != "steadyState"))
+        // CONTROL BRAE_CONTROL_SCHEME_DDTCORR_NAMES_FIXED=1: a 0.004 s step's backward names and psi 0.9's, static mesh
+        const bool fixedNames = schemeControlOn("BRAE_CONTROL_SCHEME_DDTCORR_NAMES_FIXED",
+                                                "backward's and CrankNicolson's ddtCorr names are a 0.004 s step's and "
+                                                "psi 0.9's static-mesh forms");
+        // the coupling coefficient's phi - dotInterpolate(Sf, U_0) under every scheme (ddtScheme.C:322)
+        // CONTROL BRAE_CONTROL_SCHEME_DDTCORR_COEFF_EULER_ONLY=1: dotInterpolate(S,U_0) left to Euler's names
+        if (ddt[0] == "Euler" || !schemeControlOn("BRAE_CONTROL_SCHEME_DDTCORR_COEFF_EULER_ONLY",
+                                                  "dotInterpolate(S,U_0) is named under Euler alone"))
+            n.push_back("dotInterpolate(S,U_0)");
+        // fvcDdtPhiCorr's dotInterpolate(S, <old U>) on a static mesh, fvcDdtUfCorr's interpolate(<old U>) on a moving
+        // one (fvcDdt.C:220-227, backwardDdtScheme.C:719-767, CrankNicolsonDdtScheme.C:1247-1312)
+        const bool moving = dynamic && !fixedNames;
+        auto term = [&](const std::string& old) { return (moving ? "interpolate(" : "dotInterpolate(S,") + old + ")"; };
+        const std::string prefix = moving ? "interpolate(((" : "dotInterpolate(S,((";
+        const std::string known[] = {"Euler", "backward", "CrankNicolson", "steadyState"};
+        const bool unknown = ungated || std::find(std::begin(known), std::end(known), ddt[0]) == std::end(known);
+        if (fixedNames && (unknown || ddt[0] == "backward" || ddt[0] == "CrankNicolson"))
         {
-            for (const auto* v : {&euler, &backward, &cn}) n.insert(n.end(), v->begin(), v->end());
-            out.ddtCorrPrefix = true;
+            if (unknown || ddt[0] == "backward")
+                n.insert(n.end(), {"dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
+                                   "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))"});
+            if (unknown || ddt[0] == "CrankNicolson")
+                n.insert(n.end(), {"dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
+                                   "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))"});
+            out.ddtCorrPrefixes = {"dotInterpolate(S,"};
+            out.ddtCorrPatterns = false;
         }
-        else if (ddt == "Euler") n.insert(n.end(), euler.begin(), euler.end());
-        else if (ddt == "backward") n.insert(n.end(), backward.begin(), backward.end());
-        else if (ddt == "CrankNicolson") n.insert(n.end(), cn.begin(), cn.end());
-        out.ddtCorrPrefix = out.ddtCorrPrefix || ddt == "backward" || ddt == "CrankNicolson";
+        else if (unknown)
+        {
+            out.ddtCorrPrefixes = {"dotInterpolate(S,(("};
+            if (dynamic) out.ddtCorrPrefixes.push_back("interpolate(((");
+        }
+        else if (ddt[0] == "backward")
+        {
+            // coefft0 and coefft00 at a fixed step, deltaT0 GREAT on a start's first step (backwardDdtScheme.C:62-71,
+            // :749-751); under adjustTimeStep they follow the step
+            const double dt = control.scalarOr("deltaT", -1);
+            if (control.switchOr("adjustTimeStep", false) || !(dt > 0))
+            {
+                out.ddtCorrPrefixes = {prefix};
+            }
+            else
+            {
+                for (const double dt0 : {1.0e+15, dt})
+                {
+                    const double ct = 1 + dt/(dt + dt0);
+                    const double ct00 = dt*dt/(dt0*(dt + dt0));
+                    n.push_back(term("((" + foamScalarName(ct + ct00) + "*U_0)-(" + foamScalarName(ct00) + "*U_0_0))"));
+                }
+            }
+        }
+        else if (ddt[0] == "CrankNicolson")
+        {
+            // rDtCoef_ is 1/deltaT on the field's first step and (1 + psi)/deltaT after it, offCentre_ psi*ddt0 below 1
+            // (CrankNicolsonDdtScheme.C:188-254); a psi of no fixed value (a Function1, :319-322) leaves them open
+            char* end = nullptr;
+            const double psi = ddt[1].empty() ? -1 : std::strtod(ddt[1].c_str(), &end);
+            if (ddt[1].empty() || *end != '\0' || psi < 0 || psi > 1)
+            {
+                out.ddtCorrPrefixes = {prefix};
+            }
+            else
+            {
+                const std::string oc = psi < 1 ? "(" + foamScalarName(psi) + "*ddtCorrDdt0(U))" : "ddtCorrDdt0(U)";
+                for (const double c : {1.0, 1 + psi})
+                    n.push_back(term("(((" + foamScalarName(c) + "|deltaT)*U_0)+" + oc + ")"));
+            }
+        }
     }
     bool des = ungated;
-    for (const auto& st : fvSchemesStatements(caseDir, "divSchemes"))
+    for (const auto& st : fvSchemesStatementsMerged(caseDir, "divSchemes"))
     {
         std::istringstream in(st.second);
         for (std::string w; in >> w; ) des = des || w == "DEShybrid";
@@ -2376,29 +2511,24 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     std::istringstream words(ln);
                     std::string kw;
                     words >> kw;
-                    std::string single;   // the one name a quoted pattern of escaped characters only matches
+                    std::string start;   // what every name a quoted pattern matches starts with
                     if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
                     {
                         kw = kw.substr(1, kw.size() - 2);
-                        const char* meta = "()[]{}.*+?|^$\\";
-                        for (std::size_t i = 0; i < kw.size(); ++i)
-                        {
-                            if (kw[i] == '\\' && i + 1 < kw.size() && std::strchr(meta, kw[i + 1])) single += kw[++i];
-                            else if (std::strchr(meta, kw[i])) { single.clear(); break; }
-                            else single += kw[i];
-                        }
-                        // CONTROL BRAE_CONTROL_SCHEME_STATEMENT_LITERAL=1 (fvSchemesStatement): no pattern is the model's
-                        if (schemeControlOn("BRAE_CONTROL_SCHEME_STATEMENT_LITERAL",
-                                            "fvSchemesStatement matches keywords as written, none as a pattern"))
-                            single.clear();
+                        // CONTROL BRAE_CONTROL_SCHEME_LAP_PATTERN_COUNTED=1: every pattern counted as the flow's
+                        if (!schemeControlOn("BRAE_CONTROL_SCHEME_LAP_PATTERN_COUNTED",
+                                             "every laplacianSchemes pattern is counted as the flow's"))
+                            start = foamRegexLiteralStart(kw);
                     }
                     // ...and the P1 radiation model's G equation, fvm::laplacian(gammaRad, G_) (P1.C:224-231): the model
                     // looks its own entry up named-then-default (radiationP1_cpp.cu, readLaplacianScheme) and refuses what
                     // it has not ported. Counted here, a case naming `uncorrected` for G beside a `corrected` default was
                     // refused as two schemes for the flow.
-                    for (const std::string& k : {kw, single})
-                        ownEntryLap = ownEntryLap || k == "laplacian(diffusivity,cellMotionU)"
-                                      || k == "laplacian(diffusivity,cellDisplacement)" || k == "laplacian(gammaRad,G)";
+                    // a pattern whose every match names the motion's or P1's diffusivity, which no flow laplacian does
+                    ownEntryLap = kw == "laplacian(diffusivity,cellMotionU)"
+                                  || kw == "laplacian(diffusivity,cellDisplacement)" || kw == "laplacian(gammaRad,G)"
+                                  || start.rfind("laplacian(diffusivity,", 0) == 0
+                                  || start.rfind("laplacian(gammaRad,", 0) == 0;
                 }
                 if (inLap && !ownEntryLap)
                 {
@@ -2643,10 +2773,17 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 for (const auto& s : interpKv)
                 {
                     if (s.second == "linear" || s.first == "default") continue;
-                    const std::string text = fvSchemeKeyQuoted(s.first) ? s.first.substr(1, s.first.size() - 2) : s.first;
-                    if (interpEvery || (reached.ddtCorrPrefix && text.rfind("dotInterpolate(S,", 0) == 0))
-                        throw interpRefusal(s.first, s.second, interpEvery ? "is not linear"
-                                                                           : "names one of ddtCorr's interpolations");
+                    const bool quoted = fvSchemeKeyQuoted(s.first);
+                    const std::string text = quoted ? s.first.substr(1, s.first.size() - 2) : s.first;
+                    bool ddtCorr = false;
+                    for (const std::string& p : reached.ddtCorrPrefixes)
+                        ddtCorr = ddtCorr || text.rfind(p, 0) == 0
+                               || (quoted && reached.ddtCorrPatterns && foamRegexMayStartWith(text, p));
+                    if (interpEvery || ddtCorr)
+                        throw interpRefusal(s.first, s.second,
+                                            interpEvery ? "is not linear"
+                                                        : "may answer one of ddtCorr's interpolations, whose names "
+                                                          "follow the time step or psi");
                     noticeIgnored("interpolationSchemes", s.first + " " + s.second + " -- no name this solver interpolates "
                                                           "takes it, as in OpenFOAM's run");
                 }
@@ -2664,7 +2801,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     keys.emplace_back(compressible ? "div(((rho*nuM)*grad(U)))" : "div((nuM*grad(U)))", true);
                     keys.emplace_back(compressible ? "div((rho*sigma))" : "div(sigma)", true);
                 }
-                const auto divs = fvSchemesStatements(caseDir, "divSchemes");
+                const auto divs = fvSchemesStatementsMerged(caseDir, "divSchemes");
                 for (const auto& k : keys)
                 {
                     const FvSchemeEntry e = fvSchemeLookup(divs, k.first);
