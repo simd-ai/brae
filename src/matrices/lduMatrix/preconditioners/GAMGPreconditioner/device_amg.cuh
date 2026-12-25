@@ -9,6 +9,7 @@
 #include "device_buffer.cuh"
 #include "device_ldu.cuh"
 #include "device_pcg.cuh"   // DeviceSolverPerf
+#include "graph_relocate.cuh"
 #include <vector>
 #include <memory>
 #include <string>
@@ -112,11 +113,14 @@ struct PCGGraphCache {
     // serial graph: entries that differ in them -- interFoam's p_rgh and p_rghFinal, relTol 0.01 and 0 -- then
     // share one captured graph instead of re-capturing at every solve.
     DeviceBuffer<scalar> sCtl;
-    // AMGData::pcgFeed: the caller's buffers the graph was captured on
+    // AMGData::pcgFeed: the graph reads the caller's matrix and source, whose addresses are in `held`
     bool keyFeed = false;
-    const void* keyB = nullptr;
-    const void* keyDiag = nullptr;
-    const void* keyUpper = nullptr;
+    bool keyOneOff = false;
+    // the WHILE node's body, owned by the graph, and the buffers the graph names that may move between solves: a moved one is
+    // rewritten in place (graphRelocate) instead of captured again
+    cudaGraph_t body = nullptr;
+    GraphBuffers held;
+    long captures = 0;
     ~PCGGraphCache();
 };
 
@@ -408,6 +412,12 @@ struct AMGData {
     ScratchKept scratchKept = ScratchKept::all;
     // the single-precision cycle forms each residual in vAxF: no vRF is made
     bool residualInProduct = false;
+    // BRAE_MEMX_PAMG3_VALUES: the cycle's values go back to the pool after each solve (amgParkSolveValues) and amgGalerkin takes
+    // them again; BRAE_MEMX_PAMG3_KRYLOV: the PCG's pA, Ax, wA and rA the same way. The sizes they were handed back at
+    bool parkValues = false;
+    bool parkKrylov = false;
+    bool valuesParked = false;
+    std::vector<std::size_t> parkedSizes;
     std::unique_ptr<AMGGraphCache> gcache;                      // cached V-cycle graph (capture once, replay)
     std::unique_ptr<AMGGraphCache> gcacheF;                     // cached FP32 V-cycle graph (#7 mixed precision)
     std::unique_ptr<PCGGraphCache> pcgCache;                    // cached device-resident PCG WHILE-body graph (#6); per-solver lifetime
@@ -698,6 +708,24 @@ bool amgCoarseRowsOn();
 void amgValueKey(
     const AMGData& amg,
     std::vector<const void*>& key);
+// THE VALUES BETWEEN TWO SOLVES IN EITHER PRECISION (BRAE_MEMX_PAMG3_VALUES): every coarse grid's matrix, each grid's rows'
+// values and work vectors, and the single-precision copies and work vectors, each written whole before it is read in every
+// solve, handed back to the pool at the solve's end with its address kept (DeviceBuffer::park); amgGalerkin takes them again
+// first. A captured graph that names them is rewritten where one comes back elsewhere (amgMovableBuffers). The structure and
+// the coarsest grid's factorisation stay. Not for the forms that keep values across solves: a smoothed hierarchy, a
+// Gauss-Seidel or Chebyshev smoother, the scaled coarse correction, coarse rows, and a caller that lets the coarse matrices
+// stand (amgGalerkinStands)
+bool amgSolveValuesParkable(
+    const AMGData& amg,
+    bool corrScaling);
+std::size_t amgParkSolveValues(
+    AMGData& amg);
+void amgTakeSolveValues(
+    AMGData& amg);
+// the buffers a captured cycle of this hierarchy reads that a solve may find at another address, in a fixed order
+void amgMovableBuffers(
+    const AMGData& amg,
+    GraphBuffers& out);
 
 // FUSED LEVEL PRODUCTS in the double weighted-Jacobi cycle (device_amg_vcycle.cu), set by a caller before it captures a cycle:
 // 0 off (the default, and every caller's here), 1 on (the same arithmetic, the product's row sum not written out), 2 the CONTROL,
@@ -829,6 +857,10 @@ bool deviceGaussSeidelUsesHostSmoother(const DeviceLduView& A);
 // ...and for every matrix with a coupled pair, which needs no matrix to answer: the host unless
 // BRAE_GS_HOST_SMOOTHER=0.
 bool deviceGaussSeidelCoupledUsesHostSmoother();
+
+// BRAE_MEMX_GS3_RELEASE: whether a device Gauss-Seidel solve, level walk or colour sweep, hands its per-solve operands back to
+// the pool at its end (announced once)
+bool gaussSeidelReleaseOperands();
 
 // The components of ONE vector matrix, solved together (item 60a): their systems share topology, upper
 // and lower; each has its own folded diagonal, source, normFactor, residual, sweep count and stop. One

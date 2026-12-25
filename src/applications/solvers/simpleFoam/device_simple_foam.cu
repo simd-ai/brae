@@ -18364,10 +18364,11 @@ void memxSays(
         // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
         // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
         amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
-        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place
+        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place; the solve runs amgGalerkin first
         pressureAmgMemorySwitches(amg_,
                                   true,
-                                  ctl_.corrScaling);
+                                  ctl_.corrScaling,
+                                  true);
     }
 
 
