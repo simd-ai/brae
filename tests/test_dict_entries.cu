@@ -1050,6 +1050,45 @@ SIMPLE { nNonOrthogonalCorrectors 0; consistent yes; }
 relaxationFactors { equations { U 0.9; ".*" 0.9; } }
 )P";
 
+const char* const T_cdkDot = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT 2;
+_t { deltaT 1; }
+$./_t;
+writeInterval 5;
+)P";
+const char* const T_cdkDotBraced = R"P(FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object controlDict;
+}
+application simpleFoam;
+startFrom startTime;
+startTime 0;
+stopAt endTime;
+writeControl timeStep;
+times { end 7; dt 0.5; w 3; }
+endTime 10;
+deltaT 2;
+_t { deltaT 1; }
+${./_t};
+writeInterval 5;
+)P";
+
 std::string fileCase(
     const std::string& name,
     const std::string& file,
@@ -1130,6 +1169,17 @@ void pathLegs()
         const FoamDict* f1 = fo(d, "f1");
         return f1 && f1->wordOr("type", "") == "forces" && words(f1->find("CofR")) == "( 1 2 3 )";
     });
+    // `$./_t;` adds _t's deltaT over the 2 before it (-entry deltaT 1); `${./_t};` names a path from the working directory
+    // to OpenFOAM, which adds nothing (-entry deltaT 2): refused
+    const std::string dotKey = fileCase("p67", "controlDict", T_cdkDot);
+    guardedTagged("p67 `$./_t;` adds _t's entries", "BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD", [&]()
+    {
+        return readDict(dotKey + "/system/controlDict").scalarOr("deltaT", -1) == 1;
+    });
+    const std::string dotBraced = fileCase("p68", "controlDict", T_cdkDotBraced);
+    checkTagged(throwsWith("p68", [&]() { readDict(dotBraced + "/system/controlDict"); },
+                           "`${./_t}`, a `$` reference brae could not expand"),
+                "BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD", "p68 `${./_t};`: refused");
     // controlDict values naming an entry by its path: -entry deltaT 0.5, endTime 7, writeInterval 3 and 3; `$a/2` stops
     // OpenFOAM ("Illegal dictionary entry or environment variable name a/2")
     const std::string values = "BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD";

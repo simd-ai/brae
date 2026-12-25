@@ -771,12 +771,12 @@ inline std::string expandNestedKeywords(const std::string& raw, bool directives)
 // `refuseRepeatsIn`, the file's name (fvSchemes, fvSolution), refuses a reference OpenFOAM resolves otherwise: to an
 // entry written twice, written after it, in another instance of a repeated block, or in no dictionary open there, a
 // path `$a/b`, a dotted or parent-relative name, a value where a keyword needs a dictionary.
-// CONTROL BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1: controlDict's `$a/b`, `${a/b}`, `${/a/b}` and `$:a.b` values
-// left as before
+// CONTROL BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1: `$a/b`, `${a/b}`, `$:a.b`, `$a.b` values and controlDict's
+// `${./a}` keyword read as before
 inline bool dictControlScopedValueUnread()
 {
     return dictControl("BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD",
-                       "controlDict's values naming an entry by its path are left as before");
+                       "values naming an entry by its path, and a `${./a}` keyword, are read as before");
 }
 
 namespace dictEntries
@@ -2369,6 +2369,12 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         {
                             throw refuse("with `..` in a dotted name");
                         }
+                        // in braces the name is expanded first, a leading `./` to the working directory
+                        // (primitiveEntry.C:86-100, stringOps.C:185-205)
+                        if (brace && spec.rfind("./", 0) == 0)
+                        {
+                            throw refuse("whose leading `./` OpenFOAM expands to the working directory first");
+                        }
                         if (fv)
                         {
                             throw refuse("which brae does not follow in this file");
@@ -3495,16 +3501,19 @@ private:
         }
     }
 
-    // the dictionary a `${a/b}` or `${../a}` keyword names among those read so far, found as dictionarySearch.C:170-260
-    // finds it with a word at each level; null where that search fails, a pattern could match, or it holds a `$` left
+    // the dictionary a `${a/b}`, `${../a}` or `$a/b` keyword names among those read so far, found as dictionarySearch.C:
+    // 170-260 finds it with a word at each level; null where that search fails, a pattern could match, or it holds a `$`
     const Node* pathDict(const std::string& w) const
     {
-        if (w.size() < 4 || w[1] != '{' || w.back() != '}')
+        const bool braced = w.size() >= 4 && w[1] == '{' && w.back() == '}';
+        if (!braced && (w.size() < 3 || dictControlScopedValueUnread()))
         {
             return nullptr;
         }
-        const std::string path = w.substr(2, w.size() - 3);
-        if (path.find('/') == std::string::npos || path.find_first_of("$\"'{}#") != std::string::npos)
+        const std::string path = braced ? w.substr(2, w.size() - 3) : w.substr(1);
+        // braced, a leading `./` is the working directory to OpenFOAM, which then finds nothing (stringOps.C:185-205)
+        if (path.find('/') == std::string::npos || path.find_first_of("$\"'{}#") != std::string::npos
+            || (braced && path.rfind("./", 0) == 0 && !dictControlScopedValueUnread()))
         {
             return nullptr;
         }

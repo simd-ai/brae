@@ -219,17 +219,20 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             read as written (guards). Wrong: inlet at 5 m/s
   fvSchemes-nestedBlock     a sub-dictionary named like a block (nested: `_alt { divSchemes { ... } }`, rhoCentralFoam
                             interpolationSchemes), a longer keyword holding its name (substring: `_divSchemes`), a
-                            nested ddtSchemes (ddt) and the other solver's `_<solver>` block before this one's
+                            nested ddtSchemes (ddt: simpleFoam Euler, pimpleFoam backward) and the other solver's
+                            `_<solver>` block before this one's
                             (executable): the file's top-level block read (dictionarySearch.C:270-300). Wrong: the
                             sub-dictionary's
   fvSolution-scopedPattern  `"relaxationFactors/equations/\\"(U|k)\\"" 0.5;`, a scoped keyword ending in a pattern
                             (entryIO.C:404-416): k 0.5. Wrong: the file without it
-  controlDict-scopedValue   deltaT `$_t/dt`, `${_t/dt}`, `${/_t/dt}`, `${./_t/dt}`, `$:_t.dt` and `$_t.dt`: the entry at
+  controlDict-scopedValue   deltaT `$_t/dt`, `${_t/dt}`, `${/_t/dt}`, `$./_t/dt`, `$:_t.dt` and `$_t.dt`: the entry at
                             the path (primitiveEntry.C:127-139, dictionarySearch.C:89-350). Wrong: deltaT 2.
-                            notDictionary: `$_d/x` with _d a value, where OpenFOAM stops, refused by name
+                            notDictionary `$_d/x` with _d a value and dotBraced `${./_t/dt}`, where OpenFOAM stops,
+                            refused by name
   fvSolution-scopedValueRefused  `${/_v/u}`, `${../../_v/u}` and `$:_v.u` values in relaxationFactors, refused by name
-  controlDict-scopedSubstitution  `${./_t};` and `${/_t/s};` keywords after deltaT 2 add the dictionary's deltaT 1
-                            (dictionary.C:415-444). Wrong: deltaT 2
+  controlDict-scopedSubstitution  `${/_t/s};` and `$./_t;` keywords after deltaT 2 add the dictionary's deltaT 1
+                            (dictionary.C:415-444). Wrong: deltaT 2. `${./_t};`, a path from the working directory to
+                            OpenFOAM, refused by name
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red; BRAE_CONTROL_DICT_MODES_AS_MERGE=1 reads every
@@ -1134,7 +1137,8 @@ def b_nested_block(fx, base):
     """a block of fvSchemes is the file's top-level entry of that name (dictionarySearch.C:270-300): a sub-dictionary
     named like it, or a longer keyword holding its name, is another entry. nested: `_alt { divSchemes { ... } }` before
     the file's blocks, its momentum entry upwind (rhoCentralFoam: interpolationSchemes, the reconstruct entries upwind);
-    substring: `_divSchemes { ... }` the same; pimpleFoam ddt: `_alt { ddtSchemes { default backward; } }`; executable:
+    substring: `_divSchemes { ... }` the same; ddt: `_alt { ddtSchemes { default Euler; } }` (simpleFoam, the turbulence
+    equations' ddt; pimpleFoam backward); executable:
     `_simpleFoam { ddtSchemes { default backward; } }` before `_pimpleFoam`'s Euler and `${_${FOAM_EXECUTABLE}};`
     (entryIO.C:222-236). Wrong: the sub-dictionary's"""
     s = schemes(fx)
@@ -1146,6 +1150,9 @@ def b_nested_block(fx, base):
     before = lambda text: one(s, 'ddtSchemes {', text + 'ddtSchemes {')
     arms = [system_arm('nested', 'U', {'fvSchemes': before('_alt { %s}\n' % inner)}, {'fvSchemes': wrong}),
             system_arm('substring', 'U', {'fvSchemes': before('_' + inner)}, {'fvSchemes': wrong})]
+    if fx['app'] == 'simpleFoam':
+        moved = {'fvSchemes': one(s, 'ddtSchemes { default steadyState; }', 'ddtSchemes { default Euler; }')}
+        arms.append(system_arm('ddt', 'k', {'fvSchemes': before('_alt { ddtSchemes { default Euler; } }\n')}, moved))
     if fx['app'] == 'pimpleFoam':
         moved = {'fvSchemes': one(s, 'ddtSchemes { default Euler; }', 'ddtSchemes { default backward; }')}
         arms.append(system_arm('ddt', 'U', {'fvSchemes': before('_alt { ddtSchemes { default backward; } }\n')}, moved))
@@ -1165,17 +1172,18 @@ def b_scoped_pattern(fx, base):
 
 
 def b_control_scoped_value(fx, base):
-    """controlDict's deltaT a value naming an entry by its path (primitiveEntry.C:127-139, dictionarySearch.C:165-350):
-    unbraced `$_t/dt`, braced `${_t/dt}`, root `${/_t/dt}`, dot `${./_t/dt}`, colon `$:_t.dt`, dotted `$_t.dt`, `_t { dt 1; }`
-    before it.
-    Wrong: deltaT 2. Refused by name: notDictionary, `$_d/x` where _d is a value, where OpenFOAM stops (primitiveEntry.C:
-    156-162), written after meshing"""
+    """controlDict's deltaT a value naming an entry by its path (primitiveEntry.C:127-139, dictionarySearch.C:89-350):
+    unbraced `$_t/dt`, braced `${_t/dt}`, root `${/_t/dt}`, dot `$./_t/dt`, colon `$:_t.dt`, dotted `$_t.dt`, `_t { dt 1; }`
+    before it. Wrong: deltaT 2. Refused by name, written after meshing: notDictionary, `$_d/x` where _d is a value, and
+    dotBraced, `${./_t/dt}`, whose `./` OpenFOAM expands to the working directory (stringOps.C:185-205), where OpenFOAM
+    stops (primitiveEntry.C:156-162)"""
     c, wrong = control_base(fx)
     at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', '_t { dt 1; }\n' + text)}
     return [system_arm(name, 'U', at('deltaT %s;\n' % ref), {'controlDict': wrong})
             for name, ref in (('unbraced', '$_t/dt'), ('braced', '${_t/dt}'), ('root', '${/_t/dt}'),
-                              ('dot', '${./_t/dt}'), ('colon', '$:_t.dt'), ('dotted', '$_t.dt'))] \
-        + [late_refusal_arm('notDictionary', at('_d 1;\ndeltaT $_d/x;\n'), r'`\$_d/x` names an entry by its path')]
+                              ('dot', '$./_t/dt'), ('colon', '$:_t.dt'), ('dotted', '$_t.dt'))] \
+        + [late_refusal_arm('notDictionary', at('_d 1;\ndeltaT $_d/x;\n'), r'`\$_d/x` names an entry by its path'),
+           late_refusal_arm('dotBraced', at('deltaT ${./_t/dt};\n'), r'`\$\{\./_t/dt\}` names an entry by its path')]
 
 
 def b_scoped_value_refused(fx, base):
@@ -1190,11 +1198,15 @@ def b_scoped_value_refused(fx, base):
 
 def b_control_scoped_substitution(fx, base):
     """a `$` keyword in controlDict naming a dictionary by its path adds that dictionary's entries (entryIO.C:220-274,
-    dictionary.C:415-444): `${./_t};` (dot) and `${/_t/s};` (path) after deltaT 2, holding deltaT 1. Wrong: deltaT 2"""
+    dictionary.C:415-444): `${/_t/s};` (path) and `$./_t;` (dot) after deltaT 2, holding deltaT 1. Wrong: deltaT 2. Refused
+    by name: `${./_t};`, whose `./` OpenFOAM expands to the working directory and then finds nothing to add (entryIO.C:
+    224-236, stringOps.C:185-205)"""
     c, wrong = control_base(fx)
     at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', 'deltaT 2;\n' + text)}
-    return [system_arm('dot', 'U', at('_t { deltaT 1; }\n${./_t};\n'), {'controlDict': wrong}),
-            system_arm('path', 'U', at('_t { s { deltaT 1; } }\n${/_t/s};\n'), {'controlDict': wrong})]
+    return [system_arm('path', 'U', at('_t { s { deltaT 1; } }\n${/_t/s};\n'), {'controlDict': wrong}),
+            system_arm('dot', 'U', at('_t { deltaT 1; }\n$./_t;\n'), {'controlDict': wrong}),
+            refusal_arm('dotBraced', at('_t { deltaT 1; }\n${./_t};\n'),
+                        r'`\$\{\./_t\}`, a `\$` reference brae could not expand')]
 
 
 TYPES = {
