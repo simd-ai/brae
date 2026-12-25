@@ -169,6 +169,62 @@ public:
         countTake(p, cls, want, false);
         return p;
     }
+    // take, at `at` where the pool holds those bytes free: the rest of a slab's free extent around them, or the class's idle
+    // block at that address. A buffer handed back and taken again then keeps the address a captured graph names. Not under
+    // BRAE_MEMX_ALLOC_SPLIT_STRESS, which is there to move them
+    void* takeAt(
+        void* at,
+        std::size_t bytes)
+    {
+        if (bytes == 0 || at == nullptr || !enabled_ || stress_ || splitShort_) return take(bytes);
+        const std::size_t cls = classOf(bytes);
+        if (cls < bytes) return take(bytes);
+        if (split_ && cls >= splitMin_)
+        {
+            char* want = static_cast<char*>(at);
+            const std::size_t need = pageUp(bytes);
+            auto it = extents_.upper_bound(want);
+            if (it == extents_.begin()) return take(bytes);
+            --it;
+            char* a = it->first;
+            const Extent e = it->second;
+            if (!e.free) return take(bytes);
+            if ((want - e.slab) % kPage != 0) return take(bytes);
+            if (want + need > a + e.bytes) return take(bytes);
+            eraseFreeExtent(e.bytes, a);
+            const std::size_t head = static_cast<std::size_t>(want - a);
+            const std::size_t tail = e.bytes - head - need;
+            if (head > 0)
+            {
+                it->second.bytes = head;
+                freeExtents_.emplace(head, a);
+            }
+            extents_[want] = Extent{need, e.slab, false};
+            if (tail > 0)
+            {
+                extents_[want + need] = Extent{tail, e.slab, true};
+                freeExtents_.emplace(tail, want + need);
+            }
+            wholeFree_.erase(e.slab);
+            heldBytes_ -= need;
+            countTake(want, cls, need, true);
+            return want;
+        }
+        auto f = free_.find(cls);
+        if (f == free_.end()) return take(bytes);
+        std::vector<Idle>& idle = f->second;
+        for (std::size_t i = idle.size(); i-- > 0;)
+        {
+            if (idle[i].p != at || idle[i].bytes < bytes) continue;
+            const std::size_t got = idle[i].bytes;
+            idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(i));
+            heldBytes_ -= got;
+            if (fit_) blockBytes_[at] = got;
+            countTake(at, cls, got, true);
+            return at;
+        }
+        return take(bytes);
+    }
     void give(void* p, std::size_t bytes)
     {
         if (!p) return;
@@ -1066,11 +1122,12 @@ public:
 
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    DeviceBuffer(DeviceBuffer&& o) noexcept : d_(o.d_), n_(o.n_), borrowedAs_(o.borrowedAs_)
+    DeviceBuffer(DeviceBuffer&& o) noexcept : d_(o.d_), n_(o.n_), borrowedAs_(o.borrowedAs_), home_(o.home_)
     {
         o.d_ = nullptr;
         o.n_ = 0;
         o.borrowedAs_ = nullptr;
+        o.home_ = nullptr;
     }
     DeviceBuffer& operator=(DeviceBuffer&& o)
     {
@@ -1081,9 +1138,11 @@ public:
             d_ = o.d_;
             n_ = o.n_;
             borrowedAs_ = o.borrowedAs_;
+            home_ = o.home_;
             o.d_ = nullptr;
             o.n_ = 0;
             o.borrowedAs_ = nullptr;
+            o.home_ = nullptr;
         }
         return *this;
     }
@@ -1128,15 +1187,30 @@ public:
     // the block back to the pool, or a view dropped; the buffer is then empty
     void release() { resize(0); }
 
+    // the block back to the pool and its address kept: the next resize to a length takes the block there again where the
+    // pool still holds those bytes free, so a captured graph that names it replays as it was; elsewhere where it does not
+    void park()
+    {
+        if (borrowedAs_) refuseBorrowed("park");
+        // an empty or parked buffer keeps the address it last had
+        if (n_ == 0) return;
+        T* at = d_;
+        resize(0);
+        home_ = at;
+    }
+
     void resize(std::size_t n)
     {
         if (n == n_) return;
         if (borrowedAs_ && n != 0) refuseBorrowed("a resize to another length");
         if (d_ && !borrowedAs_) detail::devicePool().give(d_, n_ * sizeof(T));   // return OLD block (OLD n_) to the pool
+        T* home = home_;
         n_ = n;
         d_ = nullptr;
         borrowedAs_ = nullptr;
-        if (n_) d_ = static_cast<T*>(detail::devicePool().take(n_ * sizeof(T)));
+        home_ = nullptr;
+        if (n_ && home) d_ = static_cast<T*>(detail::devicePool().takeAt(home, n_ * sizeof(T)));
+        else if (n_) d_ = static_cast<T*>(detail::devicePool().take(n_ * sizeof(T)));
     }
     void copyFrom(const std::vector<T>& h)                                // H2D
     {
@@ -1166,6 +1240,7 @@ private:
     T*          d_ = nullptr;
     std::size_t n_ = 0;
     const char* borrowedAs_ = nullptr;   // non-null: a view made by borrow(), named
+    T*          home_ = nullptr;         // park(): where the next block is asked for
 };
 
 // SEVERAL HOST ARRAYS UP IN ONE TRANSFER: add() names each destination and its host array; flush() packs them into one
