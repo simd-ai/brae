@@ -7,6 +7,7 @@
 #include "solver_controls.cuh"
 #include "foam_dict.cuh"    // readFileExpanded
 #include "brae_notice.cuh"
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -1546,6 +1547,35 @@ inline std::pair<std::string, std::string> turbulenceDivFields(const std::string
     return {"k", "omega"};
 }
 
+// The interpolationSchemes names the case's OpenFOAM solver looks up, as schemesLookup's debug output prints them:
+// fvc::flux and fvc::interpolate (createPhi.H:48, pEqn.H, pcEqn.H, fvcMeshPhi.C:235) and ddtCorr's (EulerDdtScheme.C:562)
+inline std::vector<std::string> interpolatedSchemeNames(const std::string& caseDir)
+{
+    const std::vector<std::string> simple = {"flux(U)", "flux(HbyA)", "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))"};
+    // backward's and CrankNicolson's ddtCorr name U's old times with the step's coefficients (backwardDdtScheme.C:767,
+    // CrankNicolsonDdtScheme.C:1312): these are a constant step's; any other `dotInterpolate(S,` key is taken as one of them
+    const std::vector<std::string> pimple = {
+        "flux(U)", "flux(HbyA)", "interpolate((1|A(U)))", "interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))",
+        "interpolate(U)", "dotInterpolate(S,U_0)", "dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
+        "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))", "dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
+        "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))"};
+    const std::vector<std::string> rho = {
+        "flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))", "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))",
+        "interpolate(thermo:psi)", "interpolate((thermo:psi*p))"};
+    std::string app;
+    if (std::ifstream(caseDir + "/system/controlDict"))
+    {
+        app = readDict(caseDir + "/system/controlDict").wordOr("application", "");
+    }
+    if (app == "simpleFoam") return simple;
+    if (app == "pimpleFoam") return pimple;
+    if (app == "rhoSimpleFoam") return rho;
+    std::vector<std::string> all = simple;
+    all.insert(all.end(), pimple.begin(), pimple.end());
+    all.insert(all.end(), rho.begin(), rho.end());
+    return all;
+}
+
 // The div(phi,X) schemes parseFvSchemesControls takes, field by field: `exact` runs OpenFOAM's scheme, `approximated` runs a
 // near-equivalent and says so (brae WARNING), anything else is refused by name. The parser checks against these rules and
 // `brae capabilities` prints them, so the two cannot disagree. The interFoam reader (inter_case_cpp.cu), simpleFoamV2's and
@@ -2484,13 +2514,16 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
             // CONTROL BRAE_CONTROL_SCHEME_INTERP_NAMED_NOTICED=1: an unquoted `default` alone refused, the rest noticed
             const bool interpNamedNoticed = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_NAMED_NOTICED",
                                                             "only an unquoted interpolationSchemes default is refused");
-            // Every entry: fvc::flux(HbyA) and fvc::interpolate take their own name's entry before the default (fvcFlux.C:41,
-            // surfaceInterpolate.C:256): OpenFOAM's simpleFoam under `flux(HbyA) cubic` is 1.5e-03 from its linear run
+            // CONTROL BRAE_CONTROL_SCHEME_INTERP_EVERY_ENTRY=1: every entry that is not linear refused, whatever it answers
+            const bool interpEvery = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_EVERY_ENTRY",
+                                                     "every interpolationSchemes entry that is not linear is refused");
+            std::vector<std::pair<std::string, std::string>> interpKv;
             for (const Stmt& st : stmts)
             {
                 if (st.block != "interpolationSchemes") continue;
                 const auto kv = fvSchemesStatementsOf(st.text);
                 if (kv.empty()) continue;
+                interpKv.push_back(kv.front());
                 const std::string& key = kv.front().first;
                 if (interpNamedNoticed)
                 {
@@ -2502,13 +2535,40 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                             "and would silently run 'linear' instead. Set it to linear, or use a case that does.");
                     noticeIgnored("interpolationSchemes",
                                   key + " " + scheme + " -- brae interpolates linearly; only the `default` entry is enforced");
-                    continue;
                 }
-                if (kv.front().second == "linear") continue;
-                throw std::runtime_error(
-                    "brae: interpolationSchemes `" + key + " " + kv.front().second + "`: brae interpolates every face "
-                    "value linearly, and OpenFOAM takes this entry for each name it answers, quoted, a pattern or the "
-                    "default (schemesLookupDetail.C:76-89). Refused rather than run linear in its place.");
+            }
+            const auto interpRefusal = [](const std::string& keyword, const std::string& value, const std::string& why)
+            {
+                return std::runtime_error("brae: interpolationSchemes `" + keyword + " " + value + "` " + why
+                                          + "; brae interpolates every face value linearly. Refused rather than run "
+                                            "linear in its place.");
+            };
+            if (!interpNamedNoticed)
+            {
+                // fvc::flux(HbyA) and fvc::interpolate take their own name's entry before the default (fvcFlux.C:41,
+                // surfaceInterpolate.C:256): OpenFOAM's simpleFoam under `flux(HbyA) cubic` is 1.5e-03 from its linear run
+                const FvSchemeEntry d = fvSchemeEntryNamed(interpKv, "default");
+                if (d.found && d.value != "linear" && d.value.rfind("none", 0) != 0)
+                    throw interpRefusal(d.keyword, d.value, "is the default, which every name without an entry takes "
+                                                            "(schemesLookupDetail.C:76-89)");
+                const std::vector<std::string> names = interpolatedSchemeNames(caseDir);
+                const bool ddtCorr = std::find(names.begin(), names.end(), "dotInterpolate(S,U_0)") != names.end();
+                for (const std::string& n : names)
+                {
+                    const FvSchemeEntry e = fvSchemeLookup(interpKv, n);
+                    if (e.found && e.value != "linear")
+                        throw interpRefusal(e.keyword, e.value, "answers `" + n + "`, which this solver interpolates");
+                }
+                for (const auto& s : interpKv)
+                {
+                    if (s.second == "linear" || s.first == "default") continue;
+                    const std::string text = fvSchemeKeyQuoted(s.first) ? s.first.substr(1, s.first.size() - 2) : s.first;
+                    if (interpEvery || (ddtCorr && text.rfind("dotInterpolate(S,", 0) == 0))
+                        throw interpRefusal(s.first, s.second, interpEvery ? "is not linear"
+                                                                           : "names one of ddtCorr's interpolations");
+                    noticeIgnored("interpolationSchemes", s.first + " " + s.second + " -- no name this solver interpolates "
+                                                          "takes it, as in OpenFOAM's run");
+                }
             }
             // The explicit stress, fvc::div((nuEff*dev2(T(grad(U))))) with rho in front when compressible and nu under Maxwell
             // (linearViscousStress.C:114, Maxwell.C:162): every driver here forms it Gauss linear

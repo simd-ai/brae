@@ -38,6 +38,12 @@ form is the scheme a lookup that missed the key would take.
   interpQuotedDefault, interpRegexAll, interpRegexFlux, interpNamedFlux
                      a cubic interpolationSchemes entry given by "default", by ".*", by "flux\\(HbyA\\)" and by
                      flux(HbyA): refused by name, as brae interpolates linearly
+  interpUnreached, interpUnreachedRegex
+                     interpolate(HbyA) cubic, by name and by a pattern, beside `default linear`: a name the solver never
+                     looks up, so run; wrong: the entry taken for flux(HbyA)
+  interpRAU, interpRho, interpConsistent, interpDdtCorr
+                     a cubic entry for pimpleFoam's interpolate((1|A(U))), rhoSimpleFoam's interpolate(rho), the SIMPLEC
+                     interpolate(rAtU - rAU) and ddtCorr's dotInterpolate(S,U_0): refused by name
   snGradPRegex, snGradPLiteral
                      snGrad(p) uncorrected beside a corrected default, by a pattern and by name (skew mesh); wrong: the
                      entry corrected
@@ -360,6 +366,50 @@ def b_interp_named_flux(fx, base):
                     r'interpolationSchemes `flux\(HbyA\) cubic`')]
 
 
+def b_interp_unreached(fx, base):
+    """interpolate(HbyA) cubic beside `default linear`: a name the solver never looks up (it takes flux(HbyA)), so
+    OpenFOAM runs it as linear. Wrong: the entry taken for flux(HbyA)"""
+    return [arm('interp_unreached', interp(fx, '    default linear;\n    interpolate(HbyA) cubic;\n'),
+                interp(fx, '    default linear;\n    flux(HbyA) cubic;\n'))]
+
+
+def b_interp_unreached_regex(fx, base):
+    """the pattern "interpolate\\(HbyA\\)" cubic beside `default linear`: it matches no name the solver looks up. Wrong:
+    the pattern "flux\\(HbyA\\)" cubic"""
+    return [arm('interp_unreachedRegex', interp(fx, '    default linear;\n    "interpolate\\(HbyA\\)" cubic;\n'),
+                interp(fx, '    default linear;\n    "flux\\(HbyA\\)" cubic;\n'))]
+
+
+def interp_said(key):
+    import re
+    return r'interpolationSchemes `%s cubic` answers' % re.escape(key)
+
+
+def b_interp_rau(fx, base):
+    """interpolate((1|A(U))) cubic, the face rAU of pimpleFoam's ddtCorr term (pEqn.H:7). Refused by name"""
+    key = 'interpolate((1|A(U)))'
+    return [refusal('interp_rAU', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
+
+
+def b_interp_rho(fx, base):
+    """interpolate(rho) cubic, the face density of rhoSimpleFoam's phiHbyA (pEqn.H:8). Refused by name"""
+    key = 'interpolate(rho)'
+    return [refusal('interp_rho', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
+
+
+def b_interp_consistent(fx, base):
+    """the SIMPLEC flux's interpolate(rAtU - rAU) cubic, by the name OpenFOAM gives it (pEqn.H:14). Refused by name"""
+    key = 'interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))'
+    return [refusal('interp_consistent', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
+
+
+def b_interp_ddtcorr(fx, base):
+    """the pattern "dotInterpolate\\(S,.*\\)" cubic, which ddtCorr's dotInterpolate(S,U_0) takes (EulerDdtScheme.C:562).
+    Refused by name"""
+    key = '"dotInterpolate\\(S,.*\\)"'
+    return [refusal('interp_ddtCorr', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
+
+
 SNGRAD = 'snGradSchemes { default corrected; }'
 
 
@@ -510,6 +560,12 @@ TYPES = {
     'schemeKey-interpRegexAll': ('any', b_interp_regex_all, INCOMP, False),
     'schemeKey-interpRegexFlux': ('any', b_interp_regex_flux, INCOMP, False),
     'schemeKey-interpNamedFlux': ('any', b_interp_named_flux, INCOMP, False),
+    'schemeKey-interpUnreached': ('any', b_interp_unreached, INCOMP, False),
+    'schemeKey-interpUnreachedRegex': ('any', b_interp_unreached_regex, INCOMP, False),
+    'schemeKey-interpRAU': ('any', b_interp_rau, 'pimpleFoam', False),
+    'schemeKey-interpRho': ('any', b_interp_rho, 'rhoSimpleFoam', False),
+    'schemeKey-interpConsistent': ('any', b_interp_consistent, 'simpleFoam', False),
+    'schemeKey-interpDdtCorr': ('any', b_interp_ddtcorr, 'pimpleFoam', False),
     'schemeKey-snGradPRegex': ('any', b_sngrad_p_regex, 'simpleFoam', False),
     'schemeKey-snGradPLiteral': ('any', b_sngrad_p_literal, 'simpleFoam', False),
     'schemeKey-desDivRegex': ('ras', b_des_div_regex, 'pimpleFoam', False),
