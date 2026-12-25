@@ -5404,6 +5404,29 @@ SimplecSnGrad simplecSnGrad(
         TBnd[i] = Tcell[faceCell[i]];
     }
 
+    // a zeroGradient T face: Tw.evaluate() in he's updateCoeffs gives the cell (gradientEnergyFvPatchScalarField.C:109),
+    // not he_b inverted at p_b, another T under the liquid's e = h(T) - p/rho(T)
+    __global__ void zeroGradientTK(
+        int n,
+        const label* __restrict__ fixMask,
+        const label* __restrict__ bcType,
+        const scalar* __restrict__ refGrad,
+        const label* __restrict__ faceCell,
+        const scalar* __restrict__ Tcell,
+        scalar* __restrict__ TBnd)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n)
+        {
+            return;
+        }
+        if ((fixMask && fixMask[i]) || bcType[i] != 0 || (refGrad && refGrad[i] != scalar(0)))
+        {
+            return;
+        }
+        TBnd[i] = Tcell[faceCell[i]];
+    }
+
     // CONTROL BRAE_CONTROL_RHO_T_OUTLETINLET_POST_SOLVE=1: outletInlet T's patch value from the solved energy
     bool outletInletTPostSolve()
     {
@@ -17465,6 +17488,30 @@ SimplecSnGrad simplecSnGrad(
             setHeldEnergyFresh(0);
             deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, radTb_);
             setHeldEnergyFresh(1);
+            // CONTROL BRAE_CONTROL_RHO_RADIATION_T_ZG_INVERTED=1: a zeroGradient T face from he_b inverted, as before
+            static const bool zgInverted = [] {
+                const bool c = std::getenv("BRAE_CONTROL_RHO_RADIATION_T_ZG_INVERTED") != nullptr;
+                if (c)
+                {
+                    std::printf("CONTROL BRAE_CONTROL_RHO_RADIATION_T_ZG_INVERTED INJECTED: the radiation reads a "
+                                "zeroGradient T face from he_b inverted; this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
+                return c;
+            }();
+            if (!zgInverted && tc_.model == ThermoModel::liquidH2O)
+            {
+                const std::size_t nb = static_cast<std::size_t>(dbHe_.n);
+                zeroGradientTK<<<nBlocks(dbHe_.n), TPB>>>(
+                    dbHe_.n,
+                    TFixMask_.size() == nb ? TFixMask_.data() : nullptr,
+                    dbHe_.bcType.data(),
+                    dbHe_.refGrad.size() == nb ? dbHe_.refGrad.data() : nullptr,
+                    dbHe_.faceCell.data(),
+                    th_.T.data(),
+                    radTb_.data());
+                cudaCheck(cudaGetLastError(), "zeroGradientT (radiation)");
+            }
             if (tIoHold)
             {
                 const bool haveInletValue = TFixBnd_.size() == static_cast<std::size_t>(dbHe_.n);
