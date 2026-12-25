@@ -126,9 +126,8 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     c.Cmu = kc->scalarOr("Cmu", c.Cmu);
 }
 
-// decayControl on with a nonzero omegaInf, which a closure without its two sources cannot run: both are multiplied by
-// omegaInf (kOmegaSSTBase.C:584, :609), so at 0, its default, they vanish. CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1:
-// any omegaInf
+// decayControl with omegaInf != 0: both sources scale with omegaInf (kOmegaSSTBase.C:584, :609), so 0, its default, is
+// off. CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: any omegaInf
 inline bool sstDecayUncarried(const FoamDict& kc)
 {
     if (!kc.switchOr("decayControl", false)) return false;
