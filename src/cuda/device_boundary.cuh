@@ -10,10 +10,10 @@
 #include "geometric_field.cuh"
 #include "device_buffer.cuh"
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <vector>
 
-#include <cstdio>
 #include <cstdlib>
 #include <string>
 
