@@ -64,5 +64,8 @@ computed value: each has a gate that compares every written file, byte for byte,
   solves. The next solve takes each one back at its old address when that block is still free. If it is not, the nodes
   that name it are rewritten to the new address in place (`src/cuda/graph_relocate.cuh`), so the graph is not captured
   again. A graph lists those nodes at its first move, and a later rewrite touches only them.
+- A rewrite costs about 0.7 us for each node it changes. With the defaults, the measured cases rewrite a graph rarely. With
+  `PSTEP_PMATREL` turned off alone, pimpleFoam at 20M cells rewrote two Gauss-Seidel operands at every solve, at 6 ms a
+  step. `BRAE_POOL_STATS=1` shows such rewrites.
   `BRAE_GRAPH_RELOCATE=0` captures the graph again instead. `BRAE_POOL_STATS=1` prints one `[graph]` line for each
   rewrite.
