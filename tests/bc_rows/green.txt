@@ -824,13 +824,31 @@ rhoSimpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6892276 on 917e923f: gate 2.377e-
 rhoSimpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.642e-13 (nut outlet), restart 4.751e-13
 rhoSimpleFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.844e-13 (alphat outlet), restart 4.976e-13
 rhoSimpleFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 2.710e-12 (epsilon inlet)
+rhoSimpleFoam/atmBoundaryLayerInletEpsilon-belowD	job 7284225 on c42b119e: gate 8.295e-13 (epsilon bottom)
+rhoSimpleFoam/atmBoundaryLayerInletEpsilon-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's profile is NaN
+rhoSimpleFoam/atmBoundaryLayerInletEpsilon-initABLFalse	job 7284225 on c42b119e: gate 4.897e-13 (epsilon bottom)
+rhoSimpleFoam/atmBoundaryLayerInletEpsilon-initABLFalseRestart	job 7284225 on c42b119e: gate 4.486e-13 (epsilon bottom), restart 5.076e-13
 rhoSimpleFoam/atmBoundaryLayerInletEpsilon-zDirScaled	job 7181186 on 0f1ee2c3: worst 6.628e-13 (epsilon bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
+rhoSimpleFoam/atmBoundaryLayerInletK-belowD	job 7284225 on c42b119e: gate 1.973e-13 (omega bottom)
+rhoSimpleFoam/atmBoundaryLayerInletK-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's profile is NaN
+rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalse	job 7284225 on c42b119e: gate 3.590e-13 (epsilon bottom)
+rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseRestart	job 7284225 on c42b119e: gate 4.486e-13 (epsilon bottom), restart 3.983e-13
+rhoSimpleFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7284225 on c42b119e: gate 2.134e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
+rhoSimpleFoam/atmBoundaryLayerInletOmega-belowD	job 7284225 on c42b119e: gate 2.554e-13 (omega bottom)
+rhoSimpleFoam/atmBoundaryLayerInletOmega-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's omega is negative
+rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7284225 on c42b119e: gate 2.027e-13 (k bottom)
+rhoSimpleFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7284225 on c42b119e: gate 2.524e-13 (omega bottom), restart 2.652e-13
 rhoSimpleFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowD	job 7284225 on c42b119e: gate 8.158e-13 (epsilon bottom)
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowDSSTStop	job 7284225 on c42b119e: brae stops where OpenFOAM stops, at Time = 5 with its message, T0 5.799e-12 from OpenFOAM's
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-belowDminusZ0	job 7284225 on c42b119e: brae refuses it by name where OpenFOAM's profile is NaN
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-initABLFalseRestartSST	job 7284225 on c42b119e: gate 2.524e-13 (omega bottom), restart 1.685e-13
+rhoSimpleFoam/atmBoundaryLayerInletVelocity-initABLFalseSST	job 7284225 on c42b119e: gate 2.028e-13 (omega bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-negativeUref	job 7181186 on 0f1ee2c3: worst 9.970e-13 (k bottom)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity-zDirScaled	job 7181186 on 0f1ee2c3: worst 2.137e-13 (omega bottom)
 rhoSimpleFoam/atmEpsilonWallFunction	job 6798080 on a8454e6a: gate 2.992e-12 (p internal)
