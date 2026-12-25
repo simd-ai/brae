@@ -4,7 +4,8 @@
 //   BRAE_MEMX_GS_LEAN_LEVELS: the level set holds no descending walk until the first symmetric solve, then grows it in place
 //   BRAE_MEMX_GS_LEAN_NORM: the loop's residuals in the product's vector
 // Every arm's fields, residuals and sweep counts are the reference arm's bits, with the level gather and with the index gather.
-// CONTROLS: BRAE_CONTROL_GS_LEVELS_MOVED (the growth moves the walk the set held: the replay must differ) and
+// CONTROLS: BRAE_CONTROL_GS_LEVELS_MOVED (the growth moves the walk the set held: the address check sees it, and the
+// index gather's replay must differ) and
 // BRAE_CONTROL_GS_LEAN_NORM_SKIP (the initial residual left as A psi: the residuals must differ).
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
@@ -241,7 +242,8 @@ bool sequence(
     const void* fwd[5] = {lv.fwdCells.data(), lv.fwdOffD.data(), lv.fwdEntStart.data(), lv.fwdEntNbr.data(), lv.fwdEntSrc.data()};
     txt << "after GaussSeidel: backward " << lv.hasBackward << " bwdCells " << lv.bwdCells.size() << " bwdEntNbr "
         << lv.bwdEntNbr.size() << "\n" << std::flush;
-    // 3: symGaussSeidel in the host loop (two sweeps between residuals), which leaves the mesh's operands as they are
+    // 3: symGaussSeidel on another field, the device loop: the set grows. Under the level gather this solve also makes the
+    // operand set's descending half, a new generation, so the graph of 2 re-captures; under the index gather it replays
     deviceSymGaussSeidel(v, dbC, psiC, normOf(bC), 1e-30, 0.0, 10, &p, 0, 2, true);
     keep(p, psiC);
     const DeviceGaussSeidelLevels& lv2 = gsLevelsFor(v, least);
@@ -254,7 +256,7 @@ bool sequence(
     }
     txt << "after symGaussSeidel: backward " << lv2.hasBackward << " bwdCells " << lv2.bwdCells.size() << " in place "
         << inPlace << "\n" << std::flush;
-    // 4: the field of 2 again from zero, another source: its graph replays on the grown set
+    // 4: the field of 2 again from zero, another source, on the grown set
     cudaCheck(cudaMemsetAsync(psiA.data(), 0, psiA.size()*sizeof(scalar), cudaStreamPerThread), "psi = 0");
     deviceSymGaussSeidel(v, dbA2, psiA, normOf(bA2), 1e-30, 0.0, 12, &p, 0, 1, false);
     keep(p, psiA);
@@ -299,10 +301,11 @@ int main(int argc, char** argv)
         {"ref-index", false, true, nullptr},
         {"lean-index", true, true, nullptr},
         {"moved", true, false, "BRAE_CONTROL_GS_LEVELS_MOVED"},
+        {"moved-index", true, true, "BRAE_CONTROL_GS_LEVELS_MOVED"},
         {"norm-skip", true, false, "BRAE_CONTROL_GS_LEAN_NORM_SKIP"},
     };
-    int rc[6] = {};
-    for (int a = 0; a < 6; ++a)
+    int rc[7] = {};
+    for (int a = 0; a < 7; ++a)
     {
         const Arm arm = arms[a];
         rc[a] = inChild([&, arm]()
@@ -342,11 +345,14 @@ int main(int argc, char** argv)
           "...with the index gather too");
     check(ref == readFile(dir + "/lean.bin"), "the switches: every field, residual and sweep count the reference's bits");
     check(refIndex == readFile(dir + "/lean-index.bin"), "...and with the index gather");
-    const std::string moved = readFile(dir + "/moved.bin");
-    check(readFile(dir + "/moved.txt").find("in place 0") != std::string::npos && (rc[4] != 0 || moved != ref),
-          "CONTROL, the growth moves the walk held: the address check and the replay see it");
+    check(readFile(dir + "/moved.txt").find("in place 0") != std::string::npos
+          && readFile(dir + "/moved-index.txt").find("in place 0") != std::string::npos,
+          "CONTROL, the growth moves the walk held: the address check sees it");
+    const std::string movedIndex = readFile(dir + "/moved-index.bin");
+    check(rc[5] != 0 || (movedIndex != refIndex && !movedIndex.empty()),
+          "CONTROL, ...and the index gather's replay reads the moved walk: the bits differ");
     const std::string skip = readFile(dir + "/norm-skip.bin");
-    check(rc[5] != 0 || (skip != ref && !skip.empty()), "CONTROL, the initial residual left as A psi: the bits differ");
+    check(rc[6] != 0 || (skip != ref && !skip.empty()), "CONTROL, the initial residual left as A psi: the bits differ");
     std::string rm = "rm -rf '" + dir + "'";
     if (std::system(rm.c_str()) != 0)
     {
