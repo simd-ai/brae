@@ -1985,6 +1985,14 @@ int runSimpleFoamV2(const std::string& caseDir)
                     "the previous iteration's flux; this run's numbers are deliberately wrong\n");
         std::fflush(stdout);
     }
+    // CONTROL BRAE_CONTROL_V2_LM_IO_UNSWITCHED=1: ReThetat's and gammaInt's inletOutlet faces keep their start, as before
+    const bool lmIoUnswitched = std::getenv("BRAE_CONTROL_V2_LM_IO_UNSWITCHED") != nullptr;
+    if (lmIoUnswitched)
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_LM_IO_UNSWITCHED INJECTED: ReThetat's and gammaInt's inletOutlet faces never "
+                    "switch on the flux; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
     auto refreshBoundaryNut = [&]()
     {
         if (keNut)
@@ -2936,6 +2944,12 @@ int runSimpleFoamV2(const std::string& caseDir)
             {
                 // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574).
                 refreshBoundaryNut();
+                // their inletOutlet faces switch on this flux too, as each equation is assembled (kOmegaSSTLM.C:534, :570)
+                if (!lmIoUnswitched)
+                {
+                    deviceUpdateInletOutlet(dbReThetat, gf.phiBnd);
+                    deviceUpdateInletOutlet(dbGammaInt, gf.phiBnd);
+                }
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
                                          gf.phiInt, gf.phiBnd, nu, lmCoeffs, relaxReThetat, relaxGammaInt, tolKE, relTolKE,

@@ -64,12 +64,16 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
       assignment's. CONTROL BRAE_CONTROL_V2_SA_NUT_HELD=1 holds it as read, as before.
   inletOutlet-kOutletFlipKE  kEpsilon, k's outlet inletOutlet whose flux turns from inflow to outflow at the first pEqn:
       run. CONTROL BRAE_CONTROL_V2_TURB_IO_LAGGED=1 switches it on the previous iteration's flux, as before.
+  inletOutlet-transitionOutletLM, inletOutlet-transitionOutletFlipLM  kOmegaSSTLM, ReThetat's and gammaInt's outlet
+      inletOutlet off the cells, every face outflow, from the start or from the first pEqn on: run, each switching on the
+      flux after pEqn. CONTROL BRAE_CONTROL_V2_LM_IO_UNSWITCHED=1 never switches them, as before.
   forces-enabledNone  a forces object at `enabled none`, false to OpenFOAM's Switch: run. CONTROL
       BRAE_CONTROL_FO_ENABLED_WORDS=1 reads it as true, as before, and the driver refuses it.
 """
 
 import fixtures
 import rows
+import rows_lm
 import rows_oistart
 import rows_rkeheld
 import rows_smisc
@@ -618,6 +622,27 @@ def b_turb_io_flip(fx, base):
     return [a]
 
 
+def b_lm_io_outlet(fx, base):
+    """kOmegaSSTLM, ReThetat's outlet, then gammaInt's, inletOutlet at twice (half) the inlet's value, its `value` the
+    cells', every face outflow. Wrong: fixed at that inletValue"""
+    arms = []
+    for name, cells, v in (('ReThetat', rows_lm.RE_IN, 2 * rows_lm.RE_IN),
+                           ('gammaInt', rows_lm.GAMMA_IN, 0.5 * rows_lm.GAMMA_IN)):
+        io = 'type inletOutlet; inletValue uniform %r; value uniform %r;' % (v, cells)
+        arms.append(rows.arm(name + '_outlet', name, 'outlet', [(name, 'outlet', io)],
+                             [(name, 'outlet', 'type fixedValue; value uniform %r;' % v)]))
+    return arms
+
+
+def b_lm_io_flip(fx, base):
+    """b_lm_io_outlet's arms with U starting at -1 m/s: the outlet's flux is inflow at the start and outflow from the
+    first pEqn on. Wrong: fixed at that inletValue"""
+    arms = b_lm_io_outlet(fx, base)
+    for a in arms:
+        a['internal'] = {'U': 'uniform (-1 0 0)'}
+    return arms
+
+
 FORCES = """
 functions
 {
@@ -741,4 +766,6 @@ TYPES = {
     'inletOutlet-UInletAtCellsSST': ('ras', b_io_inlet_at_cells, S, False),
     'forces-enabledNone': ('ras', b_forces_enabled('none'), S, False),
     'inletOutlet-kOutletFlipKE': ('ke', b_turb_io_flip, S, False),
+    'inletOutlet-transitionOutletLM': ('ras', rows_lm.under_lm(b_lm_io_outlet), S, False),
+    'inletOutlet-transitionOutletFlipLM': ('ras', rows_lm.under_lm(b_lm_io_flip), S, False),
 }
