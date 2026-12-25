@@ -2283,8 +2283,11 @@ int runSimpleFoamV2(const std::string& caseDir)
                 const label m = assignedOnly ? 0 : t == "fixedValue" ? 1
                                 : (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane") ? 2
                                 : (t == "inletOutlet" || t == "freestream") ? 3 : 0;
-                const std::vector<scalar> v = m == 1 ? nutF.boundary[pi]->value()
-                                              : m == 3 ? nutF.boundary[pi]->refValues() : std::vector<scalar>{};
+                // a fixedValue's own value from its entry: the patch field holds it only once evaluated
+                const std::size_t nF = static_cast<std::size_t>(fvp[pi].size);
+                const std::vector<scalar> v
+                    = m == 1 ? (e->valueUniform ? std::vector<scalar>(nF, e->uniformValue) : e->values)
+                    : m == 3 ? nutF.boundary[pi]->refValues() : std::vector<scalar>{};
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
                     md.push_back(m);

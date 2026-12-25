@@ -58,7 +58,8 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
   freestream-nutInletSANuTilda, inletOutlet-nutInletSA  SpalartAllmaras with that nut on the inlet or outlet (freestream
       at 1e-5, or at nuTilda's freestream 4e-5), each patch's own condition after the nut = nuTilda*fv1 assignment: run.
       calculated-nutInletSAValue, zeroGradient-nutOutletSA, freestream-nutOutletSA  run on both sides of it. CONTROL
-      BRAE_CONTROL_V2_SA_NUT_ASSIGNED=1 keeps the assignment, as before. fixedGradient-nutInletSA  refused.
+      BRAE_CONTROL_V2_SA_NUT_ASSIGNED=1 keeps the assignment, as before. fixedGradient-nutInletSA  refused (the default
+      path refuses it too). outletInlet-nutOutletSA  refused, where the default path runs it.
   fixedValue-nutBothWallsSA, calculated-nutBothWallsSA  SpalartAllmaras with no Spalding wall: run, the boundary nut the
       assignment's. CONTROL BRAE_CONTROL_V2_SA_NUT_HELD=1 holds it as read, as before.
   forces-enabledNone  a forces object at `enabled none`, false to OpenFOAM's Switch: run. CONTROL
@@ -140,6 +141,8 @@ ABL = off('U', 'inlet', 'atmBoundaryLayerInletVelocity')
 ABL_EPS_FALSE = abl('U', 'atmBoundaryLayerInletVelocity',
                     " beside epsilon's `atmBoundaryLayerInletEpsilon` at initABL false")
 SA_UNEVALUATED = ', whose condition after the nut = nuTilda\\*fv1 assignment'
+FG_DEFAULT = (r"patch 'inlet' resolves its nut BC to key 'inlet' of type 'fixedGradient', which this driver does not "
+              r"evaluate")
 PIOV_INFLOW = "U patch 'top' is `pressureInletOutletVelocity` with an inflow face at iteration"
 RKE = "nut patch 'inlet' is `calculated` under realizableKE"
 WEDGE = "patch `front` is a wedge"
@@ -315,6 +318,7 @@ REFUSED_UNDER.update({
     ('atmBoundaryLayerInletEpsilon-initABLFalseTenfold', 'epsilon_inlet'): ABL_EPS_FALSE,
     ('atmBoundaryLayerInletEpsilon-initABLFalseHundredfold', 'epsilon_inlet'): ABL_EPS_FALSE,
     ('fixedGradient-nutInletSA', 'nut_inlet'): sa_patch('inlet', 'fixedGradient', SA_UNEVALUATED),
+    ('outletInlet-nutOutletSA', 'nut_outlet'): sa_patch('outlet', 'outletInlet', SA_UNEVALUATED),
     ('atmBoundaryLayerInletVelocity-SA', 'U_inlet'): abl('U', 'atmBoundaryLayerInletVelocity', ' under SpalartAllmaras'),
     ('atmBoundaryLayerInletEpsilon-initABLFalseWithoutK', 'epsilon_inlet'): ABL_EPS_FALSE,
 })
@@ -578,14 +582,17 @@ def b_ufg_u_novalue(fx, base):
                      [('U', 'outlet', 'type zeroGradient;')])]
 
 
-def b_sa_patch_nut(patch, entry, wrong, nutilda=None):
+def b_sa_patch_nut(patch, entry, wrong, nutilda=None, refused=None):
     def b(fx, base):
         """SpalartAllmaras, the %s's nut %s, the walls' nutUSpaldingWallFunction%s. Wrong: %s"""
         w = [('nut', p, SPAL) for p in rows.walls(fx)]
         extra = sa_extra(fx)
         if nutilda:
             extra['fields']['nuTilda']['patches'][patch] = nutilda
-        return [rows.arm('nut_' + patch, 'nut', patch, w + [('nut', patch, entry)], w + [('nut', patch, wrong)])], extra
+        a = rows.arm('nut_' + patch, 'nut', patch, w + [('nut', patch, entry)], w + [('nut', patch, wrong)])
+        if refused:
+            a['refused'] = refused
+        return [a], extra
     b.__doc__ = b.__doc__ % (patch, entry, ', nuTilda there %s' % nutilda if nutilda else '', wrong)
     return b
 
@@ -712,8 +719,10 @@ TYPES = {
                                                      '1e-05;', CALC), S, False),
     'freestream-nutOutletSA': ('ras', b_sa_patch_nut('outlet', 'type freestream; freestreamValue uniform 1e-05;',
                                                      'type fixedValue; value uniform 1e-03;'), S, False),
-    'fixedGradient-nutInletSA': ('ras', b_sa_patch_nut('inlet', 'type fixedGradient; gradient uniform 0;', CALC), S,
-                                 False),
+    'fixedGradient-nutInletSA': ('ras', b_sa_patch_nut('inlet', 'type fixedGradient; gradient uniform 0;', CALC,
+                                                       refused=FG_DEFAULT), S, False),
+    'outletInlet-nutOutletSA': ('ras', b_sa_patch_nut('outlet', 'type outletInlet; outletValue uniform 1e-05; value '
+                                                      'uniform 1e-05;', CALC), S, False),
     'fixedValue-nutBothWallsSA': ('ras', b_sa_walls(FIXED0), S, False),
     'calculated-nutBothWallsSA': ('ras', b_sa_walls(CALC), S, False),
     'inletOutlet-UInletAtCellsSST': ('ras', b_io_inlet_at_cells, S, False),
