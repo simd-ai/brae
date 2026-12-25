@@ -398,6 +398,7 @@ int main(int argc, char** argv)
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         refuseEnergyTypeOnT(TFd, frozenWho);
+        refuseCalculatedT(TFd, m.patches(), frozenWho);
         if (perStepGuard)
         {
             // the mapped family on U, re-sampled by DeviceSimpleSolver as on simpleFoam's path (updateMappedInlets,
