@@ -636,6 +636,41 @@ def b_oscillating_velocity_regex(fx, base):
     return arms, spec
 
 
+def b_oscillating_velocity_broad(fx, base):
+    """oscillatingVelocity's row with the motion's laplacian given by "laplacian\\(diffusivity,cell.*\\)", which no flow
+    laplacian can match, Gauss linear uncorrected beside the corrected default. Wrong: the wall at rest"""
+    arms, spec = b_oscillating_velocity(fx, base)
+    old = 'laplacian(diffusivity,cellMotionU) Gauss linear uncorrected'
+    assert old in spec['schemes']
+    spec['schemes'] = spec['schemes'].replace(old, '"laplacian\\(diffusivity,cell.*\\)" Gauss linear uncorrected')
+    arms[0]['name'] = 'top_wallBroad'
+    return arms, spec
+
+
+MOVING_DDTCORR = (('ddtCorr_backward', 'backward', 'interpolate(((2*U_0)-(0.5*U_0_0)))'),
+                  ('ddtCorr_cn', 'CrankNicolson 0.9', 'interpolate((((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))'))
+
+
+def b_oscillating_velocity_ddtcorr(fx, base):
+    """oscillatingVelocity's moving channel under backward and CrankNicolson 0.9, whose ddtCorr interpolates U's old
+    times by fvc::interpolate on a moving mesh (backwardDdtScheme.C:719-730, CrankNicolsonDdtScheme.C:1247-1253), that
+    name cubic. OpenFOAM against no entry: p 5.4e-04 backward, 5.5e-04 CrankNicolson. Refused by name"""
+    import re
+    arms, spec = b_oscillating_velocity(fx, base)
+    s = fixtures.schemes(fx, spec['schemes'])
+    out = []
+    for name, scheme, key in MOVING_DDTCORR:
+        t = s.replace('ddtSchemes { default Euler; }', 'ddtSchemes { default %s; }' % scheme)
+        t = t.replace('interpolationSchemes\n{\n    default linear;\n}',
+                      'interpolationSchemes\n{\n    default linear;\n    %s cubic;\n}' % key)
+        assert scheme in t and key in t
+        a = rows.arm(name, 'pointMotionU', 'top', arms[0]['edits'], [])
+        a['system'] = {'fvSchemes': t, '../0/pointMotionU': arms[0]['system']['../0/pointMotionU']}
+        a['refused'] = r'interpolationSchemes `%s cubic` answers' % re.escape(key)
+        out.append(a)
+    return out, spec
+
+
 def b_angular_oscillating_velocity(fx, base):
     """angularOscillatingVelocity: the velocity that turns the wall's points about its left end to angle0 +
     amplitude*sin(omega*t) by the end of the step (angularOscillatingVelocityPointPatchVectorField.C). Wrong: angle0
@@ -669,6 +704,8 @@ TYPES = {
     'oscillatingVelocity': ('lam', b_oscillating_velocity, 'pimpleFoam rhoCentralFoam', True),
     'angularOscillatingVelocity': ('lam', b_angular_oscillating_velocity, 'pimpleFoam rhoCentralFoam', True),
     'oscillatingVelocity-cellMotionURegex': ('lam', b_oscillating_velocity_regex, 'pimpleFoam', False),
+    'oscillatingVelocity-cellMotionUBroad': ('lam', b_oscillating_velocity_broad, 'pimpleFoam', False),
+    'oscillatingVelocity-ddtCorr': ('lam', b_oscillating_velocity_ddtcorr, 'pimpleFoam', False),
 }
 
 

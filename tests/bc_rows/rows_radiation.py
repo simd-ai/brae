@@ -185,6 +185,24 @@ def b_laplacian_scheme_regex(fx, base):
     return [u], out
 
 
+def b_grad_scheme_regex(fx, base):
+    """grad(G), which the corrected laplacian of G takes (correctedSnGrad.C:52-66), given by the pattern "grad\\(G\\)"
+    beside the Gauss linear default, on the sheared channel: leastSquares and cellLimited Gauss linear 1. OpenFOAM
+    against the pattern Gauss linear: qr 4.0e-03 and 8.2e-04. Refused by name"""
+    out = []
+    for name, entry in (('G_gradRegexLS', 'leastSquares'), ('G_gradRegexLimited', 'cellLimited Gauss linear 1')):
+        s = skew_schemes(fx, None)
+        old = 'gradSchemes { default Gauss linear; }'
+        assert old in s
+        a = rows.arm(name, 'G', None, [], [])
+        a['system'] = {'fvSchemes': s.replace(old, 'gradSchemes { default Gauss linear; "grad\\(G\\)" %s; }' % entry)}
+        a['refused'] = r'gradSchemes `grad\(G\)` \(or its default\) is `%s`' % entry
+        out.append(a)
+    spec = extra(fx)
+    spec['geometry'] = 'skew'
+    return out, spec
+
+
 def incident(kappa, qr, extra=''):
     return ('type fixedIncidentRadiation; %s qrIncident uniform %r; %sgradient uniform 0; value uniform 350;'
             % (kappa, qr, extra))
@@ -331,4 +349,5 @@ TYPES = {
     'radiationP1-coupling': ('ras', b_coupling, 'rhoSimpleFoam', True),
     'radiationP1-laplacianScheme': ('ras', b_laplacian_scheme, 'rhoSimpleFoam', False),
     'radiationP1-laplacianSchemeRegex': ('ras', b_laplacian_scheme_regex, 'rhoSimpleFoam', False),
+    'radiationP1-gradSchemeRegex': ('ras', b_grad_scheme_regex, 'rhoSimpleFoam', False),
 }

@@ -67,6 +67,18 @@ form is the scheme a lookup that missed the key would take.
   interpUStatic, interpBackwardEuler, interpDESUnused, interpPsiSubsonic, interpConsistentOff
                      a cubic entry for a name the case never reaches (static mesh, Euler, no DEShybrid, transonic no,
                      consistent no) beside `default linear`, so run; wrong: flux(HbyA) cubic
+  interpDdtCorrCoeff, interpDdtCorrNames, interpDdtCorrCN
+                     ddtCorr's dotInterpolate(S,U_0) under backward and CrankNicolson 0.9, their names for U's old
+                     times, and CrankNicolson 0.5's and 1's by a pattern, cubic: refused by name
+  interpDdtCorrAdjust, interpDdtCorrAny
+                     backward under adjustTimeStep with a pattern for a changed step's names, and `ddtCorr any` with
+                     dotInterpolate(S,U_0), cubic: refused by name
+  interpDdtCorrOff, interpRhoRAUConsistent
+                     ddtCorr's names under `ddtCorr no`, and rhoSimpleFoam's interpolate(rho*rAU) under `consistent
+                     yes`, cubic: names OpenFOAM never reaches, so run; wrong: flux(HbyA) cubic
+  stressSecondBlock, desSecondBlock
+                     the explicit stress Gauss cubic, and DEShybrid with its factor's entry cubic, in a second
+                     divSchemes block, which OpenFOAM merges: refused by name
 """
 import fixtures
 import rows
@@ -643,6 +655,137 @@ def b_interp_consistent_off(fx, base):
     return unreached('interp_consistentOff', fx, 'interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))')
 
 
+def ddt(s, scheme):
+    return sub(s, 'ddtSchemes { default Euler; }', 'ddtSchemes { default %s; }' % scheme)
+
+
+def interp_body(s, body):
+    return sub(s, INTERP, 'interpolationSchemes\n{\n%s}' % body)
+
+
+def cubic(s, key):
+    return interp_body(s, '    default linear;\n    %s cubic;\n' % key)
+
+
+U0 = 'dotInterpolate(S,U_0)'
+U0_REGEX = '"dotInterpolate\\(S,U_0\\)"'
+
+
+def b_interp_ddtcorr_coeff(fx, base):
+    """ddtCorr's coupling coefficient interpolates U_0 under every ddt scheme (ddtScheme.C:322), cubic under backward
+    and CrankNicolson 0.9 by a pattern, and under backward by name. OpenFOAM against the pattern linear: p 3.7e-04
+    backward, 4.3e-04 CrankNicolson; the name against no entry: p 3.7e-04. Refused by name"""
+    bw = ddt(schemes(fx), 'backward')
+    cn = ddt(schemes(fx), 'CrankNicolson 0.9')
+    return [refusal('ddtCorrCoeff_backwardRegex', cubic(bw, U0_REGEX), interp_said(U0_REGEX)),
+            refusal('ddtCorrCoeff_cnRegex', cubic(cn, U0_REGEX), interp_said(U0_REGEX)),
+            refusal('ddtCorrCoeff_backwardLiteral', cubic(bw, U0), interp_said(U0))]
+
+
+BACKWARD_NAME = 'dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))'
+CN09_NAME = 'dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))'
+
+
+def b_interp_ddtcorr_names(fx, base):
+    """ddtCorr's interpolation of U's old times under backward and CrankNicolson 0.9 at a fixed step, by name
+    (backwardDdtScheme.C:767, CrankNicolsonDdtScheme.C:1312). OpenFOAM against no entry: p 2.9e-03 backward, 3.6e-03
+    CrankNicolson. Refused by name"""
+    return [refusal('ddtCorrNames_backward', cubic(ddt(schemes(fx), 'backward'), BACKWARD_NAME),
+                    interp_said(BACKWARD_NAME)),
+            refusal('ddtCorrNames_cn', cubic(ddt(schemes(fx), 'CrankNicolson 0.9'), CN09_NAME), interp_said(CN09_NAME))]
+
+
+CN05_REGEX = '"dotInterpolate\\(S,.*0\\.5\\*ddtCorrDdt0.*"'
+CN1_REGEX = '"dotInterpolate\\(S,.*\\+ddtCorrDdt0\\(U\\)\\)\\)"'
+
+
+def b_interp_ddtcorr_cn(fx, base):
+    """CrankNicolson 0.5 and 1, whose ddtCorr names carry their psi (CrankNicolsonDdtScheme.C:188-254), each with a
+    pattern for its own name cubic. OpenFOAM against the pattern linear: p 2.8e-03 psi 0.5, 3.8e-03 psi 1. Refused by
+    name"""
+    return [refusal('ddtCorrCN_psi05', cubic(ddt(schemes(fx), 'CrankNicolson 0.5'), CN05_REGEX),
+                    interp_said(CN05_REGEX)),
+            refusal('ddtCorrCN_psi1', cubic(ddt(schemes(fx), 'CrankNicolson 1'), CN1_REGEX), interp_said(CN1_REGEX))]
+
+
+ADJUST_REGEX = '"dotInterpolate\\(S,\\(\\([0-9]\\.[0-9]+\\*U_0\\).*"'
+
+
+def adjust_control(fx):
+    """the fixture's controlDict under adjustTimeStep at maxCo 2, which the step grows to by 1.2 a step from the
+    fixture's Courant number of 0.8 (setDeltaT.H), written at its end time"""
+    dt = fixtures.time_step(fx)
+    c = fixtures.control_dict(fx, 20, [20], dt)
+    c = sub(c, 'adjustTimeStep no;', 'adjustTimeStep yes;\nmaxCo 2;\nmaxDeltaT 1;')
+    return sub(c, 'writeControl timeStep;\nwriteInterval 20;',
+               'writeControl adjustableRunTime;\nwriteInterval %.10g;' % (20 * dt))
+
+
+def b_interp_ddtcorr_adjust(fx, base):
+    """backward under adjustTimeStep, whose ddtCorr coefficients follow the step (backwardDdtScheme.C:749-751), with a
+    pattern for the names of a step that changed cubic. OpenFOAM against the pattern linear: p 5.9e-05. Refused by name"""
+    a = refusal('ddtCorrAdjust_backward', cubic(ddt(schemes(fx), 'backward'), ADJUST_REGEX),
+                r'interpolationSchemes `%s cubic` may answer one of ddtCorr' % re_escape(ADJUST_REGEX))
+    a['system']['controlDict'] = adjust_control(fx)
+    return [a]
+
+
+def re_escape(key):
+    import re
+    return re.escape(key)
+
+
+def pimple_with(fx, setting):
+    v = fixtures.solution(fx, None)
+    return sub(v, 'PIMPLE { nOuterCorrectors 1;', 'PIMPLE { %s nOuterCorrectors 1;' % setting)
+
+
+def b_interp_ddtcorr_any(fx, base):
+    """`ddtCorr any`, which Switch reads as on (Switch.C:46-51), with dotInterpolate(S,U_0) cubic. OpenFOAM against no
+    entry: p 1.5e-03. Refused by name"""
+    a = refusal('ddtCorrAny_coeff', cubic(schemes(fx), U0), interp_said(U0))
+    a['system']['fvSolution'] = pimple_with(fx, 'ddtCorr any;')
+    return [a]
+
+
+def b_interp_ddtcorr_off(fx, base):
+    """`ddtCorr no` with interpolate((1|A(U))) and dotInterpolate(S,U_0) cubic: names pEqn.H:5-8 never reaches, so run.
+    Wrong: flux(HbyA) cubic"""
+    right = interp(fx, '    default linear;\n    interpolate((1|A(U))) cubic;\n    dotInterpolate(S,U_0) cubic;\n')
+    wrong = interp(fx, '    default linear;\n    flux(HbyA) cubic;\n')
+    return [arm('interp_ddtCorrOff', right, wrong)], {'system': {'fvSolution': pimple_with(fx, 'ddtCorr no;')}}
+
+
+def b_interp_rho_rau_consistent(fx, base):
+    """rhoSimpleFoam under `consistent yes`, which takes pcEqn.H and never interpolates rho*rAU (rhoSimpleFoam.C:78-84),
+    with interpolate((rho*(1|A(U)))) cubic: run. Wrong: flux(HbyA) cubic"""
+    v = sub(fixtures.solution(fx, None), 'consistent no;', 'consistent yes;')
+    return [arm('interp_rhoRAUConsistent', interp(fx, '    default linear;\n    interpolate((rho*(1|A(U)))) cubic;\n'),
+                interp(fx, '    default linear;\n    flux(HbyA) cubic;\n'))], {'system': {'fvSolution': v}}
+
+
+def b_stress_second_block(fx, base):
+    """the explicit stress Gauss cubic in a second divSchemes block, which OpenFOAM merges over the first (entry.C:42,
+    entryIO.C:348-351). OpenFOAM against Gauss linear there: p 5.8e-05 simpleFoam, p 5.0e-05 pimpleFoam, U 2.5e-06
+    rhoSimpleFoam. Refused by name"""
+    import re
+    key = stress_key(fx)
+    return [refusal('stress_secondBlock', fixtures.schemes(fx, 'divSchemes { %s Gauss cubic; }\n' % key),
+                    STRESS_SAID % re.escape(key))]
+
+
+DES_U = 'div(phi,U) Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;'
+
+
+def b_des_second_block(fx, base):
+    """kOmegaSSTDDES with its DEShybrid div(phi,U) in a second divSchemes block and interpolate(DEShybrid:Factor) cubic.
+    OpenFOAM against the same file without the factor's entry: p 1.4e-03. Refused by name"""
+    key = 'interpolate(DEShybrid:Factor)'
+    a = refusal('des_secondBlock', cubic(schemes(fx), key) + 'divSchemes { %s }\n' % DES_U, interp_said(key))
+    a['constant'] = {'turbulenceProperties': DDES}
+    return [a], {'libs': ['turbulenceModelSchemes']}
+
+
 # each row on the solvers whose lookup missed its form, measured on the stack's base
 INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
 ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
@@ -698,4 +841,13 @@ TYPES = {
     'schemeKey-interpDESUnused': ('any', b_interp_des_unused, 'pimpleFoam', False),
     'schemeKey-interpPsiSubsonic': ('any', b_interp_psi_subsonic, 'rhoSimpleFoam', False),
     'schemeKey-interpConsistentOff': ('any', b_interp_consistent_off, 'rhoSimpleFoam', False),
+    'schemeKey-interpDdtCorrCoeff': ('lam', b_interp_ddtcorr_coeff, 'pimpleFoam', False),
+    'schemeKey-interpDdtCorrNames': ('lam', b_interp_ddtcorr_names, 'pimpleFoam', False),
+    'schemeKey-interpDdtCorrCN': ('lam', b_interp_ddtcorr_cn, 'pimpleFoam', False),
+    'schemeKey-interpDdtCorrAdjust': ('lam', b_interp_ddtcorr_adjust, 'pimpleFoam', False),
+    'schemeKey-interpDdtCorrAny': ('lam', b_interp_ddtcorr_any, 'pimpleFoam', False),
+    'schemeKey-interpDdtCorrOff': ('any', b_interp_ddtcorr_off, 'pimpleFoam', False),
+    'schemeKey-interpRhoRAUConsistent': ('any', b_interp_rho_rau_consistent, 'rhoSimpleFoam', False),
+    'schemeKey-stressSecondBlock': ('any', b_stress_second_block, INCOMP, False),
+    'schemeKey-desSecondBlock': ('any', b_des_second_block, 'pimpleFoam', False),
 }
