@@ -1393,6 +1393,11 @@ void deviceKOmegaSSTCorrect(
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
+    // BRAE_MEMX_TURB_RELEASE: each temporary back to the pool at its last read; not while a stage dump may read one later
+    static const bool releaseAsked = memxTurbOn("BRAE_MEMX_TURB_RELEASE",
+                                                "the kOmegaSST and kEpsilon closures' temporaries go back to the pool at "
+                                                "their last read, before the solves");
+    const bool rel = releaseAsked && !stageDumpActive();
     // production (raw GbyNu0) + G = nut*GbyNu0, divU, S2 (shared gradU = OF tgradU = grad(U) scheme).
     DeviceBuffer<scalar> gradU;
     deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);   // interface-aware grad(U), the case's base scheme
@@ -1479,6 +1484,11 @@ void deviceKOmegaSSTCorrect(
                       deviceStoredWallNut(wall, nutBnd, nutwStored, "kOmegaSST"));
     overrideKernel<<<nBlocks(nC), TPB>>>(nC, wall.isWallCell.data(), G0.data(), omega0.data(), G.data(), omega.data(),
                                           wall.wallW.size() ? wall.wallW.data() : nullptr);
+    if (rel)
+    {
+        G0.release();
+        nutwStored.release();
+    }
 
     // CDkOmega from grad(k), grad(omega); F1, F2.
     //
@@ -1558,6 +1568,10 @@ void deviceKOmegaSSTCorrect(
     deviceBCValue(dbOmega, omega, obv);
     static const bool omegaLive = std::getenv("BRAE_CONTROL_SST_OMEGA_LIVE") != nullptr;
     if (!omegaLive) deviceBCKeepStored(dbOmega, obvStored, obv);
+    if (rel)
+    {
+        obvStored.release();
+    }
     DeviceBuffer<scalar> ogx, ogy, ogz;
     if (gradLim.eFieldLeastSq)
     {
@@ -1622,6 +1636,12 @@ void deviceKOmegaSSTCorrect(
     deviceBlend(F1, co.beta1,  co.beta2,  beta);
     DeviceBuffer<scalar> GbyNu0lim;
     deviceGbyNuLimit(GbyNu0, omega, F2, S2, co, GbyNu0lim);
+    // F2 is computed again for correctNut, from the solved fields
+    if (rel)
+    {
+        GbyNu0.release();
+        F2.release();
+    }
     DeviceBuffer<scalar> DomegaEff;
     deviceDEff(F1, nut, co.alphaOmega1, co.alphaOmega2, rho ? scalar(0) : nu, DomegaEff);
     if (rho && muLam) scaleDEffCompressible(*rho, *muLam, DomegaEff);
@@ -1678,6 +1698,24 @@ void deviceKOmegaSSTCorrect(
             scaleDEffCompressible(*rhoBnd, *muBnd, DkB);
         }
     }
+    // CDkOmega and F1's patch half were the gradients' last readers; grad(U)'s is the DES length scale after the omega
+    // solve, where it takes one
+    const bool desAfterOmega = des && !iddesHere && !desF2Shielding;
+    if (rel)
+    {
+        for (DeviceBuffer<scalar>* g : {&kgx, &kgy, &kgz, &ogx, &ogy, &ogz})
+        {
+            g->release();
+        }
+        if (!kStoredGiven)
+        {
+            kbv.release();
+        }
+        if (!desAfterOmega)
+        {
+            gradU.release();
+        }
+    }
     // linearUpwind.C:94 grads vf.component(cmpt), whose patches are copies of the stored values, and correctedSnGrad.C:52 reads vf's:
     // the wall cells above changed and nothing evaluated, so this gradient reads what CDkOmega's did. MEASURED (pitzDailySST cold, tight,
     // job 4844884): a live zeroGradient outlet at the wall corner put the outlet column 0.18% out in iteration 1, U and p still 1e-13.
@@ -1706,9 +1744,21 @@ void deviceKOmegaSSTCorrect(
     // deviceSolveScalarTransport just bound omega, as it binds every transported field here: a second bound would find
     // nothing below the floor and forget bound.C:59's patch half (deviceBoundCap).
 
+    if (rel)
+    {
+        for (DeviceBuffer<scalar>* b : {&gamma, &beta, &GbyNu0lim, &DomegaEff, &DomB, &CD, &omega0, &obv})
+        {
+            b->release();
+        }
+    }
+
     // kOmegaSSTDES / kOmegaSSTDDES: kEqn's epsilonByk = sqrt(k)/dTilda, from the omega just solved (kOmegaSSTBase.C:600)
     if (des && !iddesHere && !desF2Shielding)
         deviceKOmegaSSTDESdTildaFactor(nC, k, omega, dm.V, F1, gradU, nut, y, nu, co, FDES, lesDelta);
+    if (rel)
+    {
+        gradU.release();
+    }
 
     // k's updateCoeffs, where kEqn's fvMatrix constructor runs it (kOmegaSSTBase.C:600), after F1's patch half and the omega
     // equation read k's boundary as the last updateCoeffs left it
@@ -1725,8 +1775,18 @@ void deviceKOmegaSSTCorrect(
 
     // k equation (loose solve)
     DeviceBuffer<scalar> DkEff;
+    // CONTROL BRAE_CONTROL_TURB_RELEASE_EARLY=1: F1 released before its last read
+    static const bool releaseEarly = std::getenv("BRAE_CONTROL_TURB_RELEASE_EARLY") != nullptr;
+    if (rel && releaseEarly)
+    {
+        F1.release();
+    }
     deviceDEff(F1, nut, co.alphaK1, co.alphaK2, rho ? scalar(0) : nu, DkEff);
     if (rho && muLam) scaleDEffCompressible(*rho, *muLam, DkEff);
+    if (rel)
+    {
+        F1.release();
+    }
     deviceSolveScalarTransport(dm, dbK, k, "k", DkEff, phiInt, phiBnd, divPhi, bounded, limitedK, linearUpwindK, nonOrth, twoBykK,
                                relaxK, kStop, keCheckEvery, gsK,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ deviceKReactionSST(dm.V, k, omega, G, divU, co, diag, src, gammaIntEff, des ? &FDES : nullptr, rho); },

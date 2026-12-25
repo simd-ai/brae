@@ -32,6 +32,27 @@ namespace brae {
 // --- scaffold-local helpers (moved from device_kepsilon.cu so the template above sees them) ---
 constexpr int TPB = 256;
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
+
+// BRAE_MEMX_TURB_RELEASE and _ASM: whether the switch is on, and its line the first time it acts. Both hand a temporary back
+// to the pool at its last read; no kernel, argument or sum changes
+inline bool memxTurbOn(
+    const char* name,
+    const char* what)
+{
+    if (!memx::on(name))
+    {
+        return false;
+    }
+    if (memx::announce(name) && memx::state().told.insert(std::string(name) + " acts").second)
+    {
+        std::printf("brae: memx: %s%s: %s\n",
+                    name,
+                    memx::how(name),
+                    what);
+        std::fflush(stdout);
+    }
+    return true;
+}
 // OF-style turbulence residual report store; clearTurbulenceReport/turbulenceReport (device_kepsilon.cu) wrap this.
 inline std::vector<ScalarSolveEntry>& turbStore() { static std::vector<ScalarSolveEntry> s; return s; }
 // ...and the same idiom for Foam::bound's message; see BoundingReport in device_kepsilon.cuh.
@@ -377,6 +398,9 @@ void deviceSolveScalarTransport(
     const DeviceBuffer<label>* implicitOut = nullptr)
 {
     const int nC = dm.nCells;
+    static const bool asmRelease = memxTurbOn("BRAE_MEMX_TURB_ASM",
+                                              "the scalar transport's temporaries go back to the pool at their last read, "
+                                              "before the solve");
     DeviceBuffer<scalar> Df;
     deviceInterpolate(dm, D, Df);
     DeviceBuffer<scalar> aD, aU, aL, lD, lU, lL, luCorr, lapCorr;   // luCorr/lapCorr = linearUpwind / non-orth deferred sources (empty otherwise)
@@ -519,7 +543,19 @@ void deviceSolveScalarTransport(
     // ...and `uncorrected` takes those coefficients with no correction. MEASURED on pitzDailyTurb from one state, two tight
     // iterations (JUPITER job 2637170): orthogonal's coefficients left epsilon 1.0e-04, k 1.8e-05, nut 2.2e-05 from OpenFOAM
     deviceLaplacianCoeffs(dm, Df, lD, lU, lL, nonOrth || dm.scalarNonOrthCoeffs);
+    // CONTROL BRAE_CONTROL_TURB_ASM_EARLY=1: the laplacian's diagonal released before its last read
+    static const bool asmEarly = std::getenv("BRAE_CONTROL_TURB_ASM_EARLY") != nullptr;
+    if (asmRelease && asmEarly)
+    {
+        lD.release();
+    }
     deviceAxpy(-1.0, lD, aD); deviceAxpy(-1.0, lU, aU); deviceAxpy(-1.0, lL, aL);
+    if (asmRelease)
+    {
+        lD.release();
+        lU.release();
+        lL.release();
+    }
     if (nonOrth && lapLimit < scalar(1))
     {
         // `limited corrected <psi>`, the correction capped face by face, a cyclic face's as a coupled face's
@@ -550,6 +586,10 @@ void deviceSolveScalarTransport(
         // "corrected" laplacian actually has work to do on this fixture.
         if (cyc && cyc->n > 0) interfaceAddLapCorr(*cyc, D, fieldGx, fieldGy, fieldGz, lapCorr);
         if (ami && ami->n > 0) interfaceAddLapCorr(*ami, D, fieldGx, fieldGy, fieldGz, lapCorr);
+    }
+    if (asmRelease)
+    {
+        Df.release();
     }
     if (bounded) { DeviceBuffer<scalar> bt; deviceHadamard(bt, divU, dm.V); deviceAxpy(-1.0, bt, aD); }   // -Sp(div(phi),f)
     DeviceBuffer<scalar> src(static_cast<std::size_t>(nC));
@@ -583,6 +623,11 @@ void deviceSolveScalarTransport(
     }
     if (luCorr.size())  deviceAxpy(-1.0, luCorr, src);           // linearUpwind deferred correction (explicit RHS)
     if (lapCorr.size()) deviceAxpy(-1.0, lapCorr, src);          // non-orth laplacian correction (explicit RHS, mirrors momentum)
+    if (asmRelease)
+    {
+        luCorr.release();
+        lapCorr.release();
+    }
     DeviceBuffer<scalar> aIC, aBC, lIC, lBC; deviceBCDivCoeffs(db, phiBnd, aIC, aBC);
     // OF evaluates the laplacian coefficient with the PATCH diffusivity (gamma.boundaryField()), not the
     // adjacent cell's. They coincide for a zeroGradient wall (no flux anyway) but not at a fixedValue one,
@@ -590,6 +635,11 @@ void deviceSolveScalarTransport(
     if (DBnd && DBnd->size()) deviceBCLaplacianCoeffsFace(db, *DBnd, lIC, lBC);
     else                      deviceBCLaplacianCoeffs(db, D, lIC, lBC);
     deviceAxpy(-1.0, lIC, aIC); deviceAxpy(-1.0, lBC, aBC);
+    if (asmRelease)
+    {
+        lIC.release();
+        lBC.release();
+    }
     // ...and the OFF-DIAGONALS and BOUNDARY coefficients, which the per-cell columns do not carry.
     // internalCoeffs never enters the diagonal here -- it is folded in at solve time -- so a wrong
     // boundary diffusivity leaves every column above intact. Added when the mirror SST closure
@@ -642,6 +692,14 @@ void deviceSolveScalarTransport(
             deviceCyclicLimitedWeights(*cyc, lf, lx, ly, lz, twoByk, cycWsch);
         }
     }
+    // no gradient is read past the interface weights
+    if (asmRelease)
+    {
+        for (DeviceBuffer<scalar>* g : {&gx, &gy, &gz, &lgx, &lgy, &lgz, &ngx, &ngy, &ngz, &sgx, &sgy, &sgz})
+        {
+            g->release();
+        }
+    }
     const DeviceBuffer<scalar>* ifW = ifWsch.size() ? &ifWsch : nullptr;
     DeviceBuffer<scalar> ifSumOff;
     if (ami && ami->n) { interfaceAssembleMomentum(*ami, D, aD, ifW);
@@ -652,6 +710,11 @@ void deviceSolveScalarTransport(
     {
         interfaceAssembleMomentum(*cyc, D, aD, cycWsch.size() ? &cycWsch : nullptr);
         interfaceOffDiagSum(*cyc, ifSumOff);
+    }
+    if (asmRelease)
+    {
+        ifWsch.release();
+        cycWsch.release();
     }
     // implicit fvm::ddt(f) (URANS transient turbulence): the diagonal into the assembled aD (BEFORE relax = OF assembles
     // ddt into the eqn then relaxes), the source (old-time) into src. steady (ddt.c.active==false) -> exact no-op, so this
@@ -715,6 +778,12 @@ void deviceSolveScalarTransport(
         // alpha, so it must not run at all; the diagonal is used as assembled (item 15c). No caller
         // passed alpha <= 0 before this branch existed, so nothing else moves.
         deviceCopy(aRD, aD);
+    }
+    if (asmRelease)
+    {
+        aD.release();
+        aDelta.release();
+        ifSumOff.release();
     }
     if (fvoSetMask && fvoSetVal)   // fvOptions scalarFixedValueConstraint (OF: before boundaryManipulate)
     {
@@ -783,6 +852,14 @@ void deviceSolveScalarTransport(
     DeviceBuffer<scalar>& diagC = folded.diag;
     DeviceBuffer<scalar>& B = folded.B;
     deviceFold(dm, aRD, src, aIC, aBC, diagC, B);
+    // past the fold the solve reads the folded system and the off-diagonals alone
+    if (asmRelease)
+    {
+        aRD.release();
+        src.release();
+        aIC.release();
+        aBC.release();
+    }
     // Stage harness: the assembled system for this transported scalar, at its first assembly only.
     if (stageDumpActive() && stageDumpFirstOnly((std::string("xport-") + fieldName).c_str()))
     {

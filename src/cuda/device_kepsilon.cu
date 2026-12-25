@@ -1565,6 +1565,11 @@ void deviceKEpsilonCorrect(
     const scalar kEqnGradLimit = turbGradControl().eqn ? scalar(0) : gradLim.kField;
     const scalar eEqnGradLimit = turbGradControl().eqn ? scalar(0) : gradLim.eField;
     const int nC = dm.nCells;
+    // BRAE_MEMX_TURB_RELEASE: each temporary back to the pool at its last read; not while a stage dump may read one later
+    static const bool releaseAsked = memxTurbOn("BRAE_MEMX_TURB_RELEASE",
+                                                "the kOmegaSST and kEpsilon closures' temporaries go back to the pool at "
+                                                "their last read, before the solves");
+    const bool rel = releaseAsked && !stageDumpActive();
     // production + divU, wall functions + near-wall override.
     DeviceBuffer<scalar> gByNu, rCmu, magS;
     // realizableKE: the correct's grad(U), kept for correctNut below
@@ -1695,6 +1700,12 @@ void deviceKEpsilonCorrect(
     DeviceBuffer<scalar> ebv;
     deviceBCValue(dbEps, eps, ebv);
     deviceBCKeepStored(dbEps, ebvStored, ebv);
+    if (rel)
+    {
+        G0.release();
+        nutwStored.release();
+        ebvStored.release();
+    }
     static const bool gradLive = std::getenv("BRAE_CONTROL_TURB_GRAD_LIVE") != nullptr;
     // epsilon's own equation sets what it can reach, C1 G = C2 epsilon: solvers/common/solution_health.cuh. None for the realizable closure,
     // whose production is not G.
@@ -1723,6 +1734,12 @@ void deviceKEpsilonCorrect(
             scaleDEffCompressibleKE(*rhoBnd, *muBnd, DkB);
         }
     }
+    // CONTROL BRAE_CONTROL_TURB_RELEASE_EARLY=1: the production released before the epsilon equation reads it
+    static const bool releaseEarly = std::getenv("BRAE_CONTROL_TURB_RELEASE_EARLY") != nullptr;
+    if (rel && releaseEarly)
+    {
+        gByNu.release();
+    }
     deviceSolveScalarTransport(dm, dbEps, eps, "epsilon", Deps, phiInt, phiBnd, divPhi, boundedEps, limitedEps, linearUpwindEps, nonOrth, twoBykEps,
                                relaxEps, epsStop, keCheckEvery, gsEps,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){
@@ -1736,6 +1753,14 @@ void deviceKEpsilonCorrect(
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
                                /*boundFloor*/co.epsilonMin, eEqnGradLimit, gradLive ? nullptr : &ebv, lapLimit,
                                /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
+    // the epsilon equation's own terms; the realizable closure's correctNut takes a fresh strain
+    if (rel)
+    {
+        for (DeviceBuffer<scalar>* b : {&Deps, &DepsB, &eps0, &ebv, &gByNu, &magS})
+        {
+            b->release();
+        }
+    }
 
     // k equation (loose solve)
     DeviceBuffer<scalar> Dk(static_cast<std::size_t>(nC));

@@ -37,6 +37,9 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         t["BRAE_MEMX_PERSIST_PCORR"] = "1";
         t["BRAE_MEMX_PERSIST_CODED_CF"] = "1";
         t["BRAE_MEMX_PERSIST_EXTRAP"] = "1";
+        // the turbulence closures' and the scalar transport's temporaries, each back to the pool at its last read
+        t["BRAE_MEMX_TURB_RELEASE"] = "1";
+        t["BRAE_MEMX_TURB_ASM"] = "1";
     }
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
