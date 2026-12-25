@@ -150,6 +150,7 @@ struct HeToTResult
     scalar residual   = 0;      // final relative energy residual
     int    iterations = 0;
     bool   converged  = false;  // false = the cap was hit without meeting the tolerance
+    int    stop       = 0;      // the gas inversion's OpenFOAM stop (HeToTNewton::stop, thermo_model.cuh)
 };
 
 // hScale floors the residual denominator. It only matters if h passes through zero, which it does not

@@ -14,6 +14,8 @@
 #include <fstream>
 #include <filesystem>
 #include <cstdlib>
+#include <climits>
+#include <utility>
 
 namespace brae {
 
@@ -23,11 +25,88 @@ constexpr int TPB = 256;
 
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
 
+// The first cell [0] and the first boundary face [1] whose inversion stopped, INT_MAX where none did: kept, so a
+// correct() costs a one-thread reset and a 4-byte read
+int* thermoStopSlots()
+{
+    static DeviceBuffer<int>& slots = *new DeviceBuffer<int>(2);
+    return slots.data();
+}
+
+__global__ void resetThermoStopK(int* slot)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) *slot = INT_MAX;
+}
+
+int* resetThermoStop(int which)
+{
+    int* slot = thermoStopSlots() + which;
+    resetThermoStopK<<<1, 32>>>(slot);
+    cudaCheck(cudaGetLastError(), "resetThermoStop");
+    return slot;
+}
+
+template <class T>
+T readOne(const T* d, int i)
+{
+    T h{};
+    cudaCheck(cudaMemcpy(&h, d + i, sizeof(T), cudaMemcpyDeviceToHost), "thermoStopRead");
+    return h;
+}
+
+// OpenFOAM stops at the first entry its loop reaches (heRhoThermo.C:72-90, then :102-142): the inputs of that one
+// are read back and its inversion re-run on the host for the message
+void throwIfThermoStopped(int which, const DeviceBuffer<scalar>& he, const scalar* p, const DeviceBuffer<scalar>& T0,
+                          const ThermoCoeffs& c)
+{
+    const int i = readOne(thermoStopSlots(), which);
+    if (i == INT_MAX) return;
+    throwThermoTStop((which == 1 ? "boundary face " : "cell ") + std::to_string(i), readOne(he.data(), i),
+                     p ? readOne(p, i) : scalar(0), readOne(T0.data(), i), c);
+}
+
 }   // namespace
+
+void throwThermoTStop(const std::string& where, scalar he, scalar p, scalar T0, const ThermoCoeffs& c)
+{
+    const HeToTNewton r = hConstHeToTFrom(he, p, T0, c);
+    throw ThermoTStop(r.stop ? r.stop : 2, where, T0, r.Told, r.T, he, p, r.Ttol);
+}
+
+ThermoTStop::ThermoTStop(int stop_, std::string where_, double T0_, double Told_, double Tnew_, double f_, double p_,
+                         double tol_)
+    : std::runtime_error("thermo.correct() stopped"), stop(stop_), where(std::move(where_)), T0(T0_), Told(Told_),
+      Tnew(Tnew_), f(f_), p(p_), tol(tol_), text_(line("the run", "", 17))
+{
+}
+
+std::string ThermoTStop::openfoam(int precision) const
+{
+    char buf[512];
+    if (stop == 2)
+    {
+        std::snprintf(buf, sizeof buf, "Maximum number of iterations exceeded: 100 when starting from T0:%.*g old T:%.*g "
+                      "new T:%.*g f:%.*g p:%.*g tol:%.*g", precision, T0, precision, Told, precision, Tnew, precision, f,
+                      precision, p, precision, tol);
+    }
+    else
+    {
+        std::snprintf(buf, sizeof buf, "Negative initial temperature T0: %.*g", precision, T0);
+    }
+    return buf;
+}
+
+std::string ThermoTStop::line(const std::string& solver, const std::string& when, int precision) const
+{
+    return "brae: " + solver + " stops" + (when.empty() ? std::string() : " at " + when) + ", in thermo.correct()'s he -> T "
+           "at " + where + ", as OpenFOAM's species::thermo::T does (thermoI.H:" + (stop == 2 ? "72-82" : "55-60") + "): "
+           + openfoam(precision);
+}
 
 // One pass over the cells: invert he to get T, then evaluate every T-dependent property from it.
 // Fused rather than split per property because each one is a handful of flops on a value already in a
 // register -- splitting would re-read T from global memory four times for no benefit.
+// T[i] on entry is the seed, as heRhoThermo.C:79-84 passes TCells[celli]; where the inversion stops it is left there.
 __global__
 void thermoUpdateK(
     int n,
@@ -38,13 +117,16 @@ void thermoUpdateK(
     scalar* __restrict__ rho,
     scalar* __restrict__ psi,
     scalar* __restrict__ mu,
-    scalar* __restrict__ alpha)
+    scalar* __restrict__ alpha,
+    int* __restrict__ stopCell)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    const scalar Ti = hConstHeToT(he[i], c);
-    T[i] = Ti;
+    const HeToTNewton inv = hConstHeToTFrom(he[i], p[i], T[i], c);
+    const scalar Ti = inv.T;
+    if (inv.stop) atomicMin(stopCell, i);
+    else          T[i] = Ti;
 
     // Bound p before it reaches the EOS. An unbounded iterate can go negative mid-solve, and
     // rho = p/(R T) would then hand a negative density to the next momentum predictor.
@@ -81,11 +163,13 @@ void deviceHePsiThermoCalculate(
     const ThermoCoeffs& c)
 {
     if (th.n == 0) return;
+    int* stop = resetThermoStop(0);
     thermoUpdateK<<<nBlocks(th.n), TPB>>>(
         th.n, c, p.data(), th.he.data(), th.T.data(),
         nullptr,                       // hePsiThermo::calculate has no rho argument
-        th.psi.data(), th.mu.data(), th.alpha.data());
+        th.psi.data(), th.mu.data(), th.alpha.data(), stop);
     cudaCheck(cudaGetLastError(), "hePsiThermoCalculate");
+    throwIfThermoStopped(0, th.he, p.data(), th.T, c);
 }
 
 // heRhoThermo::calculate -- T, psi, RHO, mu, alpha (heRhoThermo.C: rhoCells[celli] = mixture_.rho(p,T)).
@@ -95,11 +179,13 @@ void deviceHeRhoThermoCalculate(
     const ThermoCoeffs& c)
 {
     if (th.n == 0) return;
+    int* stop = resetThermoStop(0);
     thermoUpdateK<<<nBlocks(th.n), TPB>>>(
         th.n, c, p.data(), th.he.data(), th.T.data(),
         th.rhoThermo.data(),           // heRhoThermo::calculate writes the THERMO's rho_, not the solver's
-        th.psi.data(), th.mu.data(), th.alpha.data());
+        th.psi.data(), th.mu.data(), th.alpha.data(), stop);
     cudaCheck(cudaGetLastError(), "heRhoThermoCalculate");
+    throwIfThermoStopped(0, th.he, p.data(), th.T, c);
 }
 
 // Liquid calculate(): invert the transported energy for T, then evaluate every property from THAT T.
@@ -173,9 +259,8 @@ void deviceThermoCorrect(
     const DeviceBuffer<scalar>& p,
     const ThermoCoeffs& c)
 {
-    // The gas path is not routed through the generalised inverter: it has a closed-form he->T and no
-    // reason to run Newton, and leaving it literally untouched is what keeps the nine compressible
-    // gates protected by construction rather than by testing.
+    // The gas path runs OpenFOAM's own Newton from each cell's T (hConstHeToTFrom), whose negative seed and iteration
+    // cap stop OpenFOAM; it throws ThermoTStop there
     if (c.model == ThermoModel::liquidH2O) { deviceThermoLiquidCalculate(th, p, c); return; }
     if (c.rhoThermoType) deviceHeRhoThermoCalculate(th, p, c);
     else                 deviceHePsiThermoCalculate(th, p, c);
@@ -322,6 +407,30 @@ void TBoundaryGasK(
     TBnd[i] = hConstHeToT(heBnd[i], c);
 }
 
+// ...and at thermo.correct(), on the faces OpenFOAM inverts, its inversion seeded with the face's own T_b
+// (heRhoThermo.C:129-136); a face where it stops keeps its seed
+__global__
+void TBoundaryGasSeededK(
+    int n,
+    ThermoCoeffs c,
+    const scalar* __restrict__ heBnd,
+    const scalar* __restrict__ pBnd,
+    const label*  __restrict__ inverted,
+    scalar* __restrict__ TBnd,
+    int* __restrict__ stopFace)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (!inverted[i])
+    {
+        TBnd[i] = hConstHeToT(heBnd[i], c);
+        return;
+    }
+    const HeToTNewton inv = hConstHeToTFrom(heBnd[i], pBnd ? pBnd[i] : scalar(0), TBnd[i], c);
+    if (inv.stop) atomicMin(stopFace, i);
+    else          TBnd[i] = inv.T;
+}
+
 // The liquid inversion, one Newton per face. The GUESS is the owner cell's temperature -- OF starts from
 // the patch's own previous T_b, and the adjacent cell is the same quality of warm start while keeping
 // this function stateless. It only sets the iteration count in any case: acceptance is on the energy
@@ -374,11 +483,16 @@ void deviceThermoTBoundary(
     const DeviceBuffer<scalar>* Tcell,
     const DeviceBuffer<label>*  TFixMask,
     const DeviceBuffer<scalar>* TFix,
-    DeviceBuffer<scalar>& TBnd)
+    DeviceBuffer<scalar>& TBnd,
+    const DeviceBuffer<label>*  inverted)
 {
     if (dbHe.n == 0) return;
     DeviceBuffer<scalar> heBnd;
     deviceBCValue(dbHe, he, heBnd);
+    const bool seeded = inverted && c.model != ThermoModel::liquidH2O
+                     && inverted->size() == static_cast<std::size_t>(dbHe.n)
+                     && TBnd.size() == static_cast<std::size_t>(dbHe.n)
+                     && (!c.internalEnergy || dbP.n == dbHe.n);   // Es reads p_b
     TBnd.resize(dbHe.n);
     if (c.model == ThermoModel::liquidH2O)
     {
@@ -405,6 +519,18 @@ void deviceThermoTBoundary(
             TBnd.data(),
             (haveFix && haveRef) ? dbHe.refValue.data() : nullptr);
         cudaCheck(cudaGetLastError(), "TBoundaryLiquid");
+        return;
+    }
+    if (seeded)
+    {
+        DeviceBuffer<scalar> pBnd;
+        const bool needP = c.internalEnergy;
+        if (needP) deviceBCValue(dbP, p, pBnd);
+        int* stop = resetThermoStop(1);
+        TBoundaryGasSeededK<<<nBlocks(dbHe.n), TPB>>>(dbHe.n, c, heBnd.data(), needP ? pBnd.data() : nullptr,
+                                                      inverted->data(), TBnd.data(), stop);
+        cudaCheck(cudaGetLastError(), "TBoundaryGasSeeded");
+        throwIfThermoStopped(1, heBnd, needP ? pBnd.data() : nullptr, TBnd, c);
         return;
     }
     TBoundaryGasK<<<nBlocks(dbHe.n), TPB>>>(dbHe.n, c, heBnd.data(), TBnd.data());

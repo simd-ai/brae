@@ -13,8 +13,31 @@
 #include "thermo_types.cuh"
 #include "nsrds_functions.cuh"   // EnergyForm + the liquid inversion
 #include "device_boundary.cuh"
+#include <stdexcept>
+#include <string>
 
 namespace brae {
+
+// OpenFOAM's two FatalErrors in its he -> T inversion (species::thermo::T, thermoI.H:55-60 and :72-82), raised where
+// thermo.correct() meets them: a cell or, after every cell, a boundary face, as heRhoThermo::calculate walks them
+struct ThermoTStop : std::runtime_error
+{
+    int         stop;    // 1 a negative seed, 2 maxIter_ exceeded (HeToTNewton::stop)
+    std::string where;   // "cell 12", "boundary face 3"
+    double      T0, Told, Tnew, f, p, tol;
+    ThermoTStop(int stop, std::string where, double T0, double Told, double Tnew, double f, double p, double tol);
+    // OpenFOAM's message at its precision (writePrecision, IOstream's 6 without one; TimeIO.C:375-389)
+    std::string openfoam(int precision) const;
+    // "brae: <solver> stops at <when>, ...: <OpenFOAM's message>", the line a driver prints
+    std::string line(const std::string& solver, const std::string& when, int precision) const;
+    const char* what() const noexcept override { return text_.c_str(); }
+private:
+    std::string text_;
+};
+
+// The inversion of (he, p) from the seed T0 at `where`, re-run on the host, thrown: for a caller whose inversion
+// stopped (HeToTNewton::stop, or a device kernel's flag, which a negative seed alone can raise when the host's is 0)
+[[noreturn]] void throwThermoTStop(const std::string& where, scalar he, scalar p, scalar T0, const ThermoCoeffs& c);
 
 // he,p -> T,rho,psi,mu,alpha. Bounds rho and p, because a diverging pressure iterate drives rho negative
 // long before the residuals show anything wrong, and a negative rho poisons the next momentum solve.
@@ -46,7 +69,8 @@ void deviceHeRhoThermoCalculate(
     const ThermoCoeffs& c);
 
 // OF basicThermo::correct() -> calculate(). Dispatches on the thermo type exactly as OF's virtual call
-// does, so a call site reads like the solver line it mirrors (EEqn.H's thermo.correct()).
+// does, so a call site reads like the solver line it mirrors (EEqn.H's thermo.correct()). th.T is the seed of the
+// gas inversion, and ThermoTStop is thrown where OpenFOAM's stops.
 void deviceThermoCorrect(
     DeviceThermo& th,
     const DeviceBuffer<scalar>& p,
@@ -221,6 +245,8 @@ void deviceThermoRhoBoundaryFromValues(
 // rewritten in place). Everywhere else he_b is authoritative and T_b is inverted from it. Pass null for
 // both to invert everywhere, which is what the gas path does anyway -- there he is p-independent, so a
 // once-converted he_b never goes stale and the round trip is exact.
+// `inverted` (thermo.correct()): 1 where T's patch does not fix its value, so heRhoThermo::calculate inverts T_b seeded
+// with TBnd as it stands (heRhoThermo.C:129-136); the gas path does the same and throws ThermoTStop where OpenFOAM stops.
 void deviceThermoTBoundary(
     const DeviceBoundary& dbP,
     const DeviceBuffer<scalar>& p,
@@ -230,6 +256,7 @@ void deviceThermoTBoundary(
     const DeviceBuffer<scalar>* Tcell,
     const DeviceBuffer<label>*  TFixMask,
     const DeviceBuffer<scalar>* TFix,
-    DeviceBuffer<scalar>& TBnd);
+    DeviceBuffer<scalar>& TBnd,
+    const DeviceBuffer<label>*  inverted = nullptr);
 
 } // namespace brae

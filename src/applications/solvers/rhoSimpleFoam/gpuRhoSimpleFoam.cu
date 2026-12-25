@@ -1401,6 +1401,18 @@ int main(int argc, char** argv)
                 solver.setFixedBoundaryT(fixMask, tRef);
             }
         }
+        // ...and the faces heRhoThermo::calculate inverts, those whose T patch does not fix its value (heRhoThermo.C:112-136);
+        // calculated fixes it in OpenFOAM (calculatedFvPatchField.H:158)
+        {
+            std::vector<label> inverted;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                const bool fixes = T.boundary[pi]->fixesValue() || T.boundary[pi]->bcCategory() == 2;
+                inverted.insert(inverted.end(), static_cast<std::size_t>(fvp[pi].size), fixes ? 0 : 1);
+            }
+            if (inverted.size() == static_cast<std::size_t>(dbT.n)) solver.setInvertedBoundaryT(inverted);
+        }
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
@@ -1686,7 +1698,14 @@ int main(int argc, char** argv)
         DeviceThermo& th = solver.thermo();
         th.T.copyFrom(T.internal);
         deviceThermoHeFromT(th, tc, &solver.pDevice());
-        deviceThermoCorrect(th, solver.pDevice(), tc);
+        try
+        {
+            deviceThermoCorrect(th, solver.pDevice(), tc);
+        }
+        catch (const ThermoTStop& e)
+        {
+            throw std::runtime_error(e.line("rhoSimpleFoam", "the thermo's construction", controlDict.intOr("writePrecision", 6)));
+        }
         // OF createFields.H: `volScalarField rho(IOobject("rho", ...), thermo.rho())`. rho is initialised
         // from thermo.rho() as its OWN statement, because hePsiThermo::calculate never writes a rho --
         // psiThermo has no rho_ field at all. Folding this into the correct() call is what the old
@@ -2244,7 +2263,17 @@ int main(int argc, char** argv)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
             solver.setRadiationTimeIndex(startIndex + static_cast<long>(iter));
-            const DeviceSimpleResidual r = solver.rhoSimpleStep();
+            const DeviceSimpleResidual r = [&]()
+            {
+                try
+                {
+                    return solver.rhoSimpleStep();
+                }
+                catch (const ThermoTStop& e)
+                {
+                    throw std::runtime_error(e.line("rhoSimpleFoam", "Time = " + time.timeName(), timePrecision));
+                }
+            }();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
             printOfResidualLog(iter, r, cumulativeCont);   // no-op unless BRAE_OF_LOG=1

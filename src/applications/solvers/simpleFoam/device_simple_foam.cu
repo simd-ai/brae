@@ -17427,7 +17427,8 @@ SimplecSnGrad simplecSnGrad(
         const bool heRhoLag = ofUpdatePoints_ && compressible_ && tc_.rhoThermoType && !heRhoPostSolve;
         if (ofUpdatePoints_ && compressible_)
         {
-            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
+            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_,
+                                  TInverted_.size() ? &TInverted_ : nullptr);
             if (tIoHold)
             {
                 holdInletOutletT(TBnd_);

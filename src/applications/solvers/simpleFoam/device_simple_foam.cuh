@@ -2235,6 +2235,7 @@ private:
     // live p_b every correct(), instead of inverting an he_b frozen at the initial pressure.
     DeviceBuffer<label>  TFixMask_;
     DeviceBuffer<scalar> TFixBnd_;
+    DeviceBuffer<label>  TInverted_;
 public:
     // Both vectors are in DeviceBoundary face order and must be dbHe_.n long, or they are ignored.
     void setFixedBoundaryT(const std::vector<label>& mask, const std::vector<scalar>& value)
@@ -2243,6 +2244,9 @@ public:
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
     }
+    // 1 on the faces whose T patch does not fix its value, which the EEqn's thermo.correct() inverts from their own T_b
+    // (deviceThermoTBoundary's `inverted`); DeviceBoundary face order
+    void setInvertedBoundaryT(const std::vector<label>& mask) { TInverted_.copyFrom(mask); }
     // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
     // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
     // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.
