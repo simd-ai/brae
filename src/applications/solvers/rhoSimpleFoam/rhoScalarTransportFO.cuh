@@ -115,7 +115,11 @@ inline void printSolve(const TracerSpec& sp, const SolverPerformance& p, bool gs
 class RhoTracerHostFO : public FunctionObject
 {
 public:
-    RhoTracerHostFO(TracerSpec spec, const TracerHostContext& ctx) : spec_(std::move(spec)), ctx_(ctx) {}
+    RhoTracerHostFO(TracerSpec spec, const TracerHostContext& ctx) : spec_(std::move(spec)), ctx_(ctx)
+    {
+        // the host arm's pbicgstab scales every residual by the normFactor
+        refuseSolverNormNone(spec_.sc.norm, spec_.schemesField, "the OF-mirror's host scalarTransport");
+    }
     const std::string& name() const override { return spec_.name; }
 
     bool execute() override
@@ -283,7 +287,7 @@ public:
         const bool solveOld = tracerMirrorSolveOld();
         const ScalarStopRule stop = solveOld
             ? ScalarStopRule{spec_.sc.tol, spec_.sc.relTol, kUnreadEntryMaxIter, 0}
-            : ScalarStopRule{spec_.sc.tol, spec_.sc.relTol, spec_.sc.maxIter, spec_.sc.minIter};
+            : ScalarStopRule{spec_.sc.tol, spec_.sc.relTol, spec_.sc.maxIter, spec_.sc.minIter, spec_.sc.norm.noNorm()};
         // fvm::ddt(rho, s)'s two old levels (see the header): s as this execute found it, and rho as the previous
         // execute found it (rho itself on this process's first)
         const bool ddt = (ctx_.rDeltaT > scalar(0)) && !tracerDdtIgnored();

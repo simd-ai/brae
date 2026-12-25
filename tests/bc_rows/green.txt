@@ -202,6 +202,8 @@ interFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 3.229e-10 
 interFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.796e-10 (U outlet)
 interFoam/slip	job 6737824 on b3bbe180: gate 3.221e-10 (U outlet)
 interFoam/solidBodyMotionDisplacement	job 6783729 on c42c7be6: gate 3.156e-12 (U internal), restart 3.679e-12 (worst of 6 arms)
+interFoam/solverNorm-refused	job 7278873 on 8196af0e: 4 refusal arms, brae stops and names each
+interFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
 interFoam/surfaceDisplacement	job 6824070 on 56ad3eaa: gate 6.631e-09 (Uf top) (worst of 4 arms), restart 6.630e-09
 interFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 1.796e-10 (U outlet)
 interFoam/surfaceSlipDisplacement	job 6836959 on 69e491a7: gate 1.031e-12 (Uf internal) (worst of 4 arms), restart 8.956e-13
@@ -506,6 +508,13 @@ pimpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 6.375e-12
 pimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
 pimpleFoam/sixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 2.971e-11 (p internal), restart 2.971e-11
 pimpleFoam/slip	job 6737824 on b3bbe180: gate 9.945e-12 (p internal)
+pimpleFoam/solverNorm	job 7278873 on 8196af0e: gate 1.397e-10 (p internal) (worst of 6 arms)
+pimpleFoam/solverNorm-LM	job 7278873 on 8196af0e: gate 1.136e-11 (p internal) (worst of 3 arms)
+pimpleFoam/solverNorm-kEpsilon	job 7278873 on 8196af0e: gate 1.814e-12 (p internal)
+pimpleFoam/solverNorm-pFinal	job 7278873 on 8196af0e: gate 1.542e-11 (p internal)
+pimpleFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
+pimpleFoam/solverNorm-refused-velocityMotion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
+pimpleFoam/solverNorm-unknown	job 7278873 on 8196af0e: brae stops where OpenFOAM stops, with its message "Lookup:norm enumeration bogus is not in enumeration: (none default L1_scaled)"
 pimpleFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
 pimpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 4.381e-12 (nut internal)
 pimpleFoam/swirlFanVelocity-restart	job 6898941 on 60e8ff02: gate 4.381e-12 (nut internal), restart 7.959e-12
@@ -768,6 +777,9 @@ rhoCentralFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 4.663e-14 (p i
 rhoCentralFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 4.663e-14 (p internal)
 rhoCentralFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 4.663e-14 (p internal)
 rhoCentralFoam/slip	job 6737824 on b3bbe180: gate 1.042e-13 (p internal)
+rhoCentralFoam/solverNorm-refused	job 7278873 on 8196af0e: 3 refusal arms, brae stops and names each
+rhoCentralFoam/solverNorm-refused-motion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
+rhoCentralFoam/solverNorm-refused-velocityMotion	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
 rhoCentralFoam/supersonicFreestream	job 6824070 on 56ad3eaa: gate 1.174e-13 (p internal)
 rhoCentralFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 7.644e-14 (p internal)
 rhoCentralFoam/swirlFanVelocity	job 6836959 on 69e491a7: gate 1.269e-13 (p internal) (worst of 2 arms), restart 1.271e-13
@@ -1065,6 +1077,8 @@ rhoSimpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 2.455e
 rhoSimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 2.774e-12 (p internal)
 rhoSimpleFoam/slip	job 6737824 on b3bbe180: gate 2.780e-12 (p internal)
 rhoSimpleFoam/smoluchowskiJumpT	job 6783729 on c42c7be6: gate 2.858e-12 (p internal)
+rhoSimpleFoam/solverNorm	job 7278873 on 8196af0e: gate 2.925e-13 (k bottom) (worst of 5 arms)
+rhoSimpleFoam/solverNorm-refused-P1	job 7278873 on 8196af0e: 1 refusal arm, brae stops and names it
 rhoSimpleFoam/supersonicFreestream	job 6824070 on 56ad3eaa: gate 1.346e-13 (k internal)
 rhoSimpleFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 2.757e-12 (p internal)
 rhoSimpleFoam/swirlFanVelocity	job 6824070 on 56ad3eaa: gate 6.368e-12 (alphat outlet)
@@ -1379,6 +1393,10 @@ simpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 3.441e-12 (p inter
 simpleFoam/rotatingWallVelocity-restart	job 7181186 on 0f1ee2c3: worst 3.441e-12 (p internal)
 simpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 2.157e-12 (p internal)
 simpleFoam/slip	job 6737824 on b3bbe180: gate 4.983e-12 (p internal)
+simpleFoam/solverNorm	job 7278873 on 8196af0e: gate 1.223e-11 (p internal) (worst of 4 arms)
+simpleFoam/solverNorm-LM	job 7278873 on 8196af0e: gate 6.506e-12 (p internal) (worst of 3 arms)
+simpleFoam/solverNorm-kEpsilon	job 7278873 on 8196af0e: gate 7.980e-12 (p internal)
+simpleFoam/solverNorm-unknown	job 7278873 on 8196af0e: brae stops where OpenFOAM stops, with its message "Lookup:norm enumeration bogus is not in enumeration: (none default L1_scaled)"
 simpleFoam/surfaceNormalFixedValue-rampSine	job 6898941 on 60e8ff02: gate 4.863e-11 (p internal)
 simpleFoam/surfaceNormalFixedValue-tableBounds	job 6892295 on 858c3670: gate 8.982e-13 (p internal)
 simpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 1.021e-11 (p internal)

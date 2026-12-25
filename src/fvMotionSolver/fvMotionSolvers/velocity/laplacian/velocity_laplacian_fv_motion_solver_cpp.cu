@@ -194,6 +194,7 @@ std::unique_ptr<VelocityLaplacianFvMotionSolver> VelocityLaplacianFvMotionSolver
                 return std::string(WHO) + "system/fvSolution's `" + name + "` says `maxIter 0`, under which OpenFOAM "
                        "does not solve; not ported.";
             }
+            e.norm = readSolverNorm(d, name);
             e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
             e.relTol = d->scalarOr("relTol", scalar(0));
             e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
@@ -522,6 +523,8 @@ void VelocityLaplacianFvMotionSolver::solve(
                                  "fvMatrix::solverDict() selects the Final entry.");
     }
     const PcgEntry& e = finalIteration ? entryFinal_ : entry_;
+    refuseSolverNormNone(e.norm, finalIteration ? "cellMotionUFinal" : "cellMotionU",
+                         std::string(WHO) + "the motion equation");
 
     // fvMatrix<vector>::solveSegregated: one scalar system per component the mesh solves for (validComponents: an
     // empty direction is skipped), the matrix the components share, each with its own source and patch coefficients
