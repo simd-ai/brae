@@ -34,7 +34,7 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    value. interFoam runs omega's two and k's under kOmegaSST (-initABLFalseSST): F1's
                                    patch snGrad is (refValue - cell) deltaCoeffs, k's at its constructor's valueFraction
                                    1 and omega's after its switch, not the stored value's (mixedFvPatchField.C:255-262).
-                                   rhoSimpleFoam and rhoCentralFoam run omega's and k's too, and k's restarted under
+                                   rhoSimpleFoam and rhoCentralFoam run omega's two and k's too, and k's restarted under
                                    kOmegaSST (-initABLFalseRestartSST, with interFoam); rhoCentralFoam the velocity's
                                    two, whose validate() takes grad(U) from the patch's stored value (gaussGrad.C:100)
 
@@ -222,7 +222,7 @@ TYPES = {
     'atmBoundaryLayerInletVelocity-initABLFalseRestartSST': ('ras', b_restart_off('U'), SP + ' rhoCentralFoam', True),
     'atmBoundaryLayerInletK-initABLFalseRestart': ('ke', b_restart_off('k'), SP, True),
     'atmBoundaryLayerInletEpsilon-initABLFalseRestart': ('ke', b_restart_off('epsilon'), SP, True),
-    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP + ' interFoam', True),
+    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP + ' ' + RIR, True),
     'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP + ' rhoCentralFoam', False),
     'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP + ' ' + RIR, False),
     'atmBoundaryLayerInletK-initABLFalseRestartSST': ('ras', b_restart_off('k'), RIR, True),
