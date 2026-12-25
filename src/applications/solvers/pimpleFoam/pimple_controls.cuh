@@ -123,9 +123,9 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
         }
         else if (!caseDir.empty() && !std::getenv("BRAE_CONTROL_PIMPLE_DDT_TEXT_SCAN"))
         {
-            throw std::runtime_error("fvSchemes ddtSchemes.default `CrankNicolson` with no off-centring coefficient: OpenFOAM "
-                                     "then looks for a Function1 `ocCoeff` and stops without one (CrankNicolsonDdtScheme.C:317-"
-                                     "322); refused rather than run as CrankNicolson 1.");
+            throw std::runtime_error("fvSchemes ddtSchemes.default `CrankNicolson` with no off-centring coefficient: OpenFOAM's "
+                                     "read of one stops there (attempt to read beyond EOF, CrankNicolsonDdtScheme.C:298); "
+                                     "refused rather than run as CrankNicolson 1.");
         }
         return DdtScheme::CrankNicolson;
     }
