@@ -46,10 +46,13 @@ computed value: each has a gate that compares every written file, byte for byte,
 | pressure AMG-PCG work space (`AMG_LEAN_SCRATCH`, `PAMG_RESIDUAL`, `PAMG_NO_RESTRICT`) | on | on | on | on | |
 | finest AMG rows without their source list (`PRESS_FINE_SRC`) | on | on | on | | |
 | PCG graph on the solver's own pressure buffers (`PRESS_FEED`) | on | on | on | | |
+| pressure cycle values between solves (`PAMG3_VALUES`) | on | on | on | | |
+| pressure PCG vectors between solves (`PAMG3_KRYLOV`) | on | on | on | on | |
 | Gauss-Seidel descending walk and residual (`GS_LEAN_LEVELS`, `GS_LEAN_NORM`) | on | on | on | on | on |
+| Gauss-Seidel operands between solves (`GS3_RELEASE`) | on | on | on | on | |
 | unread persistent buffers (`FIELDS_*`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
 | turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
-| momentum temporaries, grad(p), the momentum matrix, grad(U) (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
+| momentum temporaries, grad(p), the momentum matrix, grad(U), the pressure matrix after the flux (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
 
 - `BRAE_MEMX_PROFILE=off` turns every switch off. Use it to rule the switches out when troubleshooting.
 - `BRAE_MEMX_<NAME>=0` turns one switch off. `=1` forces one; a forced switch on a case it does not cover is refused by
@@ -57,3 +60,9 @@ computed value: each has a gate that compares every written file, byte for byte,
 - A switch decides whether it covers the case before it changes anything. Where it does not (`MOM3_GRADP` on a cyclic or
   AMI mesh, for example) it stays off and says so.
 - `BRAE_MEMX_VERBOSE=1` prints every switch a run takes.
+- `PAMG3_*`, `GS3_RELEASE` and `PSTEP_PMATREL` hand buffers that a captured graph names back to the pool between
+  solves. The next solve takes each one back at its old address when that block is still free. If it is not, the nodes
+  that name it are rewritten to the new address in place (`src/cuda/graph_relocate.cuh`), so the graph is not captured
+  again. A graph lists those nodes at its first move, and a later rewrite touches only them.
+  `BRAE_GRAPH_RELOCATE=0` captures the graph again instead. `BRAE_POOL_STATS=1` prints one `[graph]` line for each
+  rewrite.

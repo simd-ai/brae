@@ -46,6 +46,8 @@ inline std::map<std::string, std::string> memoryProfileSingle(
         // the momentum matrix back after the last pressure corrector's H(), a grad(U) the sources do not read before them
         t["BRAE_MEMX_PSTEP_MOMREL"] = "1";
         t["BRAE_MEMX_PSTEP_GRADU"] = "1";
+        // ...and the pressure matrix and source after the flux, which the next corrector assembles again
+        t["BRAE_MEMX_PSTEP_PMATREL"] = "1";
     }
     // the pressure AMG-PCG: unread work vectors, residual in place, face restriction
     if (solver != "rhoCentralFoam")
@@ -59,14 +61,26 @@ inline std::map<std::string, std::string> memoryProfileSingle(
     {
         t["BRAE_MEMX_PRESS_FINE_SRC"] = "1";
     }
-    // the PCG graph on DeviceSimpleSolver's own pressure buffers, which keep their addresses
+    // the PCG graph on DeviceSimpleSolver's own pressure buffers, which keep their addresses; between solves the cycle's values
+    // back to the pool, its captured graph rewritten where they come back elsewhere
     if (solver == "simpleFoam" || solver == "pimpleFoam" || solver == "rhoSimpleFoam")
     {
         t["BRAE_MEMX_PRESS_FEED"] = "1";
+        t["BRAE_MEMX_PAMG3_VALUES"] = "1";
+    }
+    // ...and the pressure PCG's four vectors
+    if (solver != "rhoCentralFoam")
+    {
+        t["BRAE_MEMX_PAMG3_KRYLOV"] = "1";
     }
     // the device Gauss-Seidel loop: the descending walk only where swept, the residuals in the product's vector
     t["BRAE_MEMX_GS_LEAN_LEVELS"] = "1";
     t["BRAE_MEMX_GS_LEAN_NORM"] = "1";
+    // ...and a device Gauss-Seidel solve's operands, level walk or colour sweep, back to the pool at its end
+    if (solver != "rhoCentralFoam")
+    {
+        t["BRAE_MEMX_GS3_RELEASE"] = "1";
+    }
     if (solver == "simpleFoam" || solver == "rhoSimpleFoam" || solver == "interFoam")
     {
         return t;
