@@ -413,6 +413,7 @@ void wallOmegaG0Kernel(
     const scalar* __restrict__ wuy,
     const scalar* __restrict__ wuz,
     const scalar* __restrict__ invNw,
+    bool invNwByWallCell,   // invNw holds one entry a wall cell (DeviceWallData::invNwByWallCell), not one a cell
     const scalar* __restrict__ k,
     const scalar* __restrict__ Ux,
     const scalar* __restrict__ Uy,
@@ -449,7 +450,7 @@ void wallOmegaG0Kernel(
     if (wc >= nWC) return;
 
     const int c = wcCell[wc];
-    const scalar kc = k[c], iN = invNw[c];
+    const scalar kc = k[c], iN = invNw[invNwByWallCell ? wc : c];
     scalar g0 = 0.0, w0 = 0.0;
     for (label j = wcStart[wc]; j < wcStart[wc+1]; ++j)
     {
@@ -1121,7 +1122,7 @@ void deviceWallOmegaG0(
     if (w.nWC > 0)
         wallOmegaG0Kernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                                    w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
-                                                   w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(),
+                                                   w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), w.invNwByWallCell, k.data(), Ux.data(),
                                                    Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atm, co.beta1,
                                                    nutWall, omega0.data(), G0.data(),
                                                    (nuFace && nuFace->size()) ? nuFace->data() : nullptr,

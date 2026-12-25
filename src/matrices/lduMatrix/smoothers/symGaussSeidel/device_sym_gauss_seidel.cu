@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace brae
 {
@@ -313,42 +315,46 @@ __global__ void gsPermuteCellK(
     lvDiag[i] = diag[c];
     lvB[i]    = b[c];
 }
-// The CSR for one walk order: replay gsCellUpdate's two loops per cell, in walk order.
+// The CSR for one walk order: replay gsCellUpdate's two loops per cell, in walk order. Each of start, nbr and src is
+// built and uploaded only where its pointer is given (GSLevelParts); the entries are the same whichever are asked for.
 void buildEntries(const std::vector<label>& seq,
                   const std::vector<label>& owner, const std::vector<label>& nei,
                   const std::vector<label>& losort, const std::vector<label>& losortStart,
                   const std::vector<label>& ownerStart,
-                  DeviceBuffer<label>& entStart, DeviceBuffer<label>& entNbr, DeviceBuffer<label>& entSrc)
+                  DeviceBuffer<label>* entStart, DeviceBuffer<label>* entNbr, DeviceBuffer<label>* entSrc)
 {
     const label nF = (label)nei.size();
     std::vector<label> start(seq.size() + 1, 0), nbr, src;
-    nbr.reserve(2*(std::size_t)nF);
-    src.reserve(2*(std::size_t)nF);
+    if (entNbr) nbr.reserve(2*(std::size_t)nF);
+    if (entSrc) src.reserve(2*(std::size_t)nF);
+    label n = 0;
     for (std::size_t i = 0; i < seq.size(); ++i)
     {
         const label c = seq[i];
         for (label k = losortStart[(std::size_t)c]; k < losortStart[(std::size_t)c+1]; ++k)
         {
             const label f = losort[(std::size_t)k];
-            nbr.push_back(owner[(std::size_t)f]);
-            src.push_back(f);
+            if (entNbr) nbr.push_back(owner[(std::size_t)f]);
+            if (entSrc) src.push_back(f);
+            ++n;
         }
         for (label f = ownerStart[(std::size_t)c]; f < ownerStart[(std::size_t)c+1]; ++f)
         {
-            nbr.push_back(nei[(std::size_t)f]);
-            src.push_back(f + nF);
+            if (entNbr) nbr.push_back(nei[(std::size_t)f]);
+            if (entSrc) src.push_back(f + nF);
+            ++n;
         }
-        start[i+1] = (label)nbr.size();
+        start[i+1] = n;
     }
-    entStart.copyFrom(start);
-    entNbr.copyFrom(nbr);
-    entSrc.copyFrom(src);
+    if (entStart) entStart->copyFrom(start);
+    if (entNbr) entNbr->copyFrom(nbr);
+    if (entSrc) entSrc->copyFrom(src);
 }
 
 // Group cells by DAG depth and flatten into (cells, offsets). `deps[c]` holds the cells c must follow,
 // and every one of them comes earlier in the sweep, so one pass in sweep order fixes every level.
 void schedule(const std::vector<std::vector<label>>& deps, label nCells,
-              DeviceBuffer<label>& out, std::vector<int>& off)
+              std::vector<label>& flat, std::vector<int>& off)
 {
     std::vector<int> level((std::size_t)nCells, 0);
     int maxLevel = 0;
@@ -363,13 +369,119 @@ void schedule(const std::vector<std::vector<label>>& deps, label nCells,
     for (const int L : level) ++count[(std::size_t)L];
     off.assign((std::size_t)maxLevel + 2, 0);
     for (int L = 0; L <= maxLevel; ++L) off[(std::size_t)L+1] = off[(std::size_t)L] + count[(std::size_t)L];
-    std::vector<label> flat((std::size_t)nCells);
+    flat.assign((std::size_t)nCells, 0);
     std::vector<int> cursor(off.begin(), off.end() - 1);
     for (label c = 0; c < nCells; ++c) flat[(std::size_t)cursor[(std::size_t)level[(std::size_t)c]]++] = c;
-    out.copyFrom(flat);
+}
+
+// Builds into lv what `parts` names and lv does not hold yet; a fresh lv takes its forward walk, both walks' offsets and the
+// widest level too. Both walks' schedules are made on the host every time (cheap, and the CSR of a half needs its order);
+// only what is missing is uploaded. Called with every part on a fresh lv it uploads what buildDeviceGaussSeidelLevels always
+// did, in the same order.
+void gsLevelsBuild(DeviceGaussSeidelLevels& lv,
+                   const std::vector<label>& owner,
+                   const std::vector<label>& nei,
+                   label nCells,
+                   const std::vector<label>& losort,
+                   const std::vector<label>& losortStart,
+                   const std::vector<label>& ownerStart,
+                   const GSLevelParts& parts)
+{
+    // Forward: cell nei[f] gathers owner[f], which is a lower-numbered cell, so this is a DAG in
+    // increasing cell order. Reverse: cell owner[f] gathers nei[f], the same DAG under the reversed
+    // numbering. nei.size() is the INTERNAL face count -- owner() spans the boundary faces too.
+    std::vector<std::vector<label>> fwd((std::size_t)nCells), bwd((std::size_t)nCells);
+    for (std::size_t f = 0; f < nei.size(); ++f)
+    {
+        fwd[(std::size_t)nei[f]].push_back(owner[f]);
+        bwd[(std::size_t)owner[f]].push_back(nei[f]);
+    }
+    std::vector<label> fwdSeq;
+    std::vector<int> fwdOff;
+    schedule(fwd, nCells, fwdSeq, fwdOff);
+    std::vector<label> bwdSeq;
+    std::vector<int> bwdOff;
+    {
+        std::vector<std::vector<label>> rev((std::size_t)nCells);
+        for (label c = 0; c < nCells; ++c)
+            for (const label u : bwd[(std::size_t)c])
+                rev[(std::size_t)(nCells - 1 - c)].push_back(nCells - 1 - u);
+        schedule(rev, nCells, bwdSeq, bwdOff);
+        for (label& c : bwdSeq) c = nCells - 1 - c;
+    }
+    const bool fresh = !lv.valid;
+    const bool wantBwd = lv.hasBackward || parts.backward;
+    const bool csr = losort.size() == nei.size() && losortStart.size() == (std::size_t)nCells + 1
+                  && ownerStart.size() == (std::size_t)nCells + 1;
+    const bool wantNbr = csr && (lv.hasEntNbr || parts.entNbr);
+    const bool wantSrc = csr && (lv.hasEntSrc || parts.entSrc);
+    if (fresh)
+    {
+        lv.nCells = (int)nCells;
+        lv.fwdCells.copyFrom(fwdSeq);
+        lv.fwdOff = fwdOff;
+        lv.fwdOffD.copyFrom(std::vector<label>(lv.fwdOff.begin(), lv.fwdOff.end()));
+        lv.bwdOff = bwdOff;
+    }
+    const bool newBwd = wantBwd && !lv.hasBackward;
+    if (newBwd)
+    {
+        lv.bwdCells.copyFrom(bwdSeq);
+        lv.bwdOffD.copyFrom(std::vector<label>(lv.bwdOff.begin(), lv.bwdOff.end()));
+    }
+    if (fresh)
+    {
+        for (const std::vector<int>* off : {&lv.fwdOff, &lv.bwdOff})
+            for (std::size_t L = 0; L + 1 < off->size(); ++L)
+                lv.maxLevelWidth = std::max(lv.maxLevelWidth, (*off)[L+1] - (*off)[L]);
+    }
+    // the level-ordered CSR, from the view's own addressing (item 60b): each half's starts with the half, its neighbours and
+    // sources as asked
+    if (csr)
+    {
+        const bool fwdNbr = wantNbr && !lv.hasEntNbr;
+        const bool fwdSrc = wantSrc && !lv.hasEntSrc;
+        if (fresh || fwdNbr || fwdSrc)
+            buildEntries(fwdSeq, owner, nei, losort, losortStart, ownerStart, fresh ? &lv.fwdEntStart : nullptr,
+                         fwdNbr ? &lv.fwdEntNbr : nullptr, fwdSrc ? &lv.fwdEntSrc : nullptr);
+        if (wantBwd)
+        {
+            const bool bwdNbr = wantNbr && (newBwd || !lv.hasEntNbr);
+            const bool bwdSrc = wantSrc && (newBwd || !lv.hasEntSrc);
+            if (newBwd || bwdNbr || bwdSrc)
+                buildEntries(bwdSeq, owner, nei, losort, losortStart, ownerStart, newBwd ? &lv.bwdEntStart : nullptr,
+                             bwdNbr ? &lv.bwdEntNbr : nullptr, bwdSrc ? &lv.bwdEntSrc : nullptr);
+        }
+        lv.nEntries = 2*(int)nei.size();
+    }
+    lv.hasBackward = wantBwd;
+    lv.hasEntNbr = wantNbr;
+    lv.hasEntSrc = wantSrc;
+    lv.valid = true;
+}
+
+// A sweep or a refresh handed a set without the part it reads: refused by name rather than read past an empty buffer
+void gsLevelsRequire(const DeviceGaussSeidelLevels& lv, const GSLevelParts& parts, const char* who)
+{
+    if (!gsLevelsHold(lv, parts))
+    {
+        throw std::logic_error(std::string(who) + ": the Gauss-Seidel level set lacks a part this reads (backward "
+                               + std::to_string(lv.hasBackward) + ", entry neighbours " + std::to_string(lv.hasEntNbr)
+                               + ", entry sources " + std::to_string(lv.hasEntSrc) + "); ask gsLevelsFor for it");
+    }
 }
 
 }   // namespace
+
+bool gsLevelsHold(const DeviceGaussSeidelLevels& lv, const GSLevelParts& parts)
+{
+    if (!lv.valid) return false;
+    if (parts.backward && !lv.hasBackward) return false;
+    if (lv.nEntries == 0) return true;
+    if (parts.entNbr && !lv.hasEntNbr) return false;
+    if (parts.entSrc && !lv.hasEntSrc) return false;
+    return true;
+}
 
 // schedule()'s levels for both walks, with the dependencies held as a CSR in place of a vector per cell. Going
 // up a cell's level is its depth (fwd in buildDeviceGaussSeidelLevels: nei[f] follows owner[f]); coming down it is
@@ -442,45 +554,7 @@ DeviceGaussSeidelLevels buildDeviceGaussSeidelLevels(const std::vector<label>& o
                                                      const std::vector<label>& ownerStart)
 {
     DeviceGaussSeidelLevels lv;
-    lv.nCells = (int)nCells;
-
-    // Forward: cell nei[f] gathers owner[f], which is a lower-numbered cell, so this is a DAG in
-    // increasing cell order. Reverse: cell owner[f] gathers nei[f], the same DAG under the reversed
-    // numbering. nei.size() is the INTERNAL face count -- owner() spans the boundary faces too.
-    std::vector<std::vector<label>> fwd((std::size_t)nCells), bwd((std::size_t)nCells);
-    for (std::size_t f = 0; f < nei.size(); ++f)
-    {
-        fwd[(std::size_t)nei[f]].push_back(owner[f]);
-        bwd[(std::size_t)owner[f]].push_back(nei[f]);
-    }
-    schedule(fwd, nCells, lv.fwdCells, lv.fwdOff);
-    lv.fwdOffD.copyFrom(std::vector<label>(lv.fwdOff.begin(), lv.fwdOff.end()));
-    {
-        std::vector<std::vector<label>> rev((std::size_t)nCells);
-        for (label c = 0; c < nCells; ++c)
-            for (const label u : bwd[(std::size_t)c])
-                rev[(std::size_t)(nCells - 1 - c)].push_back(nCells - 1 - u);
-        DeviceBuffer<label> tmp;
-        schedule(rev, nCells, tmp, lv.bwdOff);
-        std::vector<label> h; tmp.copyTo(h);
-        for (label& c : h) c = nCells - 1 - c;
-        lv.bwdCells.copyFrom(h);
-        lv.bwdOffD.copyFrom(std::vector<label>(lv.bwdOff.begin(), lv.bwdOff.end()));
-    }
-    for (const std::vector<int>* off : {&lv.fwdOff, &lv.bwdOff})
-        for (std::size_t L = 0; L + 1 < off->size(); ++L)
-            lv.maxLevelWidth = std::max(lv.maxLevelWidth, (*off)[L+1] - (*off)[L]);
-    // the level-ordered CSR, from the view's own addressing (item 60b)
-    if (losort.size() == nei.size() && losortStart.size() == (std::size_t)nCells + 1 && ownerStart.size() == (std::size_t)nCells + 1)
-    {
-        std::vector<label> seq;
-        lv.fwdCells.copyTo(seq);
-        buildEntries(seq, owner, nei, losort, losortStart, ownerStart, lv.fwdEntStart, lv.fwdEntNbr, lv.fwdEntSrc);
-        lv.bwdCells.copyTo(seq);
-        buildEntries(seq, owner, nei, losort, losortStart, ownerStart, lv.bwdEntStart, lv.bwdEntNbr, lv.bwdEntSrc);
-        lv.nEntries = 2*(int)nei.size();
-    }
-    lv.valid = true;
+    gsLevelsBuild(lv, owner, nei, nCells, losort, losortStart, ownerStart, GSLevelParts());
     return lv;
 }
 
@@ -514,6 +588,10 @@ void gsLevelCoefsRefresh(const DeviceLduView& A, const DeviceGaussSeidelLevels& 
 void gsLevelCoefsRefresh(const DeviceLduView& A, const DeviceGaussSeidelLevels& lv, GSLevelCoefs& lc, bool backward)
 {
     if (!gsLevelGatherEnabled(lv)) return;      // the index gather reads none of this; do not pay for it
+    GSLevelParts reads;
+    reads.backward = backward;
+    reads.entNbr = false;
+    gsLevelsRequire(lv, reads, "gsLevelCoefsRefresh");
     const int nE = lv.nEntries, nF = A.nInternalFaces;
     lc.fwd.resize(nE);
     if (backward) lc.bwd.resize(nE);
@@ -531,6 +609,7 @@ void gsLevelCellsRefresh(const DeviceLduView& A, const DeviceBuffer<scalar>& b, 
                          bool backward)
 {
     if (!gsLevelGatherEnabled(lv)) return;
+    if (backward && !lv.hasBackward) throw std::logic_error("gsLevelCellsRefresh: the Gauss-Seidel level set holds no backward walk; ask gsLevelsFor for it");
     const int nC = lv.nCells;
     cc.fwdDiag.resize(nC);
     cc.fwdB.resize(nC);
@@ -545,6 +624,11 @@ void gsLevelCellsRefresh(const DeviceLduView& A, const DeviceBuffer<scalar>& b, 
 }
 
 const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A)
+{
+    return gsLevelsFor(A, GSLevelParts());
+}
+
+const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A, const GSLevelParts& parts)
 {
     // Keyed on the addressing, not on the coefficients: the levels depend only on owner/neighbour, so a
     // matrix whose values are reassembled every outer iteration reuses them. Leaked deliberately, as the
@@ -565,7 +649,7 @@ const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A)
         cache.erase(it);
         it = cache.end();
     }
-    if (it == cache.end())
+    if (it == cache.end() || !gsLevelsHold(it->second, parts))
     {
         const int nF = A.nInternalFaces, nC = A.nCells;
         std::vector<label> ownerH((std::size_t)nF), neiH((std::size_t)nF);
@@ -582,7 +666,10 @@ const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A)
             cudaMemcpy(losortStartH.data(), A.losortStart, ((std::size_t)nC + 1)*sizeof(label), cudaMemcpyDeviceToHost);
             cudaMemcpy(ownerStartH.data(),  A.ownerStart,  ((std::size_t)nC + 1)*sizeof(label), cudaMemcpyDeviceToHost);
         }
-        it = cache.emplace(A.owner, buildDeviceGaussSeidelLevels(ownerH, neiH, nC, losortH, losortStartH, ownerStartH)).first;
+        // a set that holds less than asked has the rest built in place: the set's address, and every buffer it already
+        // holds, stay where they are (WoState and the operand caches key on them)
+        if (it == cache.end()) it = cache.emplace(A.owner, DeviceGaussSeidelLevels()).first;
+        gsLevelsBuild(it->second, ownerH, neiH, nC, losortH, losortStartH, ownerStartH, parts);
         it->second.addressingId = A.addressingId;
     }
     return it->second;
@@ -597,6 +684,11 @@ void deviceSymGaussSeidelSweepExact(const DeviceLduView& A,
                                     const GSLevelCells* cc)
 {
     const bool singleBlock = gsSingleBlockWalk(lv);
+    GSLevelParts reads;
+    reads.backward = symmetric;
+    reads.entNbr = gsLevelGatherEnabled(lv);
+    reads.entSrc = gsLevelGatherEnabled(lv) && !lc;
+    gsLevelsRequire(lv, reads, "deviceSymGaussSeidelSweepExact");
     if (gsLevelGatherEnabled(lv))
     {
         // no operands handed in (tests/gs_ladder): refresh a scratch for this sweep. Per thread and
@@ -666,6 +758,11 @@ void deviceSymGaussSeidelSweepExactFused(const DeviceLduView& A,
                                          const GSLevelCells* const* cc)
 {
     const bool singleBlock = gsSingleBlockWalk(lv);
+    GSLevelParts reads;
+    reads.backward = symmetric;
+    reads.entNbr = gsLevelGatherEnabled(lv) && lc && cc;
+    reads.entSrc = false;
+    gsLevelsRequire(lv, reads, "deviceSymGaussSeidelSweepExactFused");
     if (gsLevelGatherEnabled(lv) && lc && cc)
     {
         auto halfLv = [&](const DeviceBuffer<label>& cells, const std::vector<int>& off, const DeviceBuffer<label>& offD,

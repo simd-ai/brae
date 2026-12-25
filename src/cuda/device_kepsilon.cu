@@ -216,6 +216,7 @@ void wallFnKernel(
     const scalar* __restrict__ wuy,
     const scalar* __restrict__ wuz,
     const scalar* __restrict__ invNw,
+    bool invNwByWallCell,   // invNw holds one entry a wall cell (DeviceWallData::invNwByWallCell), not one a cell
     const scalar* __restrict__ k,
     const scalar* __restrict__ Ux,
     const scalar* __restrict__ Uy,
@@ -257,7 +258,7 @@ void wallFnKernel(
     if (wc >= nWC) return;
 
     const int c = wcCell[wc];
-    const scalar kc = k[c], iN = invNw[c];
+    const scalar kc = k[c], iN = invNw[invNwByWallCell ? wc : c];
     scalar g0 = 0.0, e0 = 0.0;
     for (label j = wcStart[wc]; j < wcStart[wc+1]; ++j)
     {
@@ -1249,7 +1250,7 @@ void deviceWallEpsG0(
     if (w.nWC > 0)
         wallFnKernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                               w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
-                                              w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(), Uy.data(),
+                                              w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), w.invNwByWallCell, k.data(), Ux.data(), Uy.data(),
                                               Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atm, nutWall, co.epsLowRe, eps0.data(), G0.data(),
                                               (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                               (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
@@ -1648,8 +1649,20 @@ void deviceKEpsilonCorrect(
         char wfn[512]; std::snprintf(wfn, sizeof wfn, "%s/wall_%04d", wd, wi);
         std::ofstream wo(wfn); wo.precision(10);
         const std::vector<scalar> hE0 = eps0.host(), hG0 = G0.host(), hW = wall.wallW.size() ? wall.wallW.host() : std::vector<scalar>(nC, 1.0);
-        const std::vector<scalar> hInv = wall.invNw.host(), hE = eps.host(), hK = k.host();
+        std::vector<scalar> hInv = wall.invNw.host();
+        const std::vector<scalar> hE = eps.host(), hK = k.host();
         const std::vector<label>  hIs = wall.isWallCell.host();
+        if (wall.invNwByWallCell)
+        {
+            // one entry a wall cell: spread back over the cells for the dump's per-cell columns
+            const std::vector<label> hWc = wall.wcCell.host();
+            std::vector<scalar> byCell(static_cast<std::size_t>(nC), scalar(0));
+            for (std::size_t i = 0; i < hWc.size(); ++i)
+            {
+                byCell[static_cast<std::size_t>(hWc[i])] = hInv[i];
+            }
+            hInv = std::move(byCell);
+        }
         wo << "# cell isWall wallW invNw eps0 G0 epsIn k\n";
         for (int c = 0; c < nC; ++c)
             wo << c << ' ' << (int)hIs[c] << ' ' << hW[c] << ' ' << hInv[c] << ' '
