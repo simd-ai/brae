@@ -34,6 +34,11 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-kFar    (kOmegaSST) k's outlet outletInlet at 100 times its inlet value, every outlet face outflow. Arm
                       k_outlet: `value` at the inlet value. Arm k_outlet_novalue: no `value`, so the cells'. The stored
                       start is that value, not the outletValue, until the k equation's switch. Wrong: zeroGradient
+  outletInlet-TStart  (rhoSimpleFoam) T's outlet outletInlet, every outlet face outflow. Arm T_outlet: outletValue 300,
+                      `value` 200. Arm T_outlet_novalue: outletValue 200, no `value`, so the cells' (300). The thermo
+                      is constructed on that start (heThermo.C:79, heRhoThermo.C:102-142): rho and psi on the outlet
+                      until the first energy assembly's switch. Wrong: `value` at the outletValue. The OF-mirror
+                      (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) refuses outletInlet on T by name
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
@@ -121,6 +126,23 @@ def b_k_far(fx, base):
             rows.arm('k_outlet_novalue', 'k', 'outlet', [('k', 'outlet', oi)], wrong)]
 
 
+MIRROR = 'BRAE_RHOSIMPLEFOAM_MIRROR'
+
+
+def b_t_start(fx, base):
+    """T's outlet outletInlet at 300 with `value` 200, and at 200 with no `value`, so the cells'. Wrong: `value` at the
+    outletValue. Refused by name under BRAE_RHOSIMPLEFOAM_MIRROR"""
+    oi = 'type outletInlet; outletValue uniform %r;'
+    arms = [rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', oi % 300.0 + ' value uniform 200;')],
+                     [('T', 'outlet', oi % 300.0 + ' value uniform 300;')]),
+            rows.arm('T_outlet_novalue', 'T', 'outlet', [('T', 'outlet', oi % 200.0)],
+                     [('T', 'outlet', oi % 200.0 + ' value uniform 200;')])]
+    for a in arms:
+        a['refused_under'] = (MIRROR, r"createFields cannot derive he's boundary condition from T's 'outletInlet'",
+                              ('1', 'cpu', 'cuda', '2'))
+    return arms
+
+
 def under(model, builder):
     def b(fx, base):
         return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
@@ -136,6 +158,7 @@ TYPES = {
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam interFoam', False),
     'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'outletInlet-kFar': ('ras', b_k_far, 'simpleFoam rhoSimpleFoam interFoam', False),
+    'outletInlet-TStart': ('ras', b_t_start, 'rhoSimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),

@@ -1387,6 +1387,8 @@ int main(int argc, char** argv)
             // 3.681e-03 at iteration 20 (Arrhenius 6725371, 6724525). CONTROL BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE=1:
             // the inletValue from the start, as before.
             static const bool ioStartInletValue = std::getenv("BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE") != nullptr;
+            // ...and outletInlet's, which keeps the file's value or the cells' with valueFraction 0 (outletInletFvPatchField.C:71-84)
+            static const bool oiStartOutletValue = std::getenv("BRAE_CONTROL_T_OUTLETINLET_START_OUTLETVALUE") != nullptr;
             label off = 0;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -1394,7 +1396,19 @@ int main(int argc, char** argv)
                 {
                     continue;
                 }
-                const bool ioHeld = !ioStartInletValue && T.boundary[pi]->isInletOutlet();
+                const bool oiT = T.boundary[pi]->bcCategory() == 4 && fvp[pi].size > 0;
+                if (oiT && oiStartOutletValue)
+                {
+                    static bool said = false;
+                    if (!said)
+                    {
+                        said = true;
+                        std::printf("CONTROL BRAE_CONTROL_T_OUTLETINLET_START_OUTLETVALUE INJECTED: T's outletInlet start is "
+                                    "its outletValue; this run's numbers are deliberately wrong\n");
+                        std::fflush(stdout);
+                    }
+                }
+                const bool ioHeld = (!ioStartInletValue && T.boundary[pi]->isInletOutlet()) || (oiT && !oiStartOutletValue);
                 if (T.boundary[pi]->startHeldToEvaluate() || ioHeld)
                 {
                     const std::vector<scalar>& v = T.boundary[pi]->value();
