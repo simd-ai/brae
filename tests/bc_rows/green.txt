@@ -1043,6 +1043,7 @@ rhoSimpleFoam/humidityTemperatureCoupledMixed	job 6808693 on c501a1ee: gate 2.34
 rhoSimpleFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 1.991e-13 (k bottom)
 rhoSimpleFoam/humidityTemperatureCoupledMixed-kappaLookupFields	job 6844279 on f62ebfdc: gate 3.819e-13 (k bottom) (worst of 14 arms)
 rhoSimpleFoam/humidityTemperatureCoupledMixed-qr	job 6901061 on 44a15aab: gate 2.794e-13 (qr plate_slave)
+rhoSimpleFoam/inletOutlet-TStartLiquid	job 7300894 on 8f691323: gate 1.285e-12 (p internal)
 rhoSimpleFoam/inletOutlet-kRestartFarSST	job 7295715 on 68f222ee: gate 2.134e-13 (U internal), restart 2.375e-13
 rhoSimpleFoam/inletOutlet-kStartFarKE	job 7295715 on 68f222ee: gate 2.566e-13 (epsilon bottom)
 rhoSimpleFoam/inletOutlet-kStartFarSST	job 7295715 on 68f222ee: gate 2.134e-13 (U internal)
@@ -1113,7 +1114,11 @@ rhoSimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 6.742e-13
 rhoSimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 4.954e-13 (k bottom), restart 4.644e-13
 rhoSimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 2.134e-13 (k internal), restart 3.510e-13
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/outletInlet-TInflow	job 7300894 on 8f691323: gate 5.439e-12 (omega internal)
+rhoSimpleFoam/outletInlet-TInflowLiquid	job 7300894 on 8f691323: gate 2.382e-13 (nut inlet)
+rhoSimpleFoam/outletInlet-TInflowStart	job 7300894 on 8f691323: gate 2.691e-13 (omega internal)
 rhoSimpleFoam/outletInlet-TStart	job 7295715 on 68f222ee: gate 6.325e-13 (U internal) (worst of 2 arms)
+rhoSimpleFoam/outletInlet-TStartLiquid	job 7300894 on 8f691323: gate 7.345e-13 (p internal)
 rhoSimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 2.083e-13 (k top) (worst of 2 arms)
 rhoSimpleFoam/outletInlet-epsilonStartFar	job 7295715 on 68f222ee: gate 1.329e-12 (nut internal)
 rhoSimpleFoam/outletInlet-kFar	job 7294128 on e4d13de6: gate 2.177e-13 (U internal) (worst of 2 arms)
