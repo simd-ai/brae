@@ -1,8 +1,6 @@
 #pragma once
-// A captured graph keeps replaying after a buffer it names was handed back and taken again at another address: every
-// kernel, memcpy and memset node that names an address inside the buffer's old block is rewritten to the same offset in the
-// new one, in the graph and in its executable. No kernel changes and nothing is captured again, so a solve replays the same
-// launches on the same values.
+// A captured graph replays after a buffer it names comes back at another address: the nodes naming the old block are
+// rewritten to the same offset in the new one, in the graph and its executable, so nothing is captured again.
 
 #include <cuda_runtime.h>
 
@@ -45,12 +43,8 @@ enum class GraphMove
     recapture
 };
 
-// `held` is what the graphs name, `now` what they must name. same: nothing moved. relocated: each moved buffer kept its size
-// and every node naming it was rewritten; `held` is then `now`. recapture: the lists differ in length, a buffer appeared,
-// emptied or changed size, or a node the rewrite cannot take names a moved buffer; the caller captures again. `graphs` is the
-// instantiated graph first, then the body graph of each conditional node in it. `who` names the graph in the BRAE_POOL_STATS
-// census. BRAE_GRAPH_RELOCATE=0 answers recapture to every move. BRAE_CONTROL_GRAPH_RELOCATE_SKIP=1 is a gate's CONTROL,
-// deliberately wrong: the move is taken as done and the graph replays the old addresses
+// `graphs`: the instantiated graph, then each conditional body. recapture where a size changed or a node naming a moved buffer
+// cannot be rewritten; BRAE_GRAPH_RELOCATE=0 recaptures every move
 GraphMove graphRelocate(
     const std::vector<cudaGraph_t>& graphs,
     cudaGraphExec_t exec,
@@ -58,9 +52,8 @@ GraphMove graphRelocate(
     const GraphBuffers& now,
     const char* who);
 
-// a kernel whose by-value struct arguments hold, in each aligned 8-byte word, a pointer or a value no device address can equal
-// (small counts, zeroed padding): its structs are rewritten too. A struct argument of any other kernel that names a moved
-// buffer makes the graph recapture
+// a kernel whose struct arguments hold only pointers and small values in each 8-byte word: its structs are rewritten too.
+// Another kernel's struct naming a moved buffer makes the graph recapture
 void graphRelocateStructsOf(
     const void* kernel);
 

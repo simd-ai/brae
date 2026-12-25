@@ -318,9 +318,8 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     };
     DeviceSolverPerf perf;
     const int epoch = deviceReductionScratchEpoch();
-    // the buffers the graph names that a solve may find at another address: the PCG's vectors, the cycle's values, and under
-    // pcgFeed the caller's matrix and source. BRAE_CONTROL_PCG_FEED_UNKEYED=1, a test control, deliberately wrong: the caller's
-    // are left out, so a replay reads a moved buffer. Read at each call: the gate sets it for one arm
+    // the buffers the graph names that may move, the caller's too when fed. BRAE_CONTROL_PCG_FEED_UNKEYED=1, a test control
+    // read at each call, leaves the caller's out
     const bool feedUnkeyed = feed && std::getenv("BRAE_CONTROL_PCG_FEED_UNKEYED") != nullptr;
     auto namedNow = [&]()
     {

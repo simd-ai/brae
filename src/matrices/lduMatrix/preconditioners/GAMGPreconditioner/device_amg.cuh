@@ -708,13 +708,8 @@ bool amgCoarseRowsOn();
 void amgValueKey(
     const AMGData& amg,
     std::vector<const void*>& key);
-// THE VALUES BETWEEN TWO SOLVES IN EITHER PRECISION (BRAE_MEMX_PAMG3_VALUES): every coarse grid's matrix, each grid's rows'
-// values and work vectors, and the single-precision copies and work vectors, each written whole before it is read in every
-// solve, handed back to the pool at the solve's end with its address kept (DeviceBuffer::park); amgGalerkin takes them again
-// first. A captured graph that names them is rewritten where one comes back elsewhere (amgMovableBuffers). The structure and
-// the coarsest grid's factorisation stay. Not for the forms that keep values across solves: a smoothed hierarchy, a
-// Gauss-Seidel or Chebyshev smoother, the scaled coarse correction, coarse rows, and a caller that lets the coarse matrices
-// stand (amgGalerkinStands)
+// BRAE_MEMX_PAMG3_VALUES: the values and work vectors each solve writes whole go back to the pool after it, and amgGalerkin
+// takes them again; not for the forms that keep values across solves
 bool amgSolveValuesParkable(
     const AMGData& amg,
     bool corrScaling);

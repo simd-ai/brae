@@ -316,9 +316,8 @@ bool indexSet(
     return true;
 }
 
-// `conditionals`: the conditional nodes the graph holds are counted there, their bodies handed in by the caller; null where
-// the graph may hold none. `refusedOnly`: a child graph's nodes, which are not rewritten here: a word of theirs naming a held
-// block makes a move of that block recapture
+// `conditionals` counts the conditional nodes, whose bodies the caller hands in; null where none may appear. `refusedOnly`: a
+// child graph, whose words naming a held block make a move of that block recapture
 bool indexGraph(
     cudaGraph_t g,
     const Blocks& blocks,

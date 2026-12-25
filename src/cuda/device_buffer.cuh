@@ -169,9 +169,8 @@ public:
         countTake(p, cls, want, false);
         return p;
     }
-    // take, at `at` where the pool holds those bytes free: the rest of a slab's free extent around them, or the class's idle
-    // block at that address. A buffer handed back and taken again then keeps the address a captured graph names. Not under
-    // BRAE_MEMX_ALLOC_SPLIT_STRESS, which is there to move them
+    // take() at `at` where those bytes are still free, so a buffer handed back keeps the address a captured graph names;
+    // never under BRAE_MEMX_ALLOC_SPLIT_STRESS, which is there to move them
     void* takeAt(
         void* at,
         std::size_t bytes)
