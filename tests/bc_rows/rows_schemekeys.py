@@ -388,39 +388,42 @@ def interp_said(key):
 
 
 def b_interp_rau(fx, base):
-    """interpolate((1|A(U))) cubic, the face rAU of pimpleFoam's ddtCorr term (pEqn.H:7). Refused by name"""
+    """interpolate((1|A(U))) cubic, the face rAU of pimpleFoam's ddtCorr term (pEqn.H:7). OpenFOAM against the same file
+    without it: U 3.6e-06. Refused by name"""
     key = 'interpolate((1|A(U)))'
     return [refusal('interp_rAU', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
 
 
 def b_interp_rho(fx, base):
-    """interpolate(rho) cubic, the face density of rhoSimpleFoam's phiHbyA (pEqn.H:8). Refused by name"""
+    """interpolate(rho) cubic, the face density of rhoSimpleFoam's phiHbyA (pEqn.H:8). OpenFOAM against the same file
+    without it: U 1.0e-03. Refused by name"""
     key = 'interpolate(rho)'
     return [refusal('interp_rho', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
 
 
 def b_interp_consistent(fx, base):
-    """the SIMPLEC flux's interpolate(rAtU - rAU) cubic, by the name OpenFOAM gives it (pEqn.H:14). Refused by name"""
+    """the SIMPLEC flux's interpolate(rAtU - rAU) cubic, by the name OpenFOAM gives it (pEqn.H:14). OpenFOAM against the
+    same file without it: U 2.9e-03. Refused by name"""
     key = 'interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))'
     return [refusal('interp_consistent', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
 
 
 def b_interp_ddtcorr(fx, base):
     """the pattern "dotInterpolate\\(S,.*\\)" cubic, which ddtCorr's dotInterpolate(S,U_0) takes (EulerDdtScheme.C:562).
-    Refused by name"""
+    OpenFOAM against the same file without it: U 2.5e-03. Refused by name"""
     key = '"dotInterpolate\\(S,.*\\)"'
     return [refusal('interp_ddtCorr', interp(fx, '    default linear;\n    %s cubic;\n' % key), interp_said(key))]
 
 
 def b_interp_des(fx, base):
     """kOmegaSSTDDES under DEShybrid with interpolate(DEShybrid:Factor) cubic, the blending factor's face value
-    (DEShybrid.H:334). Refused by name"""
+    (DEShybrid.H:334). OpenFOAM against the same file without it: U 1.2e-02. Refused by name"""
     key = 'interpolate(DEShybrid:Factor)'
     s = sub(interp(fx, '    default linear;\n    %s cubic;\n' % key), 'div(phi,U) Gauss linearUpwind grad(U);',
             'div(phi,U) Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;')
     a = refusal('interp_desFactor', s, interp_said(key))
     a['constant'] = {'turbulenceProperties': DDES}
-    return [a]
+    return [a], {'libs': ['turbulenceModelSchemes']}
 
 
 SNGRAD = 'snGradSchemes { default corrected; }'

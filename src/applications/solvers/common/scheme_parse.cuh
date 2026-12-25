@@ -1547,21 +1547,24 @@ inline std::pair<std::string, std::string> turbulenceDivFields(const std::string
     return {"k", "omega"};
 }
 
-// The interpolationSchemes names each solver looks up, as OpenFOAM's schemesLookup debug output prints them (createPhi.H:48,
-// pEqn.H, pcEqn.H, fvcMeshPhi.C:235, DEShybrid.H:334, EulerDdtScheme.C:562)
+// The interpolationSchemes names each solver looks up, as OpenFOAM's schemesLookup debug output prints them
+// (createPhi.H:48, pEqn.H, pcEqn.H, fvcMeshPhi.C:235, DEShybrid.H:334, EulerDdtScheme.C:562)
 inline std::vector<std::string> interpolatedSchemeNames(const std::string& caseDir)
 {
-    const std::vector<std::string> simple = {"flux(U)", "flux(HbyA)", "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))"};
+    const std::vector<std::string> simple = {
+        "flux(U)", "flux(HbyA)", "interpolate(((1|((1|(1|A(U)))-H(1)))-(1|A(U))))"};
     // backward's and CrankNicolson's ddtCorr name U's old times with the step's coefficients (backwardDdtScheme.C:767,
-    // CrankNicolsonDdtScheme.C:1312): these are a constant step's; any other `dotInterpolate(S,` key is taken as one of them
+    // CrankNicolsonDdtScheme.C:1312): these are a constant step's; any other `dotInterpolate(S,` key is taken as one
     const std::vector<std::string> pimple = {
-        "flux(U)", "flux(HbyA)", "interpolate((1|A(U)))", "interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))",
+        "flux(U)", "flux(HbyA)", "interpolate((1|A(U)))",
+        "interpolate(((1|max(((1|(1|A(U)))-H(1)),(0.1|(1|A(U)))))-(1|A(U))))",
         "interpolate(U)", "dotInterpolate(S,U_0)", "dotInterpolate(S,((2*U_0)-(0.5*U_0_0)))",
         "dotInterpolate(S,((1*U_0)-(1.6e-35*U_0_0)))", "dotInterpolate(S,(((1|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))",
         "dotInterpolate(S,(((1.9|deltaT)*U_0)+(0.9*ddtCorrDdt0(U))))", "interpolate(DEShybrid:Factor)"};
     const std::vector<std::string> rho = {
-        "flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))", "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))",
-        "interpolate(thermo:psi)", "interpolate((thermo:psi*p))"};
+        "flux(HbyA)", "interpolate(rho)", "interpolate((rho*(1|A(U))))",
+        "interpolate((rho*((1|((1|(1|A(U)))-H(1)))-(1|A(U)))))", "interpolate(thermo:psi)",
+        "interpolate((thermo:psi*p))"};
     std::string app;
     if (std::ifstream(caseDir + "/system/controlDict"))
     {
