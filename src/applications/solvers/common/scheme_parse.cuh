@@ -2388,7 +2388,9 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                             else single += kw[i];
                         }
                         // CONTROL BRAE_CONTROL_SCHEME_STATEMENT_LITERAL=1 (fvSchemesStatement): no pattern is the model's
-                        if (std::getenv("BRAE_CONTROL_SCHEME_STATEMENT_LITERAL") != nullptr) single.clear();
+                        if (schemeControlOn("BRAE_CONTROL_SCHEME_STATEMENT_LITERAL",
+                                            "fvSchemesStatement matches keywords as written, none as a pattern"))
+                            single.clear();
                     }
                     // ...and the P1 radiation model's G equation, fvm::laplacian(gammaRad, G_) (P1.C:224-231): the model
                     // looks its own entry up named-then-default (radiationP1_cpp.cu, readLaplacianScheme) and refuses what
