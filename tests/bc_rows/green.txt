@@ -794,7 +794,10 @@ rhoCentralFoam/outletMappedUniformInlet	job 6808693 on c501a1ee: gate 3.155e-14 
 rhoCentralFoam/outletMappedUniformInlet-forms	job 6898941 on 60e8ff02: gate 3.995e-14 (p internal) (worst of 4 arms), restart 3.951e-14
 rhoCentralFoam/outletMappedUniformInletHeatAddition	job 6808693 on c501a1ee: gate 6.990e-14 (p internal), restart 6.622e-14
 rhoCentralFoam/outletMappedUniformInletHeatAddition-clip	job 6891473 on 69ab7d32: gate 1.402e-13 (p internal) (worst of 2 arms), restart 1.395e-13
+rhoCentralFoam/outletMappedUniformInletHeatAddition-outletFirstFixedGradient	job 7346058 on 5d3b96cc: gate 3.667e-13 (p internal)
+rhoCentralFoam/outletMappedUniformInletHeatAddition-outletFirstFixedValue	job 7346058 on 5d3b96cc: gate 3.613e-13 (p internal)
 rhoCentralFoam/outletMappedUniformInletHeatAddition-outletFirstRefused	job 7330847 on 13e304d8: brae refuses it by name; run past the refusal, 3.993e-04 from OpenFOAM (job 7330674)
+rhoCentralFoam/outletMappedUniformInletHeatAddition-outletFirstZeroGradient	job 7346058 on 5d3b96cc: gate 1.653e-13 (p internal)
 rhoCentralFoam/outletMappedUniformInletHeatAddition-valueOutlet	job 7328137 on 13e304d8: gate 7.219e-14 (p internal) (worst of 2 arms), restart 7.216e-14
 rhoCentralFoam/partialSlip	job 6798080 on a8454e6a: gate 9.302e-14 (p internal) (worst of 2 arms)
 rhoCentralFoam/permeableAlphaPressureInletOutletVelocity	job 6793774 on d0a1464f: gate 2.992e-13 (p internal)
@@ -1141,11 +1144,15 @@ rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (
 rhoSimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 5.601e-12 (U internal) (worst of 3 arms), restart 5.154e-12
 rhoSimpleFoam/outletMappedUniformInletHeatAddition	job 6785876 on 1dc54735: gate 2.136e-12 (k internal), restart 1.176e-10
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-clip	job 6891473 on 69ab7d32: gate 2.344e-13 (U internal) (worst of 2 arms), restart 3.093e-13
+rhoSimpleFoam/outletMappedUniformInletHeatAddition-heatAdditionFirst	job 7346058 on 5d3b96cc: gate 3.862e-13 (U internal), restart 1.918e-13
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-inletOutletOutlet	job 7311206 on 0924c8ca: gate 3.230e-13 (U internal) (worst of 2 arms), restart 3.767e-13
+rhoSimpleFoam/outletMappedUniformInletHeatAddition-inletOutletTotalTemperatureFirst	job 7346058 on 5d3b96cc: gate 2.350e-13 (k bottom), restart 2.016e-13
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-mixedOutlet	job 7311206 on 0924c8ca: gate 3.807e-13 (U internal), restart 4.386e-13
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-outletFirst	job 7311206 on 0924c8ca: gate 3.499e-12 (alphat inlet) (worst of 4 arms), restart 3.679e-12
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-outletInletOutletInflow	job 7311206 on 0924c8ca: gate 1.414e-12 (omega internal) (worst of 2 arms), restart 1.769e-12
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-rampOutlet	job 7328137 on 13e304d8: gate 2.879e-13 (k top) (worst of 4 arms), restart 2.760e-13
+rhoSimpleFoam/outletMappedUniformInletHeatAddition-totalTemperatureFirst	job 7346058 on 5d3b96cc: gate 2.306e-13 (k bottom)
+rhoSimpleFoam/outletMappedUniformInletHeatAddition-wallHeatFluxFirst	job 7346058 on 5d3b96cc: gate 2.118e-13 (U internal), restart 2.260e-13
 rhoSimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 2.892e-12 (p internal)
 rhoSimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 8.915e-11 (alphat internal)
 rhoSimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 2.035e-12 (nut inlet), restart 6.949e-11
