@@ -91,7 +91,7 @@ form is the scheme a lookup that missed the key would take.
                      grad(U) leastSquares in a second gradSchemes block (skew mesh), simpleFoam and pimpleFoam; wrong:
                      the first block's Gauss linear
   desOverridden      a DEShybrid div(phi,U) that a second divSchemes block overrides, with its factor's entry cubic:
-                     never read, so run; wrong: DEShybrid in effect
+                     never read, so run; wrong: flux(HbyA) cubic
   cnRamp, cnBare, cnRange
                      CrankNicolson with a Function1 coefficient: refused by name; with none, and with 1.5: stopped as
                      OpenFOAM stops
@@ -846,12 +846,13 @@ def b_grad_second_block(fx, base):
 
 def b_des_overridden(fx, base):
     """kOmegaSSTDDES with a DEShybrid div(phi,U) that a second divSchemes block overrides with the fixture's entry, and
-    interpolate(DEShybrid:Factor) cubic, which OpenFOAM then never reads. Wrong: the DEShybrid entry alone"""
+    interpolate(DEShybrid:Factor) cubic, which OpenFOAM then never reads. Wrong: flux(HbyA) cubic"""
     key, val = momentum(fx)
     line = '    %s %s;\n' % (key, val)
-    s = schemes(fx)
-    right = sub(cubic(s, 'interpolate(DEShybrid:Factor)'), line, '    %s\n' % DES_U) + 'divSchemes { %s }\n' % line.strip()
-    return [des_arm('des_overridden', right, sub(s, line, '    %s\n' % DES_U))], {'libs': ['turbulenceModelSchemes']}
+    second = 'divSchemes { %s }\n' % line.strip()
+    right = sub(cubic(schemes(fx), 'interpolate(DEShybrid:Factor)'), line, '    %s\n' % DES_U) + second
+    wrong = sub(cubic(schemes(fx), 'flux(HbyA)'), line, '    %s\n' % DES_U) + second
+    return [des_arm('des_overridden', right, wrong)], {'libs': ['turbulenceModelSchemes']}
 
 
 RAMP = ('ddtSchemes\n{\n    default CrankNicolson\n    ocCoeff\n    {\n        type scale;\n        scale linearRamp;\n'
@@ -873,9 +874,9 @@ def cn_stop(name, scheme, pattern, what, fx):
 
 
 def b_cn_bare(fx, base):
-    """CrankNicolson with no coefficient, which OpenFOAM reads as a Function1 `ocCoeff` it does not find"""
-    return [cn_stop('cn_bare', 'CrankNicolson', r'Missing or invalid Function1 entry: ocCoeff',
-                    'CrankNicolson without a coefficient', fx)]
+    """CrankNicolson with no coefficient, which OpenFOAM tries to read past the entry's end
+    (CrankNicolsonDdtScheme.C:298)"""
+    return [cn_stop('cn_bare', 'CrankNicolson', r'attempt to read beyond EOF', 'CrankNicolson without a coefficient', fx)]
 
 
 def b_cn_range(fx, base):
