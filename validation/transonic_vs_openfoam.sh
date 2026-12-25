@@ -27,10 +27,8 @@
 #     p 1.77e-03  U 1.43e-03  T 6.00e-04  rho 1.62e-03  k 7.37e-03  epsilon 8.32e-03  nut 4.93e-03
 # Tolerances keep ~3x margin on the mean flow and ~4x on the turbulence.
 #
-# CONTROL. BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1 builds the boundary phid as phiHbyA_b/p_b where OpenFOAM's
-# pcEqn.H takes psi_b/rho_b (pcEqn.H:23, :28). It must not converge to OpenFOAM's answer within the tolerances: measured,
-# it went NaN by iteration 500 where the quotient converged in 154 iterations (Arrhenius 6309572, 6306797). Three pinned
-# iterations cannot see it (1.8e-10, tests/rho_update_points_vs_openfoam.sh's S1, Arrhenius 6307919), so it lives here.
+# CONTROL. BRAE_CONTROL_TRANSONIC_BOUNDARY_PHID_DROPPED=1 builds phid on the internal faces only, where pcEqn.H:20-24 builds
+# it on the inlet and outlet too. It must say it was injected and must not converge to OpenFOAM's answer within the tolerances.
 set -e
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
 TUT=${TUT:-compressible/rhoSimpleFoam/squareBend}
@@ -139,17 +137,26 @@ PY
 main=0
 python3 "$WORK.cmp.py" "$WORK/$OFLAST" "$BRLAST" "$TOL_MEAN" "$TOL_TURB" || main=1
 
-# the control: the boundary phid as phiHbyA_b/p_b must leave OpenFOAM's answer (diverge, or converge outside the tolerances)
+# the control: phid without its boundary half must leave OpenFOAM's answer (diverge, or converge outside the tolerances)
 ctl=0
-BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.ctl" > "$WORK.ctl/log.brae" 2>&1 || true
+CTL=BRAE_CONTROL_TRANSONIC_BOUNDARY_PHID_DROPPED
+env "$CTL=1" "$BUILD/brae_rhoSimpleFoam" -case "$WORK.ctl" > "$WORK.ctl/log.brae" 2>&1 || true
 CTLLAST=$(ls -d "$WORK.ctl"/[0-9]* 2>/dev/null | grep -v '/0$' | sort -g | tail -1)
-if [ -n "$CTLLAST" ] && grep -q "converged" "$WORK.ctl/log.brae" \
+INJ=$(grep -m 1 "CONTROL $CTL INJECTED" "$WORK.ctl/log.brae" || true)
+if [ -z "$INJ" ]; then
+    echo "  control $CTL was not injected -- FAIL"
+    ctl=1
+elif [ -n "$CTLLAST" ] && grep -q "converged" "$WORK.ctl/log.brae" \
     && python3 "$WORK.cmp.py" "$WORK/$OFLAST" "$CTLLAST" "$TOL_MEAN" "$TOL_TURB" > "$WORK.ctl/cmp.log" 2>&1; then
-    echo "  control TRANSONIC_BOUNDARY_PSI_FROM_P converged within the tolerances -- the control is blind: FAIL"
+    echo "  control $CTL converged within the tolerances -- the control is blind: FAIL"
     sed 's/^/    /' "$WORK.ctl/cmp.log"
     ctl=1
 else
-    echo "  control TRANSONIC_BOUNDARY_PSI_FROM_P leaves OpenFOAM's answer: $(grep -E '^Time = ' "$WORK.ctl/log.brae" | tail -1)  ok"
+    echo "  $INJ"
+    echo "  control $CTL leaves OpenFOAM's answer: $(grep -E '^Time = ' "$WORK.ctl/log.brae" | tail -1)  ok"
+    if [ -n "$CTLLAST" ]; then
+        python3 "$WORK.cmp.py" "$WORK/$OFLAST" "$CTLLAST" "$TOL_MEAN" "$TOL_TURB" 2>&1 | sed 's/^/    /' || true
+    fi
 fi
 [ $main = 0 ] && [ $ctl = 0 ] || exit 1
 exit 0
