@@ -247,8 +247,13 @@ void omegaReactionKernel(
     const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp1 = (2.0/3.0) * gamma[c] * divU[c];
     const scalar sp2 = (F1[c] - 1.0) * CD[c] / om[c];
-    diag[c]   += rw * V[c] * (suspImplicit(sp1, rs) + beta[c]*om[c] + suspImplicit(sp2, rs));
-    source[c] += rw * (V[c] * gamma[c]*GbyNu0[c] - V[c]*suspExplicit(sp1, rs)*om[c] - V[c]*suspExplicit(sp2, rs)*om[c]);
+    diag[c]   += rw * V[c] * (fmax(sp1, 0.0) + beta[c]*om[c] + fmax(sp2, 0.0));
+    source[c] += rw * (V[c] * gamma[c]*GbyNu0[c] - V[c]*fmin(sp1, 0.0)*om[c] - V[c]*fmin(sp2, 0.0)*om[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * (fabs(sp1) + fabs(sp2));
+        source[c] -= rw * V[c] * (fabs(sp1) + fabs(sp2)) * om[c];
+    }
 }
 
 
@@ -288,8 +293,13 @@ void kReactionSSTKernel(
     // modelled length scale collapses to the LES scale in detached regions. FDES==nullptr (RANS) -> factor 1 -> unchanged.
     const scalar fdes = FDES ? FDES[c] : scalar(1);
     const scalar Pk = geff * fmin(G[c], c1betaStar * k[c] * om[c]);
-    diag[c]   += rw * V[c] * (fdes * fmin(fmax(geff, 0.1), 1.0) * betaStar * om[c] + suspImplicit(sp, rs));
-    source[c] += rw * (V[c] * Pk - V[c] * suspExplicit(sp, rs) * k[c]);
+    diag[c]   += rw * V[c] * (fdes * fmin(fmax(geff, 0.1), 1.0) * betaStar * om[c] + fmax(sp, 0.0));
+    source[c] += rw * (V[c] * Pk - V[c] * fmin(sp, 0.0) * k[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * k[c];
+    }
 }
 
 // kOmegaSST-DDES DES factor: FDES = max( (Lt/(CDES*Delta))*(1 - F2), 1 ), Lt = sqrt(k)/(betaStar*omega) (RANS length),

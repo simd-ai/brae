@@ -246,12 +246,8 @@ inline bool wallCoeffsModelControl()
     return on;
 }
 
-// fvm::SuSp(rho*s, x) splits on the sign of the whole coefficient (fvmSup.C:268-270): rho*suspImplicit(s, rho) is
-// max(rho*s, 0), the diagonal's, and rho*suspExplicit(s, rho) min(rho*s, 0), the source's; where rho < 0 the two swap
-BRAE_HD inline scalar suspImplicit(scalar s, scalar rho) { return rho < 0 ? fmin(s, 0.0) : fmax(s, 0.0); }
-BRAE_HD inline scalar suspExplicit(scalar s, scalar rho) { return rho < 0 ? fmax(s, 0.0) : fmin(s, 0.0); }
-
-// CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO=1: the turbulence SuSp terms split on the sign of s alone, as before
+// fvm::SuSp(rho*s, x) splits on the sign of rho*s (fvmSup.C:268-270): where rho < 0 the kernels move rho*|s| across
+// after the plain split, which keeps its rounding. CONTROL BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO=1: s's sign alone
 inline bool suspSplitBeforeRhoControl()
 {
     static const bool on = std::getenv("BRAE_CONTROL_SUSP_SPLIT_BEFORE_RHO") != nullptr;

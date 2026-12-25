@@ -452,8 +452,13 @@ void epsReactionKernel(
         const scalar R   = (eta * (scalar(1) - eta / eta0)) / (beta * eta * eta * eta + scalar(1));
         C1p = C1 - R;
     }
-    diag[c]   += rw * V[c] * (C2 * eps[c] / k[c] + suspImplicit(sp, rs));
-    source[c] += rw * (V[c] * (C1p * Cmu * k[c] * gByNu[c]) - V[c] * suspExplicit(sp, rs) * eps[c]);
+    diag[c]   += rw * V[c] * (C2 * eps[c] / k[c] + fmax(sp, 0.0));
+    source[c] += rw * (V[c] * (C1p * Cmu * k[c] * gByNu[c]) - V[c] * fmin(sp, 0.0) * eps[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * eps[c];
+    }
 }
 
 
@@ -478,8 +483,13 @@ void kReactionKernel(
     const scalar rw = rho ? rho[c] : scalar(1);
     const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = (2.0/3.0) * divU[c];
-    diag[c]   += rw * V[c] * (eps[c] / k[c] + suspImplicit(sp, rs));
-    source[c] += rw * (V[c] * G[c] - V[c] * suspExplicit(sp, rs) * k[c]);
+    diag[c]   += rw * V[c] * (eps[c] / k[c] + fmax(sp, 0.0));
+    source[c] += rw * (V[c] * G[c] - V[c] * fmin(sp, 0.0) * k[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * k[c];
+    }
 }
 
 
