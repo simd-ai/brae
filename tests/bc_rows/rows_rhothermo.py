@@ -34,6 +34,12 @@
   outletInlet-TInflowLiquid
                         gate: the same, outletInlet at 330 with no `value`: on inflow T_b is the pre-solve cell
                         (mixedEnergyFvPatchScalarField.C:118), not the outletValue. Wrong: zeroGradient
+  fixedGradient-TLiquid, mixed-TLiquid
+                        gate: squareBendLiq's thermo, T's outlet fixedGradient 20 (the flow forward and reversed) or
+                        mixed (valueFraction 0.3, refValue 350). he's gradientEnergy and mixedEnergy take T's evaluate,
+                        in T, and Cpv(p_b, Tw) and he(p_b, Tref) from it at every EEqn
+                        (mixedEnergyFvPatchScalarField.C:118-128), and the thermo starts on the constructor's evaluate.
+                        Wrong: zeroGradient
 
 rows.py reads TYPES here (unit_types).
 """
@@ -150,6 +156,19 @@ def b_oi_inflow_liquid(fx, base):
     return [liquid_arm(fx, 'T_outlet', oi, 'type zeroGradient;', reverse=True)]
 
 
+def b_fg_liquid(fx, base):
+    """fixedGradient 20 with the flow forward and reversed. Wrong: zeroGradient"""
+    fg = 'type fixedGradient; gradient uniform 20;'
+    return [liquid_arm(fx, 'T_outlet', fg, 'type zeroGradient;'),
+            liquid_arm(fx, 'T_outlet_inflow', fg, 'type zeroGradient;', reverse=True)]
+
+
+def b_mixed_liquid(fx, base):
+    """mixed at valueFraction 0.3 and refValue 350. Wrong: zeroGradient"""
+    mx = 'type mixed; refValue uniform 350; refGradient uniform 0; valueFraction uniform 0.3; value uniform 300;'
+    return [liquid_arm(fx, 'T_outlet', mx, 'type zeroGradient;')]
+
+
 TYPES = {
     'energyDivSchemeName': ('lam', b_energy_names, 'rhoSimpleFoam', False),
     'energyDivSchemeQuoted': ('lam', b_energy_quoted, 'rhoSimpleFoam', False),
@@ -160,4 +179,6 @@ TYPES = {
     'inletOutlet-TStartLiquid': ('ras', b_io_start_liquid, 'rhoSimpleFoam', False),
     'outletInlet-TStartLiquid': ('ras', b_oi_start_liquid, 'rhoSimpleFoam', False),
     'outletInlet-TInflowLiquid': ('ras', b_oi_inflow_liquid, 'rhoSimpleFoam', False),
+    'fixedGradient-TLiquid': ('ras', b_fg_liquid, 'rhoSimpleFoam', True),
+    'mixed-TLiquid': ('ras', b_mixed_liquid, 'rhoSimpleFoam', True),
 }

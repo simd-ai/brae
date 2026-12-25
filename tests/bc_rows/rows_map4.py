@@ -24,6 +24,10 @@ from the mesh, 2026-12-18). blockMesh cannot take `offsets` in a patch's diction
 "Size 16 is not equal to the expected length 1", Field.C:253, local v2412), so every arm's patch is meshed in its uniform
 form and changeDictionary writes the arm's offset form into polyMesh/boundary (a mesh utility of the row, run on both
 forms), as a case's own changeDictionaryDict would; the boundary file is then the one both codes read.
+
+THE HEAT ADDITION'S OUTLET T (outletMappedUniformInletHeatAddition-inletOutletOutlet, -mixedOutlet,
+-outletInletOutletInflow, -outletFirst): what it reads of a mixed-family outlet T, by patch order and at the start
+(heat_outlet, heat_first).
 """
 import fixtures
 import rows

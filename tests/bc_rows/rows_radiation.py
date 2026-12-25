@@ -8,6 +8,10 @@ patches are all MarshakRadiation (T from T) unless an arm says otherwise; each p
 boundaryRadiationProperties (lookup), the top wall's 0.6, the others' 1. The G equation solves tight with PCG and DIC, its
 solver in every stock P1 case. The model's source Sh enters the EEqn before its relaxation, so every arm moves T, rho and
 the flow through it, and every field (G and qr included) is compared.
+
+THE T PATCH ROWS: the model reads T_b as this EEqn's Tw.evaluate() gave it (mixedEnergyFvPatchScalarField.C:118,
+gradientEnergyFvPatchScalarField.C:109). MarshakRadiation-outletInletTInflow and -outletInletTInflowLiquid under an inflow
+outletInlet T, and -zeroGradientTLiquid, -fixedGradientTLiquid and -mixedTLiquid under squareBendLiq's thermo.
 """
 import fixtures
 import rows
@@ -331,7 +335,6 @@ def b_marshak_oi_inflow_liquid(fx, base):
     return [a], extra(fx)
 
 
-
 def b_marshak_zg_liquid(fx, base):
     """MarshakRadiation on the outlet under a zeroGradient T and squareBendLiq's thermo, the flow forward and reversed: T_b
     is the pre-solve cell (gradientEnergyFvPatchScalarField.C:109). Wrong: G fixed at 4 sigma 300^4"""
@@ -342,6 +345,31 @@ def b_marshak_zg_liquid(fx, base):
         a['constant'] = {'thermophysicalProperties': rows_rhothermo.LIQUID}
         arms.append(a)
     return arms, extra(fx)
+
+
+def b_marshak_fg_liquid(fx, base):
+    """MarshakRadiation on the outlet under a fixedGradient 20 T and squareBendLiq's thermo, the flow forward and reversed:
+    T_b is the cell plus the gradient over deltaCoeffs, in T (gradientEnergyFvPatchScalarField.C:109). Wrong: G fixed at 4
+    sigma 300^4"""
+    fg = ('T', 'outlet', 'type fixedGradient; gradient uniform 20;')
+    arms = []
+    for name, rev in (('G_outlet', False), ('G_outlet_inflow', True)):
+        a = rows.arm(name, 'G', 'outlet', [fg, ('G', 'outlet', marshak())], [fg, ('G', 'outlet', g_fixed(300.0))])
+        a = reversed_flow(fx, a) if rev else a
+        a['constant'] = {'thermophysicalProperties': rows_rhothermo.LIQUID}
+        arms.append(a)
+    return arms, extra(fx)
+
+
+def b_marshak_mixed_liquid(fx, base):
+    """...and under a mixed T (valueFraction 0.3, refValue 350), the blend in T (mixedEnergyFvPatchScalarField.C:118).
+    Wrong: G fixed at 4 sigma 300^4"""
+    mx = ('T', 'outlet', 'type mixed; refValue uniform 350; refGradient uniform 0; valueFraction uniform 0.3; '
+          'value uniform 300;')
+    a = rows.arm('G_outlet', 'G', 'outlet', [mx, ('G', 'outlet', marshak())], [mx, ('G', 'outlet', g_fixed(300.0))])
+    a['constant'] = {'thermophysicalProperties': rows_rhothermo.LIQUID}
+    return [a], extra(fx)
+
 
 TYPES = {
     'compressible::thermalBaffle1D<hConstSolidThermoPhysics>-qr':
@@ -357,6 +385,8 @@ TYPES = {
     'MarshakRadiation-outletInletTInflow': ('ras', b_marshak_oi_inflow, 'rhoSimpleFoam', False),
     'MarshakRadiation-outletInletTInflowLiquid': ('ras', b_marshak_oi_inflow_liquid, 'rhoSimpleFoam', False),
     'MarshakRadiation-zeroGradientTLiquid': ('ras', b_marshak_zg_liquid, 'rhoSimpleFoam', False),
+    'MarshakRadiation-fixedGradientTLiquid': ('ras', b_marshak_fg_liquid, 'rhoSimpleFoam', True),
+    'MarshakRadiation-mixedTLiquid': ('ras', b_marshak_mixed_liquid, 'rhoSimpleFoam', True),
     'radiationP1-coupling': ('ras', b_coupling, 'rhoSimpleFoam', True),
     'radiationP1-laplacianScheme': ('ras', b_laplacian_scheme, 'rhoSimpleFoam', False),
 }
