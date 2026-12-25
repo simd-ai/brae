@@ -187,16 +187,16 @@ afterSubstitution arms go red and indirectProtect reads on; BRAE_CONTROL_DICT_RE
 more than once, and substitutedRead's twice, leafTwice and afterSubstitution arms are refused; under
 BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1 every substitutedRefused, scopedNameRefused and keywordRefused arm and
 discardedMode's protect, doubtful, braceOnLine and bracedKeyword arms read on; BRAE_CONTROL_DICT_VERBATIM_SPLIT=1
-records `#{ ... #}` split at its braces, and verbatimValue is refused; BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE=1 reads the
-directive after a one-entry mode as an entry under it, and oneEntryDirective goes red;
-BRAE_CONTROL_DICT_DISCARDED_MODE_READ=1 takes the mode from the discarded block's #inputMode, and discardedMode's
-default arm is refused and its protect arm reads on; BRAE_CONTROL_DICT_EVAL_DEFERRED=1 expands an #eval value's `$`
-names where it is used, and verbatimValue's shadow arms go red; BRAE_CONTROL_DICT_DISCARDED_SUBSTITUTED=1 substitutes
-and checks a `$` in a discarded block, and discardedMode's valueKeyword arm is refused;
-BRAE_CONTROL_DICT_REPEAT_DOUBTFUL=1 takes any pattern #remove or `$` keyword before a repeat for doubtful, and
-patternRemove and emptySubstitution are refused; BRAE_CONTROL_DICT_NAMED_BLOCK_UNRECORDED=1 records the name `$n {`
-gives as a value, and namedBlock is refused; under BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1 inlineExpressionRefused
-reads on.
+records `#{ ... #}` split at its braces and defers #eval names, and verbatimValue goes red;
+BRAE_CONTROL_DICT_ONE_ENTRY_DIRECTIVE=1 reads the directive after a one-entry mode as an entry under it, and
+oneEntryDirective goes red; BRAE_CONTROL_DICT_DISCARDED_MODE_READ=1 takes the mode from the discarded block's
+#inputMode, and discardedMode's default arm is refused and its protect arm reads on; BRAE_CONTROL_DICT_EVAL_DEFERRED=1
+expands an #eval value's `$` names where it is used, and verbatimValue's shadow arms go red;
+BRAE_CONTROL_DICT_DISCARDED_SUBSTITUTED=1 substitutes and checks a `$` in a discarded block, and discardedMode's
+valueKeyword arm is refused; BRAE_CONTROL_DICT_REPEAT_DOUBTFUL=1 takes any pattern #remove or `$` keyword before a
+repeat for doubtful, and patternRemove and emptySubstitution are refused; BRAE_CONTROL_DICT_NAMED_BLOCK_UNRECORDED=1
+records the name `$n {` gives as a value, and namedBlock is refused; under BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1
+inlineExpressionRefused reads on.
 rows.py reads TYPES here (unit_types).
 """
 import re

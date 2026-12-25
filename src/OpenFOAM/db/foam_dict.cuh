@@ -466,7 +466,8 @@ inline bool dictRepeatRefused()
     return dictControl("BRAE_CONTROL_DICT_REPEAT_REFUSED", "a value written more than once is refused for `$name`");
 }
 
-// CONTROL BRAE_CONTROL_DICT_VERBATIM_SPLIT=1: a `#{ ... #}` split at its braces where values are recorded, as before
+// CONTROL BRAE_CONTROL_DICT_VERBATIM_SPLIT=1: a `#{ ... #}` split at its braces where values are recorded, and an #eval
+// value's `$` names resolved where it is used, as before
 inline bool dictVerbatimSplit()
 {
     return dictControl("BRAE_CONTROL_DICT_VERBATIM_SPLIT", "a `#{ ... #}` is recorded split at its braces");
@@ -1694,7 +1695,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     const bool fv = !refuseRepeatsIn.empty();
     // an #eval's `$` names expanded in the dictionary it is read in, as it is read (evalEntry.C:105, primitiveEntryIO.C:
     // 44-56); a block `$name {` names recorded where it is written (entryIO.C:239-254)
-    const bool evalHere = fv && !dictEvalDeferred();
+    const bool evalHere = fv && !dictEvalDeferred() && !dictVerbatimSplit();
     const bool namedBlocks = fv && !dictNamedBlockUnrecorded();
     // the blocks protect or #default discards, where they are in `text`: copied with their `$` as written
     std::vector<std::pair<std::size_t, std::size_t>> spans = fv && !dictDiscardedSubstituted()
