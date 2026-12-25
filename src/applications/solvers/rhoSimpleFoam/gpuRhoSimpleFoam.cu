@@ -1002,10 +1002,29 @@ int main(int argc, char** argv)
         {
             const auto divs = fvSchemesStatements(caseDir, "divSchemes");
             const std::string form = tc.internalEnergy ? "sensibleInternalEnergy" : "sensibleEnthalpy";
+            // a quoted key is hashed by its own text too, so "div(phi,K)" is found by name first (dictionarySearch.C:272-278,
+            // dictionary.C:684). CONTROL BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED=1: matched as a regex only
+            static const bool quotedUnmatched = [] {
+                const bool on = std::getenv("BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED") != nullptr;
+                if (on) std::printf("CONTROL BRAE_CONTROL_ENERGY_DIV_QUOTED_UNMATCHED INJECTED: a quoted divSchemes key "
+                                    "is matched as a regex only, not by its own text\n");
+                return on;
+            }();
             for (const char* key : tc.internalEnergy ? std::vector<const char*>{"div(phi,e)", "div(phi,Ekp)"}
                                                      : std::vector<const char*>{"div(phi,h)", "div(phi,K)"})
             {
-                const std::string v = resolveGradSchemeEntry(divs, key);
+                std::string v = resolveGradSchemeEntry(divs, key);
+                bool named = false;
+                std::string byName;
+                for (const auto& d : divs)
+                {
+                    if (d.first == key || (!quotedUnmatched && d.first == "\"" + std::string(key) + "\""))
+                    {
+                        byName = d.second;   // the last one written, as a repeated keyword replaces the first
+                        named = true;
+                    }
+                }
+                if (named) v = byName;
                 if (v.empty() || v == "none")
                     throw std::runtime_error("brae: rhoSimpleFoam: fvSchemes divSchemes has no '" + std::string(key)
                                              + "' entry, which the " + form + " energy equation looks up (EEqn.H); "
