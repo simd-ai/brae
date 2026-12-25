@@ -805,11 +805,8 @@ void correct(
     if (res && res->captureStages) res->G = G;
     sd.scalars("G", G);
 
-    // fvMatrix's constructor calls psi.boundaryFieldRef().updateCoeffs(), and that is where
-    // OpenFOAM's flux-conditional boundaries read the flux and set their valueFraction, and where the
-    // turbulent inlets RECOMPUTE their refValue from the current fields. Without it every such patch
-    // keeps whatever it was seeded with and contributes nothing to the system, whatever value it
-    // carries -- which is two of the four defects the kEpsilon port turned up, found the same way.
+    // omega_.boundaryFieldRef().updateCoeffs() (kOmegaSSTBase.C:541): the flux-conditional patches set their
+    // valueFraction and the turbulent inlets recompute their refValue from the current fields, before CDkOmega and F1
     const auto updateOmegaCoeffs = [&]()
     {
         for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -825,8 +822,8 @@ void correct(
             omega.boundary[pi]->updateFromFlux(phi.boundary[pi]);
         }
     };
-    // ...at omega_.boundaryFieldRef().updateCoeffs(), before F1 reads omega's snGrad from them (kOmegaSSTBase.C:541,
-    // mixedFvPatchField.C:255-262). CONTROL BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE=1: at the omega equation, as before
+    // F1 reads omega's snGrad from these coefficients (mixedFvPatchField.C:255-262). CONTROL
+    // BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE=1: at the omega equation, as before
     const bool omegaSwitchLate = hostOmegaSwitchLate();
     if (!omegaSwitchLate)
     {
