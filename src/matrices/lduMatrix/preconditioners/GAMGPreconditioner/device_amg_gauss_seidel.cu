@@ -1404,7 +1404,8 @@ void announceGsPath(
     const void* field,
     const DeviceLduView& A,
     int nComp,
-    GSWhy why)
+    GSWhy why,
+    bool symmetric)
 {
     static auto& seen = *new std::map<const void*, int>();
     if (seen.count(field)) return;
@@ -1433,9 +1434,10 @@ void announceGsPath(
                     ordinal, nComp, A.nCells, counted ? ", " : "", shape, nComp, reason);
         return;
     }
-    // the least a solve reads; the solve then asks for its own parts
+    // what the solve reads next: asked for less, a symmetric solve's set was built twice, each time making both walks'
+    // schedules on the host (5.3 s of a 20M-cell pimpleFoam's start-up)
     GSLevelParts least;
-    least.backward = !gsLeanLevels();
+    least.backward = symmetric || !gsLeanLevels();
     const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, least);
     if (counted && (lv.levels() != gsShapeFor(A).levels || lv.maxLevelWidth != gsShapeFor(A).widest))
         throw std::logic_error("deviceSymGaussSeidel: the path rule counted " + std::to_string(gsShapeFor(A).levels)
@@ -1495,7 +1497,7 @@ void deviceSymGaussSeidelFused(
     {
         // the components share the addressing (`shared`), so the first one's shape is the matrix's
         const GSWhy why = gsWhyFor(*comps[0].A, coupled);
-        announceGsPath(comps[0].psi->data(), *comps[0].A, nComp, why);
+        announceGsPath(comps[0].psi->data(), *comps[0].A, nComp, why, symmetric);
         if (gsWhyHost(why))
         {
             hostSymGaussSeidelFused(nComp, comps, tol, relTol, maxIter, minIter, (nSweeps > 1) ? nSweeps : 1, symmetric, perf);
@@ -1640,7 +1642,7 @@ scalar deviceSymGaussSeidel(
     if (!hostLoopArm)
     {
         const GSWhy why = gsWhyFor(A, viewCoupled(A));
-        announceGsPath(psi.data(), A, 1, why);
+        announceGsPath(psi.data(), A, 1, why, symmetric);
         if (gsWhyHost(why))
         {
             GSFusedComponent one;
@@ -1853,7 +1855,7 @@ scalar deviceSymGaussSeidel(
     if (!optIn && !hostLoopArm)
     {
         const GSWhy why = gsWhyFor(A, viewCoupled(A));
-        announceGsPath(psi.data(), A, 1, why);
+        announceGsPath(psi.data(), A, 1, why, symmetric);
         if (gsWhyHost(why))
         {
             GSFusedComponent one;
