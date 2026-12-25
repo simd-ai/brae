@@ -1232,9 +1232,8 @@ inline void readUPlusTable(
     }
 }
 
-// Each wall function patch's own Cmu, kappa and E per patch, and on omega its beta1, for fillEpsilonWallCoeffs
-// (omegaWallFunctionFvPatchScalarField.C:191-193, :408; epsilonWallFunctionFvPatchScalarField.C:192-195; the atm ones
-// through these bases). Other patches: the defaults on omega, the model's on epsilon. sFD is s's file, for the type
+// Each wall function patch's own Cmu, kappa, E and omega beta1 (omegaWallFunctionFvPatchScalarField.C:191-193, :408;
+// epsilonWallFunctionFvPatchScalarField.C:192-195); other patches the omega defaults or the model's epsilon ones
 inline void wallFunctionPatchCoeffs(
     const std::vector<FvPatch>& fvp,
     const FieldData<scalar>& sFD,

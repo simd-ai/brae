@@ -199,7 +199,12 @@ struct DeviceWallData
     // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
     mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
     bool                 refreshUw = false;
+    // 1/(the wall faces of a cell), the wall functions' corner weight. A cell array, read at the wall cells alone (the
+    // wall-cell kernels' invNw[wcCell[i]]); under BRAE_MEMX_MESH_INVNW_WALLCELL (memory profile m5, or =1) one entry a
+    // WALL CELL, invNw[i] for wcCell[i], and invNwByWallCell set: the same doubles, nWC of them where there were nCells
+    // (128 MiB at 16.7 M cells)
     DeviceBuffer<scalar> invNw;
+    bool                 invNwByWallCell = false;
     // epsilonWallFunction's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per WALL face (from the
     // epsilon patch's entry, WallFunctionCoeffs; item 16h-port). Empty -> the kernels use the
     // model-wide KEpsilonCoeffs values, which is what the legacy drivers still hand them.
@@ -372,7 +377,22 @@ inline DeviceWallData buildDeviceWallData(
     w.wfUwx.copyFrom(wux);
     w.wfUwy.copyFrom(wuy);
     w.wfUwz.copyFrom(wuz);
-    w.invNw.copyFrom(invNw);
+    // every reader of invNw indexes it by invNwByWallCell, so the form covers every case
+    static const bool invNwByWallCell = memx::on("BRAE_MEMX_MESH_INVNW_WALLCELL");
+    if (invNwByWallCell)
+    {
+        std::vector<scalar> invNwWc(wcCell.size());
+        for (std::size_t i = 0; i < wcCell.size(); ++i)
+        {
+            invNwWc[i] = invNw[static_cast<std::size_t>(wcCell[i])];
+        }
+        w.invNw.copyFrom(invNwWc);
+        w.invNwByWallCell = true;
+    }
+    else
+    {
+        w.invNw.copyFrom(invNw);
+    }
     w.isWallCell.copyFrom(isW);
     w.wallW.copyFrom(wallW);
     {
@@ -791,6 +811,8 @@ struct ScalarStopRule
     scalar relTol;
     int maxIter;
     int minIter;
+    // the entry's `norm none` (solver_norm.cuh): the solve's normFactor is 1
+    bool noNorm = false;
 };
 // The cap every scalar transport solve took before each field's own maxIter was handed down, and minIter 0 beside
 // it. Still taken by the solves whose maxIter and minIter no driver hands down yet -- the energy, Maxwell's sigma, a

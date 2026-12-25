@@ -2159,6 +2159,24 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             fillEpsilonWallCoeffs(wall, fvp, {}, wallCmu, wallKappa, wallE, wallBeta1);
         }
+        // each epsilon wall's own lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:242, :338, :414), as the
+        // default path fills it; without, every wall ran it off. CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF=1: without
+        if (!saModel && secondField == "epsilon")
+        {
+            if (std::getenv("BRAE_CONTROL_V2_WALL_LOWRE_OFF"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF INJECTED: every epsilon wall function runs "
+                            "lowReCorrection off; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else
+            {
+                std::vector<WallBlender> blenders;
+                std::vector<char> lowRes;
+                wallBlendLists(epsF, false, blenders, lowRes);
+                fillWallBlend(wall, fvp, {}, false, blenders, lowRes);
+            }
+        }
 
         if (sstModel)
         {
@@ -2715,6 +2733,27 @@ int runSimpleFoamV2(const std::string& caseDir)
     // about brae's pressure step, not a fidelity fix, and it is not applied here.
     if (const FoamDict* solvers = fvSolution.subDict("solvers"))
     {
+        // every solve here divides by the normFactor, so `norm none` on a field it solves is refused by name
+        {
+            std::vector<std::string> solved{"p", "U"};
+            if (ras && turbulenceOn)
+            {
+                solved.push_back(saModel ? "nuTilda" : "k");
+                if (!saModel)
+                {
+                    solved.push_back(sstModel ? "omega" : "epsilon");
+                }
+                if (lmModel)
+                {
+                    solved.push_back("ReThetat");
+                    solved.push_back("gammaInt");
+                }
+            }
+            for (const std::string& f : solved)
+            {
+                refuseSolverNormNone(solvers->subDict(f), f, "simpleFoam (V2)");
+            }
+        }
         // subDict resolves OpenFOAM regex keys, so `"(U|k|epsilon|omega|f|v2)"` is found by "U".
         if (const FoamDict* sp = solvers->subDict("p"))
         {

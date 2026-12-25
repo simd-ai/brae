@@ -23,14 +23,16 @@ EVERY ARM ASSERTS, in this order:
   restart   (a stateful condition, `restart` in the spec) brae stopped at the spec's step and restarted from its own
             write, against OpenFOAM stopped and restarted the same way, at the end: within the bound. The restart's
             write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
-            not compared against nothing.
+            not compared against nothing. An arm's `restart_edit` (a function of the restart step's directory) edits both
+            codes' writes alike before they restart, with OpenFOAM restarted unedited as its premise.
   balance   (`balance` in the spec, the radiation rows) the P1 model's absorbed radiation over the cells and its net
             flux through the patches (tests/radiation/energy_balance.py), brae's each within the bound of OpenFOAM's.
 
 A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
 brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
-carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex) makes it a refusal
-arm when the gate runs with that variable at 1, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
+carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex and optionally the
+variable's values, ('1',) when absent; or a list of these) makes it a refusal arm when the gate runs with that variable at
+one of those values, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
 `boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
 mesher's write leaves out.
 
@@ -319,9 +321,10 @@ def main():
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
         refused = arm.get('refused')
-        under = arm.get('refused_under')
-        if under and os.environ.get(under[0]) == '1':
-            refused = under[1]
+        under = arm.get('refused_under') or []
+        for u in (under if isinstance(under, list) else [under]):
+            if os.environ.get(u[0]) in (u[2] if len(u) > 2 else ('1',)):
+                refused = u[1]
         if refused:
             # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
             # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the
@@ -391,6 +394,13 @@ def main():
             fb = check_fields.read(mid) if os.path.exists(mid) else None
             say('%s: RESTART brae wrote the field and its patch at step %d' % (tag, restart),
                 fb is not None and (arm['patch'] is None or arm['patch'] in fb))
+            # an arm's restart_edit edits both writes at the restart step alike; OpenFOAM restarted unedited is its premise
+            edit = arm.get('restart_edit')
+            of_u = os.path.join(A, 'of_restart_unedited')
+            if edit:
+                shutil.copytree(right, of_u, ignore=shutil.ignore_patterns(t_end, '*.log'))
+                for dst in (of_r, br_r):
+                    edit(os.path.join(dst, t_mid))
             ok1 = foam(of_r, fx['app'], log=tag + ' OpenFOAM restart')
             ok2 = brae(br_r, tag + ' brae restart')
             # `restart_refused_under` (VAR, regex): under VAR=1 brae must refuse the restart by name, its first run being right
@@ -402,6 +412,11 @@ def main():
                 say('%s: REFUSAL brae refuses the restart and names it' % tag, ok1 and not ok2 and hit is not None, said)
                 continue
             say('%s: RESTART both codes restart from their own write at step %d' % (tag, restart), ok1 and ok2)
+            if ok1 and edit:
+                ok3 = foam(of_u, fx['app'], log=tag + ' OpenFOAM restart unedited')
+                du, wu, _ = compare(os.path.join(of_u, t_end), os.path.join(of_r, t_end), names) if ok3 else (0, '', 0)
+                say('%s: RESTART PREMISE the edit moves OpenFOAM\'s restart (> %g)' % (tag, CONTROL_FACTOR * bound),
+                    ok3 and du > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (du, wu))
             if ok1 and ok2:
                 dr, wr, _ = compare(os.path.join(br_r, t_end), os.path.join(of_r, t_end), names, arm['patch'])
                 say('%s: RESTART brae restarted within the bound of OpenFOAM restarted' % tag, dr <= bound,

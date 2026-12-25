@@ -241,8 +241,12 @@ def b_eps_low_re_coeffs(typ, extra=''):
         arms = [coeff_arm('epsilon_lowRe_E', 'epsilon', lr + E_LOW + ' value uniform 1;', lr + 'value uniform 1;', fx)]
         if typ == 'epsilonWallFunction':
             bi = 'type epsilonWallFunction; blending binomial; '
-            arms.append(coeff_arm('epsilon_binomial_n3', 'epsilon', bi + 'n 3; value uniform 1;', bi + 'value uniform 1;',
-                                  fx))
+            a = coeff_arm('epsilon_binomial_n3', 'epsilon', bi + 'n 3; value uniform 1;', bi + 'value uniform 1;', fx)
+            if fx['app'] == 'simpleFoam':
+                # BRAE_SIMPLEFOAM_V2's closures run the default blender only, and the factory refuses binomial by name
+                a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', r"\(epsilonWallFunction\) sets `blending binomial` with n "
+                                                            r"[0-9.]+; this driver's closures run the condition's default")
+            arms.append(a)
         return arms, {'constant': rows_wfvar.viscous(fx, LOWRE_MORE[fx['fluid']])}
     return b
 
