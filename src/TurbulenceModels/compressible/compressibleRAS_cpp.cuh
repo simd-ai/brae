@@ -135,10 +135,8 @@ struct Case
 };
 
 // ONE fvSchemes ENTRY AS OPENFOAM RESOLVES IT (schemesLookupDetail.C:76-89 over dictionary::csearch, dictionarySearch.C):
-// the statement whose keyword IS `key`, else the LAST quoted (regular-expression) keyword that matches it, else
-// `default` -- `none` included, which no consumer accepts. White space collapsed; empty when nothing answers. A quoted
-// keyword is a pattern to OpenFOAM, not the name: `"reconstruct(rho)"` (parentheses a group) does not answer for
-// reconstruct(rho). Shared by rhoCentralControls.cu and this reader so the two resolve one file one way.
+// fvSchemeEntryNamed's entry for `key`, else `default` (`none` included, which no consumer accepts); empty when nothing
+// answers. Shared by rhoCentralControls.cu and this reader.
 std::string ofSchemeStatement(const std::string& caseDir, const std::string& block, const std::string& key);
 
 // Reads constant/turbulenceProperties; on `simulationType RAS` builds the model's case (fields from `startDir`), refusing

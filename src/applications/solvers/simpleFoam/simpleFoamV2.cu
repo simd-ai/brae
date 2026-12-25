@@ -89,6 +89,15 @@ bool fileExists(const std::string& p)
 // conservative. The rebuilt UEqn does not implement it.
 bool divUBounded(const std::string& caseDir);
 
+// The value a block's entry for `key` resolves to (fvSchemeEntryNamed: the keyword's text, quoted or not, then the
+// patterns), else the block's `default`, `none` kept; empty when neither is written.
+std::string blockEntryResolved(const std::string& blockText, const std::string& key)
+{
+    const auto stmts = fvSchemesStatementsOf(blockText);
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default").value;
+}
+
 // The div(phi,U) ENTRY, as OpenFOAM's schemesLookup resolves it: the explicit entry when the dictionary
 // has one, else `default` (schemesLookupDetail.C:76-88). Shared by the scheme lookup and the gradient
 // lookup below so the two cannot drift apart -- the gradient lookup used to search the WHOLE divSchemes
@@ -103,12 +112,7 @@ std::string divUEntry(const std::string& text)
     const std::size_t close = text.find('}', open == std::string::npos ? blk : open);
     if (open == std::string::npos) return "";
     const std::string blkText = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    if (std::regex_search(blkText, mm, re)) return mm[1].str();
-    static const std::regex rd(R"(default\s+([^;]*);)");
-    if (std::regex_search(blkText, mm, rd)) return mm[1].str();
-    return "";
+    return blockEntryResolved(blkText, "div(phi,U)");
 }
 
 
@@ -157,16 +161,7 @@ TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
     const std::size_t close = text.find('}', open);
     const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
 
-    std::string esc;
-    for (char c : key)
-    {
-        if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-        esc += c;
-    }
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, std::regex(esc + R"(\s*([^;]*);)"))) entry = mm[1].str();
-    else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
+    const std::string entry = blockEntryResolved(b, key);
     if (entry.empty()) return out;
 
     out.found = true;
@@ -271,20 +266,7 @@ std::string gradSchemeUnsupported(const std::string& text, const std::string& gr
     const std::size_t close = text.find('}', open);
     const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
 
-    std::string entry;
-    {
-        // The name contains parentheses (`grad(U)`), so every regex metacharacter in it is escaped rather
-        // than pasted in raw -- `grad(U)` as a pattern would match the bare word `gradU`.
-        std::string esc;
-        for (char c : gradName)
-        {
-            if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-            esc += c;
-        }
-        std::smatch mm;
-        if (std::regex_search(b, mm, std::regex(esc + R"(\s+([^;]*);)"))) entry = mm[1].str();
-        else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
-    }
+    const std::string entry = blockEntryResolved(b, gradName);
     if (entry.empty()) return "";
 
     // 3. accept `Gauss linear` and `cellLimited Gauss linear <k>`; anything else is named and refused.
@@ -347,15 +329,7 @@ scalar divUSchemeCoeff(const std::string& caseDir, scalar def)
     if (open == std::string::npos) return def;
     const std::size_t close = text.find('}', open);
     const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     static const std::regex num(R"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)");
     std::smatch nm;
     if (std::regex_search(entry, nm, num)) return std::atof(nm[0].str().c_str());
@@ -372,15 +346,7 @@ bool divUBounded(const std::string& caseDir)
     if (open == std::string::npos) return false;
     const std::size_t close = text.find('}', open);
     const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     return entry.find("bounded") != std::string::npos;
 }
 

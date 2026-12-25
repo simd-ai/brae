@@ -245,13 +245,11 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
     return off;
 }
 
-// The statements of one fvSchemes block as (keyword, value) pairs, the value's tokens joined by single spaces, in the
-// order the file gives them. A quoted keyword keeps its quotes: it is a regex in OpenFOAM (resolveGradSchemeEntry).
-inline std::vector<std::pair<std::string, std::string>> fvSchemesStatements(
-    const std::string& caseDir,
-    const char* block)
+// A block body's statements as (keyword, value) pairs, the value's tokens joined by single spaces, in the order written.
+// A quoted keyword keeps its quotes (fvSchemeEntryNamed reads them).
+inline std::vector<std::pair<std::string, std::string>> fvSchemesStatementsOf(
+    std::string body)
 {
-    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), block);
     if (!body.empty() && body[0] == '{')
     {
         body.erase(0, 1);
@@ -283,54 +281,141 @@ inline std::vector<std::pair<std::string, std::string>> fvSchemesStatements(
     return out;
 }
 
-// mesh.gradScheme(name): the value of the gradSchemes entry schemesLookupDetail.C:76-89 resolves `name` to -- the entry
-// of that name, else a quoted (regex) entry it matches, the last one written (dictionary::found searches patterns),
-// else `default`. Empty when none applies, where OpenFOAM's lookup is fatal.
+// The statements of one fvSchemes block (the first of that name)
+inline std::vector<std::pair<std::string, std::string>> fvSchemesStatements(
+    const std::string& caseDir,
+    const char* block)
+{
+    return fvSchemesStatementsOf(fvSchemesBlock(readFvSchemesText(caseDir), block));
+}
+
+// One fvSchemes entry as OpenFOAM finds it for a name: the keyword as written (quotes kept) and its value.
+struct FvSchemeEntry
+{
+    bool found = false;
+    bool viaDefault = false;
+    std::string keyword;
+    std::string value;
+};
+
+inline bool fvSchemeKeyQuoted(
+    const std::string& kw)
+{
+    return kw.size() > 1 && kw.front() == '"' && kw.back() == '"';
+}
+
+// CONTROL BRAE_CONTROL_SCHEME_KEYS_AS_WRITTEN=1: a keyword matches a name only as written, quotes included, and no
+// keyword is a pattern
+inline bool schemeKeysAsWritten()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_SCHEME_KEYS_AS_WRITTEN") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_SCHEME_KEYS_AS_WRITTEN INJECTED: fvSchemes keywords match as written, "
+                        "quotes included, and none is a pattern\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_SCHEME_DIV_DEFAULT_UNTAKEN=1: a convection term with no entry of its own does not take the
+// divSchemes `default`
+inline bool schemeDivDefaultUntaken()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_SCHEME_DIV_DEFAULT_UNTAKEN") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_SCHEME_DIV_DEFAULT_UNTAKEN INJECTED: a convection term without its own "
+                        "entry does not take the divSchemes default\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// dictionary::csearch for `name`, no default: the keyword of that text, quoted or not, the last repeat winning
+// (dictionarySearch.C:272-278); else the last-written quoted keyword whose pattern matches (dictionarySearch.C:280-300).
+inline FvSchemeEntry fvSchemeEntryNamed(
+    const std::vector<std::pair<std::string, std::string>>& stmts,
+    const std::string& name)
+{
+    FvSchemeEntry e;
+    const bool asWritten = schemeKeysAsWritten();
+    for (const auto& s : stmts)
+    {
+        const bool quoted = fvSchemeKeyQuoted(s.first) && !asWritten;
+        if ((quoted ? s.first.substr(1, s.first.size() - 2) : s.first) == name)
+        {
+            e.found = true;
+            e.keyword = s.first;
+            e.value = s.second;
+        }
+    }
+    if (e.found || asWritten)
+    {
+        return e;
+    }
+    for (const auto& s : stmts)
+    {
+        if (!fvSchemeKeyQuoted(s.first))
+        {
+            continue;
+        }
+        bool matches = false;
+        try
+        {
+            matches = std::regex_match(name, compileFoamRegex(s.first.substr(1, s.first.size() - 2)));
+        }
+        catch (...)
+        {
+        }
+        if (matches)
+        {
+            e.found = true;
+            e.keyword = s.first;
+            e.value = s.second;
+        }
+    }
+    return e;
+}
+
+// schemesLookup::lookupDetail::lookup (schemesLookupDetail.C:76-89): the entry for `name`, else the block's `default`
+// unless that is `none`. Not found: OpenFOAM's lookup is fatal.
+inline FvSchemeEntry fvSchemeLookup(
+    const std::vector<std::pair<std::string, std::string>>& stmts,
+    const std::string& name)
+{
+    FvSchemeEntry e = fvSchemeEntryNamed(stmts, name);
+    if (e.found)
+    {
+        return e;
+    }
+    FvSchemeEntry d = fvSchemeEntryNamed(stmts, "default");
+    if (!d.found || d.value == "none" || d.value.rfind("none ", 0) == 0)
+    {
+        return FvSchemeEntry();
+    }
+    d.viaDefault = true;
+    return d;
+}
+
+// mesh.gradScheme(name): the value of the gradSchemes entry schemesLookupDetail.C:76-89 resolves `name` to, through
+// fvSchemeEntryNamed, else `default` (`none` included, which the callers refuse). Empty when neither is written.
 inline std::string resolveGradSchemeEntry(
     const std::vector<std::pair<std::string, std::string>>& grads,
     const std::string& name)
 {
-    std::string val;
-    bool found = false;
-    for (const auto& g : grads)
+    const FvSchemeEntry e = fvSchemeEntryNamed(grads, name);
+    if (e.found)
     {
-        if (g.first == name)
-        {
-            val = g.second;
-            found = true;
-        }
+        return e.value;
     }
-    if (!found)
-    {
-        for (const auto& g : grads)
-        {
-            if (g.first.size() > 1 && g.first.front() == '"' && g.first.back() == '"')
-            {
-                try
-                {
-                    if (std::regex_match(name, compileFoamRegex(g.first.substr(1, g.first.size() - 2))))
-                    {
-                        val = g.second;
-                        found = true;
-                    }
-                }
-                catch (...)
-                {
-                }
-            }
-        }
-    }
-    if (!found)
-    {
-        for (const auto& g : grads)
-        {
-            if (g.first == "default")
-            {
-                val = g.second;
-            }
-        }
-    }
-    return val;
+    return fvSchemeEntryNamed(grads, "default").value;
 }
 
 // A gradSchemes value whose base scheme is leastSquares: the token itself, bare or under a limiter (`cellLimited
@@ -496,23 +581,22 @@ inline void classifyGradScheme(FieldGradScheme& fg)
 
 inline FieldGradScheme parseFieldGradScheme(const std::string& caseDir, const std::string& field)
 {
-    const std::string all = readFvSchemesText(caseDir);
-    const std::string blk = fvSchemesBlock(all, "gradSchemes");
+    const auto stmts = fvSchemesStatements(caseDir, "gradSchemes");
     const std::string key = "grad(" + field + ")";
     FieldGradScheme fg;
-    std::size_t q = blk.find(key);
-    bool viaDefault = false;
-    if (q == std::string::npos) { q = blk.find("default"); viaDefault = true; }
-    if (q == std::string::npos)
+    FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    if (!e.found)
+    {
+        e = fvSchemeEntryNamed(stmts, "default");
+        e.value = "default " + e.value;
+    }
+    if (!e.found)
         throw std::runtime_error(
             "brae: fvSchemes gradSchemes has neither `" + key + "` nor a `default`, so the limiter "
             "gradient for " + field + " has no scheme. OpenFOAM's lookup is named-then-default and the "
             "absent case is an error there too; inventing one would be a substituted discretisation.");
-    const std::size_t e = blk.find(';', q);
-    fg.raw = blk.substr(q, e == std::string::npos ? std::string::npos : e - q);
-    // Strip the key so `grad(e)` cannot be mistaken for content, and note when it came from `default`.
-    if (!viaDefault && fg.raw.size() > key.size()) fg.raw = fg.raw.substr(key.size());
-    while (!fg.raw.empty() && (fg.raw.front() == ' ' || fg.raw.front() == '\t')) fg.raw.erase(fg.raw.begin());
+    // the value alone, prefixed `default ` when it came from there
+    fg.raw = e.value;
     classifyGradScheme(fg);
     return fg;
 }
@@ -631,41 +715,22 @@ inline std::string ddtSchemeFor(const std::string& caseDir, const std::string& n
 // mesh.gradScheme(<name>) for an ARBITRARY name -- the one a scheme READS rather than grad(<field>):
 // linearUpwind's `limited`, say. schemesLookup::lookupDetail::lookup is named-then-default
 // (schemesLookupDetail.C:76-89): the entry of that name if the gradSchemes dictionary has one, else
-// `default`, else a FatalIOError when there is no default either.
-//
-// The key is matched as a WHOLE TOKEN at the start of a statement, not as a substring. A name like
-// `limited` is a substring of nothing brae parses today, but a substring search for it would also find
-// `limitedGrad` or the tail of a longer key, and the lookup it models is an exact dictionary lookup.
+// `default`, else a FatalIOError when there is no default either. The name is found as fvSchemeEntryNamed finds it.
 inline FieldGradScheme parseNamedGradScheme(const std::string& caseDir, const std::string& name)
 {
-    const std::string all = readFvSchemesText(caseDir);
-    const std::string blk = fvSchemesBlock(all, "gradSchemes");
-    auto findKey = [&](const std::string& key) -> std::size_t
+    const auto stmts = fvSchemesStatements(caseDir, "gradSchemes");
+    FvSchemeEntry e = fvSchemeEntryNamed(stmts, name);
+    if (!e.found)
     {
-        for (std::size_t q = blk.find(key); q != std::string::npos; q = blk.find(key, q + 1))
-        {
-            const bool startOk = (q == 0) || std::isspace((unsigned char)blk[q - 1]) || blk[q - 1] == '{'
-                              || blk[q - 1] == ';' || blk[q - 1] == '"';
-            const std::size_t e = q + key.size();
-            const bool endOk = (e < blk.size())
-                            && (std::isspace((unsigned char)blk[e]) || blk[e] == '"');
-            if (startOk && endOk) return q;
-        }
-        return std::string::npos;
-    };
-    FieldGradScheme fg;
-    std::size_t q = findKey(name);
-    std::string key = name;
-    if (q == std::string::npos) { q = findKey("default"); key = "default"; }
-    if (q == std::string::npos)
+        e = fvSchemeEntryNamed(stmts, "default");
+    }
+    if (!e.found)
         throw std::runtime_error(
             "brae: fvSchemes gradSchemes has neither `" + name + "` nor a `default`, and a scheme names "
             "that gradient. OpenFOAM's lookup is named-then-default and fatals when both are absent "
             "(schemesLookupDetail.C:76-89); inventing one would be a substituted discretisation.");
-    const std::size_t e = blk.find(';', q);
-    fg.raw = blk.substr(q + key.size(), e == std::string::npos ? std::string::npos : e - q - key.size());
-    while (!fg.raw.empty() && (fg.raw.front() == ' ' || fg.raw.front() == '\t' || fg.raw.front() == '"'))
-        fg.raw.erase(fg.raw.begin());
+    FieldGradScheme fg;
+    fg.raw = e.value;
     classifyGradScheme(fg);
     return fg;
 }
@@ -924,7 +989,14 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
     // the gradient a linearUpwind, linearUpwindV, LUST or DEShybrid scheme names, the word after it (linearUpwind.H:
     // `linearUpwind grad(U)`): fitted for the entries above, Gauss for every other one (a `default`, a quoted entry,
     // the energy's, a tracer's)
-    for (const auto& st : fvSchemesStatements(caseDir, "divSchemes"))
+    const auto divStmts = fvSchemesStatements(caseDir, "divSchemes");
+    // the keyword each ported term resolves to, a quoted one or a pattern included
+    std::vector<std::string> portedKeys;
+    for (const std::string& k : portedDiv)
+    {
+        portedKeys.push_back(fvSchemeEntryNamed(divStmts, k).keyword);
+    }
+    for (const auto& st : divStmts)
     {
         std::istringstream in(st.second);
         std::vector<std::string> t;
@@ -933,16 +1005,16 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
             t.push_back(w);
         }
         bool ported = false;
-        for (const std::string& k : portedDiv)
+        for (const std::string& k : portedKeys)
         {
-            ported = ported || st.first == k;
+            ported = ported || (!k.empty() && st.first == k);
         }
         for (std::size_t k = 0; k + 1 < t.size(); ++k)
         {
             if (t[k] == "linearUpwind" || t[k] == "linearUpwindV" || t[k] == "LUST")
             {
                 (ported ? computed : gauss).push_back(t[k + 1]);
-                if (st.first == "div(phi,U)")
+                if (st.first == portedKeys.front())
                 {
                     momentum.push_back(t[k + 1]);
                 }
@@ -1105,70 +1177,29 @@ inline FieldDivScheme parseFieldDivScheme(
     if (raw.empty()) raw = all;
     const std::string key = "div(" + fluxName + "," + field + ")";
 
-    // Find the statement for this field: from the key to its terminating ';'.
-    const std::size_t k = raw.find(key);
-    // A PATTERN KEY, when no literal one names the field. fvSchemes is a dictionary and OpenFOAM looks
-    // a scheme up as it looks anything up: the literal key, else the LAST pattern that matches
-    // (dictionarySearch.C, csearch). RAS/waterChannel writes
-    //     "div\(phi,(k|omega)\)"      Gauss upwind;
-    // and this parser, which searches the text for the literal key, refused the case as having no
-    // div(phi,k) under `default none`.
-    std::string patternStatement;
-    if (k == std::string::npos)
+    // The entry OpenFOAM resolves for the key (fvSchemeLookup), RAS/waterChannel's `"div\(phi,(k|omega)\)"` included,
+    // else the block's `default` unless it is `none`.
+    const auto stmts = fvSchemesStatementsOf(raw);
+    FvSchemeEntry found = fvSchemeEntryNamed(stmts, key);
+    const FvSchemeEntry dflt = fvSchemeEntryNamed(stmts, "default");
+    const bool defaultNone = dflt.found && (dflt.value == "none" || dflt.value.rfind("none ", 0) == 0);
+    if (!found.found && dflt.found && !defaultNone && !schemeDivDefaultUntaken())
     {
-        std::size_t pos = 0;
-        while (pos < raw.size())
-        {
-            const std::size_t semi = raw.find(';', pos);
-            if (semi == std::string::npos)
-            {
-                break;
-            }
-            std::size_t q0 = pos;
-            while (q0 < semi && std::isspace(static_cast<unsigned char>(raw[q0])))
-            {
-                ++q0;
-            }
-            const std::size_t q1 = (q0 < semi && raw[q0] == '"') ? raw.find('"', q0 + 1) : std::string::npos;
-            if (q1 != std::string::npos && q1 < semi)
-            {
-                bool matches = false;
-                try
-                {
-                    matches = std::regex_match(key, compileFoamRegex(raw.substr(q0 + 1, q1 - q0 - 1)));
-                }
-                catch (...)
-                {
-                }
-                if (matches)
-                {
-                    // the key in the pattern's place, so everything below reads one shape of statement
-                    patternStatement = key + raw.substr(q1 + 1, semi - q1 - 1);
-                }
-            }
-            pos = semi + 1;
-        }
+        found = dflt;
     }
-    if (k == std::string::npos && patternStatement.empty())
+    if (!found.found)
     {
         // OF: `default none` means an unlisted scheme is a fatal error, not a silent fallback.
-        const std::size_t d = raw.find("default");
-        const bool defaultNone = (d != std::string::npos
-                                  && raw.find("none", d) != std::string::npos
-                                  && raw.find("none", d) < raw.find(';', d));
         if (defaultNone)
             throw std::runtime_error(
                 "brae: fvSchemes divSchemes has `default none` and no `" + key + "` entry, so " +
                 field + " has no convection scheme. OpenFOAM refuses this case; brae will not run it "
                 "with a substituted scheme.");
         throw std::runtime_error(
-            "brae: fvSchemes divSchemes has no `" + key + "` entry and brae does not resolve the "
-            "divSchemes `default`; add the entry explicitly.");
+            "brae: fvSchemes divSchemes has no `" + key + "` entry and no `default`, so " + field + " has no "
+            "convection scheme (schemesLookupDetail.C:76-89); OpenFOAM stops there too.");
     }
-    const std::size_t end = (k == std::string::npos) ? std::string::npos : raw.find(';', k);
-    const std::string st = !patternStatement.empty()
-                         ? patternStatement
-                         : raw.substr(k, end == std::string::npos ? std::string::npos : end - k);
+    const std::string st = key + " " + found.value;
 
     FieldDivScheme fs;
     divSchemesConsumed().insert(key);   // recorded here too: the tracer's own div(phi,<field>)
@@ -1249,17 +1280,16 @@ inline FieldDivScheme parseFieldDivScheme(
     // error there and not a silent value. So it is an error here too: inventing a default would be
     // exactly the substitution this whole path exists to avoid.
     {
-        const std::string lap = fvSchemesBlock(all, "laplacianSchemes");
+        const auto lap = fvSchemesStatementsOf(fvSchemesBlock(all, "laplacianSchemes"));
         const std::string lkey = "laplacian(D" + field + "," + field + ")";
-        std::size_t q = lap.find(lkey);
-        bool viaDefault = false;
-        if (q == std::string::npos) { q = lap.find("default"); viaDefault = true; }
-        if (q == std::string::npos)
+        FvSchemeEntry le = fvSchemeEntryNamed(lap, lkey);
+        const bool viaDefault = !le.found;
+        if (viaDefault) le = fvSchemeEntryNamed(lap, "default");
+        if (!le.found)
             throw std::runtime_error(
                 "brae: fvSchemes laplacianSchemes has neither `" + lkey + "` nor a `default`, so " +
                 field + " has no laplacian scheme.");
-        const std::size_t e2 = lap.find(';', q);
-        const std::string ls = lap.substr(q, e2 == std::string::npos ? std::string::npos : e2 - q);
+        const std::string ls = le.value;
         // `none` is a real token OF would try to construct a scheme from, and fail. Treating it as
         // "found" and quietly running `corrected` would be a substituted discretisation.
         if (ls.find("none") != std::string::npos)
@@ -1464,6 +1494,120 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     else if (c == '}') { if (!stack.empty()) stack.pop_back(); buf.clear(); }
                     else if (c == ';') { stmts.push_back({stack.empty() ? std::string() : stack.front(), buf}); buf.clear(); }
                     else                 buf += c;
+                }
+            }
+            // Each convection term and gradient the rules below read, resolved as OpenFOAM does and written back as one
+            // literal statement in place of the keywords that answer it (quoted, pattern or `default`)
+            if (!schemeKeysAsWritten())
+            {
+                std::vector<std::string> divTerms = {"div(phi,U)"};
+                const auto tf = turbulenceGradFields(caseDir);
+                for (const std::string& f : {tf.first, tf.second})
+                    if (!f.empty()) divTerms.push_back("div(phi," + f + ")");
+                std::string energy;
+                {
+                    std::ifstream thermo(caseDir + "/constant/thermophysicalProperties");
+                    if (thermo)
+                    {
+                        const FoamDict tp = readDict(caseDir + "/constant/thermophysicalProperties");
+                        const FoamDict* tt = tp.subDict("thermoType");
+                        energy = tt ? tt->wordOr("energy", "") : std::string();
+                    }
+                }
+                // EEqn.H:6-12: div(phi,he) and the kinetic term, K beside h and Ekp beside e
+                if (energy == "sensibleEnthalpy") divTerms.insert(divTerms.end(), {"div(phi,h)", "div(phi,K)"});
+                if (energy == "sensibleInternalEnergy") divTerms.insert(divTerms.end(), {"div(phi,e)", "div(phi,Ekp)"});
+                auto blockStatements = [&](const std::string& block)
+                {
+                    std::vector<std::pair<std::string, std::string>> kv;
+                    for (const Stmt& st : stmts)
+                    {
+                        if (st.block != block) continue;
+                        const auto p = fvSchemesStatementsOf(st.text);
+                        if (!p.empty()) kv.push_back(p.front());
+                    }
+                    return kv;
+                };
+                // the block's statements with those that answer one of `names` (or `default`) replaced by the entries
+                // resolved for them, placed where the block's first statement was
+                auto rewrite = [&](const std::string& block, const std::vector<std::string>& names,
+                                   const std::vector<std::pair<std::string, std::string>>& resolved)
+                {
+                    auto answers = [&](const std::string& kw)
+                    {
+                        const bool quoted = fvSchemeKeyQuoted(kw);
+                        const std::string text = quoted ? kw.substr(1, kw.size() - 2) : kw;
+                        for (const std::string& n : names)
+                        {
+                            if (text == n) return true;
+                            if (!quoted) continue;
+                            try
+                            {
+                                if (std::regex_match(n, compileFoamRegex(text))) return true;
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+                        return false;
+                    };
+                    std::vector<Stmt> out;
+                    bool placed = false;
+                    for (const Stmt& st : stmts)
+                    {
+                        if (st.block != block)
+                        {
+                            out.push_back(st);
+                            continue;
+                        }
+                        if (!placed)
+                        {
+                            for (const auto& r : resolved) out.push_back({block, r.first + " " + r.second});
+                            placed = true;
+                        }
+                        const auto p = fvSchemesStatementsOf(st.text);
+                        if (!p.empty() && answers(p.front().first)) continue;
+                        out.push_back(st);
+                    }
+                    stmts.swap(out);
+                };
+                std::vector<std::string> gradNames = {"grad(U)"};
+                if (energy == "sensibleEnthalpy") gradNames.push_back("grad(h)");
+                if (energy == "sensibleInternalEnergy") gradNames.push_back("grad(e)");
+                {
+                    const auto kv = blockStatements("divSchemes");
+                    std::vector<std::pair<std::string, std::string>> resolved;
+                    for (const std::string& t : divTerms)
+                    {
+                        // div(phi,U)'s default is taken below, as before
+                        const bool viaDefault = t != "div(phi,U)" && !schemeDivDefaultUntaken();
+                        const FvSchemeEntry e = viaDefault ? fvSchemeLookup(kv, t) : fvSchemeEntryNamed(kv, t);
+                        if (!e.found) continue;
+                        resolved.emplace_back(t, e.value);
+                        // the gradient a linearUpwind or LUST names (linearUpwind.H:105), resolved in gradSchemes too
+                        std::istringstream in(e.value);
+                        for (std::string w, prev; in >> w; prev = w)
+                            if (prev.rfind("linearUpwind", 0) == 0 || prev == "LUST") gradNames.push_back(w);
+                    }
+                    const FvSchemeEntry d = fvSchemeEntryNamed(kv, "default");
+                    if (d.found) resolved.emplace_back("default", d.value);
+                    divTerms.push_back("default");
+                    rewrite("divSchemes", divTerms, resolved);
+                }
+                {
+                    const auto kv = blockStatements("gradSchemes");
+                    std::vector<std::pair<std::string, std::string>> resolved;
+                    std::set<std::string> seen;
+                    for (const std::string& g : gradNames)
+                    {
+                        if (!seen.insert(g).second) continue;
+                        const FvSchemeEntry e = fvSchemeEntryNamed(kv, g);
+                        if (e.found) resolved.emplace_back(g, e.value);
+                    }
+                    const FvSchemeEntry d = fvSchemeEntryNamed(kv, "default");
+                    if (d.found) resolved.emplace_back("default", d.value);
+                    gradNames.push_back("default");
+                    rewrite("gradSchemes", gradNames, resolved);
                 }
             }
             // OF looks div(phi,U) up in divSchemes and falls back to the `default` entry when it is not

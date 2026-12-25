@@ -1,0 +1,320 @@
+"""fvSchemes keys as OpenFOAM v2412 looks them up (unit SCHEMEKEYS).
+
+OpenFOAM finds a scheme by its name in a block's hash table first, which holds every keyword by its text, a quoted one
+included (dictionarySearch.C:272-278, dictionary.C:684-693); then in the quoted keywords taken as patterns, the last one
+written first (dictionarySearch.C:280-300); then the block's `default` unless it is `none` (schemesLookupDetail.C:76-89).
+Each row writes one key form into the fixture's fvSchemes and gates brae against OpenFOAM run on the same file; the wrong
+form is the scheme a lookup that missed the key would take.
+
+  divQuotedU         the momentum key quoted, "div(phi,U)"; wrong: upwind in its place
+  divRegexU          the momentum key a pattern, "div\\(phi,U\\)", under `default none`; wrong: upwind
+  divRegexUDefault   the same pattern beside a `default` upwind entry; wrong: the pattern upwind
+  divRegexTurb       "div\\(phi,(k|<second>)\\)" limitedLinear 1 for both closure fields; wrong: upwind
+  divRegexTurbLiteral
+                     that pattern, then a literal div(phi,k) upwind, which wins for k alone; wrong: the second field
+                     upwind too
+  divLiteralFirst    the literal div(phi,k) upwind first, the pattern after it: the literal still wins; wrong: k under
+                     the pattern
+  divTwoRegex        "div\\(phi,.*\\)" upwind, then the turbulence pattern limitedLinear 1, which wins; wrong: upwind
+  divRegexSubst      the turbulence pattern's value written `$turbDiv`, an entry of the block; wrong: upwind
+  gradQuotedU        "grad(U)" cellLimited Gauss linear 1 beside `default Gauss linear`; wrong: no grad(U) entry
+  gradRegexU         "grad\\(U\\)" cellLimited Gauss linear 1; wrong: no grad(U) entry
+  gradRegexLiteral   "grad\\((U|k|<second>)\\)" cellLimited Gauss linear 1, then a literal grad(U) Gauss linear;
+                     wrong: the pattern for U too
+  gradTwoRegex       "grad\\(.*\\)" Gauss linear, then "grad\\((U|k)\\)" cellLimited Gauss linear 1; wrong: the first
+                     pattern for both
+  gradRegexNone      gradSchemes `default none`, "grad\\(.*\\)" Gauss linear and "grad\\(U\\)" cellLimited Gauss linear 1;
+                     wrong: the grad(U) entry left out
+  reconQuoted        rhoCentralFoam's reconstruct(rho|U|T) entries quoted beside `default linear`; wrong: linear
+  divDefaultU        interFoam's momentum entry left out, the block's default gives it; wrong: the default upwind
+  divDefaultTurb     the closure entries left out, a default limitedLinear 1 gives them; wrong: the default upwind
+  divQuotedTurb      the closure keys quoted, limitedLinear 1; wrong: upwind
+  lapQuotedDefault   laplacianSchemes' default written "default" (skew mesh); wrong: uncorrected
+  lapRegexNone       laplacianSchemes `default none` and one pattern for every laplacian (skew mesh); wrong: the pattern
+                     uncorrected
+  snGradQuoted       snGradSchemes default uncorrected beside a quoted "snGrad(U)" corrected (skew mesh); wrong: snGrad(U)
+                     uncorrected
+"""
+import fixtures
+import rows
+
+
+def schemes(fx):
+    return fixtures.schemes(fx, None)
+
+
+def sub(text, old, new):
+    """text with old replaced by new, which must be there"""
+    if old not in text:
+        raise SystemExit('rows_schemekeys: %r is not in the fixture\'s fvSchemes' % old)
+    return text.replace(old, new)
+
+
+def momentum(fx):
+    """the momentum convection's key and the fixture's entry for it"""
+    s = schemes(fx)
+    key = 'div(rhoPhi,U)' if fx['fluid'] == 'twoPhase' else 'div(phi,U)'
+    line = next(l.strip() for l in s.splitlines() if l.strip().startswith(key + ' '))
+    return key, line[len(key):].strip().rstrip(';')
+
+
+def second(fx):
+    return 'omega' if fx['closure'] == 'kOmegaSST' else 'epsilon'
+
+
+def bounded(fx):
+    """the closure entries' `bounded`, as the fixture writes them"""
+    return 'bounded ' if fx['fluid'] in ('incompressible', 'compressible') else ''
+
+
+def upwind_u(val):
+    """the momentum entry with upwind in place of linearUpwind"""
+    return sub(val, 'linearUpwind grad(U)', 'upwind')
+
+
+def turb_lines(fx):
+    """the fixture's two closure entries, as written"""
+    b = bounded(fx)
+    return '    div(phi,k) %sGauss upwind;\n    div(phi,%s) %sGauss upwind;\n' % (b, second(fx), b)
+
+
+def turb_pattern(fx):
+    return '"div\\(phi,(k|%s)\\)"' % second(fx)
+
+
+def div_arm(name, fx, right, wrong):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': right}
+    a['wrong_system'] = {'fvSchemes': wrong}
+    return a
+
+
+def b_div_quoted_u(fx, base):
+    """the momentum key quoted: OpenFOAM finds it by its text and runs it, brae must run it. Wrong: upwind"""
+    key, val = momentum(fx)
+    s = schemes(fx)
+    right = sub(s, '%s %s;' % (key, val), '"%s" %s;' % (key, val))
+    wrong = sub(s, '%s %s;' % (key, val), '"%s" %s;' % (key, upwind_u(val)))
+    return [div_arm('U_quoted', fx, right, wrong)]
+
+
+def regex(key):
+    return '"%s"' % key.replace('(', '\\(').replace(')', '\\)')
+
+
+def b_div_regex_u(fx, base):
+    """the momentum key a pattern under `default none`: OpenFOAM matches it and runs, brae must run it. Wrong: upwind"""
+    key, val = momentum(fx)
+    s = schemes(fx)
+    right = sub(s, '%s %s;' % (key, val), '%s %s;' % (regex(key), val))
+    wrong = sub(s, '%s %s;' % (key, val), '%s %s;' % (regex(key), upwind_u(val)))
+    return [div_arm('U_regex', fx, right, wrong)]
+
+
+def b_div_regex_u_default(fx, base):
+    """the momentum pattern beside a `default` upwind entry: the pattern wins over the default. Wrong: the pattern
+    upwind, which is what the default gives"""
+    key, val = momentum(fx)
+    s = sub(schemes(fx), 'default none;', 'default %s;' % upwind_u(momentum(fx)[1]))
+    right = sub(s, '%s %s;' % (key, val), '%s %s;' % (regex(key), val))
+    wrong = sub(s, '%s %s;' % (key, val), '%s %s;' % (regex(key), upwind_u(val)))
+    return [div_arm('U_regexDefault', fx, right, wrong)]
+
+
+def ll(fx):
+    return '%sGauss limitedLinear 1' % bounded(fx)
+
+
+def up(fx):
+    return '%sGauss upwind' % bounded(fx)
+
+
+def b_div_regex_turb(fx, base):
+    """one pattern for both closure fields under `default none`. Wrong: upwind"""
+    s = schemes(fx)
+    right = sub(s, turb_lines(fx), '    %s %s;\n' % (turb_pattern(fx), ll(fx)))
+    wrong = sub(s, turb_lines(fx), '    %s %s;\n' % (turb_pattern(fx), up(fx)))
+    return [div_arm('turb_regex', fx, right, wrong)]
+
+
+def b_div_regex_turb_literal(fx, base):
+    """the closure pattern, then a literal div(phi,k), which wins for k alone. Wrong: the second field upwind too"""
+    s = schemes(fx)
+    right = sub(s, turb_lines(fx), '    %s %s;\n    div(phi,k) %s;\n' % (turb_pattern(fx), ll(fx), up(fx)))
+    wrong = sub(s, turb_lines(fx), '    %s %s;\n    div(phi,k) %s;\n' % (turb_pattern(fx), up(fx), up(fx)))
+    return [div_arm('turb_regexLiteral', fx, right, wrong)]
+
+
+def b_div_literal_first(fx, base):
+    """the literal div(phi,k) first, the closure pattern after it: the literal still wins for k. Wrong: k under the
+    pattern, as a lookup taking the last statement written would"""
+    s = schemes(fx)
+    right = sub(s, turb_lines(fx), '    div(phi,k) %s;\n    %s %s;\n' % (up(fx), turb_pattern(fx), ll(fx)))
+    wrong = sub(s, turb_lines(fx), '    div(phi,k) %s;\n    %s %s;\n' % (ll(fx), turb_pattern(fx), ll(fx)))
+    return [div_arm('turb_literalFirst', fx, right, wrong)]
+
+
+def b_div_two_regex(fx, base):
+    """"div\\(phi,.*\\)" upwind, then the closure pattern limitedLinear 1: the later pattern is tried first and wins.
+    Wrong: upwind"""
+    s = schemes(fx)
+    right = sub(s, turb_lines(fx), '    "div\\(phi,.*\\)" %s;\n    %s %s;\n' % (up(fx), turb_pattern(fx), ll(fx)))
+    wrong = sub(s, turb_lines(fx), '    "div\\(phi,.*\\)" %s;\n    %s %s;\n' % (up(fx), turb_pattern(fx), up(fx)))
+    return [div_arm('turb_twoRegex', fx, right, wrong)]
+
+
+def b_div_regex_subst(fx, base):
+    """the closure pattern's value written `$turbDiv`, an entry of the block. Wrong: upwind"""
+    s = schemes(fx)
+    right = sub(s, turb_lines(fx), '    turbDiv %s;\n    %s $turbDiv;\n' % (ll(fx), turb_pattern(fx)))
+    wrong = sub(s, turb_lines(fx), '    turbDiv %s;\n    %s $turbDiv;\n' % (up(fx), turb_pattern(fx)))
+    return [div_arm('turb_regexSubst', fx, right, wrong)]
+
+
+GRAD = 'gradSchemes { default Gauss linear; }'
+
+
+def grad_arm(name, fx, right, wrong):
+    s = schemes(fx)
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': sub(s, GRAD, 'gradSchemes\n{\n%s}' % right)}
+    a['wrong_system'] = {'fvSchemes': sub(s, GRAD, 'gradSchemes\n{\n%s}' % wrong)}
+    return a
+
+
+LIM = 'cellLimited Gauss linear 1'
+
+
+def b_grad_quoted_u(fx, base):
+    """"grad(U)" cellLimited beside `default Gauss linear`: found by its text. Wrong: no grad(U) entry"""
+    return [grad_arm('gradU_quoted', fx, '    default Gauss linear;\n    "grad(U)" %s;\n' % LIM,
+                     '    default Gauss linear;\n')]
+
+
+def b_grad_regex_u(fx, base):
+    """"grad\\(U\\)" cellLimited beside `default Gauss linear`. Wrong: no grad(U) entry"""
+    return [grad_arm('gradU_regex', fx, '    default Gauss linear;\n    "grad\\(U\\)" %s;\n' % LIM,
+                     '    default Gauss linear;\n')]
+
+
+def b_grad_regex_literal(fx, base):
+    """a cellLimited pattern for U and the closure fields, then a literal grad(U) Gauss linear, which wins for U.
+    Wrong: the pattern for U too"""
+    pat = '"grad\\((U|k|%s)\\)"' % second(fx)
+    return [grad_arm('grad_regexLiteral', fx,
+                     '    default Gauss linear;\n    %s %s;\n    grad(U) Gauss linear;\n' % (pat, LIM),
+                     '    default Gauss linear;\n    %s %s;\n' % (pat, LIM))]
+
+
+def b_grad_two_regex(fx, base):
+    """"grad\\(.*\\)" Gauss linear, then "grad\\((U|k)\\)" cellLimited, which wins for U and k. Wrong: the first
+    pattern for both"""
+    return [grad_arm('grad_twoRegex', fx,
+                     '    default Gauss linear;\n    "grad\\(.*\\)" Gauss linear;\n    "grad\\((U|k)\\)" %s;\n'
+                     % LIM,
+                     '    default Gauss linear;\n    "grad\\(.*\\)" Gauss linear;\n')]
+
+
+def b_grad_regex_none(fx, base):
+    """`default none` with "grad\\(.*\\)" Gauss linear and "grad\\(U\\)" cellLimited after it: every gradient has an
+    entry, and OpenFOAM runs. Wrong: the grad(U) entry left out"""
+    return [grad_arm('grad_regexNone', fx,
+                     '    default none;\n    "grad\\(.*\\)" Gauss linear;\n    "grad\\(U\\)" %s;\n' % LIM,
+                     '    default none;\n    "grad\\(.*\\)" Gauss linear;\n')]
+
+
+def b_recon_quoted(fx, base):
+    """rhoCentralFoam's three reconstruct entries quoted beside `default linear`: found by their text. Wrong: linear"""
+    s = schemes(fx)
+    old = '    reconstruct(rho) vanLeer;\n    reconstruct(U) vanLeerV;\n    reconstruct(T) vanLeer;\n'
+    right = sub(s, old, '    "reconstruct(rho)" vanLeer;\n    "reconstruct(U)" vanLeerV;\n    "reconstruct(T)" vanLeer;\n')
+    wrong = sub(s, old, '    "reconstruct(rho)" linear;\n    "reconstruct(U)" linear;\n    "reconstruct(T)" linear;\n')
+    a = rows.arm('recon_quoted', 'U', None, [], [])
+    a['system'] = {'fvSchemes': right}
+    a['wrong_system'] = {'fvSchemes': wrong}
+    return [a]
+
+
+def arm(name, right, wrong):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': right}
+    a['wrong_system'] = {'fvSchemes': wrong}
+    return a
+
+
+def b_div_default_u(fx, base):
+    """the momentum entry left out, the block's default gives it. Wrong: the default upwind"""
+    key, val = momentum(fx)
+    s = sub(schemes(fx), '    %s %s;\n' % (key, val), '')
+    return [arm('U_default', sub(s, 'default none;', 'default %s;' % val),
+                sub(s, 'default none;', 'default %s;' % upwind_u(val)))]
+
+
+def b_div_default_turb(fx, base):
+    """the closure entries left out, a default limitedLinear 1 gives them. Wrong: the default upwind"""
+    s = sub(schemes(fx), turb_lines(fx), '')
+    return [arm('turb_default', sub(s, 'default none;', 'default %s;' % ll(fx)),
+                sub(s, 'default none;', 'default %s;' % up(fx)))]
+
+
+def b_div_quoted_turb(fx, base):
+    """the closure keys quoted, limitedLinear 1. Wrong: upwind"""
+    q = '    "div(phi,k)" %s;\n    "div(phi,%s)" %s;\n'
+    s = schemes(fx)
+    return [arm('turb_quoted', sub(s, turb_lines(fx), q % (ll(fx), second(fx), ll(fx))),
+                sub(s, turb_lines(fx), q % (up(fx), second(fx), up(fx))))]
+
+
+LAP = 'laplacianSchemes { default Gauss linear corrected; }'
+
+
+def b_lap_quoted_default(fx, base):
+    """laplacianSchemes' default written "default", found by its text (skew mesh). Wrong: uncorrected"""
+    s = schemes(fx)
+    return [arm('lap_quotedDefault', sub(s, LAP, 'laplacianSchemes { "default" Gauss linear corrected; }'),
+                sub(s, LAP, 'laplacianSchemes { "default" Gauss linear uncorrected; }'))], {'geometry': 'skew'}
+
+
+def b_lap_regex_none(fx, base):
+    """laplacianSchemes `default none` and one pattern for every laplacian (skew mesh). Wrong: the pattern uncorrected"""
+    s = schemes(fx)
+    return [arm('lap_regexNone',
+                sub(s, LAP, 'laplacianSchemes { default none; "laplacian\\(.*\\)" Gauss linear corrected; }'),
+                sub(s, LAP, 'laplacianSchemes { default none; "laplacian\\(.*\\)" Gauss linear uncorrected; }'))], \
+        {'geometry': 'skew'}
+
+
+def b_sngrad_quoted(fx, base):
+    """snGradSchemes default uncorrected beside a quoted "snGrad(U)" corrected (skew mesh). Wrong: snGrad(U) uncorrected"""
+    s = schemes(fx)
+    old = 'snGradSchemes { default corrected; }'
+    return [arm('snGrad_quoted', sub(s, old, 'snGradSchemes { default uncorrected; "snGrad(U)" corrected; }'),
+                sub(s, old, 'snGradSchemes { default uncorrected; "snGrad(U)" uncorrected; }'))], {'geometry': 'skew'}
+
+
+# each row on the solvers whose lookup missed its form, measured on the stack's base
+INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
+ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
+
+TYPES = {
+    'schemeKey-divQuotedU': ('any', b_div_quoted_u, 'interFoam', False),
+    'schemeKey-divRegexU': ('any', b_div_regex_u, ALL4, False),
+    'schemeKey-divRegexUDefault': ('any', b_div_regex_u_default, ALL4, False),
+    'schemeKey-divDefaultU': ('any', b_div_default_u, 'interFoam', False),
+    'schemeKey-divRegexTurb': ('ras', b_div_regex_turb, INCOMP, False),
+    'schemeKey-divRegexTurbLiteral': ('ras', b_div_regex_turb_literal, INCOMP, False),
+    'schemeKey-divLiteralFirst': ('ras', b_div_literal_first, INCOMP, False),
+    'schemeKey-divTwoRegex': ('ras', b_div_two_regex, INCOMP, False),
+    'schemeKey-divRegexSubst': ('ras', b_div_regex_subst, INCOMP, False),
+    'schemeKey-divDefaultTurb': ('ras', b_div_default_turb, ALL4, False),
+    'schemeKey-divQuotedTurb': ('ras', b_div_quoted_turb, 'rhoCentralFoam', False),
+    'schemeKey-gradQuotedU': ('ras', b_grad_quoted_u, INCOMP, False),
+    'schemeKey-gradRegexU': ('ras', b_grad_regex_u, ALL4, False),
+    'schemeKey-gradRegexLiteral': ('ras', b_grad_regex_literal, ALL4, False),
+    'schemeKey-gradTwoRegex': ('ras', b_grad_two_regex, ALL4, False),
+    'schemeKey-gradRegexNone': ('ras', b_grad_regex_none, INCOMP, False),
+    'schemeKey-lapQuotedDefault': ('any', b_lap_quoted_default, 'interFoam rhoCentralFoam', False),
+    'schemeKey-lapRegexNone': ('any', b_lap_regex_none, 'interFoam', False),
+    'schemeKey-snGradQuoted': ('any', b_sngrad_quoted, 'rhoCentralFoam', False),
+    'schemeKey-reconQuoted': ('any', b_recon_quoted, 'rhoCentralFoam', False),
+}
