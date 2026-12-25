@@ -458,6 +458,14 @@ inline bool dictDirectiveSwallows()
     return dictControl("BRAE_CONTROL_DICT_DIRECTIVE_SWALLOWS", "a directive line swallows the entry after it");
 }
 
+// CONTROL BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS=1: in controlDict, a directive's argument and the entry after it
+// are read as one entry when brae records the file's `$` targets, as before
+inline bool dictControlDirectiveSwallows()
+{
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS",
+                       "a controlDict directive line swallows the entry after it");
+}
+
 // CONTROL BRAE_CONTROL_DICT_SUBSTITUTED_UNRECORDED=1: in fvSchemes and fvSolution, the entries a keyword substitution
 // adds are not there for a later `$name`, as before
 inline bool dictSubstitutedUnrecorded()
@@ -745,7 +753,8 @@ inline std::string expandNestedKeywords(const std::string& raw, bool directives)
 // `refuseRepeatsIn`, the file's name (fvSchemes, fvSolution), refuses a reference OpenFOAM resolves otherwise: to an
 // entry written twice, written after it, in another instance of a repeated block, or in no dictionary open there, a
 // path `$a/b`, a dotted or parent-relative name, a value where a keyword needs a dictionary.
-inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string())
+inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string(),
+                                       bool controlDict = false)
 {
     // 1. strip comments; a `//` in a string is no comment (ISstream.C:909-990)
     std::string raw;
@@ -771,8 +780,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         }
         else raw += rawIn[i++];
     }
-    // fvSchemes and fvSolution: a directive and its word are no entry, the entry after them is
-    const bool directives = !refuseRepeatsIn.empty() && !dictDirectiveSwallows();
+    // fvSchemes, fvSolution and controlDict: a directive and its word are no entry, the entry after them is
+    const bool directives = refuseRepeatsIn.empty() ? controlDict && !dictControlDirectiveSwallows()
+                                                    : !dictDirectiveSwallows();
     raw = expandNestedKeywords(raw, directives);
     // 2. tokenize with { } ; as separate tokens (parens stay inside their token, e.g. div(phi,U)); `#{ ... #}` is one, a
     // verbatim string to its first `#}` (ISstream.C:181-215)
@@ -910,8 +920,8 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
             ++i;
             continue;
         }
-        // a directive and its word, or its list `( ... )`, are no entry; the entry after them is (fvSchemes, fvSolution)
-        const int nargs = refuseRepeatsIn.empty() || dictDirectiveSwallows() ? -1 : directiveArgCount(tk);
+        // a directive and its word, or its list `( ... )`, are no entry; the entry after them is
+        const int nargs = directives ? directiveArgCount(tk) : -1;
         if (nargs >= 0)
         {
             ++i;

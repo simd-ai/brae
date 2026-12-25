@@ -986,7 +986,7 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
-    if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string());
+    if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string(), control);
     // one entry per keyword, as OpenFOAM's dictionary holds them
     if (fv) txt = resolveDictEntries(txt, path, included);
     if (control) txt = resolveControlDictEntries(txt, path, included);

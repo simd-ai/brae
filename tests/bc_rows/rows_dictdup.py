@@ -200,8 +200,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   controlDict-scopedKeyword  `"/deltaT" 1;` and `"./deltaT" 1;` after deltaT 2 with no directive beside them; before:
                             an unquoted `deltaT/x 2;` before deltaT (a guard). Wrong: deltaT 2. unquotedAfter: `deltaT/x
                             2;` after deltaT, reference: `$deltaT` after `"/deltaT" 1;`, refused by name
-  controlDict-refusalNarrowed  a `$` after a #remove naming an entry still there (removeOther, removeLater) or inside a
-                            string (string), and `${{ expr }}` read or unread (inline, inlineReference, inlineUnread): read as
+  controlDict-refusalNarrowed  a `$` after a #remove naming an entry still there (removeOther, removeLater), or naming
+                            one written after a directive's word (removeSwallow, mergeSwallow), or inside a string
+                            (string), and `${{ expr }}` read or unread (inline, inlineReference, inlineUnread): read as
                             OpenFOAM does. Wrong: deltaT 2. removed, removedPattern: `$_x` after a #remove naming it,
                             where OpenFOAM stops, refused by name
   controlDict-executableBlock  lumpedPointMotion's `${_${FOAM_EXECUTABLE}};` and `#remove` in controlDict, the `_<solver>`
@@ -259,7 +260,8 @@ entryDirective's inline) are refused; BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE=1 le
 dispatch's read, and controlDict-executableBlock is refused; BRAE_CONTROL_DICT_SLASH_KEY_FLAT=1 reads an unquoted `a/b`
 as one word, and slashKeyword goes red; BRAE_CONTROL_DICT_COMMENT_IN_STRING=1 takes a `//` in a string for a comment,
 and commentInString goes red; BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 reads a field file's repeats and directives as
-they stand, and entryRepeat's refusals read on.
+they stand, and entryRepeat's refusals read on; BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS=1 reads a controlDict
+directive's word and the entry after it as one for `$name`, and refusalNarrowed's swallow arms go red.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -1014,7 +1016,9 @@ def b_control_scoped(fx, base):
 
 def b_control_narrowed(fx, base):
     """controlDict forms read as OpenFOAM reads them: removeOther, a `$` after a #remove naming an entry still there;
-    removeLater, a `$_x` after `#remove _a` and before `#remove _x`, read before _x is taken; string, one inside a string; inline, inlineReference: `${{ expr }}` evaluated where its entry is read (evalEntry.C:
+    removeLater, a `$_x` after `#remove _a` and before `#remove _x`, read before _x is taken; removeSwallow,
+    mergeSwallow: `_d 1;` after `#remove _x` or `#inputMode merge`, an entry of its own (removeEntry.C:60, inputMode.C:
+    119) that replaces `_d 2;` before `$_d` reads it; string, one inside a string; inline, inlineReference: `${{ expr }}` evaluated where its entry is read (evalEntry.C:
     88-105), and inlineUnread, in an entry no solver reads. Wrong: deltaT 2. Refused by name: removed, removedPattern, a
     `$` naming an entry a #remove before it took away, where OpenFOAM stops (removeEntry.C:54-87, primitiveEntry.C:
     139-167; blockMesh: "Illegal dictionary entry or environment variable name _x"), written after meshing"""
@@ -1023,6 +1027,9 @@ def b_control_narrowed(fx, base):
     return [system_arm('removeOther', 'U', at('_d 1;\n_x 1;\n#remove _x;\ndeltaT $_d;\n'), {'controlDict': wrong}),
             system_arm('removeLater', 'U', at('_a 1;\n#remove _a\n_x 1;\ndeltaT $_x;\n#remove _x\n'),
                        {'controlDict': wrong}),
+            system_arm('removeSwallow', 'U', at('_d 2;\n_x 1;\n#remove _x\n_d 1;\ndeltaT $_d;\n'),
+                       {'controlDict': wrong}),
+            system_arm('mergeSwallow', 'U', at('_d 2;\n#inputMode merge\n_d 1;\ndeltaT $_d;\n'), {'controlDict': wrong}),
             system_arm('string', 'U', at('_x 1;\n#remove _x\ndeltaT 1;\n_s "$_x/a";\n'), {'controlDict': wrong}),
             system_arm('inline', 'U', at('deltaT ${{ 3 - 2 }};\n'), {'controlDict': wrong}),
             system_arm('inlineReference', 'U', at('_d 0.5;\ndeltaT ${{ 2*$_d }};\n'), {'controlDict': wrong}),
