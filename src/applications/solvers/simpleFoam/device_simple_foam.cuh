@@ -2424,7 +2424,11 @@ private:
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
     std::vector<THeatAdditionPatch>  tHeat_;
-    void updateTHeatAddition(const std::vector<scalar>& tFixKept);
+    // at the expressions' point, or (afterThermal) after updateThermalPatches when a thermal outlet comes first
+    void updateTHeatAddition(const std::vector<scalar>& tFixKept, bool afterThermal = false);
+    std::vector<scalar>              tHeatFresh_;   // T_b as this pass has updated it, per boundary face
+    std::vector<scalar>              tHeatHeld_;    // T_b as the last thermo.correct() left it
+    bool                             tHeatPending_ = false;
     // he_b = HE(p_b, T_b) and T_b on the fixed-value faces [off, off + Tw.size()) (fixedEnergyFvPatchScalarField.C:105-109)
     void setFixedPatchT(
         std::size_t off,
