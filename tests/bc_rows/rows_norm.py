@@ -3,7 +3,8 @@
 (:246-264), so the entry's `tolerance`, the initial residual a solve reports and PIMPLE's residualControl all read the
 unscaled sum of |b - A psi|. A name outside the three stops at the field's first solve (Enum.C:258-262).
 
-Every arm writes `norm none` on one field's own entry; its wrong form is the same entry without it. The smoothSolver
+Every arm writes `norm none` on one field's own entry; its wrong form is the same entry without it (FORMS' arms add
+`norm default` and `norm L1_scaled`, each against `norm none`). The smoothSolver
 fields solve loosely, which both codes do in OpenFOAM's sweep order on the fixture's 640 cells; p, solved by GAMG in
 OpenFOAM and AMG-PCG in brae, acts through what the norm decides beside the solve: a tolerance under which the unscaled
 residual never asks for an iteration, or PIMPLE's outer residualControl.
@@ -15,8 +16,6 @@ residual never asks for an iteration, or PIMPLE's outer residualControl.
   solverNorm-pFinal     (pimpleFoam) pFinal's entry, unsolved over 6 steps
   solverNorm-kEpsilon   epsilon's entry, on the kEpsilon fixture
   solverNorm-LM         (kOmegaSSTLM) ReThetat's and gammaInt's entries, 3 steps
-  solverNorm-unknown    `norm bogus` on U, p and k: OpenFOAM stops at the field's solve, `Lookup:norm enumeration bogus is
-                        not in enumeration`
   solverNorm-outer      (pimpleFoam) k's and omega's (epsilon's) base entries over two outer correctors, the turbulence
                         corrected on each
   solverNorm-residualControlU
@@ -26,6 +25,14 @@ residual never asks for an iteration, or PIMPLE's outer residualControl.
                         nuTilda's entry (nuTildaFinal on pimpleFoam), sigmaFinal's and sigma's over two outer
                         correctors, the scalarTransport object's s, and pcorrFinal on the moving channel at a tolerance
                         its unscaled initial residual is under at every solve
+  solverNorm-LM-outer, -SpalartAllmaras-outer
+                        (pimpleFoam) ReThetat's, gammaInt's and nuTilda's base entries over two outer correctors, the
+                        model corrected on each, under `norm none`, `default` and `L1_scaled`
+  solverNorm-pcorr-iterating, -pcorr-nonOrth
+                        (pimpleFoam) pcorrFinal, and pcorr's base entry under nNonOrthogonalCorrectors 1, on the moving
+                        channel on PCG with the diagonal preconditioner, solved loosely under each of the three words.
+                        PCG-diagonal is the recurrence brae runs for pcorr whatever the entry names; OpenFOAM's GAMG at
+                        pcorrFinal's tolerance 0.1 stops at another iterate, 1.3e-4 of U from its own PCG-diagonal
   solverNorm-unknown    `norm bogus` on U, p and k: OpenFOAM stops at the field's solve, `Lookup:norm enumeration bogus is
                         not in enumeration`; -diagonal: on rhoCentralFoam's rho, rhoU and rhoE, whose diagonalSolver reads
                         the entry's norm too
@@ -72,17 +79,27 @@ def pimple_edit(v, head):
     return v.replace(rows_lm.PIMPLE_ONE, head)
 
 
-def norm_arm(name, field, fx, entries, edit=None, base=None):
+def norm_arm(name, field, fx, entries, edit=None, base=None, norm=NONE, wrong_norm=''):
     """`entries` ((key, body) each, a body's %s where `norm none;` goes) beside the fixture's; wrong: without it"""
     v = base if base is not None else fixtures.solution(fx, None)
-    right = add_entries(v, [(k, b % NONE if '%s' in b else b) for k, b in entries])
-    wrong = add_entries(v, [(k, b % '' if '%s' in b else b) for k, b in entries])
+    right = add_entries(v, [(k, b % norm if '%s' in b else b) for k, b in entries])
+    wrong = add_entries(v, [(k, b % wrong_norm if '%s' in b else b) for k, b in entries])
     if edit:
         right, wrong = edit(right), edit(wrong)
     a = rows.arm(name, field, None, [], [])
     a['system'] = {'fvSolution': right}
     a['wrong_system'] = {'fvSolution': wrong}
     return a
+
+
+# each word lduMatrix::normTypesNames_ has (lduMatrix.C:51-56): `none` against the entry without it, `default` and
+# `L1_scaled` (one branch of normFactor, lduMatrixSolver.C:251-252) against `none`
+FORMS = (('none', NONE, ''), ('default', ' norm default;', NONE), ('L1_scaled', ' norm L1_scaled;', NONE))
+
+
+def norm_forms(name, field, fx, entries, edit=None, base=None):
+    """norm_arm under each of FORMS, `<name>_<word>`"""
+    return [norm_arm('%s_%s' % (name, w), field, fx, entries, edit, base, n, wn) for w, n, wn in FORMS]
 
 
 def loose(tol):
@@ -105,6 +122,12 @@ SIGMA_TOL = 1e-2
 S_TOL = 1e-3
 # pcorr's unscaled initial residual is at most 1.19e-2 over the row's 20 solves, its scaled one 1
 PCORR_TOL = 1e-1
+# on PCG-diagonal, `norm none` at 1e-3 takes 74-89 iterations at 15 of the 20 solves; the last 5 start under it
+PCORR_ITER = 1e-3
+PCORR_BASE = 1e-3
+PCORR_AFTER = 1e-2
+# ReThetat's base entry at 1e-1 tells `none` from the scaled form by 5.8e-5 on the 3 steps
+LM_OUTER = {'ReThetat': 1e-1, 'gammaInt': 1e-2}
 
 
 # the opt-in steady drivers, whose every solve divides by the normFactor: simpleFoamV2.cu and rhoSimpleFoamDriver*.cu
@@ -219,20 +242,37 @@ def scalar_field(inlet, walls, internal=None):
 SA_IN = 0.01   # nuTilda at the inlet and in the cells: about the kOmegaSST fixture's inlet nut
 
 
+SA_WALLS = [('nut', w, 'type nutUSpaldingWallFunction; value uniform 0;') for w in ('top', 'bottom')]
+
+
+def sa_extra(fx):
+    up = 'bounded Gauss upwind'
+    return {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties('SpalartAllmaras', '')},
+            'fields': {'nuTilda': scalar_field(SA_IN, 'type fixedValue; value uniform 0;')},
+            'system': {'fvSchemes': with_divs(fx, ['div(phi,nuTilda) ' + up])}}
+
+
 def b_norm_sa(fx, base):
     """Spalart-Allmaras' nuTilda (nuTildaFinal on pimpleFoam), its walls low-Re (nuTilda 0, nut by Spalding's law), with
     `norm none`. Wrong: the entry without it. Refused by name under BRAE_SIMPLEFOAM_V2"""
-    walls = [('nut', w, 'type nutUSpaldingWallFunction; value uniform 0;') for w in ('top', 'bottom')]
     if fx['transient']:
         name, entries = 'nuTildaFinal', [('nuTilda', SMOOTH + ' ' + fixtures.TIGHT), ('nuTildaFinal', loose(SA_TOL))]
     else:
         name, entries = 'nuTilda', [('nuTilda', loose(SA_TOL))]
     a = opt_in(fx, norm_arm(name, 'nuTilda', fx, entries), 'nuTilda')
-    a['edits'] = walls
-    up = 'bounded Gauss upwind'
-    return [a], {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties('SpalartAllmaras', '')},
-                 'fields': {'nuTilda': scalar_field(SA_IN, 'type fixedValue; value uniform 0;')},
-                 'system': {'fvSchemes': with_divs(fx, ['div(phi,nuTilda) ' + up])}}
+    a['edits'] = list(SA_WALLS)
+    return [a], sa_extra(fx)
+
+
+def b_norm_sa_outer(fx, base):
+    """(pimpleFoam) Spalart-Allmaras over two outer correctors with the model corrected on each (turbOnFinalIterOnly
+    false): the first solves nuTilda on its base entry (fvMatrix.C:1536-1541), under `norm none`, `default` and
+    `L1_scaled`, nuTildaFinal loose without a norm. Wrong: none's, the entry without it; the others', `norm none`"""
+    arms = norm_forms('nuTilda_outer', 'nuTilda', fx, [('nuTilda', loose(SA_TOL)), ('nuTildaFinal', loose(SA_TOL) % '')],
+                      rows_lm.two_outer)
+    for a in arms:
+        a['edits'] = list(SA_WALLS)
+    return arms, sa_extra(fx)
 
 
 MAXWELL = 'simulationType laminar;\nlaminar { model Maxwell; printCoeffs off; nuM 0.002; lambda 0.03; }\n'
@@ -292,6 +332,66 @@ def b_norm_pcorr(fx, base):
     a['edits'] = list(arms[0]['edits'])
     a['system'] = dict(arms[0]['system'], fvSolution=a['system']['fvSolution'])
     return [a], extra
+
+
+def moving_channel(fx, base):
+    """the moving top wall's arm and extra (timeVaryingUniformFixedValue's channel) and its fvSolution"""
+    arms, extra = rows_point.b_time_varying_uniform_fixed_value(fx, base)
+    return arms[0], extra, fixtures.solution(fx, extra['solution'])
+
+
+def on_channel(arms, wall):
+    """each norm arm on the channel's moving wall, its fvSolution over the wall arm's system files"""
+    for a in arms:
+        a['edits'] = list(wall['edits'])
+        a['wrong_system'] = dict(wall['system'], fvSolution=a['wrong_system']['fvSolution'])
+        a['system'] = dict(wall['system'], fvSolution=a['system']['fvSolution'])
+    return arms
+
+
+def pcg_diagonal(tol):
+    """PCG with the diagonal preconditioner (PCG.C, diagonalPreconditioner.C): the recurrence brae runs for pcorr"""
+    return 'solver PCG; preconditioner diagonal; tolerance %g; relTol 0; maxIter 1000;%%s' % tol
+
+
+def b_norm_pcorr_iterating(fx, base):
+    """pcorrFinal on the moving channel on PCG with the diagonal preconditioner, at a tolerance it iterates to under
+    `norm none`, `default` and `L1_scaled` (CorrectPhi.C:97-116). Wrong: none's, the entry without it; the others', `norm
+    none`"""
+    wall, extra, v = moving_channel(fx, base)
+    return on_channel(norm_forms('pcorrFinal', 'p', fx, [('pcorrFinal', pcg_diagonal(PCORR_ITER))], base=v), wall), extra
+
+
+def non_orth_one(v):
+    one = 'nNonOrthogonalCorrectors 0;'
+    if v.count(one) != 1:
+        raise SystemExit('rows_norm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(one), one))
+    return v.replace(one, 'nNonOrthogonalCorrectors 1;')
+
+
+def b_norm_pcorr_base(fx, base):
+    """pcorr's base entry on the moving channel under nNonOrthogonalCorrectors 1: CorrectPhi's first pass solves on
+    pcorr, its last on pcorrFinal (pcorr.select(finalNonOrthogonalIter()), CorrectPhi.C:108-110), both on PCG with the
+    diagonal preconditioner, pcorr under `norm none`, `default` and `L1_scaled`, pcorrFinal loose without a norm.
+    Wrong: none's, the entry without it; the others', `norm none`"""
+    wall, extra, v = moving_channel(fx, base)
+    entries = [('pcorr', pcg_diagonal(PCORR_BASE)), ('pcorrFinal', pcg_diagonal(PCORR_AFTER) % '')]
+    return on_channel(norm_forms('pcorr', 'p', fx, entries, non_orth_one, base=v), wall), extra
+
+
+def b_norm_lm_outer(fx, base):
+    """(pimpleFoam) kOmegaSSTLM over two outer correctors with the model corrected on each (turbOnFinalIterOnly false):
+    the first solves ReThetat and gammaInt on their base entries (fvMatrix.C:1536-1541), each under `norm none`,
+    `default` and `L1_scaled`, the Final entries loose without a norm. Wrong: none's, the entry without it; the others',
+    `norm none`"""
+    v = rows_lm.lm_system(fx)['fvSolution']
+    arms = []
+    for f in ('ReThetat', 'gammaInt'):
+        for a in norm_forms(f + '_outer', f, fx, [(f, loose(LM_OUTER[f])), (f + 'Final', loose(LM_OUTER[f]) % '')],
+                            rows_lm.two_outer, base=v):
+            a['internal'] = {'gammaInt': 'uniform 0.5'}
+            arms.append(a)
+    return arms
 
 
 def b_norm_unknown(fx, base):
@@ -371,7 +471,7 @@ def b_norm_refused_ke(fx, base):
 
 def b_norm_unknown_diagonal(fx, base):
     """`norm bogus` on rho, rhoU and rhoE: diagonalSolver's base reads the entry's norm (lduMatrixSolver.C:187,203), so
-    OpenFOAM stops at the field's first solve (rhoCentralFoam.C:224-231)"""
+    OpenFOAM stops at the field's first solve (rhoCentralFoam.C:224, 227, 257-262)"""
     v = fixtures.solution(fx, None)
     arms = []
     for f in ('rho', 'rhoU', 'rhoE'):
@@ -465,4 +565,8 @@ TYPES = {
     'solverNorm-Maxwell': ('lam', b_norm_maxwell, 'pimpleFoam', False),
     'solverNorm-scalarTransport': ('ras', b_norm_tracer, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'solverNorm-pcorr': ('lam', b_norm_pcorr, 'pimpleFoam', False),
+    'solverNorm-pcorr-iterating': ('lam', b_norm_pcorr_iterating, 'pimpleFoam', False),
+    'solverNorm-pcorr-nonOrth': ('lam', b_norm_pcorr_base, 'pimpleFoam', False),
+    'solverNorm-LM-outer': ('ras', rows_lm.steps(rows_lm.under_lm(b_norm_lm_outer), 3), 'pimpleFoam', False),
+    'solverNorm-SpalartAllmaras-outer': ('ras', b_norm_sa_outer, 'pimpleFoam', False),
 }
