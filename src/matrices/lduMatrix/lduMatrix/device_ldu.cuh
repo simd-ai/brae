@@ -99,10 +99,12 @@ struct DeviceLduMatrix
     DeviceBuffer<label>  owner, nei;
     DeviceBuffer<label>  ownerStart, losort, losortStart;
     unsigned long long addressingId = 0;                // stamped by buildDeviceLdu
+    // ONE OFF-DIAGONAL: a symmetric matrix whose holder keeps no lower; every reader is handed upper as the lower, the same bits
+    bool lowerIsUpper = false;
 
     DeviceLduView view() const
     {
-        DeviceLduView v{nCells, nFaces, diag.data(), upper.data(), lower.data(), owner.data(), nei.data(),
+        DeviceLduView v{nCells, nFaces, diag.data(), upper.data(), lowerIsUpper ? upper.data() : lower.data(), owner.data(), nei.data(),
                         ownerStart.data(), losort.data(), losortStart.data()};
         v.addressingId = addressingId;
         return v;

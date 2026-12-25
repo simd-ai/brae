@@ -305,8 +305,26 @@ struct CoarseDirect
     DeviceBuffer<scalar> probe;                                 // inverse: the check's two vectors' scratch
 };
 
+// WHAT A HIERARCHY'S BUILD LEAVES OFF THE DEVICE (buildAMG's lean form; a memory census of a 16.6 M-cell partition).
+//   faceRestrict  each level's faceRestrict and faceFlip, read on the device by nothing but the disk cache, the clone and their
+//                 comparison (the Galerkin reads the gather lists made from them on the host): 0.57 GiB on that partition
+//   symmetric     each level's galFaceFlipList, which only a fine matrix with two off-diagonals reads: every Galerkin of this
+//                 hierarchy is handed one (amgGalerkin refuses another), so no level takes a cLower
+//   coarseRows    a coarse grid that gets the double cycle's rows (BRAE_AMG_CSR64_BELOW) gets them from the host's build and keeps
+//                 no face addressing on the device, which nothing reads once its rows are made; the coarsest grid keeps its own
+//                 for its dense factorisation
+struct AMGBuildLean
+{
+    bool faceRestrict = false;
+    bool symmetric = false;
+    bool coarseRows = false;
+    bool any() const { return faceRestrict || symmetric || coarseRows; }
+};
+
 struct AMGData {
     int nFine = 0;
+    // what the build left off the device (AMGBuildLean); none for every hierarchy built the usual way
+    AMGBuildLean lean;
     std::vector<AMGLevel> level;                                // level[k]: grid k -> grid k+1 (+ grid k+1's matrix)
     std::vector<GridColoring> coloring;                         // coloring[g] for smoothed grid g (0=fine .. nLevels-1); GS only
     std::vector<DeviceBuffer<scalar>> vAx, vR, vX, vB, vD, vPc; // V-cycle scratch per grid (vD = Chebyshev dir; vPc = prolonged corr.)
@@ -368,6 +386,16 @@ struct AMGData {
     int csr64FineCells = 0;
     int csr64FineFaces = 0;
     bool csr64FineFilled = false;
+    // BRAE_MEMX_PRESS_FINE_SRC: the finest grid keeps no csr64Src; each row's walk of its faces fills it
+    bool csr64FineMerged = false;
+    // amgReleaseValues: the values are with the pool, and the sizes to take them again at, in amgForEachValue's order
+    bool valuesReleased = false;
+    std::vector<std::size_t> releasedSizes;
+    // A CALLER'S CHOICE (coarseUpperTransient): a coarse grid whose products the double cycle takes from its rows (and the
+    // coarsest, when its dense factorisation solves it) reads its cUpper only inside amgGalerkin -- the next grid's Galerkin, its
+    // own rows' gather, the factorisation -- so amgGalerkin hands it back at its end and takes it again at its start. For the direct
+    // double weighted-Jacobi cycle with no coupled pair; refused by name otherwise. A grid of face-form products keeps its own
+    bool coarseUpperTransient = false;
     std::unique_ptr<AMGGraphCache> gcache;                      // cached V-cycle graph (capture once, replay)
     std::unique_ptr<AMGGraphCache> gcacheF;                     // cached FP32 V-cycle graph (#7 mixed precision)
     std::unique_ptr<PCGGraphCache> pcgCache;                    // cached device-resident PCG WHILE-body graph (#6); per-solver lifetime
@@ -392,6 +420,17 @@ struct AMGData {
 // another not (interFoam's pcorr against its p_rgh) says so here.
 AMGData buildAMG(const std::vector<label>& fineOwner, const std::vector<label>& fineNei,
                  const std::vector<scalar>& faceWeights, int nFine, const bool* smoothedAggregation = nullptr);
+// The same hierarchy with less of its build kept on the device (AMGData::lean), for a caller that cycles it in double precision
+// with the injection Galerkin and never caches, clones or compares it; the same numbers from every grid. Refused for a smoothed
+// hierarchy. The parts a lean hierarchy lacks are refused by name where they would be read (writeAMGCache, cloneAMG,
+// firstAMGDifference, amgGalerkin with two off-diagonals, amgCastFP32)
+AMGData buildAMG(
+    const std::vector<label>& fineOwner,
+    const std::vector<label>& fineNei,
+    const std::vector<scalar>& faceWeights,
+    int nFine,
+    const bool* smoothedAggregation,
+    const AMGBuildLean& lean);
 // The plain hierarchy's pairwise passes a level for a fine grid of `nFine` cells: BRAE_AMG_MERGE where set, else
 // one -- or two at `cellsOrFewer` cells or fewer once a solver has asked for the small-mesh rule (device_amg.cu).
 void amgMergeSmallMeshes(int cellsOrFewer);
@@ -453,6 +492,14 @@ AMGData buildOrLoadAMG(const std::vector<label>& fineOwner, const std::vector<la
 // Galerkin: rebuild the coarse matrix coefficients from the current fine matrix (diag/upper/lower).
 void amgGalerkin(AMGData& A, const DeviceBuffer<scalar>& fineDiag, const DeviceBuffer<scalar>& fineUpper,
                  const DeviceBuffer<scalar>& fineLower);
+// The same from the fine coefficients wherever they are on this GPU (nFineFaces upper and lower values; upper == lower hands one
+// off-diagonal): for a caller that keeps no copy of its own
+void amgGalerkin(
+    AMGData& A,
+    const scalar* fineDiag,
+    const scalar* fineUpper,
+    const scalar* fineLower,
+    int nFineFaces);
 
 // THE SAME MATRIX AGAIN. In a PISO loop every corrector after the first of a step solves the first one's
 // matrix, bit for bit: rAU and the mesh have not changed, only the source has. MEASURED 2026-10-06 by
@@ -581,6 +628,50 @@ std::size_t amgReleaseUnreadScratch(AMGData& amg);
 // capture baked, as a captured amulKernel would, so a graph keyed wrongly reads stale coefficients in either form
 bool amgPrepareFineCsr64(AMGData& amg, const DeviceLduView& A);
 void amgFillFineCsr64(AMGData& amg, const DeviceLduView& A);
+// THE ROWS FROM THE HOST'S ADDRESSING, for a matrix that keeps no face addressing on the device (A's owner, nei and losort may be
+// null; its ownerStart is the rows' key, as amgPrepareFineCsr64's): the same rows as amgPrepareFineCsr64 makes from the device, and,
+// given the coefficients, their values gathered on the host, the same doubles. Throws where amgPrepareFineCsr64 would keep
+// amulKernel (BRAE_AMG_FINE_CSR=0, a coupled pair, no faces, rows of another size held): such a matrix has no amulKernel to keep
+void amgPrepareFineCsr64Host(
+    AMGData& amg,
+    const DeviceLduView& A,
+    const std::vector<label>& owner,
+    const std::vector<label>& nei,
+    const std::vector<scalar>* upper,
+    const std::vector<scalar>* lower);
+// amgFillFineCsr64 from the coefficients wherever they are on this GPU, for a matrix that keeps none of its own: one launch
+void amgFillFineCsr64From(
+    AMGData& amg,
+    const DeviceLduView& A,
+    const scalar* upper,
+    const scalar* lower);
+// THE RESIDUAL IN PLACE (device_amg_vcycle.cu): every grid's vR released, the direct double cycle then forming each grid's residual
+// in vAx (b - A x, the same expression) and restricting it from there; vAx is next written by the post-smooth's product. The bytes
+// handed back, 0 (nothing released) where a form in force reads vR or vAx after the restriction: the scaled coarse correction, the
+// Chebyshev spectrum estimate, the fused level products, the single-precision cycle
+std::size_t amgReleaseResidualScratch(AMGData& amg);
+// THE VALUES BETWEEN TWO SYSTEMS (device_amg_vcycle.cu), for a caller that, for every system, takes them again (amgTakeValues), runs
+// amgGalerkin and fills the finest rows before any cycle, and keys any graph it captures on amgValueKey: every coarse grid's matrix
+// (cDiag, cUpper, cLower), every grid's rows' values (csr64Val) and every grid's V-cycle work vectors (vAx, vR, vX, vB, vD, vPc), each
+// written whole before it is read in every system, handed back to the pool. The structure (maps, gather lists, rows, addressing) and
+// the coarsest grid's factorisation stay. The bytes handed back. Until amgTakeValues, amgGalerkin, amgVCycleApply and the rows' fills
+// refuse the hierarchy by name
+std::size_t amgReleaseValues(AMGData& amg);
+// whether amgReleaseValues takes this hierarchy (it refuses the forms named above): asked before any value is handed back
+bool amgValuesReleasable(const AMGData& amg);
+// the same buffers at the sizes they were handed back at; what they hold is undefined until the refresh writes it
+void amgTakeValues(AMGData& amg);
+// the cycle the environment asks for is the direct weighted-Jacobi one: no Gauss-Seidel, two-stage Gauss-Seidel, Chebyshev
+// smoother or smoothed aggregation (BRAE_AMG_GS, BRAE_AMG_TSGS, BRAE_CHEBYSHEV, BRAE_AMG_SA)
+bool amgJacobiCycle();
+// the finest grid's row layout serves the products where a view can have it (BRAE_AMG_FINE_CSR unset or not 0)
+bool amgFineRowsOn();
+// some coarse grid can get the double cycle's row layout (BRAE_AMG_CSR64_BELOW above 0); at 0 a lean hierarchy has no coarse rows to make
+bool amgCoarseRowsOn();
+// the device addresses of those buffers, appended to `key` in a fixed order, for a captured graph that reads them
+void amgValueKey(
+    const AMGData& amg,
+    std::vector<const void*>& key);
 
 // FUSED LEVEL PRODUCTS in the double weighted-Jacobi cycle (device_amg_vcycle.cu), set by a caller before it captures a cycle:
 // 0 off (the default, and every caller's here), 1 on (the same arithmetic, the product's row sum not written out), 2 the CONTROL,

@@ -45,6 +45,20 @@ void ensureSpectrum(AMGData& amg, const DeviceLduView& A);
 // The double cycle's row layout on its small grids (AMGData::csr64Row): built at the first call, its values gathered at every
 // call. amgGalerkin's last act: the one point where the coarse matrices change and outside every captured cycle.
 void amgGatherCsr64(AMGData& amg);
+// BRAE_AMG_CSR64_BELOW (0: no coarse grid has rows), read once
+int amgCsr64BelowCells();
+// One grid's rows in amulKernel's order (owner faces first under BRAE_CONTROL_AMG_CSR64_ORDER) from its addressing on the host, and
+// where each value comes from (f: upper[f], -(f+1): lower[f]); what amgGatherCsr64 and amgGatherFineCsr64 make from the device's
+void amgRows64OnHost(
+    int nCells,
+    const std::vector<label>& ownerStart,
+    const std::vector<label>& losortStart,
+    const std::vector<label>& losort,
+    const std::vector<label>& nei,
+    const std::vector<label>& owner,
+    std::vector<label>& row,
+    std::vector<label>& col,
+    std::vector<label>& src);
 void gsSweep(const DeviceLduView& A, const DeviceBuffer<scalar>& b, DeviceBuffer<scalar>& x,
              const GridColoring& gc, bool forward);
 void chebyshevSmooth(const DeviceLduView& A, const DeviceBuffer<scalar>& b, DeviceBuffer<scalar>& x,
