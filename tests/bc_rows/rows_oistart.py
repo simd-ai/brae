@@ -41,6 +41,12 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       outletValue, the default path was 1.2e-02 and 5.4e-03 from OpenFOAM at step 20; from the stored
                       value 3.0e-13 and 6.3e-13. The OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) refuses
                       outletInlet on T by name
+  outletInlet-TInflow (rhoSimpleFoam) the channel's flow reversed, every outlet face inflow; T's outlet outletInlet,
+                      outletValue 350, no `value`. On inflow the EEqn's Tw.evaluate() gives the pre-solve cell and
+                      thermo.correct() keeps it until the next EEqn (mixedEnergyFvPatchScalarField.C:118,
+                      heRhoThermo.C:112). Wrong: zeroGradient, T_b from the solved energy. Refused by name under the mirror
+  outletInlet-TInflowStart  the same with `value` 200: the stored start on inflow faces, then the lag. Wrong: `value`
+                      at the outletValue. Refused by name under the mirror
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
@@ -145,6 +151,30 @@ def b_t_start(fx, base):
     return arms
 
 
+def reversed_flow(fx, a):
+    """the arm with the channel's flow reversed, the cells too, so every outlet face is inflow"""
+    rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
+    a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
+    a['internal'] = {'U': rev}
+    a['refused_under'] = (MIRROR, r"createFields cannot derive he's boundary condition from T's 'outletInlet'",
+                          ('1', 'cpu', 'cuda', '2'))
+    return a
+
+
+def b_t_inflow(fx, base):
+    """T's outlet outletInlet at 350 with every face inflow, no `value`. Wrong: zeroGradient"""
+    oi = 'type outletInlet; outletValue uniform 350;'
+    return [reversed_flow(fx, rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', oi)],
+                                       [('T', 'outlet', 'type zeroGradient;')]))]
+
+
+def b_t_inflow_start(fx, base):
+    """T's outlet outletInlet at 350 with every face inflow, `value` 200. Wrong: `value` at the outletValue"""
+    oi = 'type outletInlet; outletValue uniform 350;'
+    return [reversed_flow(fx, rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', oi + ' value uniform 200;')],
+                                       [('T', 'outlet', oi + ' value uniform 350;')]))]
+
+
 def under(model, builder):
     def b(fx, base):
         return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
@@ -161,6 +191,8 @@ TYPES = {
     'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'outletInlet-kFar': ('ras', b_k_far, 'simpleFoam rhoSimpleFoam interFoam', False),
     'outletInlet-TStart': ('ras', b_t_start, 'rhoSimpleFoam', False),
+    'outletInlet-TInflow': ('ras', b_t_inflow, 'rhoSimpleFoam', False),
+    'outletInlet-TInflowStart': ('ras', b_t_inflow_start, 'rhoSimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),

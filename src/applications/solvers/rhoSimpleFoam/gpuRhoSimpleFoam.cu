@@ -1373,7 +1373,7 @@ int main(int argc, char** argv)
         // he of the file's T on T's held patches (startHeldFromValue above), on the device boundary's layout, converted as
         // the energy boundary's reference values are
         std::vector<label> heldTIdx;
-        std::vector<scalar> heldHe;
+        std::vector<scalar> heldHe, heldT;
         {
             DeviceBoundary dbTv = buildDeviceBoundary(T, fvp, g);
             std::vector<scalar> tv = dbTv.refValue.host();
@@ -1429,6 +1429,7 @@ int main(int argc, char** argv)
                 for (const label j : heldTIdx)
                 {
                     heldHe.push_back(hv[static_cast<std::size_t>(j)]);
+                    heldT.push_back(tv[static_cast<std::size_t>(j)]);
                 }
             }
         }
@@ -1478,7 +1479,7 @@ int main(int argc, char** argv)
         solver.setCompressible(tc, rc, std::move(dbHe));
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
         solver.setTotalPressureThermoRho(DeviceSimpleSolver::collectTotalPressureThermoRho(pFd, fvp));
-        solver.holdEnergyStart(heldTIdx, heldHe);
+        solver.holdEnergyStart(heldTIdx, heldHe, heldT);
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
         // boundary arrays, which run over the non-coupled patches in mesh order (buildDeviceBoundary)

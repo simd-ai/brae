@@ -3832,6 +3832,7 @@ SimplecSnGrad simplecSnGrad(
         // Same three steps the outer iteration runs, in the same order, so this is OF's validate() with
         // the state OF has at that point -- not a special startup path that could drift from the real one.
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
+        holdLiquidTStart(TBnd_);
         {
             // the thermo's constructor's rho_b, on p's patch values as read (pBoundaryHeld)
             DeviceBuffer<scalar> pbHeld;
@@ -5403,6 +5404,22 @@ SimplecSnGrad simplecSnGrad(
         TBnd[i] = Tcell[faceCell[i]];
     }
 
+    // CONTROL BRAE_CONTROL_RHO_T_OUTLETINLET_POST_SOLVE=1: outletInlet T's patch value from the solved energy
+    bool outletInletTPostSolve()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_T_OUTLETINLET_POST_SOLVE") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_T_OUTLETINLET_POST_SOLVE INJECTED: outletInlet T's patch value "
+                            "from the solved energy; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
     // psi_b/rho_b for a perfect gas: psi = 1/(R T) (perfectGas.H), over the boundary rho that weighted phiHbyA
     __global__ void psiOverRhoBoundaryK(
         int n,
@@ -5449,6 +5466,17 @@ SimplecSnGrad simplecSnGrad(
             TioHeld_.data(),
             TBnd.data());
         cudaCheck(cudaGetLastError(), "holdInletOutletT");
+        // ...and outletInlet T's: on inflow its Tw.evaluate() keeps the pre-solve cell until the next EEqn
+        // (mixedEnergyFvPatchScalarField.C:118, heRhoThermo.C:112); T_b from the solved energy was zeroGradient's
+        if (!outletInletTPostSolve() && dbHe_.oioMask.size() == TBnd.size())
+        {
+            takeMaskedK<<<nBlocks(n), TPB>>>(
+                n,
+                dbHe_.oioMask.data(),
+                TioHeld_.data(),
+                TBnd.data());
+            cudaCheck(cudaGetLastError(), "holdOutletInletT");
+        }
         // ...and a plain mixed T the same way: its Tw.evaluate() inside the same updateCoeffs blends refValue with the
         // PRE-solve cell (vf Tref + (1 - vf)(T_c + refGrad/deltaCoeffs)), and thermo keeps that until the next EEqn. TioHeld_
         // holds it there: deviceThermoTBoundary before the solve, which inletOutletTK leaves alone off the ioMask. MEASURED
@@ -15241,7 +15269,8 @@ SimplecSnGrad simplecSnGrad(
     // from the start: nothing reads them before that assembly
     void DeviceSimpleSolver::holdEnergyStart(
         const std::vector<label>& idx,
-        const std::vector<scalar>& heHeld)
+        const std::vector<scalar>& heHeld,
+        const std::vector<scalar>& THeld)
     {
         if (idx.empty())
         {
@@ -15267,6 +15296,44 @@ SimplecSnGrad simplecSnGrad(
         dbHe_.ioStored.copyFrom(st);
         dbHe_.ioFresh.copyFrom(fr);
         heldEnergyIdx_ = idx;
+        // the liquid takes T_b = TFix on a fixed-type face (TBoundaryLiquidK), where inletOutlet and outletInlet T keep
+        // their stored value until the first EEqn's evaluate (heRhoThermo.C:112): those faces take THeld until then
+        if (tc_.model == ThermoModel::liquidH2O && THeld.size() == idx.size() && TFixMask_.size() == n)
+        {
+            const std::vector<label> fix = TFixMask_.host();
+            std::vector<label> m(n, 0);
+            std::vector<scalar> t(n, 0);
+            for (std::size_t i = 0; i < idx.size(); ++i)
+            {
+                const std::size_t j = static_cast<std::size_t>(idx[i]);
+                m[j] = fix[j];
+                t[j] = THeld[i];
+            }
+            liquidTStartMask_.copyFrom(m);
+            liquidTStart_.copyFrom(t);
+        }
+    }
+
+    // CONTROL BRAE_CONTROL_RHO_LIQUID_T_START_FIXED=1: the liquid's inletOutlet and outletInlet T start at TFix
+    void DeviceSimpleSolver::holdLiquidTStart(DeviceBuffer<scalar>& TBnd) const
+    {
+        static const bool fixedStart = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_LIQUID_T_START_FIXED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_LIQUID_T_START_FIXED INJECTED: the liquid's inletOutlet and "
+                            "outletInlet T start at their fixed value; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        if (fixedStart || heldEnergyIdx_.empty() || liquidTStartMask_.size() != TBnd.size())
+        {
+            return;
+        }
+        const int n = static_cast<int>(TBnd.size());
+        takeMaskedK<<<nBlocks(n), TPB>>>(n, liquidTStartMask_.data(), liquidTStart_.data(), TBnd.data());
+        cudaCheck(cudaGetLastError(), "holdLiquidTStart");
     }
 
     void DeviceSimpleSolver::setHeldEnergyFresh(label fresh)
@@ -17150,6 +17217,7 @@ SimplecSnGrad simplecSnGrad(
         static const bool turbThermoState = std::getenv("BRAE_CONTROL_RHO_TURB_THERMO_STATE") != nullptr;
         const bool turbRegistered = ofUpdatePoints_ && !turbThermoState;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
+        holdLiquidTStart(TBnd_);
         if (tIoHold)
         {
             holdInletOutletT(TBnd_);
@@ -17346,6 +17414,19 @@ SimplecSnGrad simplecSnGrad(
                 haveInletValue ? TFixBnd_.data() : nullptr,
                 TioHeld_.data());
             cudaCheck(cudaGetLastError(), "inletOutletT");
+            // outletInlet's, its switch reversed (outletInletFvPatchField.C:124): bcType 1 is outflow, the outletValue
+            if (!outletInletTPostSolve())
+            {
+                inletOutletTK<<<nBlocks(dbHe_.n), TPB>>>(
+                    dbHe_.n,
+                    dbHe_.oioMask.data(),
+                    dbHe_.bcType.data(),
+                    dbHe_.faceCell.data(),
+                    th_.T.data(),
+                    haveInletValue ? TFixBnd_.data() : nullptr,
+                    TioHeld_.data());
+                cudaCheck(cudaGetLastError(), "outletInletT");
+            }
         }
         // the radiation fvOption (radiation.C:76-87): fv::option::addSup runs radiation_->correct() and then eqn += Sh, as
         // the EEqn's right-hand side is evaluated -- after he's patches were updated by the LHS's fvMatrix constructor. An
