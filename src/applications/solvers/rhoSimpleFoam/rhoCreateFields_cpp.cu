@@ -682,23 +682,24 @@ RhoSimpleFields createFields(
                 b.hasPatchExpr  = false;
                 b.patchExpr     = PatchExprSpec{};
             }
-            // CONTROL BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_UNREFUSED=1: outletInlet T not refused here
-            static const bool oiUnrefused = [] {
-                const bool c = std::getenv("BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_UNREFUSED") != nullptr;
+            // outletInlet is a mixed T, so he gets mixedEnergy as inletOutlet does (basicThermo.C:218-220). CONTROL
+            // BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_REFUSED=1: refused here, as before
+            static const bool oiRefused = [] {
+                const bool c = std::getenv("BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_REFUSED") != nullptr;
                 if (c)
                 {
-                    std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_UNREFUSED INJECTED: T's outletInlet "
-                                "is not refused; this run's numbers are deliberately wrong\n");
+                    std::printf("CONTROL BRAE_CONTROL_RHO_MIRROR_T_OUTLETINLET_REFUSED INJECTED: T's outletInlet "
+                                "is refused; this run's numbers are deliberately wrong\n");
                     std::fflush(stdout);
                 }
                 return c;
             }();
-            if (tb.type != "fixedValue" && tb.type != "zeroGradient" && tb.type != "inletOutlet"
-                && tb.type != "uniformFixedValue"
-                && tb.type != "fixedGradient" && tb.type != "mixed"
-                && tb.type != "calculated" && tb.type != "empty" && tb.type != "symmetry"
-                && tb.type != "symmetryPlane" && tb.type != "wedge" && tb.type != "slip"
-                && !(oiUnrefused && tb.type == "outletInlet"))
+            if ((tb.type != "fixedValue" && tb.type != "zeroGradient" && tb.type != "inletOutlet"
+                 && tb.type != "outletInlet" && tb.type != "uniformFixedValue"
+                 && tb.type != "fixedGradient" && tb.type != "mixed"
+                 && tb.type != "calculated" && tb.type != "empty" && tb.type != "symmetry"
+                 && tb.type != "symmetryPlane" && tb.type != "wedge" && tb.type != "slip")
+                || (oiRefused && tb.type == "outletInlet"))
                 throw std::runtime_error(
                     "brae: rhoSimpleFoam createFields cannot derive he's boundary condition from T's '"
                     + tb.type + "' on patch '" + tb.name + "'. OpenFOAM maps T's boundary conditions to "

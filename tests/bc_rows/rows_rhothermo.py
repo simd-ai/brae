@@ -30,11 +30,10 @@
                         built on the stored value (heThermo.C:79, heRhoThermo.C:112), where the liquid's fixed-type
                         faces took the inletValue or outletValue. Wrong: `value` 330. Not the forward flow: there
                         OpenFOAM's T is NaN by step 20 under outletInlet, and inletOutlet's start was 4.0e-07 from its
-                        wrong form. outletInlet refused by name under the mirror
+                        wrong form
   outletInlet-TInflowLiquid
                         gate: the same, outletInlet at 330 with no `value`: on inflow T_b is the pre-solve cell
-                        (mixedEnergyFvPatchScalarField.C:118), not the outletValue. Wrong: zeroGradient. Refused by
-                        name under the mirror
+                        (mixedEnergyFvPatchScalarField.C:118), not the outletValue. Wrong: zeroGradient
 
 rows.py reads TYPES here (unit_types).
 """
@@ -122,11 +121,7 @@ def b_negative_start_t_liquid(fx, base):
     return arms
 
 
-MIRROR_OI = ('BRAE_RHOSIMPLEFOAM_MIRROR', r"createFields cannot derive he's boundary condition from T's 'outletInlet'",
-             ('1', 'cpu', 'cuda', '2'))
-
-
-def liquid_arm(fx, name, cond, wrong, reverse=False, refused=None):
+def liquid_arm(fx, name, cond, wrong, reverse=False):
     """T's outlet under the liquid thermo, the flow reversed when asked so every outlet face is inflow"""
     a = rows.arm(name, 'T', 'outlet', [('T', 'outlet', cond)], [('T', 'outlet', wrong)])
     a['constant'] = {'thermophysicalProperties': LIQUID}
@@ -134,8 +129,6 @@ def liquid_arm(fx, name, cond, wrong, reverse=False, refused=None):
         rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
         a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
         a['internal'] = {'U': rev}
-    if refused:
-        a['refused_under'] = refused
     return a
 
 
@@ -148,14 +141,13 @@ def b_io_start_liquid(fx, base):
 def b_oi_start_liquid(fx, base):
     """outletInlet at 330 with every face inflow, starting at its `value` 320. Wrong: `value` 330"""
     oi = 'type outletInlet; outletValue uniform 330;'
-    return [liquid_arm(fx, 'T_outlet', oi + ' value uniform 320;', oi + ' value uniform 330;', reverse=True,
-                       refused=MIRROR_OI)]
+    return [liquid_arm(fx, 'T_outlet', oi + ' value uniform 320;', oi + ' value uniform 330;', reverse=True)]
 
 
 def b_oi_inflow_liquid(fx, base):
     """outletInlet at 330 with every face inflow, no `value`. Wrong: zeroGradient"""
-    return [liquid_arm(fx, 'T_outlet', 'type outletInlet; outletValue uniform 330;', 'type zeroGradient;', reverse=True,
-                       refused=MIRROR_OI)]
+    oi = 'type outletInlet; outletValue uniform 330;'
+    return [liquid_arm(fx, 'T_outlet', oi, 'type zeroGradient;', reverse=True)]
 
 
 TYPES = {

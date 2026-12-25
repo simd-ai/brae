@@ -39,14 +39,14 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       is constructed on that start (heThermo.C:79, heRhoThermo.C:102-142): rho and psi on the outlet
                       until the first energy assembly's switch. Wrong: `value` at the outletValue. Started at the
                       outletValue, the default path was 1.2e-02 and 5.4e-03 from OpenFOAM at step 20; from the stored
-                      value 3.0e-13 and 6.3e-13. The OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) refuses
-                      outletInlet on T by name
+                      value 3.0e-13 and 6.3e-13. The OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) gives he
+                      mixedEnergy there, as for inletOutlet
   outletInlet-TInflow (rhoSimpleFoam) the channel's flow reversed, every outlet face inflow; T's outlet outletInlet,
                       outletValue 350, no `value`. On inflow the EEqn's Tw.evaluate() gives the pre-solve cell and
                       thermo.correct() keeps it until the next EEqn (mixedEnergyFvPatchScalarField.C:118,
-                      heRhoThermo.C:112). Wrong: zeroGradient, T_b from the solved energy. Refused by name under the mirror
+                      heRhoThermo.C:112). Wrong: zeroGradient, T_b from the solved energy
   outletInlet-TInflowStart  the same with `value` 200: the stored start on inflow faces, then the lag. Wrong: `value`
-                      at the outletValue. Refused by name under the mirror
+                      at the outletValue
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
@@ -134,20 +134,14 @@ def b_k_far(fx, base):
             rows.arm('k_outlet_novalue', 'k', 'outlet', [('k', 'outlet', oi)], wrong)]
 
 
-MIRROR = 'BRAE_RHOSIMPLEFOAM_MIRROR'
-
-
 def b_t_start(fx, base):
     """T's outlet outletInlet at 300 with `value` 200, and at 200 with no `value`, so the cells'. Wrong: `value` at the
-    outletValue. Refused by name under BRAE_RHOSIMPLEFOAM_MIRROR"""
+    outletValue"""
     oi = 'type outletInlet; outletValue uniform %r;'
     arms = [rows.arm('T_outlet', 'T', 'outlet', [('T', 'outlet', oi % 300.0 + ' value uniform 200;')],
                      [('T', 'outlet', oi % 300.0 + ' value uniform 300;')]),
             rows.arm('T_outlet_novalue', 'T', 'outlet', [('T', 'outlet', oi % 200.0)],
                      [('T', 'outlet', oi % 200.0 + ' value uniform 200;')])]
-    for a in arms:
-        a['refused_under'] = (MIRROR, r"createFields cannot derive he's boundary condition from T's 'outletInlet'",
-                              ('1', 'cpu', 'cuda', '2'))
     return arms
 
 
@@ -156,8 +150,6 @@ def reversed_flow(fx, a):
     rev = 'uniform (%r 0 0)' % -rows.u_speed(fx)
     a['edits'] = [('U', 'inlet', 'type fixedValue; value %s;' % rev)] + a['edits']
     a['internal'] = {'U': rev}
-    a['refused_under'] = (MIRROR, r"createFields cannot derive he's boundary condition from T's 'outletInlet'",
-                          ('1', 'cpu', 'cuda', '2'))
     return a
 
 
