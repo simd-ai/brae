@@ -1,0 +1,95 @@
+# One measurement run on a rented x86-64 H100: builds brae and runs the smoke tier as gpu-smoke.yml does, then
+# records what passed, failed and was skipped, for comparison with the GB10 on the same tree. Runs only on
+# ci-pilot/* branches and only on a runner labelled brae-pilot. Not a gate: nothing is waived or loosened.
+name: x86-pilot
+
+on:
+  push:
+    branches: ['ci-pilot/**']
+
+permissions:
+  contents: read
+
+jobs:
+  x86-pilot:
+    name: x86-pilot
+    runs-on: [self-hosted, brae-pilot, X64]
+    timeout-minutes: 150
+    env:
+      OMPI_MCA_hwloc_base_binding_policy: none
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          { echo '### Machine'; echo '```'
+            uname -m; nproc; free -g | head -2; df -h / | tail -1
+            nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv,noheader
+            /usr/local/cuda/bin/nvcc --version | tail -1; cmake --version | head -1; gcc --version | head -1
+            mpirun --version | head -1; python3 -c 'import numpy, sys; print(sys.version.split()[0], numpy.__version__)'
+            grep -E '^(api|patch)=' /usr/lib/openfoam/openfoam2412/META-INFO/api-info
+            ls "$NVSHMEM_HOME/lib" | head -3
+            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          cp /etc/brae-ci-packages.txt /etc/brae-ci-python.txt "$RUNNER_TEMP/" || true
+
+      - name: Toolchain and GPU
+        run: |
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+          nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader
+
+      - name: Configure
+        run: cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Test (the smoke tier, as gpu-smoke.yml runs it)
+        continue-on-error: true      # a measurement: the result is recorded below, not waived
+        run: |
+          flock -E 75 -w 3600 /var/tmp/brae-gpu.lock python3 -u tools/ctest_cached.py --test-dir build \
+              --output-on-failure -j4 -L smoke -LE known-red
+
+      - name: Result
+        if: ${{ always() }}
+        run: |
+          f=$(ls build/Testing/*junit*.xml 2>/dev/null | head -1 || true)
+          python3 - "$f" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys, xml.etree.ElementTree as ET
+          if not sys.argv[1]:
+              print("no junit file"); sys.exit(0)
+          t = ET.parse(sys.argv[1]).getroot()
+          cases = t.iter("testcase")
+          res = {"passed": [], "failed": [], "skipped": []}
+          for c in cases:
+              k = "failed" if c.find("failure") is not None or c.find("error") is not None else \
+                  "skipped" if c.find("skipped") is not None else "passed"
+              res[k].append(c.get("name"))
+          print("### Smoke tier on x86-64 H100")
+          print(", ".join(f"{k}: {len(v)}" for k, v in res.items()))
+          for k in ("failed", "skipped"):
+              if res[k]:
+                  print(f"\n{k}:\n" + "\n".join(f"- {n}" for n in sorted(res[k])))
+          PY
+
+      - name: Rebuild with a warm compiler cache (measurement only; the runner container sets ccache up)
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          ccache -z > /dev/null
+          s=$(date +%s)
+          cmake --preset dev -B build-warm -DCMAKE_CUDA_ARCHITECTURES=native > /dev/null
+          cmake --build build-warm -j "$(nproc)" > /dev/null
+          { echo "### Warm-cache rebuild: $(( $(date +%s) - s )) s"; echo '```'; ccache -s; echo '```'; } \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: x86-pilot-record
+          path: |
+            build/Testing/*junit*.xml
+            build/Testing/Temporary/LastTest.log
+            ${{ runner.temp }}/brae-ci-packages.txt
+            ${{ runner.temp }}/brae-ci-python.txt
+          if-no-files-found: warn
