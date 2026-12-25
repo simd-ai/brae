@@ -1258,24 +1258,33 @@ InterFields buildInterFields(const std::string&          caseDir,
         // THE EXPLICIT HALF OF THE VISCOUS STRESS, fvc::div((rho*nuEff)*dev2(T(grad(U))))
         // (linearViscousStress.C:130), is a divergence OpenFOAM looks a scheme up for -- the entry every
         // tutorial writes as `div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;` -- then the block's default,
-        // then it stops. Both loops form it Gauss linear and never read the entry. Found here by what the
-        // key holds, `dev2(T(grad(U)))`, since the factor in front of it is the model's.
+        // then it stops. Both loops form it Gauss linear and never read the entry.
         {
-            const std::string stressKey = "dev2(T(grad(U)))";
             std::string scheme;
-            const std::size_t k = div.find(stressKey);
-            if (k != std::string::npos)
+            // CONTROL BRAE_CONTROL_SCHEME_INTER_STRESS_TEXT=1: the entry found by a text search for its key's tail, so a
+            // pattern is not, and the block's default is taken in its place
+            if (schemeControlOn("BRAE_CONTROL_SCHEME_INTER_STRESS_TEXT",
+                                "interFoam's viscous stress entry is found by a text search for dev2(T(grad(U)))"))
             {
-                const std::size_t keyEnd = div.find_first_of(" \t\n\r", k);
-                const std::size_t e = div.find(';', k);
-                if (keyEnd != std::string::npos && e != std::string::npos && keyEnd < e)
+                const std::size_t k = div.find("dev2(T(grad(U)))");
+                if (k != std::string::npos)
                 {
-                    scheme = div.substr(keyEnd, e - keyEnd);
+                    const std::size_t keyEnd = div.find_first_of(" \t\n\r", k);
+                    const std::size_t e = div.find(';', k);
+                    if (keyEnd != std::string::npos && e != std::string::npos && keyEnd < e)
+                    {
+                        scheme = div.substr(keyEnd, e - keyEnd);
+                    }
+                }
+                else
+                {
+                    scheme = entry("default", "");
                 }
             }
             else
             {
-                scheme = entry("default", "");
+                // the term's name (linearViscousStress.C:130 under the mixture's geometricOneField alpha), resolved
+                scheme = fvSchemeLookup(divStmts, "div(((rho*nuEff)*dev2(T(grad(U)))))").value;
             }
             std::vector<std::string> tok;
             {
