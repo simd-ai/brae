@@ -20,8 +20,7 @@
 #include <execinfo.h>
 #include <cstdlib>
 #include <cstdio>
-#include <cstring>      // BRAE_MEMX_ALLOC_*: the switches' values, the trace's phase names
-#include <unistd.h>     // BRAE_MEMX_ALLOC_TRACE: the file of a process with no rank
+#include <cstring>      // BRAE_MEMX_ALLOC_SPLIT_STRESS: the switch's value
 
 namespace brae {
 
@@ -108,8 +107,7 @@ public:
         }
         if (bytes <= base) return base;
         if (base < 1024) return base << 1;
-        // BRAE_MEMX_ALLOC_CLASSES=16|32|64 (memory study): that many classes an octave instead of eight
-        const std::size_t step = base >> octaveShift_;
+        const std::size_t step = base >> 3;
         const std::size_t over = bytes - base;
         if (short_) return base + (over/step)*step;
         return base + ((over + step - 1)/step)*step;
@@ -151,7 +149,7 @@ public:
                     idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(pick));
                     heldBytes_ -= got;
                     if (fit_) blockBytes_[p] = got;
-                    countTake(p, cls, got, bytes, true);
+                    countTake(p, cls, got, true);
                     return p;
                 }
             }
@@ -168,7 +166,7 @@ public:
         ++hist_[cls].second;
         if (stats_) mallocByPhase_[phase_] += want;
         if (fit_) blockBytes_[p] = want;
-        countTake(p, cls, want, bytes, false);
+        countTake(p, cls, want, false);
         return p;
     }
     void give(void* p, std::size_t bytes)
@@ -191,7 +189,7 @@ public:
                 blockBytes_.erase(b);
             }
         }
-        countGive(p, cls, block, bytes);
+        countGive(p, cls, block);
         if (enabled_ && bytes)
         {
             free_[cls].push_back(Idle{p, step_, block});
@@ -207,7 +205,6 @@ public:
     void phase(const char* name)
     {
         phase_ = name;
-        if (trace_) tracePhase(name);
         // a class's blocks alive when a phase begins count as that phase's too, though it takes none
         if (stats_)
         {
@@ -475,17 +472,6 @@ public:
         }
         std::fprintf(stderr, "[class] %s: the classes' most alive sum to %.3f GB, cudaMalloc %.3f GB, handed back %.3f GB\n",
                      when, most/1073741824.0, mallocBytes_/1073741824.0, back/1073741824.0);
-        // ...and what the buffers alive at the peak in use asked for: the classes' rounding, and what is left of it once
-        // each is counted in the whole pages cudaMalloc gives a large block (a memory study's figures)
-        std::fprintf(stderr, "[classreq] %s: at the peak in use, blocks %.3f GB, asked %.3f GB, asked in whole pages %.3f GB\n",
-                     when, peakLive_/1073741824.0, peakAsked_/1073741824.0, peakPages_/1073741824.0);
-        for (const auto& kv : v)
-        {
-            const ClassStat& c = kv.second;
-            if (kv.first < (std::size_t(1) << 20) || c.atPeak == 0) continue;
-            std::fprintf(stderr, "[classreq] %10.2f | %5zu at the peak | asked %10.2f MB | rounding %8.2f MB\n", kv.first/1048576.0,
-                         c.atPeak, c.atPeakAsked/1048576.0, (c.atPeak*kv.first - c.atPeakAsked)/1048576.0);
-        }
         // ...and, for the classes of 64 MiB of footprint or more, the most alive in each phase: the phases at the
         // class's most are where a release can lower it
         for (const auto& kv : v)
@@ -681,7 +667,7 @@ private:
                 wholeFree_.erase(slab);
                 heldBytes_ -= need;
                 ++stressFromEnd_;
-                countTake(mine, cls, need, bytes, true);
+                countTake(mine, cls, need, true);
                 return mine;
             }
             if (e.bytes > need)
@@ -697,7 +683,7 @@ private:
             mine.free = false;
             wholeFree_.erase(mine.slab);
             heldBytes_ -= need;
-            countTake(a, cls, need, bytes, true);
+            countTake(a, cls, need, true);
             return a;
         }
         char* p = static_cast<char*>(driverMalloc(need));
@@ -712,7 +698,7 @@ private:
         hist_[cls].first += need;
         ++hist_[cls].second;
         if (stats_) mallocByPhase_[phase_] += need;
-        countTake(p, cls, need, bytes, false);
+        countTake(p, cls, need, false);
         return p;
     }
     void giveExtent(
@@ -728,7 +714,7 @@ private:
         }
         const std::size_t block = it->second.bytes;
         char* slab = it->second.slab;
-        countGive(p, cls, block, bytes);
+        countGive(p, cls, block);
         it->second.free = true;
         heldBytes_ += block;
         // the next extent of the same slab, if free, joins this one
@@ -817,20 +803,15 @@ private:
         void* p,
         std::size_t cls,
         std::size_t block,
-        std::size_t asked,
         bool fromFreeList)
     {
-        if (trace_) traceTake(p, asked, block);
         if (!stats_) return;
         liveBytes_ += block;
-        liveAsked_ += asked;
-        livePages_ += pageUp(asked);
         lastTakePhase_[cls] = phase_;
         ClassStat& c = classStat_[cls];
         ++c.takes;
         if (fromFreeList) ++c.reused;
         if (++c.live > c.maxLive) c.maxLive = c.live;
-        c.liveAsked += asked;
         std::size_t& inPhase = c.maxByPhase[phase_];
         if (c.live > inPhase) inPhase = c.live;
         if (block >= big_)
@@ -852,59 +833,18 @@ private:
             peakLive_ = liveBytes_;
             peakPhase_ = phase_;
             peakBig_ = bigLive_;
-            peakAsked_ = liveAsked_;
-            peakPages_ = livePages_;
-            for (auto& kv : classStat_)
-            {
-                kv.second.atPeak = kv.second.live;
-                kv.second.atPeakAsked = kv.second.liveAsked;
-            }
+            for (auto& kv : classStat_) kv.second.atPeak = kv.second.live;
         }
     }
     void countGive(
         void* p,
         std::size_t cls,
-        std::size_t block,
-        std::size_t asked)
-    {
-        if (trace_) traceGive(p);
-        if (!stats_) return;
-        liveBytes_ -= block;
-        liveAsked_ -= asked;
-        livePages_ -= pageUp(asked);
-        ClassStat& c = classStat_[cls];
-        --c.live;
-        c.liveAsked -= asked;
-        bigLive_.erase(p);
-    }
-    // BRAE_MEMX_ALLOC_TRACE=<n>: every take and give of the start-up and of the first n steps (a step begins at the phase
-    // 'advance'), one line each, to memx_trace.r<rank>.txt in the working directory: "t <id> <asked> <block>", "g <id>",
-    // "p <phase>" -- the lifetimes, offline (a memory study's tool; it costs a write a take)
-    void tracePhase(const char* name)
-    {
-        if (std::strcmp(name, "advance") == 0 && ++traceSteps_ > traceLimit_)
-        {
-            std::fclose(trace_);
-            trace_ = nullptr;
-            return;
-        }
-        std::fprintf(trace_, "p %s\n", name);
-    }
-    void traceTake(
-        void* p,
-        std::size_t asked,
         std::size_t block)
     {
-        const unsigned long long id = ++traceSeq_;
-        traceIds_[p] = id;
-        std::fprintf(trace_, "t %llu %zu %zu\n", id, asked, block);
-    }
-    void traceGive(void* p)
-    {
-        const auto it = traceIds_.find(p);
-        if (it == traceIds_.end()) return;
-        std::fprintf(trace_, "g %llu\n", it->second);
-        traceIds_.erase(it);
+        if (!stats_) return;
+        liveBytes_ -= block;
+        --classStat_[cls].live;
+        bigLive_.erase(p);
     }
     static bool memxFlag(const char* name)
     {
@@ -927,18 +867,9 @@ private:
             if (mib < 2) throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_MIB=" + m + " is not 2 or more.");
             splitMin_ = static_cast<std::size_t>(mib) << 20;
         }
-        if (const char* c = std::getenv("BRAE_MEMX_ALLOC_CLASSES"))
+        if ((fit_ || split_) && (exact_ || short_))
         {
-            const std::string v(c);
-            if (v == "8") octaveShift_ = 3;
-            else if (v == "16") octaveShift_ = 4;
-            else if (v == "32") octaveShift_ = 5;
-            else if (v == "64") octaveShift_ = 6;
-            else throw std::runtime_error("brae: BRAE_MEMX_ALLOC_CLASSES=" + v + " is not 8, 16, 32 or 64.");
-        }
-        if ((fit_ || split_ || octaveShift_ != 3) && (exact_ || short_))
-        {
-            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_FIT, _SPLIT and _CLASSES do not go with BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
+            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_FIT and _SPLIT do not go with BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
         }
         stress_ = memxFlag("BRAE_MEMX_ALLOC_SPLIT_STRESS");
         if (stress_ && !split_)
@@ -951,26 +882,14 @@ private:
                          "brae device pool: BRAE_MEMX_ALLOC_SPLIT_STRESS=1 (a test of the caches, not a mode to run): every block "
                          "given back is filled with 0xff bytes, and on odd steps a slab's extent is cut from its end\n");
         }
-        if (const char* t = std::getenv("BRAE_MEMX_ALLOC_TRACE"))
-        {
-            traceLimit_ = std::strtoul(t, nullptr, 10);
-            const char* r = std::getenv("SLURM_PROCID");
-            if (!r) r = std::getenv("PMI_RANK");
-            if (!r) r = std::getenv("OMPI_COMM_WORLD_RANK");
-            const std::string name = std::string("memx_trace.r") + (r ? r : std::to_string(static_cast<long>(getpid())).c_str()) + ".txt";
-            trace_ = std::fopen(name.c_str(), "w");
-            if (!trace_) throw std::runtime_error("brae: BRAE_MEMX_ALLOC_TRACE: cannot write " + name);
-            std::setvbuf(trace_, nullptr, _IOFBF, std::size_t(1) << 22);
-        }
     }
     std::unordered_map<std::size_t, std::vector<Idle>> free_;
     // the memory study's pool variants (readMemx), all off by default: the page cudaMalloc rounds a large block to, the
-    // fitted blocks' sizes, the slabs and their extents, and the take/give trace
+    // fitted blocks' sizes, and the slabs and their extents
     static constexpr std::size_t kPage = std::size_t(2) << 20;
     bool fit_ = false;
     bool split_ = false;
     std::size_t splitMin_ = std::size_t(32) << 20;
-    unsigned octaveShift_ = 3;
     std::unordered_map<void*, std::size_t> blockBytes_;
     struct Extent
     {
@@ -987,16 +906,6 @@ private:
     std::size_t stressFills_ = 0;
     std::size_t stressSkipped_ = 0;
     std::size_t stressFromEnd_ = 0;
-    std::FILE* trace_ = nullptr;
-    unsigned long traceLimit_ = 0;
-    unsigned long traceSteps_ = 0;
-    unsigned long long traceSeq_ = 0;
-    std::unordered_map<void*, unsigned long long> traceIds_;
-    // BRAE_POOL_STATS only: the bytes the live buffers asked for, and the same in whole pages, now and at the peak in use
-    std::size_t liveAsked_ = 0;
-    std::size_t livePages_ = 0;
-    std::size_t peakAsked_ = 0;
-    std::size_t peakPages_ = 0;
     std::size_t mallocBytes_ = 0, heldBytes_ = 0, mallocs_ = 0;
     std::size_t frees_ = 0;
     std::size_t freedBytes_ = 0;
@@ -1026,8 +935,6 @@ private:
         std::size_t takes = 0;
         std::size_t reused = 0;
         std::size_t trimmed = 0;
-        std::size_t liveAsked = 0;     // the bytes its live buffers asked for
-        std::size_t atPeakAsked = 0;   // ...at the moment of the peak in use
         std::map<std::string, std::size_t> maxByPhase;   // the most alive while each phase ran
     };
     std::map<std::size_t, ClassStat> classStat_;

@@ -43,10 +43,6 @@ public:
     static void broadcast(label* data, int count, int root = 0);
 
     static void barrier();
-
-    // A start-up probe: when set, init() calls it with the name of each stage it has passed ("mpi", "node", "device",
-    // "nvshmem"), so a caller can see which one opens a CUDA context on which GPU. Unset, nothing is called
-    static void (*stageHook)(const char* stage);
 };
 
 } // namespace brae

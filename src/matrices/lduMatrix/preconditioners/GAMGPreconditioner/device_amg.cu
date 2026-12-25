@@ -1817,20 +1817,6 @@ void amgGalerkin(
 {
     if (A.valuesReleased)
         throw std::logic_error("brae AMG: amgGalerkin of a hierarchy whose values are handed back (amgReleaseValues): take them again first");
-    // AMGData::coarseUpperTransient: the coarse grids' upper coefficients handed back at the end of the last call, taken again
-    // here; every one is written whole below, before anything reads it
-    if (A.coarseUpperTransient)
-    {
-        if (A.saSmooth || A.gsSmooth || A.corrScaling || A.fp32Alloc || A.pair.n != 0 || useChebyshev())
-            throw std::runtime_error("brae AMG: AMGData::coarseUpperTransient is for the injection "
-                                     "hierarchy's direct double weighted-Jacobi cycle with no coupled pair: a single-precision copy, a "
-                                     "smoothed hierarchy, a Gauss-Seidel or Chebyshev smoother, the scaled coarse correction and a pair "
-                                     "read the coarse upper coefficients in the cycle");
-        for (AMGLevel& L : A.level)
-        {
-            if (static_cast<int>(L.cUpper.size()) != L.nCoarseFaces) L.cUpper.resize(L.nCoarseFaces);
-        }
-    }
     // the coarse matrices are about to change: nothing kept describes them, and no cast is theirs
     A.keptValid = false;
     A.fp32Current = false;
@@ -2048,20 +2034,6 @@ void amgGalerkin(
         }
     }
     amgGatherCsr64(A);
-    // AMGData::coarseUpperTransient: read by nothing until the next call on a grid whose products are its rows, and on the coarsest
-    // when its factorisation is this call's
-    if (A.coarseUpperTransient)
-    {
-        const int G = A.nLevels();
-        for (int k = 0; k < G; ++k)
-        {
-            AMGLevel& L = A.level[k];
-            const int g = k + 1;
-            const bool rows = g < static_cast<int>(A.csr64Val.size()) && A.csr64Val[g].size() > 0;
-            const bool factorised = g == G && A.coarseLUn == L.nCoarse;
-            if ((g < G && rows) || factorised) L.cUpper = DeviceBuffer<scalar>();
-        }
-    }
 }
 
 // BRAE_POOL_STATS=1: every device buffer of the hierarchy by name and grid, bytes and element count, in one line a grid and a
