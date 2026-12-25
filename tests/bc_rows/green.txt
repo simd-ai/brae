@@ -324,6 +324,8 @@ pimpleFoam/atmOmegaWallFunction	job 6798080 on a8454e6a: gate 2.418e-12 (p inter
 pimpleFoam/atmOmegaWallFunction-coeffs	job 6891030 on 57187676: gate 2.000e-11 (p internal), restart 2.000e-11
 pimpleFoam/atmOmegaWallFunction-z0	job 6892276 on 917e923f: gate 2.481e-12 (p internal) (worst of 2 arms), restart 2.481e-12
 pimpleFoam/codedFixedValue	job 6737824 on b3bbe180: gate 4.415e-12 (p internal)
+pimpleFoam/codedFixedValue-UWallTime	job 7307464 on ce0bddff: gate 4.311e-11 (p internal)
+pimpleFoam/codedFixedValue-UWallTimeSST	job 7307464 on ce0bddff: gate 6.720e-12 (p internal)
 pimpleFoam/codedFixedValue-codeKeys	job 6892295 on 858c3670: gate 6.333e-12 (p internal) (worst of 3 arms), restart 6.333e-12
 pimpleFoam/codedMixed	job 6740512 on c95406fe: gate 1.122e-11 (p internal), restart 1.122e-11
 pimpleFoam/codedMixed-codeKeys	job 6892295 on 858c3670: gate 1.745e-11 (p internal) (worst of 3 arms), restart 1.745e-11
@@ -369,6 +371,8 @@ pimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 3.457e-12
 pimpleFoam/fixedFluxExtrapolatedPressure-pRelaxed	job 7181186 on 0f1ee2c3: worst 8.752e-12 (p bottom)
 pimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 1.962e-11 (p internal), restart 1.962e-11
 pimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.102e-11 (p internal)
+pimpleFoam/fixedGradient-UWall	job 7307464 on ce0bddff: gate 9.305e-11 (p internal)
+pimpleFoam/fixedGradient-UWallSST	job 7307464 on ce0bddff: gate 3.938e-11 (p internal)
 pimpleFoam/fixedInternalValue	job 6740512 on c95406fe: gate 4.703e-12 (p internal)
 pimpleFoam/fixedJump	job 6746091 on f73ba727: gate 3.792e-12 (p baffle_slave), restart 3.792e-12
 pimpleFoam/fixedJumpAMI	job 6798080 on a8454e6a: gate 9.800e-12 (p internal), restart 9.800e-12
@@ -399,6 +403,8 @@ pimpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 6.483e-12 (p 
 pimpleFoam/inletOutlet-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 4.305e-12 (p internal) (worst of 2 arms)
 pimpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.507e-12 (p internal) (worst of 2 arms)
 pimpleFoam/inletOutlet-UStartRealizableKE-nutU	job 7206062 on ff82753e: gate 7.869e-12 (p internal) (worst of 2 arms)
+pimpleFoam/inletOutlet-UWall	job 7307464 on ce0bddff: gate 1.182e-11 (p internal)
+pimpleFoam/inletOutlet-UWallSST	job 7307464 on ce0bddff: gate 4.960e-12 (p internal)
 pimpleFoam/kEpsilonCoeffs-flat	job 6891030 on 57187676: gate 5.843e-12 (p internal)
 pimpleFoam/kEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 2.431e-12 (p internal)
 pimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 6.409e-12 (p internal)
@@ -597,8 +603,11 @@ pimpleFoam/uniformTotalPressure-tableBounds	job 6892295 on 858c3670: gate 2.232e
 pimpleFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.822e-12 (p internal)
 pimpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 2.427e-11 (p internal) (worst of 3 arms)
 pimpleFoam/zeroGradient-UWallLM	job 7299125 on 4b6b0c6b: gate 3.832e-12 (p internal) (worst of 3 arms)
+pimpleFoam/zeroGradient-UWallRNG	job 7307464 on ce0bddff: gate 1.484e-11 (p internal) (worst of 3 arms)
 pimpleFoam/zeroGradient-UWallRealizableKE	job 7299125 on 4b6b0c6b: gate 9.725e-12 (p internal) (worst of 3 arms)
 pimpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 8.279e-12 (p internal) (worst of 3 arms)
+pimpleFoam/zeroGradient-UWallSpalding	job 7307464 on ce0bddff: gate 6.499e-12 (p internal) (worst of 2 arms)
+pimpleFoam/zeroGradient-UWallSpaldingSST	job 7307464 on ce0bddff: gate 8.938e-12 (p internal) (worst of 2 arms)
 pimpleFoam/zeroGradient-inflowLM	job 7236634 on 955bf8a6: gate 6.914e-12 (p internal) (worst of 2 arms)
 rhoCentralFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.396e-13 (p internal) (worst of 2 arms), restart 1.399e-13
 rhoCentralFoam/activeBaffleVelocity	job 6826694 on 08e80fbc: gate 1.382e-13 (p internal), restart 1.589e-13
@@ -629,6 +638,7 @@ rhoCentralFoam/atmOmegaWallFunction-coeffs	job 6891030 on 57187676: gate 1.476e-
 rhoCentralFoam/atmOmegaWallFunction-z0	job 6892276 on 917e923f: gate 3.104e-11 (alphat internal) (worst of 2 arms), restart 3.112e-11
 rhoCentralFoam/calculated	job 6737824 on b3bbe180: gate 1.271e-11 (p internal)
 rhoCentralFoam/codedFixedValue	job 6793774 on d0a1464f: gate 2.640e-12 (p internal) (worst of 3 arms), restart 2.277e-12
+rhoCentralFoam/codedFixedValue-UWallTimeSST	job 7307464 on ce0bddff: gate 1.249e-13 (p internal)
 rhoCentralFoam/codedFixedValue-codeKeys	job 6892295 on 858c3670: gate 2.042e-13 (p internal) (worst of 3 arms), restart 1.154e-13
 rhoCentralFoam/codedMixed	job 6793774 on d0a1464f: gate 6.602e-12 (p internal) (worst of 4 arms), restart 1.131e-11
 rhoCentralFoam/codedMixed-codeKeys	job 6892295 on 858c3670: gate 1.462e-13 (p internal) (worst of 3 arms), restart 1.666e-13
@@ -691,6 +701,7 @@ rhoCentralFoam/fanPressure-spline	job 7181186 on 0f1ee2c3: worst 3.798e-14 (p in
 rhoCentralFoam/fanPressure-tableOrder	job 7181186 on 0f1ee2c3: brae stops where OpenFOAM stops
 rhoCentralFoam/fixedEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoCentralFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.806e-13 (p internal)
+rhoCentralFoam/fixedGradient-UWallSST	job 7307464 on ce0bddff: gate 1.478e-13 (k top)
 rhoCentralFoam/fixedInternalValue	job 6740512 on c95406fe: gate 3.191e-11 (k top)
 rhoCentralFoam/fixedJump	job 6824070 on 56ad3eaa: gate 9.268e-14 (p internal), restart 9.357e-14
 rhoCentralFoam/fixedJumpAMI	job 6826694 on 08e80fbc: gate 2.892e-13 (p internal), restart 2.901e-13
@@ -925,6 +936,8 @@ rhoSimpleFoam/atmOmegaWallFunction-z0	job 6892276 on 917e923f: gate 2.199e-13 (U
 rhoSimpleFoam/calculated	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/calculated-T	job 7292557 on fd31bf7f: brae stops where OpenFOAM stops, with its text "cannot be called for a calculatedFvPatchField"
 rhoSimpleFoam/codedFixedValue	job 6740512 on c95406fe: gate 4.796e-12 (omega bottom), restart 3.397e-10
+rhoSimpleFoam/codedFixedValue-UWallTime	job 7307464 on ce0bddff: gate 2.433e-13 (epsilon top)
+rhoSimpleFoam/codedFixedValue-UWallTimeSST	job 7307464 on ce0bddff: gate 2.552e-13 (k bottom)
 rhoSimpleFoam/codedFixedValue-codeKeys	job 6892295 on 858c3670: gate 1.075e-11 (k internal) (worst of 3 arms), restart 1.104e-11
 rhoSimpleFoam/codedMixed	job 6740512 on c95406fe: gate 7.994e-12 (omega bottom), restart 5.393e-10
 rhoSimpleFoam/codedMixed-codeKeys	job 6892295 on 858c3670: gate 3.705e-12 (k bottom) (worst of 3 arms), restart 3.228e-12
@@ -1002,6 +1015,8 @@ rhoSimpleFoam/fixedEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name whe
 rhoSimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 2.919e-12 (p bottom), restart 8.517e-11
 rhoSimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 7.265e-09 (U internal), restart 7.435e-09
 rhoSimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 2.921e-12 (p internal)
+rhoSimpleFoam/fixedGradient-UWall	job 7307464 on ce0bddff: gate 4.786e-13 (epsilon internal)
+rhoSimpleFoam/fixedGradient-UWallSST	job 7307464 on ce0bddff: gate 3.749e-13 (alphat outlet)
 rhoSimpleFoam/fixedGradient-negativeTStop	job 7289588 on 8dc2a7d6: brae stops where OpenFOAM stops, before the first Time with its message, T0 -1262.4999999999945 as OpenFOAM's
 rhoSimpleFoam/fixedGradient-negativeTStopLiquid	job 7292557 on fd31bf7f: brae stops where OpenFOAM stops, before the first Time with its message, T0 -1262.4999999999945 as OpenFOAM's
 rhoSimpleFoam/fixedIncidentRadiation	job 6895860 on ad8803a3: gate 2.257e-13 (U internal) (worst of 5 arms), restart 3.252e-13
@@ -1202,6 +1217,7 @@ rhoSimpleFoam/wallHeatTransfer-useImplicit	job 6893220 on ba50bd17: gate 2.296e-
 rhoSimpleFoam/wedge	job 6737824 on b3bbe180: gate 2.930e-12 (p internal)
 rhoSimpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 6.280e-13 (alphat outlet)
+rhoSimpleFoam/zeroGradient-UWallRNG	job 7307464 on ce0bddff: gate 3.729e-13 (epsilon internal)
 rhoSimpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 2.653e-13 (alphat internal)
 simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p internal)
 simpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 3.781e-11 (p internal)
@@ -1259,6 +1275,8 @@ simpleFoam/atmOmegaWallFunction-coeffs	job 6891030 on 57187676: gate 9.355e-13 (
 simpleFoam/atmOmegaWallFunction-z0	job 6892276 on 917e923f: gate 8.143e-12 (p internal) (worst of 2 arms), restart 8.143e-12
 simpleFoam/calculated	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/codedFixedValue	job 6737824 on b3bbe180: gate 6.265e-12 (p internal)
+simpleFoam/codedFixedValue-UWallTime	job 7307464 on ce0bddff: gate 2.502e-11 (p internal)
+simpleFoam/codedFixedValue-UWallTimeSST	job 7307464 on ce0bddff: gate 4.116e-12 (p internal)
 simpleFoam/codedFixedValue-codeKeys	job 6892295 on 858c3670: gate 2.579e-12 (p internal) (worst of 3 arms), restart 2.579e-12
 simpleFoam/codedMixed	job 6740512 on c95406fe: gate 1.886e-11 (p internal), restart 1.012e-11
 simpleFoam/codedMixed-codeKeys	job 6892295 on 858c3670: gate 5.335e-12 (p internal) (worst of 3 arms), restart 5.335e-12
@@ -1303,6 +1321,8 @@ simpleFoam/fanPressure-tableOrder	job 7181186 on 0f1ee2c3: brae stops where Open
 simpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 1.704e-12 (p bottom), restart 1.704e-12
 simpleFoam/fixedFluxExtrapolatedPressure-pRelaxed	job 7181186 on 0f1ee2c3: worst 9.918e-12 (p internal)
 simpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.517e-11 (p internal)
+simpleFoam/fixedGradient-UWall	job 7307464 on ce0bddff: gate 1.608e-11 (p internal)
+simpleFoam/fixedGradient-UWallSST	job 7307464 on ce0bddff: gate 2.361e-12 (p internal)
 simpleFoam/fixedInternalValue	job 6740512 on c95406fe: gate 8.029e-12 (p internal)
 simpleFoam/fixedJump	job 6746091 on f73ba727: gate 9.167e-12 (p internal), restart 9.167e-12
 simpleFoam/fixedJumpAMI	job 6798080 on a8454e6a: gate 6.921e-12 (p internal), restart 6.921e-12
@@ -1469,6 +1489,8 @@ simpleFoam/solverNorm-SpalartAllmaras	job 7288803 on 1a58941d: gate 4.258e-12 (p
 simpleFoam/solverNorm-kEpsilon	job 7278873 on 8196af0e: gate 7.980e-12 (p internal)
 simpleFoam/solverNorm-scalarTransport	job 7288803 on 1a58941d: gate 7.893e-12 (p internal)
 simpleFoam/solverNorm-unknown	job 7278873 on 8196af0e: brae stops where OpenFOAM stops, with its message "Lookup:norm enumeration bogus is not in enumeration: (none default L1_scaled)"
+simpleFoam/surfaceNormalFixedValue-UWallRamp	job 7307464 on ce0bddff: gate 2.137e-12 (epsilon top)
+simpleFoam/surfaceNormalFixedValue-UWallRampSST	job 7307464 on ce0bddff: gate 3.259e-12 (k internal)
 simpleFoam/surfaceNormalFixedValue-rampSine	job 6898941 on 60e8ff02: gate 4.863e-11 (p internal)
 simpleFoam/surfaceNormalFixedValue-tableBounds	job 6892295 on 858c3670: gate 8.982e-13 (p internal)
 simpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 1.021e-11 (p internal)
@@ -1525,5 +1547,8 @@ simpleFoam/wedge	job 6737824 on b3bbe180: gate 9.772e-12 (p internal)
 simpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/zeroGradient-UWall	job 7299125 on 4b6b0c6b: gate 3.606e-11 (p internal) (worst of 3 arms)
 simpleFoam/zeroGradient-UWallLM	job 7299125 on 4b6b0c6b: gate 6.909e-13 (p internal) (worst of 3 arms)
+simpleFoam/zeroGradient-UWallRNG	job 7307464 on ce0bddff: gate 1.170e-11 (p internal) (worst of 3 arms)
 simpleFoam/zeroGradient-UWallRealizableKE	job 7299125 on 4b6b0c6b: gate 6.183e-12 (p internal) (worst of 3 arms)
 simpleFoam/zeroGradient-UWallSST	job 7299125 on 4b6b0c6b: gate 9.925e-13 (p internal) (worst of 3 arms)
+simpleFoam/zeroGradient-UWallSpalding	job 7307464 on ce0bddff: gate 2.315e-11 (p internal) (worst of 2 arms)
+simpleFoam/zeroGradient-UWallSpaldingSST	job 7307464 on ce0bddff: gate 1.748e-11 (p internal) (worst of 2 arms)
