@@ -15428,6 +15428,13 @@ SimplecSnGrad simplecSnGrad(
         }
         liquidTKind_.copyFrom(kind);
         liquidTGrad_.copyFrom(gradT);
+        // a held face (uniformFixedGradient or uniformMixed with a `value`) starts on the file's value, not the evaluate
+        std::vector<label> start = kind;
+        for (const label j : heldEnergyIdx_)
+        {
+            start[static_cast<std::size_t>(j)] = 0;
+        }
+        liquidTStartKind_.copyFrom(start);
     }
 
     // CONTROL BRAE_CONTROL_RHO_LIQUID_T_HE_BLEND=1: the liquid's fixedGradient and mixed T from he's set-up coefficients
@@ -15451,13 +15458,13 @@ SimplecSnGrad simplecSnGrad(
         return !heBlend;
     }
 
-    void DeviceSimpleSolver::liquidTEvaluate(DeviceBuffer<scalar>& Tw) const
+    void DeviceSimpleSolver::liquidTEvaluate(DeviceBuffer<scalar>& Tw, bool start) const
     {
         const int n = dbHe_.n;
         Tw.resize(static_cast<std::size_t>(n));
         liquidTEvaluateK<<<nBlocks(n), TPB>>>(
             n,
-            liquidTKind_.data(),
+            start ? liquidTStartKind_.data() : liquidTKind_.data(),
             TFixBnd_.data(),
             liquidTGrad_.data(),
             dbHe_.valueFraction.size() == static_cast<std::size_t>(n) ? dbHe_.valueFraction.data() : nullptr,
@@ -15472,11 +15479,12 @@ SimplecSnGrad simplecSnGrad(
     // which heRhoThermo's calculate keeps
     void DeviceSimpleSolver::liquidTStartEvaluate(DeviceBuffer<scalar>& TBnd) const
     {
-        if (liquidTEqnDone_ || TBnd.size() != static_cast<std::size_t>(dbHe_.n) || !liquidTEvaluated())
+        if (liquidTEqnDone_ || TBnd.size() != static_cast<std::size_t>(dbHe_.n) || !liquidTEvaluated()
+            || liquidTStartKind_.size() != TBnd.size())
         {
             return;
         }
-        liquidTEvaluate(TBnd);
+        liquidTEvaluate(TBnd, true);
     }
 
     // CONTROL BRAE_CONTROL_RHO_LIQUID_T_START_FIXED=1: the liquid's inletOutlet and outletInlet T start at TFix

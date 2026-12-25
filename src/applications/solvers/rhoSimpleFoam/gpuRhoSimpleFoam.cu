@@ -1480,8 +1480,8 @@ int main(int argc, char** argv)
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
         solver.setTotalPressureThermoRho(DeviceSimpleSolver::collectTotalPressureThermoRho(pFd, fvp));
         solver.holdEnergyStart(heldTIdx, heldHe, heldT);
-        // the liquid's plain fixedGradient and mixed T, which basicThermo gives he as gradientEnergy and mixedEnergy
-        // (basicThermo.C:210-221); a generic family's form, a held start and the flux-switched ones keep their own paths
+        // the liquid's fixedGradient and mixed T, uniform forms included, which basicThermo gives he as gradientEnergy and
+        // mixedEnergy (basicThermo.C:210-221); the flux-switched ones keep their own paths
         if (tc.model == ThermoModel::liquidH2O)
         {
             const std::size_t nb = static_cast<std::size_t>(dbT.n);
@@ -1496,7 +1496,8 @@ int main(int argc, char** argv)
                 const fvPatchField<scalar>& b = *T.boundary[pi];
                 const PatchFieldData<scalar>* e = findPatchEntry(TFdBuild.boundary, fvp[pi]);
                 label k = 0;
-                if (e && e->genericType.empty() && !b.isInletOutlet() && b.bcCategory() != 4 && !b.keepsFileValue())
+                const bool uniformForm = e && (e->genericType == "uniformFixedGradient" || e->genericType == "uniformMixed");
+                if (e && (e->genericType.empty() || uniformForm) && !b.isInletOutlet() && b.bcCategory() != 4)
                 {
                     if (e->type == "fixedGradient" && dynamic_cast<const FixedGradientPatchField<scalar>*>(&b))
                     {

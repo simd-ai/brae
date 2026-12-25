@@ -2605,11 +2605,11 @@ private:
     // every held face's T as read, until the first energy solve
     void holdHeldTStart(DeviceBuffer<scalar>& TBnd) const;
     // the liquid's plain fixedGradient (1) and mixed (2) T faces, T's refGrad there, and their Tw.evaluate() at the last EEqn
-    DeviceBuffer<label>  liquidTKind_;
+    DeviceBuffer<label>  liquidTKind_, liquidTStartKind_;
     DeviceBuffer<scalar> liquidTGrad_, liquidTw_;
     bool liquidTEqnDone_ = false;
     bool liquidTEvaluated() const;
-    void liquidTEvaluate(DeviceBuffer<scalar>& Tw) const;
+    void liquidTEvaluate(DeviceBuffer<scalar>& Tw, bool start = false) const;
     void liquidTStartEvaluate(DeviceBuffer<scalar>& TBnd) const;
 public:
     // After setFixedBoundaryT and setCompressible: kind and gradT per face of dbHe_ (0 elsewhere). Under the liquid, their
