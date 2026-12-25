@@ -126,8 +126,12 @@ def brae(case, log):
         env[CASE_SOLVER_VAR] = '1'
     env.update(PIN_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
+    path = os.path.join(case, 'brae.log')
+    text = open(path, errors='replace').read() if os.path.exists(path) else ''
+    # a control's INJECTED line, echoed whatever the exit: a control run that reaches the end prints no log below
+    for line in sorted({l.strip() for l in text.splitlines() if re.search(r'CONTROL \S+ INJECTED', l)}):
+        print('    %s: %s' % (log, line[:300]))
     if r.returncode != 0:
-        text = open(os.path.join(case, 'brae.log'), errors='replace').read()
         # brae's refusal names itself on one line, often far above the log's tail
         said = [l for l in text.splitlines() if re.search(r'error|ERROR|refus|unsupported|not ported', l)
                 and 'NOTICE' not in l]
@@ -233,9 +237,8 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
 
 
 def stop_said(pattern, m_of, text, of_text, arm, bound):
-    """whether brae's log says OpenFOAM's message, and the figure: the text OpenFOAM printed or, where the pattern has a
-    group `value`, the message with its number within the bound of OpenFOAM's. With the arm's `stop_time` it must also
-    come at the Time OpenFOAM's came at (OpenFOAM's last `Time =` before it, brae's last up to the end of its line)"""
+    """whether brae's log says OpenFOAM's message (a group `value` within the bound of OpenFOAM's), and the figure; with
+    the arm's `stop_time`, at OpenFOAM's last `Time =` before it, or before the first (brae's last up to its line's end)"""
     if 'value' in m_of.groupdict():
         v = float(m_of.group('value'))
         hit = next((m for m in re.finditer(pattern, text) if abs(float(m.group('value')) - v) <= bound * abs(v)), None)
@@ -252,7 +255,8 @@ def stop_said(pattern, m_of, text, of_text, arm, bound):
     eol = text.find('\n', found[1])
     t_br = re.findall(r'(?<![A-Za-z])Time = ([0-9][0-9.eE+-]*)', text[:eol if eol >= 0 else len(text)])
     t_of, t_br = (t_of[-1] if t_of else None), (t_br[-1] if t_br else None)
-    return t_of is not None and t_of == t_br, '%s at Time = %s, OpenFOAM at Time = %s' % (said, t_br, t_of)
+    where = lambda t: 'at Time = %s' % t if t else 'before the first Time'
+    return t_of == t_br, '%s %s, OpenFOAM %s' % (said, where(t_br), where(t_of))
 
 
 def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only, bound):
