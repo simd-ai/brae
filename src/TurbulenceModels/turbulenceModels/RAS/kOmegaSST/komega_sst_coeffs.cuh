@@ -126,6 +126,22 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     c.Cmu = kc->scalarOr("Cmu", c.Cmu);
 }
 
+// decayControl with omegaInf != 0: both sources scale with omegaInf (kOmegaSSTBase.C:584, :609), so 0, its default, is
+// off. CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: any omegaInf
+inline bool sstDecayUncarried(const FoamDict& kc)
+{
+    if (!kc.switchOr("decayControl", false)) return false;
+    static const bool zeroRefused = std::getenv("BRAE_CONTROL_SST_DECAY_ZERO_REFUSED") != nullptr;
+    if (zeroRefused)
+    {
+        std::printf("CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED INJECTED: decayControl is refused at any omegaInf; "
+                    "this run refuses a case OpenFOAM runs\n");
+        std::fflush(stdout);
+        return true;
+    }
+    return kc.scalarOr("omegaInf", 0) != 0;
+}
+
 // kOmegaSSTLM's transition constants, OpenFOAM's defaults (kOmegaSSTLM.C:367-428). maxLambdaIter only sets
 // where the lambda loop warns (kOmegaSSTLM.C:303-308).
 struct KOmegaSSTLMCoeffs
