@@ -1977,6 +1977,14 @@ int runSimpleFoamV2(const std::string& caseDir)
     bool saNutOwn = false;
     // CONTROL BRAE_CONTROL_V2_SA_NUT_HELD=1: with no Spalding wall the boundary nut stays as read, as before
     const bool saNutHeld = std::getenv("BRAE_CONTROL_V2_SA_NUT_HELD") != nullptr;
+    // CONTROL BRAE_CONTROL_V2_TURB_IO_LAGGED=1: the closures' inletOutlet faces keep the loop head's flux, as before
+    const bool turbIoLagged = std::getenv("BRAE_CONTROL_V2_TURB_IO_LAGGED") != nullptr;
+    if (turbIoLagged)
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_TURB_IO_LAGGED INJECTED: the turbulence fields' inletOutlet faces switch on "
+                    "the previous iteration's flux; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
     auto refreshBoundaryNut = [&]()
     {
         if (keNut)
@@ -2811,6 +2819,13 @@ int runSimpleFoamV2(const std::string& caseDir)
             // frozen fields and the nut validate() built from them are what the momentum equation is
             // supposed to see for the whole run.
             if (!turbulenceOn) return;
+            // their inletOutlet faces switch on this iteration's flux, after pEqn: updateCoeffs runs when the equation
+            // is assembled (fvMatrix.C:396, inletOutletFvPatchField.C:124), not with U's at the loop head
+            if (ras && !turbIoLagged)
+            {
+                deviceUpdateInletOutlet(dbK, gf.phiBnd);
+                if (!saModel) deviceUpdateInletOutlet(dbEps, gf.phiBnd);
+            }
             // Solver settings from the CASE, exactly as for U and p. This was hardcoded to tol=1e-10
             // with relTol 0 and BiCGStab, so k and epsilon were driven to near machine precision every
             // outer iteration while the case asks for 1e-05 / relTol 0.1 / symGaussSeidel. Measured: the

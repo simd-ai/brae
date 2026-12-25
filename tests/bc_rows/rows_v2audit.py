@@ -62,6 +62,8 @@ Its own rows (TYPES), simpleFoam only, each an ordinary row on the default path:
       path refuses it too). outletInlet-nutOutletSA  refused, where the default path runs it.
   fixedValue-nutBothWallsSA, calculated-nutBothWallsSA  SpalartAllmaras with no Spalding wall: run, the boundary nut the
       assignment's. CONTROL BRAE_CONTROL_V2_SA_NUT_HELD=1 holds it as read, as before.
+  inletOutlet-kOutletFlipKE  kEpsilon, k's outlet inletOutlet whose flux turns from inflow to outflow at the first pEqn:
+      run. CONTROL BRAE_CONTROL_V2_TURB_IO_LAGGED=1 switches it on the previous iteration's flux, as before.
   forces-enabledNone  a forces object at `enabled none`, false to OpenFOAM's Switch: run. CONTROL
       BRAE_CONTROL_FO_ENABLED_WORDS=1 reads it as true, as before, and the driver refuses it.
 """
@@ -605,6 +607,17 @@ def b_io_inlet_at_cells(fx, base):
                      [('U', 'outlet', 'type fixedValue; value uniform (0 0 0);')])]
 
 
+def b_turb_io_flip(fx, base):
+    """k's outlet inletOutlet at ten times the inlet's k, its value the cells', U starting at -1 m/s: the outlet's flux
+    is inflow at the start and outflow from the first pEqn on. Wrong: k's outlet fixedValue at that inletValue"""
+    k10 = 'uniform %r' % (10.0 * fixtures.turbulence_inlet(fx['fluid'])[0])
+    a = rows.arm('k_outlet', 'k', 'outlet',
+                 [('k', 'outlet', 'type inletOutlet; inletValue %s; value %s;' % (k10, base['k']['internal']))],
+                 [('k', 'outlet', 'type fixedValue; value %s;' % k10)])
+    a['internal'] = {'U': 'uniform (-1 0 0)'}
+    return [a]
+
+
 FORCES = """
 functions
 {
@@ -727,4 +740,5 @@ TYPES = {
     'calculated-nutBothWallsSA': ('ras', b_sa_walls(CALC), S, False),
     'inletOutlet-UInletAtCellsSST': ('ras', b_io_inlet_at_cells, S, False),
     'forces-enabledNone': ('ras', b_forces_enabled('none'), S, False),
+    'inletOutlet-kOutletFlipKE': ('ke', b_turb_io_flip, S, False),
 }
