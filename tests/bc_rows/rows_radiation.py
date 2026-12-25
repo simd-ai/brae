@@ -331,6 +331,18 @@ def b_marshak_oi_inflow_liquid(fx, base):
     return [a], extra(fx)
 
 
+
+def b_marshak_zg_liquid(fx, base):
+    """MarshakRadiation on the outlet under a zeroGradient T and squareBendLiq's thermo, the flow forward and reversed: T_b
+    is the pre-solve cell (gradientEnergyFvPatchScalarField.C:109). Wrong: G fixed at 4 sigma 300^4"""
+    arms = []
+    for name, rev in (('G_outlet', False), ('G_outlet_inflow', True)):
+        a = rows.arm(name, 'G', 'outlet', [('G', 'outlet', marshak())], [('G', 'outlet', g_fixed(300.0))])
+        a = reversed_flow(fx, a) if rev else a
+        a['constant'] = {'thermophysicalProperties': rows_rhothermo.LIQUID}
+        arms.append(a)
+    return arms, extra(fx)
+
 TYPES = {
     'compressible::thermalBaffle1D<hConstSolidThermoPhysics>-qr':
         ('ras', b_tb1d_qr('compressible::thermalBaffle1D<hConstSolidThermoPhysics>'), 'rhoSimpleFoam', True),
@@ -344,6 +356,7 @@ TYPES = {
     'MarshakRadiationFixedTemperature': ('ras', b_marshak_fixed_temperature, 'rhoSimpleFoam', True),
     'MarshakRadiation-outletInletTInflow': ('ras', b_marshak_oi_inflow, 'rhoSimpleFoam', False),
     'MarshakRadiation-outletInletTInflowLiquid': ('ras', b_marshak_oi_inflow_liquid, 'rhoSimpleFoam', False),
+    'MarshakRadiation-zeroGradientTLiquid': ('ras', b_marshak_zg_liquid, 'rhoSimpleFoam', False),
     'radiationP1-coupling': ('ras', b_coupling, 'rhoSimpleFoam', True),
     'radiationP1-laplacianScheme': ('ras', b_laplacian_scheme, 'rhoSimpleFoam', False),
 }
