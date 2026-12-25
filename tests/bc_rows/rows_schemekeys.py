@@ -839,7 +839,7 @@ def b_ddt_comment(fx, base):
 
 def b_grad_second_block(fx, base):
     """a second gradSchemes block naming grad(U) leastSquares, which OpenFOAM merges over the first (skew mesh). OpenFOAM
-    against the first block alone: U 8.9e-01 simpleFoam, 9.9e-01 pimpleFoam. Wrong: Gauss linear"""
+    against the first block alone: p 8.9e-01 simpleFoam, p 9.9e-01 pimpleFoam. Wrong: Gauss linear"""
     s = schemes(fx)
     return [arm('grad_secondBlock', s + 'gradSchemes { grad(U) leastSquares; }\n', s)], {'geometry': 'skew'}
 
