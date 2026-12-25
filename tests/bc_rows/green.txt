@@ -11,9 +11,12 @@ interFoam/angularOscillatingDisplacement	job 6783729 on c42c7be6: gate 7.124e-13
 interFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 4.323e-10 (U outlet)
 interFoam/atmBoundaryLayerInletEpsilon-zDirScaled	job 7181186 on 0f1ee2c3: worst 4.323e-10 (U outlet)
 interFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
+interFoam/atmBoundaryLayerInletK-initABLFalseSST	job 7283932 on ea24d123: gate 9.444e-10 (nut internal)
 interFoam/atmBoundaryLayerInletK-useImplicit	job 6893220 on ba50bd17: gate 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletK-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
+interFoam/atmBoundaryLayerInletOmega-initABLFalse	job 7283932 on ea24d123: gate 9.418e-10 (nut internal)
+interFoam/atmBoundaryLayerInletOmega-initABLFalseRestart	job 7283932 on ea24d123: gate 9.418e-10 (nut internal), restart 3.366e-09
 interFoam/atmBoundaryLayerInletOmega-zDirScaled	job 7181186 on 0f1ee2c3: worst 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletVelocity-belowDSST	job 7277332 on 3d4d2167: gate 1.363e-09 (nut outlet)
@@ -91,6 +94,7 @@ interFoam/fixedJumpAMI-useImplicit	job 6893220 on ba50bd17: gate 2.190e-10 (U in
 interFoam/fixedMean	job 6800861 on f2183bd5: gate 4.627e-10 (U outlet)
 interFoam/fixedMeanOutletInlet	job 6800861 on f2183bd5: gate 4.627e-10 (U outlet)
 interFoam/fixedNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 3.666e-10 (U outlet)
+interFoam/fixedNormalInletOutletVelocity-SST	job 7283932 on ea24d123: gate 1.096e-09 (nut internal) (worst of 2 arms)
 interFoam/fixedNormalSlip	job 6737824 on b3bbe180: gate 5.371e-10 (U outlet)
 interFoam/fixedProfile	job 6737824 on b3bbe180: gate 3.318e-10 (U internal)
 interFoam/fixedProfile-tableBounds	job 6892295 on 858c3670: gate 3.640e-10 (U outlet) (worst of 2 arms)
@@ -173,6 +177,8 @@ interFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 9.869e-10 (nut 
 interFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 9.505e-10 (nut internal), restart 1.537e-09
 interFoam/oscillatingDisplacement	job 6783729 on c42c7be6: gate 9.055e-13 (Uf internal), restart 6.397e-13
 interFoam/outletInlet	job 6737824 on b3bbe180: gate 5.442e-10 (U internal)
+interFoam/outletInlet-kStart	job 7283932 on ea24d123: gate 8.798e-10 (nut internal)
+interFoam/outletInlet-omegaSnGrad	job 7283932 on ea24d123: gate 1.964e-09 (nut outlet)
 interFoam/outletMappedUniformInlet	job 6824070 on 56ad3eaa: gate 9.189e-10 (U outlet), restart 7.904e-10
 interFoam/outletMappedUniformInlet-forms	job 6898941 on 60e8ff02: gate 9.359e-10 (U outlet) (worst of 4 arms), restart 8.116e-10
 interFoam/partialSlip	job 6737824 on b3bbe180: gate 3.229e-10 (U outlet)
@@ -186,6 +192,7 @@ interFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.07
 interFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 1.794e-10 (U outlet)
 interFoam/pressureInletOutletParSlipVelocity	job 6800861 on f2183bd5: gate 2.724e-10 (U internal)
 interFoam/pressureInletOutletVelocity	job 6824070 on 56ad3eaa: gate 3.253e-10 (U outlet)
+interFoam/pressureInletOutletVelocity-inflowStartSST	job 7283932 on ea24d123: gate 1.108e-09 (nut outlet)
 interFoam/pressureInletUniformVelocity	job 6737824 on b3bbe180: gate 1.046e-10 (U internal)
 interFoam/pressureInletVelocity	job 6737824 on b3bbe180: gate 3.219e-10 (U outlet)
 interFoam/pressureNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 2.084e-10 (U outlet)
