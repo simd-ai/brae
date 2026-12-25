@@ -4627,6 +4627,13 @@ SimplecSnGrad simplecSnGrad(
                                        omegaFivMask_.size() ? &omegaFivMask_ : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                 {
+                    // their flux switches, from the flux the last pressure corrector made, as each equation's fvMatrix
+                    // runs updateCoeffs (kOmegaSSTLM.C:534, :570; fvMatrix.C:396)
+                    if (lmSwitchAtCorrection())
+                    {
+                        deviceUpdateInletOutlet(dbReThetat_, phiBnd_);
+                        deviceUpdateInletOutlet(dbGammaInt_, phiBnd_);
+                    }
                     // nut's patch values as correctNut leaves them, which the transition diffusivities read (kOmegaSSTLM.C:538,
                     // :574); the step's own refresh after this correction is then skipped
                     refreshNutBoundary();
@@ -6421,7 +6428,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceUpdateInletOutlet(dbK_, phiBnd_);
                 deviceUpdateInletOutlet(dbEps_, phiBnd_);
             }
-            if (ctl_.lm)
+            // ReThetat and gammaInt with them, at their own equations (lmSwitchAtCorrection)
+            if (ctl_.lm && !lmSwitchAtCorrection())
             {
                 deviceUpdateInletOutlet(dbReThetat_, phiBnd_);
                 deviceUpdateInletOutlet(dbGammaInt_, phiBnd_);
@@ -10418,6 +10426,26 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         return fresh;
+    }
+
+    // ReThetat and gammaInt switch where k and omega do, at the turbulence correction. CONTROL
+    // BRAE_CONTROL_LM_IO_AT_MOMENTUM=1: at the momentum assembly, on the previous iteration's flux, as before
+    bool DeviceSimpleSolver::lmSwitchAtCorrection() const
+    {
+        static const bool atMomentum = std::getenv("BRAE_CONTROL_LM_IO_AT_MOMENTUM") != nullptr;
+        static const bool turbAtMomentum = std::getenv("BRAE_CONTROL_TURB_SWITCH_AT_MOMENTUM") != nullptr;
+        if (atMomentum && ctl_.lm)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("CONTROL BRAE_CONTROL_LM_IO_AT_MOMENTUM INJECTED: ReThetat and gammaInt switch on the previous "
+                            "iteration's flux; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+        }
+        return ofUpdatePoints_ && !atMomentum && !turbAtMomentum && switchesAtTurbulenceCorrection(ctl_);
     }
 
     void DeviceSimpleSolver::enterOpenFoamUpdatePoints()

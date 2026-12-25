@@ -223,6 +223,8 @@ public:
     // Moves every boundary update to OpenFOAM's point for the steps that take them (ofUpdatePoints_), seeding the
     // inletOutlet faces' stored values once.
     void enterOpenFoamUpdatePoints();
+    // ReThetat's and gammaInt's flux switches at the turbulence correction rather than the momentum assembly
+    bool lmSwitchAtCorrection() const;
 
     DeviceSimpleResidual step();
 
