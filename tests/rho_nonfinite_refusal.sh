@@ -18,6 +18,8 @@
 #               BRAE_CONTROL_THERMO_T_CLOSED_FORM=1: OpenFOAM's he -> T stops on this case's negative T.
 #   FAIL-PROOF  brae on the tutorial AS SHIPPED (transonic, 0.5 kg/s) must still reach the last
 #               iteration with the check armed -- the guard must not fire on a healthy run.
+# The default path stops on this case at Time = 11 on species::thermo::T's iteration cap; OpenFOAM stops at Time = 19
+# on a negative T0. The two trajectories part before step 11.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-$ROOT/build/brae_rhoSimpleFoam}"
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
