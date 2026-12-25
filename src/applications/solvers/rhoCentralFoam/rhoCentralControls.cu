@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "solver_norm.cuh"   // refuseSolverNormNone
 
 namespace brae {
 namespace rhoCentral {
@@ -754,6 +755,7 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
             refuse(std::string("fvSolution smoother `") + c.smoother + "` for " + fld + "; this stage ports "
                    "GaussSeidel and symGaussSeidel.");
         c.symmetric = (c.smoother == "symGaussSeidel");
+        refuseSolverNormNone(sd, fld, "rhoCentralFoam's viscous corrector");
         c.tolerance = sd->scalarOr("tolerance", 1e-6);   // lduMatrixSolver.C readControls
         c.relTol = sd->scalarOr("relTol", 0);
         c.maxIter = static_cast<int>(sd->scalarOr("maxIter", 1000));
