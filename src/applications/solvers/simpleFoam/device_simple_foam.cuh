@@ -2424,7 +2424,7 @@ private:
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
     std::vector<THeatAdditionPatch>  tHeat_;
-    void updateTHeatAddition();
+    void updateTHeatAddition(const std::vector<scalar>& tFixKept);
     // he_b = HE(p_b, T_b) and T_b on the fixed-value faces [off, off + Tw.size()) (fixedEnergyFvPatchScalarField.C:105-109)
     void setFixedPatchT(
         std::size_t off,

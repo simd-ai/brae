@@ -5476,6 +5476,22 @@ SimplecSnGrad simplecSnGrad(
         TBnd[i] = Tcell[faceCell[i]];
     }
 
+    // CONTROL BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE=1: an inletOutlet T's patch value from the solved energy, as before
+    bool inletOutletTPostSolve()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE INJECTED: inletOutlet T's patch value "
+                            "from the solved energy; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
     // CONTROL BRAE_CONTROL_RHO_T_OUTLETINLET_POST_SOLVE=1: outletInlet T's patch value from the solved energy
     bool outletInletTPostSolve()
     {
@@ -17205,7 +17221,7 @@ SimplecSnGrad simplecSnGrad(
     // The outlet's T values are its patch's as they stand there (below), the flux the solver's own, a mass flux; Q a
     // constant, so Q(average) is Q. Sums in face order as gSum's. CONTROL BRAE_CONTROL_HEAT_ADDITION_FROZEN=1: never
     // updated, the file's `value` held (the fail-proof of its rows, tests/bc_rows/rows_map.py)
-    void DeviceSimpleSolver::updateTHeatAddition()
+    void DeviceSimpleSolver::updateTHeatAddition(const std::vector<scalar>& tFixKept)
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_HEAT_ADDITION_FROZEN") != nullptr;
         if (tHeat_.empty() || frozen)
@@ -17245,7 +17261,19 @@ SimplecSnGrad simplecSnGrad(
             }
             return c;
         }();
-        static const bool tIoPostSolve = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
+        // CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIXED_FRESH=1: a time-varying fixed outlet T after it at this EEqn's value
+        static const bool fixedFresh = [] {
+            const bool c = std::getenv("BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIXED_FRESH") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_RHO_HEAT_ADDITION_T_FIXED_FRESH INJECTED: the heat addition reads a "
+                            "time-varying fixed outlet T after it at this EEqn's value; this run's numbers are "
+                            "deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        const bool tIoPostSolve = inletOutletTPostSolve();
         // he's patches update in boundary order (fvMatrix.C:396): an outlet before the heat addition has had this EEqn's
         // Tw.evaluate() (mixedEnergyFvPatchScalarField.C:118), a held start face's too
         DeviceBuffer<scalar> Tb;
@@ -17285,6 +17313,21 @@ SimplecSnGrad simplecSnGrad(
                 holdInletOutletT(Tb);
             }
             th = Tb.host();
+            // ...a time-varying fixed T there at its last update's value (uniformFixedValueFvPatchField.C:178)
+            if (!fixedFresh && tFixKept.size() == th.size())
+            {
+                const auto keep = [&](label off, label n) {
+                    std::copy_n(tFixKept.begin() + off, n, th.begin() + off);
+                };
+                for (const TExpressionPatch& x : tExpr_)
+                {
+                    keep(x.bndOffset, x.fvp->size);
+                }
+                for (const TTablePatch& x : tTable_)
+                {
+                    keep(x.bndOffset, x.nFaces);
+                }
+            }
         }
         const std::vector<scalar> phi = phiBnd_.host();
         for (const THeatAdditionPatch& e : tHeat_)
@@ -17344,6 +17387,9 @@ SimplecSnGrad simplecSnGrad(
     // previous T_b, and the post-pressure refresh then takes the new T_b from TFixBnd_ (liquid) or he_b (gas).
     void DeviceSimpleSolver::evaluateTExpressions()
     {
+        // T_b on the fixed faces as the last thermo.correct() kept it, before the evaluations below move it
+        const std::vector<scalar> tFixKept = !tHeat_.empty() && (!tExpr_.empty() || !tTable_.empty())
+                                           ? TFixBnd_.host() : std::vector<scalar>();
         for (std::size_t k = 0; k < tExpr_.size(); ++k)
         {
             const TExpressionPatch& e = tExpr_[k];
@@ -17387,7 +17433,7 @@ SimplecSnGrad simplecSnGrad(
             setFixedPatchT(static_cast<std::size_t>(e.bndOffset), TwNew);
         }
         // ...and the heat-addition inlet, at the same constructor (unit MAP2)
-        updateTHeatAddition();
+        updateTHeatAddition(tFixKept);
     }
 
 
@@ -17454,9 +17500,7 @@ SimplecSnGrad simplecSnGrad(
         // expression nuEffBnd = nuBndConst_ + nut_b into muEff_b = mu_b + rho_b*nut_b once the wall nut is
         // rho_b-weighted (see addWallNutToMuEff).
         // One T_b for all three, as in OF's single boundary loop -- not three separate inversions of he_b.
-        // CONTROL BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE=1: an inletOutlet T's patch value from the solved energy, as before
-        static const bool tIoPostSolve = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
-        const bool tIoHold = ofUpdatePoints_ && !tIoPostSolve;
+        const bool tIoHold = ofUpdatePoints_ && !inletOutletTPostSolve();
         static const bool turbThermoState = std::getenv("BRAE_CONTROL_RHO_TURB_THERMO_STATE") != nullptr;
         const bool turbRegistered = ofUpdatePoints_ && !turbThermoState;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
