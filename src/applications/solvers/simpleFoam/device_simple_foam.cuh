@@ -2247,12 +2247,11 @@ public:
     // 1 on the faces whose T patch does not fix its value, which the EEqn's thermo.correct() inverts from their own T_b
     // (deviceThermoTBoundary's `inverted`); DeviceBoundary face order
     void setInvertedBoundaryT(const std::vector<label>& mask) { TInverted_.copyFrom(mask); }
-    // The thermo constructor's calculate on those faces, seeded with T_b as read (heRhoThermo.C:102-142), ThermoTStop
-    // where OpenFOAM's stops. CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED=1: the cells only, as before
-    void thermoConstructBoundary()
+    // The thermo constructor's calculate on those faces, seeded with T_b (TbStart, or for hConst the closed form of he_b),
+    // heRhoThermo.C:102-142; ThermoTStop where OpenFOAM's stops. CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED=1
+    void thermoConstructBoundary(const std::vector<scalar>& TbStart)
     {
-        if (!compressible_ || tc_.model == ThermoModel::liquidH2O
-            || TInverted_.size() != static_cast<std::size_t>(dbHe_.n)) return;
+        if (!compressible_ || TInverted_.size() != static_cast<std::size_t>(dbHe_.n)) return;
         static const bool unInverted = [] {
             const bool on = std::getenv("BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED") != nullptr;
             if (on) std::printf("CONTROL BRAE_CONTROL_THERMO_START_BOUNDARY_UNINVERTED INJECTED: the thermo's "
@@ -2260,6 +2259,18 @@ public:
             return on;
         }();
         if (unInverted) return;
+        if (tc_.model == ThermoModel::liquidH2O)
+        {
+            // the liquid's Newton is brae's own (nsrds_functions.cuh); OpenFOAM's negative-seed stop comes before any step
+            if (TbStart.size() != static_cast<std::size_t>(dbHe_.n)) return;
+            const std::vector<label> inv = TInverted_.host();
+            for (std::size_t i = 0; i < TbStart.size(); ++i)
+            {
+                if (inv[i] && TbStart[i] < 0)
+                    throw ThermoTStop(1, "boundary face " + std::to_string(i), TbStart[i], 0, 0, 0, 0, 0);
+            }
+            return;
+        }
         DeviceBuffer<scalar> Tb;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb, &TInverted_);

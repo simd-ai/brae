@@ -1444,6 +1444,8 @@ int main(int argc, char** argv)
         }
         // ...and the faces heRhoThermo::calculate inverts, those whose T patch does not fix its value (heRhoThermo.C:112-136);
         // calculated and extrapolatedCalculated fix it in OpenFOAM (calculatedFvPatchField.H:158)
+        // TbStart: T_b as read on those faces, the seed of the thermo's construction (thermoConstructBoundary)
+        std::vector<scalar> TbStart;
         {
             std::vector<label> inverted;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1452,6 +1454,8 @@ int main(int argc, char** argv)
                 const bool fixes = T.boundary[pi]->fixesValue() || T.boundary[pi]->bcCategory() == 2
                                 || dynamic_cast<const ExtrapolatedCalculatedPatchField<scalar>*>(T.boundary[pi].get());
                 inverted.insert(inverted.end(), static_cast<std::size_t>(fvp[pi].size), fixes ? 0 : 1);
+                const std::vector<scalar>& tb = T.boundary[pi]->value();
+                if (tb.size() == static_cast<std::size_t>(fvp[pi].size)) TbStart.insert(TbStart.end(), tb.begin(), tb.end());
             }
             if (inverted.size() == static_cast<std::size_t>(dbT.n)) solver.setInvertedBoundaryT(inverted);
         }
@@ -1743,7 +1747,7 @@ int main(int argc, char** argv)
         try
         {
             deviceThermoCorrect(th, solver.pDevice(), tc);
-            solver.thermoConstructBoundary();
+            solver.thermoConstructBoundary(TbStart);
         }
         catch (const ThermoTStop& e)
         {
