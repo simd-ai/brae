@@ -2,8 +2,10 @@
 // requirement and not a preference.
 #include "device_sym_gauss_seidel.cuh"
 #include "device_blas.cuh"
+#include "graph_relocate.cuh"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -291,6 +293,16 @@ __global__ void __launch_bounds__(1024) gsSingleBlockFusedLvK(
     if (ops.active && !ops.active[k]) return;
     gsWalkLv(off, nLevels, cells, entStart, entNbr, coef, ops.lvDiag[k], ops.lvB[k], ops.psi[k]);
 }
+// the fused kernels' operand structs hold pointers and counts only, their padding zeroed: a captured graph's moved buffer is
+// rewritten in them too
+[[maybe_unused]] static const bool gsFusedStructsRelocatable = []()
+{
+    graphRelocateStructsOf(reinterpret_cast<const void*>(&gsLevelFusedK));
+    graphRelocateStructsOf(reinterpret_cast<const void*>(&gsSingleBlockFusedK));
+    graphRelocateStructsOf(reinterpret_cast<const void*>(&gsLevelFusedLvK));
+    graphRelocateStructsOf(reinterpret_cast<const void*>(&gsSingleBlockFusedLvK));
+    return true;
+}();
 // The per-solve permutations into walk order.
 __global__ void gsPermuteCoefK(
     int nEnt,
@@ -786,6 +798,7 @@ void deviceSymGaussSeidelSweepExactFused(const DeviceLduView& A,
                           const DeviceBuffer<scalar>& coef, bool fwd)
         {
             GSFusedLvHalf h;
+            std::memset(static_cast<void*>(&h), 0, sizeof h);
             h.nComp = ops.nComp;
             h.active = ops.active;
             for (int k = 0; k < ops.nComp; ++k)
