@@ -230,8 +230,11 @@ inline int neumannDegreeIfRelaxed(const FoamDict& fvSolution, const std::string&
     scalar alpha = 1.0;
     if (src)
     {
-        const scalar a0 = src->scalarOr(field, scalar(1));
-        alpha = std::fmax(a0, src->found(field + "Final") ? src->scalarOr(field + "Final", a0) : a0);
+        scalar a0 = 1;
+        relaxation::factorFor(src, field, a0);
+        scalar aFinal = a0;
+        relaxation::factorFor(src, field + "Final", aFinal);
+        alpha = std::fmax(a0, aFinal);
     }
     if (!(alpha < scalar(1))) return 0;
     const int d = static_cast<int>(std::ceil(std::log(POLY_TAU) / std::log(static_cast<double>(alpha))));
@@ -963,33 +966,22 @@ inline bool relaxLookup(const FoamDict* d, const std::string& name, scalar& out,
     if (!d) return false;
     auto eligible = [pOnly](const std::string& k)
     { return !pOnly || k.rfind("p", 0) == 0 || k.rfind("rho", 0) == 0; };
-    // A LITERAL probe, deliberately not d->found(): FoamDict's own lookup is regex-aware, so `found("p")`
-    // is satisfied by a `".*"` key and the eligibility filter below would never get a say.
-    bool literal = false;
-    for (const auto& lv : d->leaves) if (lv.first == name) { literal = true; break; }
-    if (literal && eligible(name)) { out = d->scalarOr(name, scalar(1)); return true; }
-    bool hit = false;
-    for (const auto& lv : d->leaves)
+    // the eligible keys alone, a literal first, then the last pattern; a value or a Function1 block alike
+    const relaxation::Entry e = relaxation::entryFor(*d, name, true, eligible);
+    if (e.key.empty())
     {
-        const std::string& key = lv.first;
-        if (key.find_first_of("()|*?[].^$") == std::string::npos) continue;   // plain word, already tried
-        if (!eligible(key)) continue;
-        try
-        {
-            if (std::regex_match(name, compileFoamRegex(key))) { out = d->scalarOr(key, scalar(1)); hit = true; }
-        }
-        catch (const std::regex_error&) { /* not a usable regex -> not a match, as OF treats it */ }
+        return false;
     }
-    return hit;
+    out = relaxation::entryValue(*d, e);
+    return true;
 }
 
 // solution::relaxEquation(name, factor) (solution.C:379-410): the name, literally or by regex, else a
-// `default` entry; neither means fvMatrix::relax() leaves the equation as assembled. On a name match
-// `factor` keeps what the caller read; on `default` it takes that entry's value.
+// `default` entry; neither means fvMatrix::relax() leaves the equation as assembled. `factor` takes the
+// entry's value on a match.
 inline bool relaxEquationNamed(const FoamDict* d, const std::string& name, scalar& factor)
 {
-    scalar byName = factor;
-    if (relaxLookup(d, name, byName))
+    if (relaxLookup(d, name, factor))
     {
         return true;
     }
@@ -1002,15 +994,7 @@ inline bool relaxEquationNamed(const FoamDict* d, const std::string& name, scala
     {
         return false;
     }
-    for (const auto& lv : d->leaves)
-    {
-        if (lv.first == "default")
-        {
-            factor = d->scalarOr("default", scalar(1));
-            return true;
-        }
-    }
-    return false;
+    return relaxation::factorFor(d, "default", factor, false);
 }
 
 inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleControls& ctl)
@@ -1050,9 +1034,10 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     const char* kName    = ctl.sa ? "nuTilda" : "k";              // SA: relaxK carries the nuTilda relax
     const std::string sName = ctl.sst ? "omega" : "epsilon";
 
-    ctl.relaxU   = eqSrc  ? eqSrc->scalarOr("U", 1.0) : 1.0;
-    ctl.relaxK   = eqSrc  ? eqSrc->scalarOr(kName, 1.0) : 1.0;
-    ctl.relaxEps = eqSrc  ? eqSrc->scalarOr(sName, 1.0) : 1.0;
+    // the equations' factors, 1 until an entry answers (relaxEquationNamed below)
+    ctl.relaxU   = 1.0;
+    ctl.relaxK   = 1.0;
+    ctl.relaxEps = 1.0;
     // p goes through the filtered lookup too, not scalarOr: FoamDict's lookup is regex-aware, so on the
     // LEGACY flat form a catch-all `".*" 0.7;` would otherwise field-relax the pressure. OF's legacy
     // branch never copies that key into fieldRelaxDict_, so it relaxes the equations only.

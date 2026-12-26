@@ -12,8 +12,8 @@
 // call relax(alpha) only on a hit. In the flat form `default` is the equations' alone: its key starts with neither `p`
 // nor `rho`, so fieldRelaxDict_ never receives it (:82-101, :103-115).
 //
-// The factor is a Function1 of time (:345-352, :389-396): a number or `constant <v>` is read, anything else refused by
-// name.
+// The factor is a Function1 of time (:345-352, :389-396), written as a value or as a block: a constant one is read, any
+// other refused by name.
 //
 // Before this, each reader took a subset: the shared simpleFoam/pimpleFoam/rhoSimpleFoam reader read `default` for the U
 // and turbulence equations but not for the p field (p.relax(), pFinal) or the transonic p equation; rhoSimpleFoam's rho
@@ -21,6 +21,8 @@
 // relaxed by 0.7 where the case named neither, OpenFOAM's default being no relaxation at all.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "function1_new.cuh"
+#include <cstdio>
 #include <cstdlib>
 #include <regex>
 #include <stdexcept>
@@ -44,72 +46,183 @@ inline bool patternKey(const std::string& k)
     return k.find_first_of("()|*?[]^$+\\{}") != std::string::npos || k.find('.') != std::string::npos;
 }
 
-// the entry for `name` in d -- a literal key first (the last one, as FoamDict::find), else (with `patterns`) the last
-// pattern key that matches -- among the keys `eligible` admits: its key, or "" when none answers
+// CONTROL BRAE_CONTROL_RELAX_BLOCK_UNREAD=1: a factor written as a block is not found, as before
+inline bool blockUnread()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_RELAX_BLOCK_UNREAD") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_RELAX_BLOCK_UNREAD INJECTED: a relaxation factor written as a block is "
+                        "not found; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// the keyword that answers for a name, and whether it is a block (a Function1's dictionary) or a leaf
+struct Entry
+{
+    std::string key;
+    bool block = false;
+};
+
+// the entry for `name` in d among leaves and blocks (dictionarySearch.C:264-299): a literal keyword first, else (with
+// `patterns`) the last pattern key that matches, among the keys `eligible` admits
 template <typename Eligible>
-inline std::string entryKey(
+inline Entry entryFor(
     const FoamDict& d,
     const std::string& name,
     bool patterns,
     Eligible eligible)
 {
-    std::string literal;
+    const bool blocks = !blockUnread();
+    Entry leaf;
+    Entry block;
     for (const auto& l : d.leaves)
     {
         if (l.first == name && eligible(l.first))
         {
-            literal = l.first;
+            leaf.key = l.first;
         }
     }
-    if (!literal.empty() || !patterns)
+    for (const auto& b : d.subs)
     {
-        return literal;
-    }
-    std::string hit;
-    for (const auto& l : d.leaves)
-    {
-        if (!patternKey(l.first) || !eligible(l.first))
+        if (blocks && b.first == name && eligible(b.first))
         {
-            continue;
+            block = Entry{b.first, true};
+        }
+    }
+    const auto matches = [&](const std::string& k)
+    {
+        if (!patternKey(k) || !eligible(k))
+        {
+            return false;
         }
         try
         {
-            if (std::regex_match(name, compileFoamRegex(l.first)))
-            {
-                hit = l.first;
-            }
+            return std::regex_match(name, compileFoamRegex(k));
         }
         catch (const std::regex_error&)
         {
+            return false;
         }
+    };
+    const char* how = "written both as a value and as a block";
+    if (leaf.key.empty() && block.key.empty() && patterns)
+    {
+        for (const auto& l : d.leaves)
+        {
+            if (matches(l.first))
+            {
+                leaf.key = l.first;
+            }
+        }
+        for (const auto& b : d.subs)
+        {
+            if (blocks && matches(b.first))
+            {
+                block = Entry{b.first, true};
+            }
+        }
+        how = "matched both by a value's and by a block's pattern key";
     }
-    return hit;
+    if (!leaf.key.empty() && !block.key.empty())
+    {
+        throw std::runtime_error("brae: fvSolution relaxationFactors: `" + name + "` is " + how + "; OpenFOAM takes "
+                                 "the one written last (dictionarySearch.C:264-299, dictionary.C:641-670), and brae "
+                                 "keeps no order between values and blocks. Refused.");
+    }
+    return block.key.empty() ? leaf : block;
 }
 
-// the factor of the entry `key` (found in d): a number, or a Function1 `constant <v>`; refused otherwise
+// the factor of the entry e of d: a Function1 of time (solution.C:343-352), read when it is constant in time
 inline scalar entryValue(
     const FoamDict& d,
-    const std::string& key)
+    const Entry& e)
 {
-    const std::vector<std::string>* v = d.find(key);
-    std::string num;
-    if (v && v->size() == 1)
+    const std::string who = "fvSolution relaxationFactors: ";
+    std::string type;
+    if (e.block)
     {
-        num = (*v)[0];
+        const FoamDict* b = d.subDict(e.key);
+        const std::vector<std::string>* t = b ? b->find("type") : nullptr;
+        type = t && !t->empty() ? t->front() : std::string();
     }
-    else if (v && v->size() == 2 && (*v)[0] == "constant")
+    else
     {
-        num = (*v)[1];
+        const std::vector<std::string>* v = d.find(e.key);
+        if (v && v->size() == 1 && function1Detail::isNumberToken((*v)[0]))
+        {
+            return static_cast<scalar>(foamReadScalar((*v)[0]));
+        }
+        if (!v || v->empty() || !function1Detail::isWordToken(v->front()))
+        {
+            throw std::runtime_error("brae: " + who + "`" + e.key + "` is not a constant factor; OpenFOAM evaluates it "
+                                     "as a Function1 of time (solution.C:345-352), and only a constant is ported.");
+        }
+        type = v->front();
     }
-    char* end = nullptr;
-    const double x = num.empty() ? 0.0 : std::strtod(num.c_str(), &end);
-    if (num.empty() || !end || *end != '\0')
+    // a constant's value at any time; any other Function1 changes with the time of each relax(), which brae reads once
+    if (e.block && type.empty())
     {
-        throw std::runtime_error("brae: fvSolution relaxationFactors `" + key + "` is not a constant factor; OpenFOAM "
-                                 "evaluates it as a Function1 of time (solution.C:345-352), and only a constant is "
-                                 "ported.");
+        throw std::runtime_error("brae: " + who + "Entry 'type' not found in dictionary " + e.key
+                                 + " (Function1New.C:56-66, OpenFOAM stops)");
     }
-    return static_cast<scalar>(x);
+    if (type != "constant" && type != "uniform" && type != "zero" && type != "one")
+    {
+        throw std::runtime_error("brae: " + who + "`" + e.key + "` is not a constant factor but the Function1 `" + type
+                                 + "`, which OpenFOAM evaluates at the time of each relax() (solution.C:345-352, "
+                                 ":389-396); brae reads a factor once, so only a constant one is ported. Refused.");
+    }
+    return function1New<scalar>(e.key, d, Function1Context{who, std::string()}, true)->value(0);
+}
+
+// the factor for `name` in d, as solution::relaxEquation finds it there (a literal key, else the last pattern), or
+// false when none answers; d may be null
+inline bool factorFor(
+    const FoamDict* d,
+    const std::string& name,
+    scalar& out,
+    bool patterns = true)
+{
+    if (!d)
+    {
+        return false;
+    }
+    const Entry e = entryFor(*d, name, patterns, [](const std::string&) { return true; });
+    if (e.key.empty())
+    {
+        return false;
+    }
+    out = entryValue(*d, e);
+    return true;
+}
+
+// the backward-compatible flat form reads every entry as a number (solution.C:88-90, dictionary::get<scalar>)
+inline void refuseFlatNonNumber(const FoamDict& rf)
+{
+    if (blockUnread())
+    {
+        return;
+    }
+    for (const auto& b : rf.subs)
+    {
+        throw std::runtime_error("brae: fvSolution relaxationFactors holds the block `" + b.first + "` and neither "
+                                 "`fields` nor `equations`; OpenFOAM's flat form reads each entry as a number "
+                                 "(solution.C:88-90) and stops on a block (dictionaryEntry.C:70-79). Refused.");
+    }
+    for (const auto& l : rf.leaves)
+    {
+        if (l.second.size() != 1 || !function1Detail::isNumberToken(l.second[0]))
+        {
+            throw std::runtime_error("brae: fvSolution relaxationFactors' flat form holds `" + l.first + "`, which is "
+                                     "not a number; OpenFOAM reads each entry there as one (solution.C:88-90) and "
+                                     "stops. Refused.");
+        }
+    }
 }
 
 // solution::relaxField / relaxEquation on the dictionary `kind` ("fields" or "equations") as solution::read builds it
@@ -139,17 +252,21 @@ inline RelaxFactor lookup(
     {
         return !pOrRho || k.rfind("p", 0) == 0 || k.rfind("rho", 0) == 0;
     };
-    std::string key = entryKey(*d, name, !pOrRho, eligible);
-    if (key.empty())
+    if (flat)
     {
-        key = entryKey(*d, "default", false, [&eligible](const std::string& k) { return k == "default" && eligible(k); });
+        refuseFlatNonNumber(*d);
     }
-    if (key.empty())
+    Entry e = entryFor(*d, name, !pOrRho, eligible);
+    if (e.key.empty())
+    {
+        e = entryFor(*d, "default", false, [&eligible](const std::string& k) { return k == "default" && eligible(k); });
+    }
+    if (e.key.empty())
     {
         return r;
     }
     r.on = true;
-    r.factor = entryValue(*d, key);
+    r.factor = entryValue(*d, e);
     return r;
 }
 

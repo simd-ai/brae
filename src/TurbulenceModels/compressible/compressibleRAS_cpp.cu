@@ -9,6 +9,7 @@
 #include "near_wall_dist.cuh"
 #include "nut_wall_function.cuh"   // NutWall, the kind the kOmegaSST device kernel dispatches on
 #include "scheme_parse.cuh"
+#include "solution_relaxation.cuh"
 #include "turbulence_setup.cuh"   // readUPlusTable
 
 #include <cmath>
@@ -357,32 +358,14 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         // `equations` sub-dictionary, or -- when neither `fields` nor `equations` is there -- the block itself (the
         // backward-compatible flat form); a factor for the name (literal, else the last matching pattern), else
         // `default`, else no relaxation at all. Never read here: both equations ran unrelaxed whatever the case said.
-        const FoamDict* rf = fv.subDict("relaxationFactors");
-        const FoamDict* eq = rf ? rf->subDict("equations") : nullptr;
-        const FoamDict* fl = rf ? rf->subDict("fields") : nullptr;
-        const FoamDict* eqns = (eq || fl) ? eq : rf;
+        // values and Function1 blocks alike, through the one lookup (equationRelaxation, solution_relaxation.cuh)
         auto factor = [&](const char* name, bool& on, scalar& value) {
-            if (!eqns) return;
-            const std::vector<std::string>* v = eqns->find(name);
-            const char* which = name;
-            if (!v)
+            const RelaxFactor r = equationRelaxation(fv, name);
+            if (r.on)
             {
-                v = eqns->find("default");
-                which = "default";
+                on = true;
+                value = r.factor;
             }
-            if (!v) return;
-            // a Function1 of time (solution.C:385-392); `constant <v>` and a plain number are the constant ones
-            const bool plain = v->size() == 1;
-            const bool constant = v->size() == 2 && (*v)[0] == "constant";
-            char* end = nullptr;
-            const std::string& num = plain ? (*v)[0] : (constant ? (*v)[1] : std::string());
-            const double x = num.empty() ? 0.0 : std::strtod(num.c_str(), &end);
-            if (num.empty() || !end || *end != '\0')
-                refuse(std::string("fvSolution relaxationFactors gives `") + which + "` (the factor for " + name
-                       + ") a value that is not a constant; OpenFOAM evaluates it as a Function1 of time "
-                       "(solution.C:385-392), and only a constant factor is ported here.");
-            on = true;
-            value = static_cast<scalar>(x);
         };
         factor("k", c.relaxK, c.relaxKFactor);
         factor("omega", c.relaxOmega, c.relaxOmegaFactor);

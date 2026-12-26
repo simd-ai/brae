@@ -308,16 +308,15 @@ StepInput buildStepInput(
     {
         RelaxEntry e;
         if (d == nullptr) return e;
-        if (d->found(name))
+        // values and Function1 blocks alike (solution_relaxation.cuh)
+        if (relaxation::factorFor(d, name, e.factor))
         {
             e.named  = true;
-            e.factor = d->scalarOr(name, 1.0);
         }
-        else if (d->found("default"))
+        else if (relaxation::factorFor(d, "default", e.factor, false))
         {
             e.named      = true;
             e.viaDefault = true;
-            e.factor     = d->scalarOr("default", 1.0);
         }
         return e;
     };

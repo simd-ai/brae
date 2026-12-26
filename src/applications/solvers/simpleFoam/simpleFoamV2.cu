@@ -962,11 +962,18 @@ int runSimpleFoamV2(const std::string& caseDir)
     scalar relaxU = 1.0, relaxP = 1.0;
     if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
     {
-        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it.
-        if (const FoamDict* eq = rf->subDict("equations"))
-            relaxU = eq->scalarOr("U", eq->scalarOr("default", relaxU));
-        if (const FoamDict* fl = rf->subDict("fields"))
-            relaxP = fl->scalarOr("p", fl->scalarOr("default", relaxP));
+        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it; a factor
+        // may be a value or a Function1 block (solution_relaxation.cuh)
+        const FoamDict* eq = rf->subDict("equations");
+        const FoamDict* fl = rf->subDict("fields");
+        if (!relaxation::factorFor(eq, "U", relaxU))
+        {
+            relaxation::factorFor(eq, "default", relaxU, false);
+        }
+        if (!relaxation::factorFor(fl, "p", relaxP))
+        {
+            relaxation::factorFor(fl, "default", relaxP, false);
+        }
     }
     // SAID, not assumed. The other drivers print their relaxation and this one printed nothing, so the
     // 0.3 it was applying to a case that names no field factor was invisible in the log.
@@ -1788,8 +1795,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
             if (const FoamDict* eq = rf->subDict("equations"))
             {
-                relaxK   = eq->scalarOr("k", relaxK);
-                relaxEps = eq->scalarOr(secondField, relaxEps);   // `omega` under kOmegaSST
+                relaxation::factorFor(eq, "k", relaxK);
+                relaxation::factorFor(eq, secondField, relaxEps);   // `omega` under kOmegaSST
             }
         // The factors above against the lookup OpenFOAM's fvMatrix::relax() makes (fvMatrix.C:1250-1263 with
         // solution.C:379-418): the field's name, by regex, in equations{} (or in a flat relaxationFactors with neither
@@ -1810,11 +1817,11 @@ int runSimpleFoamV2(const std::string& caseDir)
             }
             for (const auto& sl : slots)
             {
-                const std::string key = !src ? std::string()
-                                             : (src->find(sl.first) ? sl.first
-                                                                    : (src->find("default") ? std::string("default")
-                                                                                            : std::string()));
-                const scalar of = key.empty() ? scalar(0) : src->scalarOr(key, 0);
+                scalar of = 0;
+                const std::string key = relaxation::factorFor(src, sl.first, of)
+                                            ? sl.first
+                                            : (relaxation::factorFor(src, "default", of, false) ? std::string("default")
+                                                                                                 : std::string());
                 if (!key.empty() && of > 0 && of == sl.second)
                 {
                     continue;
