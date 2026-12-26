@@ -326,7 +326,11 @@ RhoSimpleFields createFields(
     f.thermo = readThermoCoeffs(caseDir, fvSolution, thermoDict, turbDict);
     // runTime.deltaTValue() scales the continuity errors; steady SIMPLE cases carry deltaT 1 but the
     // value is the CASE's, not an assumption.
-    try { f.deltaT = readDict(caseDir + "/system/controlDict").scalarOr("deltaT", 1.0); } catch (...) {}
+    // A harness case without a controlDict keeps 1; an error in the case's own controlDict reaches the user
+    if (fileExists(caseDir + "/system/controlDict"))
+    {
+        f.deltaT = readDict(caseDir + "/system/controlDict").scalarOr("deltaT", 1.0);
+    }
 
     // `properties liquid` RUNS on this arm as of stage H3.4, and what made that safe was removing the
     // gas formulae from the path rather than adding a liquid branch beside them. Every property now goes
