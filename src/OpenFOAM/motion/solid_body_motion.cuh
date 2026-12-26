@@ -17,7 +17,7 @@
 //       TR = septernion(-displacement)          i.e. a pure translation
 //
 //   rotatingMotion.C::transformation()
-//       angle = omega->integrate(0, t)          (constant omega -> omega*t)
+//       angle = omega->integrate(0, t)          (omega a Function1 of time; constant omega -> omega*t)
 //       R     = quaternion(axis, angle)
 //       TR    = septernion(-origin)*R*septernion(origin)     i.e. rotation ABOUT origin
 //
@@ -28,8 +28,12 @@
 
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "function1_new.cuh"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 #include <string>
@@ -49,11 +53,43 @@ struct SolidBodyMotion
     // rotatingMotion
     vector origin{0,0,0};
     vector axis{0,0,1};
+    scalar angle       = 0;
+
+    // the coefficients OpenFOAM reads as Function1s of time (oscillatingLinearMotion.C:57-79,
+    // rotatingMotion.C:60); null for an absent optional one
+    std::shared_ptr<const Function1Of<scalar>> omegaF;
+    std::shared_ptr<const Function1Of<scalar>> phaseShiftF;
+    std::shared_ptr<const Function1Of<vector>> amplitudeF;
+    std::shared_ptr<const Function1Of<vector>> verticalShiftF;
+    bool evaluated = false;
+
+    // the transformation's values at t (oscillatingLinearMotion.C:90-110, rotatingMotion.C:68-72), once for every point
+    SolidBodyMotion at(scalar t) const
+    {
+        SolidBodyMotion m = *this;
+        m.evaluated = true;
+        if (kind == Kind::Rotating)
+        {
+            m.angle = omegaF ? omegaF->integrate(0, t) : omega*t;
+        }
+        else if (kind == Kind::OscillatingLinear)
+        {
+            if (amplitudeF) m.amplitude = amplitudeF->value(t);
+            if (omegaF) m.omega = omegaF->value(t);
+            m.phaseShift = phaseShiftF ? phaseShiftF->value(t) : phaseShift;
+            m.verticalShift = verticalShiftF ? verticalShiftF->value(t) : verticalShift;
+        }
+        return m;
+    }
 
     // OF applies the transform to the ORIGINAL (t=0) point positions, not incrementally -- both
     // transformation() functions are absolute functions of t. Accumulating per step would drift.
     vector transform(const vector& p0, scalar t) const
     {
+        if (!evaluated)
+        {
+            return at(t).transform(p0, t);
+        }
         switch (kind)
         {
             case Kind::OscillatingLinear:
@@ -67,7 +103,6 @@ struct SolidBodyMotion
             {
                 // quaternion(axis, angle) applied about `origin`. Rodrigues' rotation is the same
                 // rotation the quaternion encodes, written without a quaternion type.
-                const scalar angle = omega*t;              // omega->integrate(0,t), constant omega
                 const scalar n = std::sqrt(axis.x*axis.x + axis.y*axis.y + axis.z*axis.z);
                 if (n <= 0) return p0;
                 const vector k{axis.x/n, axis.y/n, axis.z/n};
@@ -186,21 +221,66 @@ inline MeshMotion readMeshMotion(const std::string& caseDir)
                 "at all. That is almost always a coefficient brae failed to find -- OpenFOAM keeps them "
                 "in a `" + fn + "Coeffs` sub-dictionary. Refused rather than run as a static mesh.");
     };
+    // the coefficients' Function1s, from the function's coefficients alone (solidBodyMotionFunction.C:46-56,
+    // Function1New.C:36-149)
+    const Function1Context f1{"dynamicMeshDict " + fn + ": ", caseDir};
+    // CONTROL BRAE_CONTROL_MOTION_OMEGA_SCALAR=1: omega read as the last token of a value, as before
+    static const bool omegaScalar = [] {
+        const bool on = std::getenv("BRAE_CONTROL_MOTION_OMEGA_SCALAR") != nullptr;
+        if (on)
+        {
+            std::printf("CONTROL BRAE_CONTROL_MOTION_OMEGA_SCALAR INJECTED: solidBody omega read as the last token of "
+                        "a value; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return on;
+    }();
+    auto oldOmega = [&]() {
+        for (const FoamDict* q : {&k, &c, &d})
+        {
+            const std::vector<std::string>* v = q->find("omega");
+            if (v && !v->empty())
+            {
+                return static_cast<scalar>(foamReadScalar(v->back()));
+            }
+        }
+        return scalar(0);
+    };
     if (fn == "oscillatingLinearMotion")
     {
         mm.motion.kind          = SolidBodyMotion::Kind::OscillatingLinear;
-        mm.motion.amplitude     = vec3(k.scalarListOr("amplitude", c.scalarListOr("amplitude", d.scalarListOr("amplitude", {}))), vector{0,0,0});
-        mm.motion.omega         = k.scalarOr("omega", c.scalarOr("omega", d.scalarOr("omega", 0.0)));
-        mm.motion.phaseShift    = k.scalarOr("phaseShift", c.scalarOr("phaseShift", d.scalarOr("phaseShift", 0.0)));
-        mm.motion.verticalShift = vec3(k.scalarListOr("verticalShift", c.scalarListOr("verticalShift", d.scalarListOr("verticalShift", {}))), vector{0,0,0});
-        checkLive(mag(mm.motion.amplitude) > 0 && mm.motion.omega != 0, "zero amplitude or zero omega");
+        if (omegaScalar)
+        {
+            mm.motion.amplitude     = vec3(k.scalarListOr("amplitude", c.scalarListOr("amplitude", d.scalarListOr("amplitude", {}))), vector{0,0,0});
+            mm.motion.omega         = oldOmega();
+            mm.motion.phaseShift    = k.scalarOr("phaseShift", c.scalarOr("phaseShift", d.scalarOr("phaseShift", 0.0)));
+            mm.motion.verticalShift = vec3(k.scalarListOr("verticalShift", c.scalarListOr("verticalShift", d.scalarListOr("verticalShift", {}))), vector{0,0,0});
+            checkLive(mag(mm.motion.amplitude) > 0 && mm.motion.omega != 0, "zero amplitude or zero omega");
+        }
+        else
+        {
+            mm.motion.omegaF         = function1New<scalar>("omega", k, f1, true);
+            mm.motion.phaseShiftF    = function1New<scalar>("phaseShift", k, f1, false);
+            mm.motion.amplitudeF     = function1New<vector>("amplitude", k, f1, true);
+            mm.motion.verticalShiftF = function1New<vector>("verticalShift", k, f1, false);
+            const bool deadAmplitude = mm.motion.amplitudeF->constantInX() && mag(mm.motion.amplitudeF->value(0)) <= 0;
+            const bool deadOmega = mm.motion.omegaF->constantInX() && mm.motion.omegaF->value(0) == 0;
+            checkLive(!deadAmplitude && !deadOmega, "zero amplitude or zero omega");
+        }
     }
     else if (fn == "rotatingMotion")
     {
         mm.motion.kind   = SolidBodyMotion::Kind::Rotating;
         mm.motion.origin = vec3(k.scalarListOr("origin", d.scalarListOr("origin", {})), vector{0,0,0});
         mm.motion.axis   = vec3(k.scalarListOr("axis",   d.scalarListOr("axis",   {})), vector{0,0,1});
-        mm.motion.omega  = k.scalarOr("omega", c.scalarOr("omega", d.scalarOr("omega", 0.0)));
+        if (omegaScalar)
+        {
+            mm.motion.omega = oldOmega();
+        }
+        else
+        {
+            mm.motion.omegaF = function1New<scalar>("omega", k, f1, true);
+        }
     }
     else
         throw std::runtime_error(
@@ -262,16 +342,17 @@ inline std::vector<vector> curPoints(
     const SolidBodyMotion& motion,
     scalar t)
 {
+    const SolidBodyMotion now = motion.at(t);
     if (pointIDs.empty())                              // moveAllCells
     {
         std::vector<vector> out(points0.size());
-        for (std::size_t i = 0; i < points0.size(); ++i) out[i] = motion.transform(points0[i], t);
+        for (std::size_t i = 0; i < points0.size(); ++i) out[i] = now.transform(points0[i], t);
         return out;
     }
     std::vector<vector> out = currentPoints;
     for (const label pI : pointIDs)
         if (pI >= 0 && pI < (label)out.size())
-            out[static_cast<std::size_t>(pI)] = motion.transform(points0[static_cast<std::size_t>(pI)], t);
+            out[static_cast<std::size_t>(pI)] = now.transform(points0[static_cast<std::size_t>(pI)], t);
     return out;
 }
 
