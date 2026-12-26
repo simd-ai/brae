@@ -1261,7 +1261,7 @@ void pathLegs()
                                                                    "interpolationSchemes\n{\n    default { a 1; }\n}"));
     checkTagged(throwsWith("p73", [&]() { refuseSchemeSubDictionaries(readFvSchemesText(interp)); }, stopsOn + "default"),
                 dropped, "p73 interpolationSchemes' `default { ... }`: refused as fvSchemes is read");
-    // a list's tokens hold no entry (primitiveEntry.C:179-216): -entry ddtSchemes/default steadyState,
+    // a list's tokens hold no entry (primitiveEntryIO.C:110-145): -entry ddtSchemes/default steadyState,
     // divSchemes/div(phi,U) bounded Gauss linearUpwind grad(U)
     const std::string parens = "BRAE_CONTROL_DICT_PARENS_UNTRACKED";
     const std::string listed = fileCase("p74", "fvSchemes", edited("ddtSchemes {",

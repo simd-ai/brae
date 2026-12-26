@@ -240,7 +240,7 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             100-122), ddtU (pimpleFoam) `ddt(U) { a 1; }` beside `default Euler`. brae stops with it
   fvSchemes-listBlock       a block inside a list, `_x ( a { b 1; } ddtSchemes { ... } );` before the file's ddtSchemes
                             (ddt: simpleFoam Euler, pimpleFoam backward) and the same for divSchemes (divU, its momentum
-                            entry upwind): a list's tokens hold no entry (primitiveEntry.C:179-216). Wrong: the list's
+                            entry upwind): a list's tokens hold no entry (primitiveEntryIO.C:110-145). Wrong: the list's
   controlDict-conditionalRefused  `#ifeq 1 1` and `#if 1` around writeInterval 20, 5 after `#else`, which OpenFOAM runs as
                             it reads (ifeqEntry.C:280-420, ifEntry.C:75-127), refused by name
   controlDict-forwardRefused  values naming an entry OpenFOAM has not read where they stand (primitiveEntry.C:127-167):
@@ -1268,7 +1268,7 @@ def b_dictionary_entry(fx, base):
 def b_list_block(fx, base):
     """a block written inside a list, `_x ( a { b 1; } ddtSchemes { ... } );`, before the file's ddtSchemes (simpleFoam
     Euler, pimpleFoam backward), and divU the same for divSchemes, its momentum entry upwind: a list's tokens hold no entry
-    (primitiveEntry.C:179-216), so the file's own block is read. Wrong: the list's"""
+    (primitiveEntryIO.C:110-145), so the file's own block is read. Wrong: the list's"""
     s = schemes(fx)
     key, lu, up = div_u(fx)
     before = lambda text: one(s, 'ddtSchemes {', text + 'ddtSchemes {')

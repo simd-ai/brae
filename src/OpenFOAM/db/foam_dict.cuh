@@ -4340,7 +4340,7 @@ inline bool dictParensUntracked()
 }
 
 // whether the token at `w` is inside a list `( ... )` once read, `depth` its lists open: a list's tokens hold no entry
-// (primitiveEntry.C:179-216 reads them to the `;` after its `)`)
+// (primitiveEntryIO.C:110-145 reads them to the `;` after its `)`)
 inline bool insideList(const std::string& w, int& depth)
 {
     if (dictParensUntracked())
