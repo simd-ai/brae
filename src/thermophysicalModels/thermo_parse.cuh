@@ -279,22 +279,29 @@ inline ThermoCoeffs readThermoCoeffs(const std::string& caseDir,
     // Prt, exactly where OF looks for it: the turbulence model's own coeffs dict
     // (EddyDiffusivity::correctNut -> Prt_.readIfPresent(this->coeffDict())). Absent, OF's 1.0 stands.
     // OF names the dict after the model, e.g. RAS { RASModel kOmegaSST; kOmegaSSTCoeffs { Prt 0.85; } }.
-    try
+    // The caller's instance when it has one; else the file, under whichever of OpenFOAM's two
+    // names the case carries (momentumTransport is the newer name, turbulenceProperties the
+    // older; createFields accepts both, so this must too -- item 16g).
+    std::unique_ptr<FoamDict> ownTurb;
+    if (!turbIn)
     {
-        // The caller's instance when it has one; else the file, under whichever of OpenFOAM's two
-        // names the case carries (momentumTransport is the newer name, turbulenceProperties the
-        // older; createFields accepts both, so this must too -- item 16g).
-        std::unique_ptr<FoamDict> ownTurb;
-        if (!turbIn)
+        try
         {
             const std::string mt = caseDir + "/constant/momentumTransport";
             const std::string tp = caseDir + "/constant/turbulenceProperties";
             ownTurb = std::make_unique<FoamDict>(readDict(std::filesystem::exists(mt) ? mt : tp));
         }
-        const FoamDict& turbProps = turbIn ? *turbIn : *ownTurb;
+        catch (const std::exception&)
+        {
+            // No turbulenceProperties (a laminar case may omit it): alphat is zero anyway, so Prt is unused.
+        }
+    }
+    // the file's read alone may fail quietly: a refusal of what it holds stops the run
+    if (const FoamDict* turbProps = turbIn ? turbIn : ownTurb.get())
+    {
         for (const char* sub : {"RAS", "LES"})
         {
-            const FoamDict* d = turbProps.subDict(sub);
+            const FoamDict* d = turbProps->subDict(sub);
             if (!d) continue;
             const std::string model = d->wordOr(std::string(sub) + "Model", "");
             // optionalSubDict (RASModel.C:72, LESModel likewise): without a `<model>Coeffs` sub-dictionary
@@ -302,10 +309,6 @@ inline ThermoCoeffs readThermoCoeffs(const std::string& caseDir,
             const FoamDict* coeffs = model.empty() ? nullptr : d->optionalSubDict(model + "Coeffs");
             if (coeffs) c.Prt = coeffs->scalarOr("Prt", c.Prt);
         }
-    }
-    catch (const std::exception&)
-    {
-        // No turbulenceProperties (a laminar case may omit it): alphat is zero anyway, so Prt is unused.
     }
 
     return c;

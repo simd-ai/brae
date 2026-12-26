@@ -147,14 +147,87 @@ struct FoamDict
     }
     bool found(const std::string& name) const { return find(name) != nullptr; }
 
+    // OpenFOAM's search finds blocks as well as leaves (dictionarySearch.C:264-299) and stops on a block read as a
+    // value (dictionaryEntry.C:70-79); find() sees leaves only, so the value getters refuse where a block answers
+    void refuseBlockValue(const std::string& name) const
+    {
+        bool leaf = false;
+        bool block = false;
+        for (const auto& s : subs)
+        {
+            block = block || s.first == name;
+        }
+        for (const auto& l : leaves)
+        {
+            leaf = leaf || l.first == name;
+        }
+        if ((leaf && !block) || subs.empty() || blockValueAsAbsent())
+        {
+            return;
+        }
+        std::string how = "written as a block";
+        if (!block)
+        {
+            const auto matches = [&name](const std::string& key)
+            {
+                try
+                {
+                    return key != name && std::regex_match(name, compileFoamRegex(key));
+                }
+                catch (...)
+                {
+                    return false;
+                }
+            };
+            for (const auto& s : subs)
+            {
+                block = block || matches(s.first);
+            }
+            if (!block)
+            {
+                return;
+            }
+            for (const auto& l : leaves)
+            {
+                leaf = leaf || matches(l.first);
+            }
+            how = "answered by a block's pattern key";
+        }
+        if (leaf)
+        {
+            how = "answered both by a value and by a block, of which OpenFOAM keeps the one written last "
+                  "(dictionary.C:641-670) and brae keeps no order";
+        }
+        throw std::runtime_error("brae: dictionary entry `" + name + "` is " + how + ", where a value is read: "
+                                 "OpenFOAM stops on a block read as a value (dictionaryEntry.C:70-79, \"Attempt to "
+                                 "return stream of primitives from a dictionary entry\"). Refused.");
+    }
+    // CONTROL BRAE_CONTROL_DICT_BLOCK_VALUE_ABSENT=1: a value written as a block reads as absent, as before
+    static bool blockValueAsAbsent()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_BLOCK_VALUE_ABSENT") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_BLOCK_VALUE_ABSENT INJECTED: a value written as a block reads "
+                            "as absent; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
     // Value extraction: scalar/int is the LAST value token (handles `key [dims] value`); word is first.
     scalar scalarOr(const std::string& name, scalar def) const
     {
+        refuseBlockValue(name);
         const auto* v = find(name);
         return (v && !v->empty()) ? foamReadScalar(v->back()) : def;
     }
     int intOr(const std::string& name, int def) const
     {
+        refuseBlockValue(name);
         const auto* v = find(name);
         return (v && !v->empty()) ? std::stoi(v->back()) : def;
     }
@@ -170,6 +243,7 @@ struct FoamDict
     // `On;` with a capital -- as TRUE, which is a silent substitution in front of a case setting.
     bool switchOr(const std::string& name, bool def) const
     {
+        refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
         const std::string& w = v->front();
@@ -218,6 +292,7 @@ struct FoamDict
     // numeric tokens, words are the non-empty bare tokens. Returns def when the key is absent/empty.
     std::vector<scalar> scalarListOr(const std::string& name, const std::vector<scalar>& def) const
     {
+        refuseBlockValue(name);
         const auto* t = find(name);
         if (!t) return def;
         std::string joined;
@@ -229,6 +304,7 @@ struct FoamDict
     }
     std::vector<std::string> wordListOr(const std::string& name, const std::vector<std::string>& def) const
     {
+        refuseBlockValue(name);
         const auto* t = find(name);
         if (!t) return def;
         std::vector<std::string> out;

@@ -911,10 +911,8 @@ inline void readLinearSolverControls(
     }
 
     const FoamDict* algo = fvSolution.subDict(algorithmDict);
-    {
-        const std::string cons = algo ? algo->wordOr("consistent", "no") : "no";
-        ctl.consistent = (cons == "yes" || cons == "true" || cons == "on" || cons == "1");   // SIMPLEC
-    }
+    // SIMPLEC: getOrDefault<bool> (solutionControl.C:51), a Switch, and a block stops OpenFOAM
+    ctl.consistent = algo ? algo->switchOr("consistent", false) : false;
     ctl.nNonOrth = algo ? algo->intOr("nNonOrthogonalCorrectors", 0) : 0;
     {
         // pimpleControl.C:53. When set, pFinal is reserved for the last pressure corrector of the LAST
