@@ -4452,7 +4452,7 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
             if (c == '"')
             {
                 const std::size_t e = quotedStringEnd(body, i);
-                if (depth == 0)
+                if (depth == 0 || !block)
                 {
                     cur.append(body, i, e - i);
                 }
@@ -4461,21 +4461,41 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
             }
             if (c == '{')
             {
+                // a sub-dictionary where the keyword alone stands before it; after a value's words, braces the
+                // primitive entry reads as tokens (`default CrankNicolson ocCoeff { ... };`)
+                if (depth == 0)
+                {
+                    std::istringstream words(cur);
+                    int n = 0;
+                    for (std::string x; n < 2 && words >> x; ) ++n;
+                    block = n < 2;
+                }
                 ++depth;
-                block = true;
+                if (!block)
+                {
+                    cur += " { ";
+                }
                 continue;
             }
             if (c == '}')
             {
-                if (depth > 0 && --depth == 0)
+                if (depth > 0 && --depth == 0 && block)
                 {
                     cur.clear();
                     block = false;
+                }
+                else if (!block)
+                {
+                    cur += " } ";
                 }
                 continue;
             }
             if (depth > 0)
             {
+                if (!block)
+                {
+                    cur += c;
+                }
                 continue;
             }
             if (c == ';')

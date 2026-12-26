@@ -1113,6 +1113,17 @@ void pathLegs()
                 && readDdtSchemeWord(dirOf + "/system/fvSchemes") == "steadyState";
         });
     }
+    // braces after a value's words are the primitive entry's tokens, no sub-dictionary (-entry ddtSchemes/default
+    // CrankNicolson ocCoeff { type scale; scale linearRamp; duration 0.04; value 0.9; })
+    const std::string ramp = fileCase("p69", "fvSchemes", std::string(T_nestPlain).substr(0, std::string(T_nestPlain).find("_alt"))
+        + "ddtSchemes\n{\n    default CrankNicolson\n    ocCoeff\n    {\n        type scale;\n        scale linearRamp;\n"
+          "        duration 0.04;\n        value 0.9;\n    };\n}\n");
+    guarded("p69 `default CrankNicolson ocCoeff { ... };` one statement", false, [&]()
+    {
+        const auto st = fvSchemesStatementsOf(fvSchemesBlock(readFvSchemesText(ramp), "ddtSchemes"));
+        return st.size() == 1 && st[0].first == "default"
+            && st[0].second == "CrankNicolson ocCoeff { type scale; scale linearRamp; duration 0.04; value 0.9; }";
+    });
     // `${_${FOAM_EXECUTABLE}}` of simpleFoam after `_pimpleFoam { ddtSchemes { ... } }`: steadyState
     const std::string exec = fileCase("p54", "fvSchemes", T_nestExec2);
     const char* was = std::getenv("FOAM_EXECUTABLE");
