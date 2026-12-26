@@ -306,11 +306,24 @@ def b_heat_first_refused(fx, base):
     return [a]
 
 
+# ...on the viscous step the e matrix updates the patch again (rhoCentralFoam.C:273-281) and the step keeps that update,
+# not :265's; with transport mu 0 there is no e matrix (createFieldRefs.H:5-8), so :265's read is the one kept
+def inviscid_constant(fx):
+    """the fixture's thermophysicalProperties at transport mu 0"""
+    props = fixtures.constant_files(fx)['thermophysicalProperties']
+    assert 'transport { mu 0.5; Pr 0.7; }' in props
+    return {'thermophysicalProperties': props.replace('transport { mu 0.5; Pr 0.7; }', 'transport { mu 0; Pr 0.7; }')}
+
+
 def b_heat_first_plain(top):
     def b(fx, base):
-        """the heat addition on `bottom` reading `top`, a wall before it. Wrong: bottom fixed at 350"""
-        return [rows.arm('T_bottom', 'T', 'bottom', heat_bottom_reading_top(top),
-                         [('T', 'bottom', 'type fixedValue; value uniform 350;'), ('T', 'top', top)])]
+        """the heat addition on `bottom` reading `top`, a wall before it, viscous and inviscid. Wrong: bottom fixed at
+        350"""
+        edits = heat_bottom_reading_top(top)
+        wrong = [('T', 'bottom', 'type fixedValue; value uniform 350;'), ('T', 'top', top)]
+        inv = rows.arm('T_bottom_inviscid', 'T', 'bottom', edits, wrong)
+        inv['constant'] = inviscid_constant(fx)
+        return [rows.arm('T_bottom', 'T', 'bottom', edits, wrong), inv]
     return b
 
 
@@ -508,7 +521,7 @@ TYPES = {
     'outletMappedUniformInletHeatAddition-rampOutlet': ('ras', b_heat_ramp_outlet, 'rhoSimpleFoam', True),
     'outletMappedUniformInletHeatAddition-valueOutlet': ('any', b_heat_value_outlet, 'rhoCentralFoam', True),
     'outletMappedUniformInletHeatAddition-outletFirstRefused': ('any', b_heat_first_refused, 'rhoCentralFoam', False),
-    'outletMappedUniformInletHeatAddition-totalTemperatureFirst': ('ras', b_heat_tt_first, 'rhoSimpleFoam', False),
+    'outletMappedUniformInletHeatAddition-totalTemperatureFirst': ('ras', b_heat_tt_first, 'rhoSimpleFoam', True),
     'outletMappedUniformInletHeatAddition-inletOutletTotalTemperatureFirst': ('ras', b_heat_iott_first, 'rhoSimpleFoam',
                                                                               True),
     'outletMappedUniformInletHeatAddition-wallHeatFluxFirst': ('ras', b_heat_ewhf_first, 'rhoSimpleFoam', True),
