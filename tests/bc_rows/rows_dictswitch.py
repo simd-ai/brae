@@ -10,20 +10,27 @@ entries against a few of the words by hand, so the others read as the default.
                             with its message. rhoSimpleFoam: SIMPLE's consistent written `true` and `on`, its
                             transonic `true` (solutionControl.C:50-51). Wrong: the fixture's `no`
   turbulenceProperties-switchWords  RAS's turbulence (RASModel.C:70) written `none`, `f` and `false`, which freeze the
-                            model after validate(), and `off` beside them. Wrong: `on`
+                            model after validate(), and `off` beside them; rhoSimpleFoam's alphat, cells and patches,
+                            then keeps validate()'s (EddyDiffusivity.C:34-40). Wrong: `on`
   kOmegaSST-switchWords     F3 written `y` in kOmegaSSTCoeffs (kOmegaSSTBase.C:372-379): refused by name, as `F3 true`
                             is, by interFoam's reader and rhoCentralFoam's closure
   SpalartAllmaras-switchWords  ft2 written `y` in SpalartAllmarasCoeffs (SpalartAllmarasBase.C:288-295): refused by
                             name, as `ft2 true` is
   controlDict-blockDeltaT   rhoSimpleFoam's deltaT written as a block, after meshing: OpenFOAM stops (TimeIO.C:274),
                             and brae must stop with its message
+  MRFProperties-switchWords  pimpleFoam: a zone's active written `y` (MRFZone.C:553), which OpenFOAM rotates: refused by
+                            name, as an active zone is
+  fvOptions-switchWords     a buoyancyForce source's active written `y` (fvOption.C:72), which OpenFOAM applies:
+                            refused by name, as that source is when active
 
 The control: BRAE_CONTROL_SWITCH_WORDS_HAND=1 compares these switches against the few words by hand again, and the
-switchWords rows go red.
+switchWords rows go red. BRAE_CONTROL_FROZEN_ALPHAT_UPDATED=1 updates rhoSimpleFoam's frozen alphat every iteration
+again, and its turbulenceProperties row goes red.
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
 import rows
+import rows_dictget
 import rows_norm
 
 STOP = r'Attempt to return stream of primitives from a dictionary entry'
@@ -63,7 +70,16 @@ def b_solution_switch(fx, base):
     v = fixtures.solution(fx, None)
     return [system_arm('consistent_true', 'p', one(v, 'consistent no;', 'consistent true;'), v),
             system_arm('consistent_on', 'p', one(v, 'consistent no;', 'consistent on;'), v),
-            system_arm('transonic_true', 'p', one(v, 'transonic no;', 'transonic true;'), v)]
+            transonic_arm(fx, one(v, 'transonic no;', 'transonic true;'), v)]
+
+
+def transonic_arm(fx, right, wrong):
+    """transonic's pressure equation reads div(phid,p) (pEqn.H:13-29); the wrong form keeps the fixture's schemes"""
+    a = system_arm('transonic_true', 'p', right, wrong)
+    s = fixtures.schemes(fx, None)
+    a['system']['fvSchemes'] = one(s, '    default none;\n', '    default none;\n    div(phid,p) Gauss upwind;\n')
+    a['wrong_system']['fvSchemes'] = s
+    return a
 
 
 def turbulence(fx, word, coeffs=''):
@@ -114,10 +130,43 @@ def b_block_delta_t(fx, base):
     return [a]
 
 
+def mrf(fx, active):
+    return fixtures.header('dictionary', 'MRFProperties') + """
+rotor
+{
+    cellZone channel;
+    active %s;
+    nonRotatingPatches ();
+    origin (%r %r 0);
+    axis (0 0 1);
+    omega 1;
+}
+""" % (active, fixtures.L / 2, fixtures.H / 2)
+
+
+def b_mrf_switch(fx, base):
+    """the channel's zone rotating, its active written `y`: refused by name"""
+    a = rows.arm('active_y', 'U', None, [], [])
+    a['constant'] = {'MRFProperties': mrf(fx, 'y')}
+    a['refused'] = r"constant/MRFProperties has an active zone, and brae's transient solver does not apply MRF yet"
+    return [a], {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictget.zone_topo_set()}}
+
+
+def b_fv_options_switch(fx, base):
+    """a buoyancyForce source on U, its active written `y`: refused by name"""
+    a = rows.arm('active_y', 'U', None, [], [])
+    a['system'] = {'fvOptions': fixtures.header('dictionary', 'fvOptions') + (
+        'gravity { type buoyancyForce; active y; selectionMode all; fields (U); }\n')}
+    a['refused'] = r"source 'gravity' has unsupported type 'buoyancyForce'"
+    return [a]
+
+
 TYPES = {
     'fvSolution-switchWords': ('any', b_solution_switch, 'pimpleFoam rhoSimpleFoam', False),
     'turbulenceProperties-switchWords': ('ras', b_turbulence_switch, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'kOmegaSST-switchWords': ('ras', b_sst_switch, 'interFoam rhoCentralFoam', False),
     'SpalartAllmaras-switchWords': ('ras', b_sa_switch, 'simpleFoam pimpleFoam', False),
     'controlDict-blockDeltaT': ('any', b_block_delta_t, 'rhoSimpleFoam', False),
+    'MRFProperties-switchWords': ('any', b_mrf_switch, 'pimpleFoam', False),
+    'fvOptions-switchWords': ('any', b_fv_options_switch, 'simpleFoam pimpleFoam', False),
 }
