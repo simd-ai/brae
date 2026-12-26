@@ -161,7 +161,8 @@ inline scalar entryValue(
         if (!v || v->empty() || !function1Detail::isWordToken(v->front()))
         {
             throw std::runtime_error("brae: " + who + "`" + e.key + "` is not a constant factor; OpenFOAM evaluates it "
-                                     "as a Function1 of time (solution.C:345-352), and only a constant is ported.");
+                                     "as a Function1 of time (solution.C:345-352), and brae refuses a value that is "
+                                     "not a constant.");
         }
         type = v->front();
     }
@@ -175,7 +176,7 @@ inline scalar entryValue(
     {
         throw std::runtime_error("brae: " + who + "`" + e.key + "` is not a constant factor but the Function1 `" + type
                                  + "`, which OpenFOAM evaluates at the time of each relax() (solution.C:345-352, "
-                                 ":389-396); brae reads a factor once, so only a constant one is ported. Refused.");
+                                 ":389-396); brae reads a factor once, so it refuses a value that is not a constant.");
     }
     return function1New<scalar>(e.key, d, Function1Context{who, std::string()}, true)->value(0);
 }
