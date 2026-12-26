@@ -920,8 +920,14 @@ inline void readLinearSolverControls(
     {
         // pimpleControl.C:53. When set, pFinal is reserved for the last pressure corrector of the LAST
         // outer iteration; by default every outer iteration's last corrector gets it.
-        const std::string fl = algo ? algo->wordOr("finalOnLastPimpleIterOnly", "no") : "no";
-        ctl.finalOnLastPimpleIterOnly = (fl == "yes" || fl == "true" || fl == "on" || fl == "1");
+        // A bool read through Switch (bool.C:53-57); simpleControl never reads it, so SIMPLE's is left alone
+        if (algo && algorithmDict == "PIMPLE")
+        {
+            const std::string fl = algo->wordOr("finalOnLastPimpleIterOnly", "no");
+            ctl.finalOnLastPimpleIterOnly = FoamDict::switchWordsByHand()
+                ? (fl == "yes" || fl == "true" || fl == "on" || fl == "1")
+                : algo->switchOr("finalOnLastPimpleIterOnly", false);
+        }
     }
     {
         const std::vector<scalar> bf = algo ? algo->scalarListOr("bodyForce", {}) : std::vector<scalar>{};

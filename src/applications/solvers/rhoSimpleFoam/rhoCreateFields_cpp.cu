@@ -773,7 +773,9 @@ RhoSimpleFields createFields(
             // laminar dropped rho*nut from every face; on the rhoBoxF oracle the frozen nut is
             // Cmu*k^2/eps = 0.001265625 against mu/rho ~ 1.5e-5 -- eighty times the molecular value.
             f.turbulent = true;
-            f.turbulenceFrozen = ras && ras->wordOr("turbulence", "on") == "off";
+            // getOrDefault<Switch>("turbulence", true) (RASModel.C:70)
+            f.turbulenceFrozen = ras && (FoamDict::switchWordsByHand() ? ras->wordOr("turbulence", "on") == "off"
+                                                                       : !ras->switchOr("turbulence", true));
             f.rasModel  = turbulenceModelWord(ras, "RASModel");
             // ALL SIX, as OpenFOAM reads them (kEpsilon.C:199-204 readIfPresent on Cmu, C1, C2, C3,
             // sigmak, sigmaEps). Only Cmu was read here, so a case naming any of the other five got the

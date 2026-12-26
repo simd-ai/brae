@@ -217,6 +217,21 @@ struct FoamDict
         }();
         return on;
     }
+    // CONTROL BRAE_CONTROL_SWITCH_WORDS_HAND=1: the switches once compared against a few words by hand are again
+    static bool switchWordsByHand()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_SWITCH_WORDS_HAND") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SWITCH_WORDS_HAND INJECTED: switches compared against a few words by "
+                            "hand; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
 
     // Value extraction: scalar/int is the LAST value token (handles `key [dims] value`); word is first.
     scalar scalarOr(const std::string& name, scalar def) const

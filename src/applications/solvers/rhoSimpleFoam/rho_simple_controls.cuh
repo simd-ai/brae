@@ -67,7 +67,9 @@ inline RhoSimpleControls readRhoSimpleControls(
     const FoamDict* simple = fvSolution.subDict("SIMPLE");
     if (simple)
     {
-        rc.transonic = (simple->wordOr("transonic", "no") == "yes");
+        // a bool read through Switch (solutionControl.C:50, bool.C:53-57)
+        rc.transonic = FoamDict::switchWordsByHand() ? simple->wordOr("transonic", "no") == "yes"
+                                                     : simple->switchOr("transonic", false);
         rc.pRefCell = simple->intOr("pRefCell", rc.pRefCell);
         rc.pRefValue = simple->scalarOr("pRefValue", rc.pRefValue);
 

@@ -700,8 +700,11 @@ inline void readTurbulenceModel(
                 static const bool lesSwitchIgnored = std::getenv("BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED") != nullptr;
                 if (!lesSwitchIgnored)
                 {
+                    // getOrDefault<Switch>("turbulence", true) (LESModel.C:70)
                     const std::string sw = les->wordOr("turbulence", "true");
-                    ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                    ctl.turbulenceOn = FoamDict::switchWordsByHand()
+                        ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                        : les->switchOr("turbulence", true);
                     if (!ctl.turbulenceOn)
                     {
                         noticeApplied("turbulenceProperties LES/turbulence",
@@ -988,7 +991,9 @@ inline void readTurbulenceModel(
             if (ras)
             {
                 const std::string sw = ras->wordOr("turbulence", "true");
-                ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                ctl.turbulenceOn = FoamDict::switchWordsByHand()
+                    ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                    : ras->switchOr("turbulence", true);
                 // Read BEFORE the turbulence-off early exit below: OpenFOAM constructs kMin_ and bounds
                 // in the model constructor whether or not `turbulence` is on (RASModel.C:73 runs
                 // regardless of :70), so a frozen case still carries the case's floors.
