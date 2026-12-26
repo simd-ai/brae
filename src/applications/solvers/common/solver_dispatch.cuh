@@ -89,6 +89,10 @@ inline std::string readDdtSchemeWord(const std::string& fvSchemesPath)
     {
         if (st.first == "default" || st.first == "\"default\"")
         {
+            if (statementIsDictionary(st.second))
+            {
+                throw schemeDictionaryRefusal("ddtSchemes", st.first);
+            }
             return st.second.substr(0, st.second.find(' '));
         }
     }

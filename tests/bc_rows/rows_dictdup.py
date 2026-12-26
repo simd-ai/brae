@@ -233,6 +233,22 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   controlDict-scopedSubstitution  `${/_t/s};` and `$./_t;` keywords after deltaT 2 add the dictionary's deltaT 1
                             (dictionary.C:415-444). Wrong: deltaT 2. `${./_t};`, a path from the working directory to
                             OpenFOAM, refused by name
+  fvSchemes-dictionaryEntry  a scheme entry written as a sub-dictionary, which OpenFOAM's lookup stops on with "Attempt
+                            to return stream of primitives from a dictionary entry" (dictionaryEntry.C:70-79): divU
+                            `div(phi,U) { type linearUpwind; }`, divDefault and ddtDefault a block's `default { ... }`
+                            (simpleFoam also interpolationDefault), looked up as fvSchemes is read (schemesLookupDetail.C:
+                            100-122), ddtU (pimpleFoam) `ddt(U) { a 1; }` beside `default Euler`. brae stops with it
+  fvSchemes-listBlock       a block inside a list, `_x ( a { b 1; } ddtSchemes { ... } );` before the file's ddtSchemes
+                            (ddt: simpleFoam Euler, pimpleFoam backward) and the same for divSchemes (divU, its momentum
+                            entry upwind): a list's tokens hold no entry (primitiveEntry.C:179-216). Wrong: the list's
+  controlDict-conditionalRefused  `#ifeq 1 1` and `#if 1` around writeInterval 20, 5 after `#else`, which OpenFOAM runs as
+                            it reads (ifeqEntry.C:280-420, ifEntry.C:75-127), refused by name
+  controlDict-forwardRefused  values naming an entry OpenFOAM has not read where they stand (primitiveEntry.C:127-167):
+                            forward `deltaT $_b;` before `_b 1;`, forwardPath `_t { dt $_b; }` before it and `deltaT
+                            $_t/dt;`, shadowed `_t { dt $_b; _b 1; }` after `_b 2;`, which OpenFOAM reads as 2: refused
+                            by name, written after meshing
+  controlDict-repeatedPath  deltaT `$_t/dt` after `_t { dt 2; }` and `_t { dt 1; }`, merged as OpenFOAM reads them
+                            (entryIO.C:345-372): deltaT 1. Wrong: deltaT 2
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red; BRAE_CONTROL_DICT_MODES_AS_MERGE=1 reads every
@@ -283,7 +299,12 @@ dispatch's read, and controlDict-executableBlock is refused; BRAE_CONTROL_DICT_S
 as one word, and slashKeyword goes red; BRAE_CONTROL_DICT_COMMENT_IN_STRING=1 takes a `//` in a string for a comment,
 and commentInString goes red; BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 reads a field file's repeats and directives as
 they stand, and entryRepeat's refusals read on; BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS=1 reads a controlDict
-directive's word and the entry after it as one for `$name`, and refusalNarrowed's swallow arms go red.
+directive's word and the entry after it as one for `$name`, and refusalNarrowed's swallow arms go red;
+BRAE_CONTROL_SCHEME_DICT_ENTRY_DROPPED=1 leaves a block's sub-dictionaries out of its statements, and dictionaryEntry runs
+on; BRAE_CONTROL_DICT_PARENS_UNTRACKED=1 reads a list's braces as the file's, and listBlock goes red;
+BRAE_CONTROL_DICT_CONTROL_CONDITIONAL_UNREFUSED=1 reads controlDict's conditionals past, and conditionalRefused runs on;
+BRAE_CONTROL_DICT_CONTROL_FORWARD_READ=1 takes the entry written last for a value, and forwardRefused runs on;
+BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 also turns repeatedPath red.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -1209,6 +1230,95 @@ def b_control_scoped_substitution(fx, base):
                         r'`\$\{\./_t\}`, a `\$` reference brae could not expand')]
 
 
+DICT_STOP = r'Attempt to return stream of primitives from a dictionary entry: \S+'
+
+
+def dict_stop_arm(name, schemes_text, what):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': schemes_text}
+    a['stop'] = (DICT_STOP, what)
+    return a
+
+
+def b_dictionary_entry(fx, base):
+    """a scheme entry written as a sub-dictionary: OpenFOAM asks the entry it looks up for its tokens, and a dictionary
+    entry stops it (dictionaryEntry.C:70-79). divU: `div(phi,U) { type linearUpwind; }`, looked up as the momentum
+    equation is assembled; divDefault, ddtDefault (simpleFoam also interpolationDefault): the block's `default { ... }`,
+    looked up as fvSchemes is read (schemesLookupDetail.C:100-122); ddtU (pimpleFoam): `ddt(U) { a 1; }` beside `default
+    Euler`, looked up as fvm::ddt(U) is assembled"""
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    ddt = 'Euler' if fx['transient'] else 'steadyState'
+    arms = [dict_stop_arm('divU', one(s, '    %s %s;\n' % (key, lu), '    %s { type linearUpwind; }\n' % key),
+                          'the momentum convection entry is a dictionary'),
+            dict_stop_arm('divDefault', one(s, '    default none;\n', '    default { type upwind; }\n'),
+                          "divSchemes' default is a dictionary"),
+            dict_stop_arm('ddtDefault', one(s, 'ddtSchemes { default %s; }' % ddt, 'ddtSchemes { default { type %s; } }' % ddt),
+                          "ddtSchemes' default is a dictionary")]
+    if fx['app'] == 'simpleFoam':
+        arms.append(dict_stop_arm('interpolationDefault', one(s, 'interpolationSchemes\n{\n    default linear;\n}',
+                                                              'interpolationSchemes\n{\n    default { type linear; }\n}'),
+                                  "interpolationSchemes' default is a dictionary"))
+    if fx['app'] == 'pimpleFoam':
+        arms.append(dict_stop_arm('ddtU', one(s, 'ddtSchemes { default Euler; }', 'ddtSchemes { default Euler; ddt(U) { a 1; } }'),
+                                  'ddt(U) is a dictionary'))
+    return arms
+
+
+def b_list_block(fx, base):
+    """a block written inside a list, `_x ( a { b 1; } ddtSchemes { ... } );`, before the file's ddtSchemes (simpleFoam
+    Euler, pimpleFoam backward), and divU the same for divSchemes, its momentum entry upwind: a list's tokens hold no entry
+    (primitiveEntry.C:179-216), so the file's own block is read. Wrong: the list's"""
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    before = lambda text: one(s, 'ddtSchemes {', text + 'ddtSchemes {')
+    if fx['app'] == 'simpleFoam':
+        field, here, there = 'k', 'steadyState', 'Euler'
+    else:
+        field, here, there = 'U', 'Euler', 'backward'
+    moved = {'fvSchemes': one(s, 'ddtSchemes { default %s; }' % here, 'ddtSchemes { default %s; }' % there)}
+    return [system_arm('ddt', field, {'fvSchemes': before('_x ( a { b 1; } ddtSchemes { default %s; } );\n' % there)},
+                       moved),
+            system_arm('divU', 'U', {'fvSchemes': before('_y ( a { b 1; } divSchemes { %s %s; } );\n' % (key, up))},
+                       {'fvSchemes': upwind_first(fx)})]
+
+
+def b_control_conditional(fx, base):
+    """controlDict's `#ifeq 1 1` (ifeq) and `#if 1` (if) around writeInterval 20, and 5 after `#else`: OpenFOAM keeps the
+    first branch as it reads (ifeqEntry.C:280-420, ifEntry.C:75-127; foamDictionary -entry writeInterval 20), where
+    brae's read of controlDict kept neither. Refused by name"""
+    c, wrong = control_base(fx)
+    arms = []
+    for name, directive in (('ifeq', '#ifeq 1 1'), ('if', '#if 1')):
+        text = '%s\nwriteInterval 20;\n#else\nwriteInterval 5;\n#endif\n' % directive
+        arms.append(refusal_arm(name, {'controlDict': one(c, 'writeInterval 20;\n', text)},
+                                re.escape('`%s` is a conditional OpenFOAM runs' % directive.split()[0])))
+    return arms
+
+
+def b_control_forward(fx, base):
+    """controlDict values whose entry OpenFOAM has not read where the value stands, so that it takes the entry from a
+    dictionary above, else the environment, else stops (primitiveEntry.C:127-167): forward, `deltaT $_b;` before `_b 1;`;
+    forwardPath, `_t { dt $_b; }` before `_b 1;` and `deltaT $_t/dt;` after it; shadowed, `_t { dt $_b; _b 1; }` after
+    `_b 2;`, which OpenFOAM reads as 2. Refused by name, written after meshing"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
+    unread = r'`\$_b` names _b, which no dictionary open there holds before it'
+    return [late_refusal_arm('forward', at('deltaT $_b;\n_b 1;\n'), unread),
+            late_refusal_arm('forwardPath', at('_t { dt $_b; }\n_b 1;\ndeltaT $_t/dt;\n'), unread),
+            late_refusal_arm('shadowed', at('_b 2;\n_t { dt $_b; _b 1; }\ndeltaT $_t/dt;\n'),
+                             r'`\$_b` names _b, which OpenFOAM finds as _b where brae takes _t/_b')]
+
+
+def b_control_repeated_path(fx, base):
+    """deltaT `$_t/dt` after `_t { dt 2; }` and `_t { dt 1; }`: OpenFOAM merges the second block into the first as it
+    reads, its dt replacing the first's (entryIO.C:345-372, dictionary.C:632-708; foamDictionary -entry deltaT 1).
+    Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    return [system_arm('twice', 'U', {'controlDict': one(c, 'deltaT 1;\n', '_t { dt 2; }\n_t { dt 1; }\ndeltaT $_t/dt;\n')},
+                       {'controlDict': wrong})]
+
+
 TYPES = {
     'fvSchemes-repeatedBlock': ('any', b_repeated_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                                 False),
@@ -1253,4 +1363,9 @@ TYPES = {
     'controlDict-scopedValue': ('any', b_control_scoped_value, 'simpleFoam', False),
     'fvSolution-scopedValueRefused': ('any', b_scoped_value_refused, 'simpleFoam', False),
     'controlDict-scopedSubstitution': ('any', b_control_scoped_substitution, 'simpleFoam', False),
+    'fvSchemes-dictionaryEntry': ('any', b_dictionary_entry, 'simpleFoam pimpleFoam', False),
+    'fvSchemes-listBlock': ('any', b_list_block, 'simpleFoam pimpleFoam', False),
+    'controlDict-conditionalRefused': ('any', b_control_conditional, 'simpleFoam', False),
+    'controlDict-forwardRefused': ('any', b_control_forward, 'simpleFoam', False),
+    'controlDict-repeatedPath': ('any', b_control_repeated_path, 'simpleFoam', False),
 }

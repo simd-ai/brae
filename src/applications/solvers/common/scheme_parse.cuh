@@ -189,10 +189,18 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
         }
     }
     std::vector<std::string> off;
+    if (statementIsDictionary(def))
+    {
+        throw schemeDictionaryRefusal("ddtSchemes", "default");
+    }
     for (const auto& e : st)
     {
         const bool quoted = e.first.size() > 1 && e.first.front() == '"' && e.first.back() == '"';
         const bool term = e.first.rfind("ddt(", 0) == 0;
+        if ((quoted || term) && statementIsDictionary(e.second))
+        {
+            throw schemeDictionaryRefusal("ddtSchemes", e.first);
+        }
         if ((quoted || term) && e.second != def)
         {
             off.push_back(e.first + " " + e.second);
@@ -202,7 +210,8 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
 }
 
 // A block body's statements as (keyword, value) pairs, the value's tokens joined by single spaces, in the order written,
-// a sub-dictionary in it left out (topLevelStatements). A quoted keyword keeps its quotes (fvSchemeEntryNamed reads them).
+// a sub-dictionary's value opening with `{` (topLevelStatements). A quoted keyword keeps its quotes (fvSchemeEntryNamed
+// reads them).
 inline std::vector<std::pair<std::string, std::string>> fvSchemesStatementsOf(
     const std::string& body)
 {
@@ -271,7 +280,8 @@ inline bool schemeDivDefaultUntaken()
 inline FvSchemeEntry fvSchemeEntryNamed(
     const std::vector<std::pair<std::string, std::string>>& stmts,
     const std::string& name,
-    bool patterns = true)
+    bool patterns = true,
+    const std::string& block = std::string())
 {
     FvSchemeEntry e;
     const bool asWritten = schemeKeysAsWritten();
@@ -285,6 +295,10 @@ inline FvSchemeEntry fvSchemeEntryNamed(
             e.value = s.second;
             break;
         }
+    }
+    if (e.found && statementIsDictionary(e.value))
+    {
+        throw schemeDictionaryRefusal(block, e.keyword);
     }
     if (e.found || asWritten || !patterns)
     {
@@ -310,6 +324,10 @@ inline FvSchemeEntry fvSchemeEntryNamed(
             e.keyword = s.first;
             e.value = s.second;
         }
+    }
+    if (e.found && statementIsDictionary(e.value))
+    {
+        throw schemeDictionaryRefusal(block, e.keyword);
     }
     return e;
 }
@@ -377,6 +395,28 @@ inline std::string fvSchemesBlocksMerged(
         merged += ";\n";
     }
     return merged;
+}
+
+// a sub-dictionary as a block's `default`, looked up as fvSchemes is read (schemesLookupDetail.C:100-122), or in a block
+// whose every statement parseFvSchemesControls reads: refused by name
+inline void refuseSchemeSubDictionaries(const std::string& all)
+{
+    static const char* const populated[] = {"ddtSchemes", "d2dt2Schemes", "interpolationSchemes", "divSchemes",
+                                            "gradSchemes", "lnGradSchemes", "snGradSchemes", "laplacianSchemes"};
+    static const std::set<std::string> everyStatement = {"interpolationSchemes", "divSchemes", "gradSchemes",
+                                                         "snGradSchemes", "laplacianSchemes"};
+    for (const char* b : populated)
+    {
+        const auto st = fvSchemesStatementsOf(fvSchemesBlocksMerged(all, b));
+        for (const auto& e : st)
+        {
+            if (everyStatement.count(b) && statementIsDictionary(e.second))
+            {
+                throw schemeDictionaryRefusal(b, e.first);
+            }
+        }
+        fvSchemeEntryNamed(st, "default", true, b);
+    }
 }
 
 // One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block (every block of that name, merged),
@@ -1685,6 +1725,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
 {
     // Refuse an unimplemented wall-distance method here, where every solver already passes.
     checkWallDistMethod(caseDir, ctl);
+    refuseSchemeSubDictionaries(readFvSchemesMerged(caseDir + "/system/fvSchemes"));
     const std::string secondField = rasSecondField(caseDir);
 
             std::string schemesText = readFileExpanded(caseDir + "/system/fvSchemes");   // $var expanded ($turbulence)
@@ -1717,8 +1758,15 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     while (st > 0 && !std::isspace((unsigned char)b[st-1]) && b[st-1] != '{' && b[st-1] != '}') --st;
                     return b.substr(st, e - st);
                 };
+                // a list's `{`, `}` and `;` are its tokens (dictEntries::insideList); a string's parentheses none
+                const bool lists = !dictEntries::dictParensUntracked();
+                int paren = 0;
+                bool quoted = false;
                 for (char c : schemesText)
                 {
+                    if (lists && c == '"') quoted = !quoted;
+                    if (lists && !quoted && (c == '(' || (c == ')' && paren > 0))) paren += c == '(' ? 1 : -1;
+                    if (paren > 0 && (c == '{' || c == '}' || c == ';')) { buf += c; continue; }
                     if (c == '{')      { stack.push_back(lastWord(buf)); buf.clear(); }
                     else if (c == '}') { if (!stack.empty()) stack.pop_back(); buf.clear(); }
                     else if (c == ';') { stmts.push_back({stack.empty() ? std::string() : stack.front(), buf}); buf.clear(); }

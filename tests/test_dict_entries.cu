@@ -1234,6 +1234,99 @@ void pathLegs()
         const FoamDict* eq = r ? r->subDict("equations") : nullptr;
         return eq && eq->scalarOr("k", -1) == 0.3;
     });
+    // a scheme entry written as a sub-dictionary: OpenFOAM's lookup stops, "Attempt to return stream of primitives from a
+    // dictionary entry: <keyword>" (dictionaryEntry.C:70-79)
+    const std::string dropped = "BRAE_CONTROL_SCHEME_DICT_ENTRY_DROPPED";
+    const std::string stopsOn = "Attempt to return stream of primitives from a dictionary entry: ";
+    const auto edited = [](const std::string& from, const std::string& to)
+    {
+        std::string s = SCHEMES;
+        s.replace(s.find(from), from.size(), to);
+        return s;
+    };
+    const std::string divDict = fileCase("p70", "fvSchemes", edited("div(phi,U) bounded Gauss linearUpwind grad(U);",
+                                                                    "div(phi,U) { type linearUpwind; }"));
+    checkTagged(throwsWith("p70", [&]() { fvSchemesStatement(divDict, "divSchemes", "div(phi,U)"); },
+                           stopsOn + "div(phi,U)"),
+                dropped, "p70 `div(phi,U) { ... }`: refused where it is looked up");
+    const std::string ddtDefault = fileCase("p71", "fvSchemes", edited("ddtSchemes { default steadyState; }",
+                                                                       "ddtSchemes { default { type steadyState; } }"));
+    checkTagged(throwsWith("p71", [&]() { readDdtSchemeWord(ddtDefault + "/system/fvSchemes"); }, stopsOn + "default"),
+                dropped, "p71 ddtSchemes' `default { ... }`: refused by the dispatch's read");
+    const std::string ddtU = fileCase("p72", "fvSchemes", edited("ddtSchemes { default steadyState; }",
+                                                                 "ddtSchemes { default Euler; ddt(U) { a 1; } }"));
+    checkTagged(throwsWith("p72", [&]() { namedDdtEntriesOffDefault(ddtU); }, stopsOn + "ddt(U)"),
+                dropped, "p72 `ddt(U) { a 1; }` beside `default Euler`: refused");
+    const std::string interp = fileCase("p73", "fvSchemes", edited("interpolationSchemes\n{\n    default linear;\n}",
+                                                                   "interpolationSchemes\n{\n    default { a 1; }\n}"));
+    checkTagged(throwsWith("p73", [&]() { refuseSchemeSubDictionaries(readFvSchemesText(interp)); }, stopsOn + "default"),
+                dropped, "p73 interpolationSchemes' `default { ... }`: refused as fvSchemes is read");
+    // a list's tokens hold no entry (primitiveEntry.C:179-216): -entry ddtSchemes/default steadyState,
+    // divSchemes/div(phi,U) bounded Gauss linearUpwind grad(U)
+    const std::string parens = "BRAE_CONTROL_DICT_PARENS_UNTRACKED";
+    const std::string listed = fileCase("p74", "fvSchemes", edited("ddtSchemes {",
+        "_x ( a { b 1; } ddtSchemes { default Euler; } divSchemes { div(phi,U) Gauss upwind; } );\nddtSchemes {"));
+    guardedTagged("p74 blocks inside a list: the file's own read", parens, [&]()
+    {
+        return readDdtSchemeWord(listed + "/system/fvSchemes") == "steadyState"
+            && fvSchemesStatement(listed, "ddtSchemes", "default") == "steadyState"
+            && fvSchemesStatement(listed, "divSchemes", "div(phi,U)") == "bounded Gauss linearUpwind grad(U)";
+    });
+    // controlDict's conditionals, which OpenFOAM runs as it reads (ifeqEntry.C:280-420, ifEntry.C:75-127; -entry
+    // writeInterval 4): refused by name
+    const std::string ctlHead = "FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
+                                "application simpleFoam;\nstartFrom startTime;\nstartTime 0;\nstopAt endTime;\n"
+                                "endTime 10;\nwriteControl timeStep;\n";
+    const std::string conditional = "BRAE_CONTROL_DICT_CONTROL_CONDITIONAL_UNREFUSED";
+    for (const auto& c : {std::make_pair("p75", "#ifeq ${FOAM_APPLICATION} simpleFoam\nwriteInterval 3;\n#else\n"
+                                                "writeInterval 4;\n#endif\ndeltaT 1;\n"),
+                          std::make_pair("p76", "#if 1\nwriteInterval 4;\n#endif\ndeltaT 1;\n")})
+    {
+        const std::string at = fileCase(c.first, "controlDict", ctlHead + c.second);
+        const std::string word = std::string(c.second).substr(0, std::string(c.second).find(' '));
+        checkTagged(throwsWith(c.first, [&]() { readDict(at + "/system/controlDict"); },
+                               "`" + word + "` is a conditional OpenFOAM runs"),
+                    conditional, std::string(c.first) + " controlDict's `" + word + "`: refused");
+    }
+    // a controlDict value OpenFOAM takes from the entries read where it stands, else stops ("Illegal dictionary entry
+    // or environment variable name base", primitiveEntry.C:127-167): refused where brae would take a later entry
+    const std::string forward = "BRAE_CONTROL_DICT_CONTROL_FORWARD_READ";
+    for (const auto& c : {std::make_tuple("p77", "times { dt $base; }\nbase 3;\ndeltaT $times/dt;\nwriteInterval 5;\n",
+                                          "`$base` names base, which no dictionary open there holds before it"),
+                          std::make_tuple("p78", "deltaT $base;\nbase 1;\nwriteInterval 5;\n",
+                                          "`$base` names base, which no dictionary open there holds before it"),
+                          std::make_tuple("p79", "base 2;\ntimes { dt $base; base 1; }\ndeltaT $times/dt;\nwriteInterval 5;\n",
+                                          "OpenFOAM finds as base where brae takes times/base")})
+    {
+        const std::string at = fileCase(std::get<0>(c), "controlDict", ctlHead + std::get<1>(c));
+        checkTagged(throwsWith(std::get<0>(c), [&]() { readDict(at + "/system/controlDict"); }, std::get<2>(c)),
+                    forward, std::string(std::get<0>(c)) + " a value naming an entry not read where it stands: refused");
+    }
+    // read alike: -entry deltaT 2 and 2, the entry in the value's own dictionary or one above it
+    for (const auto& c : {std::make_pair("p80", "base 1;\ntimes { base 2; dt $base; }\ndeltaT $times/dt;\nwriteInterval 5;\n"),
+                          std::make_pair("p81", "base 1;\ntimes { base 2; sub { dt $base; } }\ndeltaT $times/sub/dt;\n"
+                                                "writeInterval 5;\n")})
+    {
+        const std::string at = fileCase(c.first, "controlDict", ctlHead + c.second);
+        guarded(std::string(c.first) + " a value naming its own dictionary's entry, read", false, [&]()
+        {
+            return readDict(at + "/system/controlDict").scalarOr("deltaT", -1) == 2;
+        });
+    }
+    // written twice before the value, a directive between: the last write, -entry deltaT 1
+    const std::string again = fileCase("p83", "controlDict", ctlHead + "_d 2;\n_x 1;\n#remove _x\n_d 1;\ndeltaT $_d;\n"
+                                                              "writeInterval 5;\n");
+    guarded("p83 a value naming an entry written twice before it, beside #remove, read", false, [&]()
+    {
+        return readDict(again + "/system/controlDict").scalarOr("deltaT", -1) == 1;
+    });
+    // a path written twice, the second block merged into the first (entryIO.C:345-372): -entry deltaT 0.25
+    const std::string twice = fileCase("p82", "controlDict", ctlHead + "times { dt 0.5; }\ntimes { dt 0.25; }\n"
+                                                             "deltaT $times/dt;\nwriteInterval 5;\n");
+    guardedTagged("p82 `$times/dt` after two `times` blocks reads the second's dt", values, [&]()
+    {
+        return readDict(twice + "/system/controlDict").scalarOr("deltaT", -1) == 0.25;
+    });
 }
 
 int runChecks()
