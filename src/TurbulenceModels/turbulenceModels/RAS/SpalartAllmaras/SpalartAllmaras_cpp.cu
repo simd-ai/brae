@@ -70,8 +70,10 @@ void readCoeffs(const FoamDict* ras, Coeffs& c)
     c.Cs       = d->scalarOr("Cs",       c.Cs);
     c.Ct3      = d->scalarOr("Ct3",      c.Ct3);
     c.Ct4      = d->scalarOr("Ct4",      c.Ct4);
+    // Switch::getOrAddToDict (SpalartAllmarasBase.C:288-295)
     const std::string sw = d->wordOr("ft2", c.ft2 ? "true" : "false");
-    c.ft2 = (sw == "true" || sw == "yes" || sw == "on" || sw == "1");
+    c.ft2 = FoamDict::switchWordsByHand() ? (sw == "true" || sw == "yes" || sw == "on" || sw == "1")
+                                          : d->switchOr("ft2", c.ft2);
 }
 
 void correct(

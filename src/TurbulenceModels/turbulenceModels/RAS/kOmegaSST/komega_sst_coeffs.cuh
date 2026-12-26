@@ -107,8 +107,10 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     c.a1 = kc->scalarOr("a1", c.a1);
     c.b1 = kc->scalarOr("b1", c.b1);
     c.c1 = kc->scalarOr("c1", c.c1);
-    const std::string f3 = kc->wordOr("F3", c.F3 ? "true" : "false");   // Switch: true/on/yes/1
-    c.F3 = (f3 == "true" || f3 == "on" || f3 == "yes" || f3 == "1");
+    // Switch::getOrAddToDict (kOmegaSSTBase.C:372-379)
+    const std::string f3 = kc->wordOr("F3", c.F3 ? "true" : "false");
+    c.F3 = FoamDict::switchWordsByHand() ? (f3 == "true" || f3 == "on" || f3 == "yes" || f3 == "1")
+                                         : kc->switchOr("F3", c.F3);
     // kappa and E: kOmegaSSTBase reads neither (kOmegaSSTBase.C:260-430); its omega and nut wall functions take their own
     // patch's (omegaWallFunctionFvPatchScalarField.C:191-193, wallFunctionCoefficients.C:73-78), and a kappa or an E written
     // here is dead text. brae read both and ran them at every wall: the walls' kappa and E stay the patch defaults below,

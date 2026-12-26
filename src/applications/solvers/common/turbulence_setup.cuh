@@ -1033,8 +1033,10 @@ inline void readTurbulenceModel(
                     c.Cw3      = sc->scalarOr("Cw3",      c.Cw3);
                     c.Cv1      = sc->scalarOr("Cv1",      c.Cv1);
                     c.Cs       = sc->scalarOr("Cs",       c.Cs);
+                    // Switch::getOrAddToDict (SpalartAllmarasBase.C:288-295)
                     const std::string ft2 = sc->wordOr("ft2", "false");
-                    if (ft2 == "true" || ft2 == "yes" || ft2 == "on" || ft2 == "1")
+                    if (FoamDict::switchWordsByHand() ? (ft2 == "true" || ft2 == "yes" || ft2 == "on" || ft2 == "1")
+                                                      : sc->switchOr("ft2", false))
                         throw std::runtime_error("brae: SpalartAllmarasCoeffs ft2 is on; the ft2 laminar-suppression "
                                                  "term (ck, Ct3, Ct4 in SpalartAllmarasBase.C) is not implemented. "
                                                  "Refusing rather than running the model without it.");
