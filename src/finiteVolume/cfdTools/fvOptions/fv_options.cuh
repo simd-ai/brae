@@ -161,6 +161,14 @@ inline const FoamDict& coeffsOf(const FoamDict& opt, const std::string& type)
     return opt;
 }
 
+// fvOption.C:72, a bool read through Switch (bool.C:53-57)
+inline bool optionActive(const FoamDict& opt)
+{
+    const std::string act = opt.wordOr("active", "yes");
+    return FoamDict::switchWordsByHand() ? (act == "yes" || act == "true" || act == "on" || act == "1")
+                                         : opt.switchOr("active", true);
+}
+
 } // namespace fvoptions_detail
 
 // Read fvOptions for a case. `zones` = cellZone name -> cells (readCellZones). `V` = cell volumes. Absent file -> empty.
@@ -194,8 +202,7 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
     {
         const FoamDict& opt = s.second;
         const std::string type = opt.wordOr("type", "");
-        const std::string act  = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;
+        if (!fvoptions_detail::optionActive(opt)) continue;
         static const char* supported[] = {
             "vectorSemiImplicitSource", "explicitPorositySource", "meanVelocityForce", "limitVelocity",
             "actuationDiskSource", "rotorDisk", "rotorDiskSource", "velocityDampingConstraint",
@@ -273,8 +280,7 @@ inline FvOptionsData readFvOptions(
         const bool isLimT = (type == "limitTemperature");
         const bool isFixT = (type == "fixedTemperatureConstraint");
         const bool isFixS = (type == "scalarFixedValueConstraint");
-        const std::string act = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;   // inactive -> skip (OF)
+        if (!fvoptions_detail::optionActive(opt)) continue;   // inactive -> skip (OF)
         {   // the time window, if this source sets one (-1e300 sentinel = the key is absent)
             const scalar ts = opt.scalarOr("timeStart", -1e300);
             if (ts > -1e299 && ts >= scalar(0))
