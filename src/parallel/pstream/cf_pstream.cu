@@ -45,10 +45,12 @@ namespace {
     //       -- two PEs on one GPU makes it fail with an opaque `cuMulticastAddDevice failed`. If a MULTI-GPU
     //       node has more ranks than GPUs, abort cleanly with guidance instead of that crash. The guard is
     //       gated on nDev > 1: a SINGLE-GPU node with several ranks is the intended simulated-halo dev/test
-    //       mode (NVLS is never engaged on one GPU), so np=2/4/8 on one GPU stays valid and is left untouched.
+    //       mode, so np=2/4/8 on one GPU stays valid; NVLS is turned off for it (3).
     //   (2) Single-node transport: when every world rank is on one host there is no inter-node fabric, so the
     //       remote (IB) transport must not be attempted (it fails to init and takes the run down). Disable it.
     //       setenv overwrite=0 respects an explicit NVSHMEM_REMOTE_TRANSPORT (needed for genuine multi-node).
+    //   (3) Several ranks on one GPU: a GPU that supports multicast (H100 SXM) engages NVLS even alone, and the
+    //       second PE's cuMulticastAddDevice fails. Not on the GB10, which has no multicast.
     void configureNvshmemTransport(int localSize)
     {
         int nDev = 0;
@@ -68,6 +70,9 @@ namespace {
 
         if (localSize == g_nprocs)                       // whole job on one host -> no remote fabric needed
             setenv("NVSHMEM_REMOTE_TRANSPORT", "none", 0);
+
+        if (nDev == 1 && localSize > 1)
+            setenv("NVSHMEM_DISABLE_NVLS", "1", 0);
     }
 
     // Bootstrap NVSHMEM off the existing MPI communicator so PE ids line up with MPI ranks. The CUDA device
@@ -81,7 +86,13 @@ namespace {
         nvshmemx_set_attr_mpi_comm_args(&comm, &attr);
         // Call the exported host entry directly: the inline nvshmemx_init_attr() resolves nvshmemi_init_thread
         // from the device static lib (needs -rdc); nvshmemx_hostlib_init_attr is the host .so's real symbol.
-        nvshmemx_hostlib_init_attr(NVSHMEMX_INIT_WITH_MPI_COMM, &attr);
+        // A PE whose init fails must not go on: the others wait for it inside NVSHMEM's barriers.
+        const int rc = nvshmemx_hostlib_init_attr(NVSHMEMX_INIT_WITH_MPI_COMM, &attr);
+        if (rc != 0)
+        {
+            std::fprintf(stderr, "brae FATAL: rank %d: NVSHMEM initialisation failed (status %d)\n", g_rank, rc);
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
         g_nvshmem = true;
 #endif
     }
