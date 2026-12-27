@@ -19114,6 +19114,12 @@ SimplecSnGrad simplecSnGrad(
                     {
                         frame[start + i] = cross(z.Omega, fvp_[pi].Cf[i] - z.origin);
                     }
+                    // the wall functions' G reads that wall velocity through Uw.snGrad() at the turbulence correction
+                    // (omegaWallFunctionFvPatchScalarField.C:329, epsilonWallFunctionFvPatchScalarField.C:331)
+                    if (!z.includedFaces[pi].empty() && fvp_[pi].type == "wall")
+                    {
+                        wall_.refreshUw = true;
+                    }
                 }
                 start += fvp_[pi].size;
             }
