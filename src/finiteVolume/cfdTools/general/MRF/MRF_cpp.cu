@@ -264,6 +264,28 @@ void correctBoundaryVelocity(
     }
 }
 
+// OpenFOAM forces U_b = Omega x r on the included faces before every UEqn, whatever the condition (MRFZone.C:499-526,
+// UEqn.H:3). Only a fixedValue or a noSlip then keeps that value: any other evaluates or updates its own in between.
+std::string unheldFrameVelocity(
+    const std::vector<Zone>&        zones,
+    const std::vector<FvPatch>&     patches,
+    const std::vector<std::string>& uTypes)
+{
+    for (const Zone& z : zones)
+    {
+        if (!z.active) continue;
+        for (std::size_t pi = 0; pi < patches.size() && pi < z.includedFaces.size(); ++pi)
+        {
+            if (z.includedFaces[pi].empty()) continue;
+            const std::string type = pi < uTypes.size() ? uTypes[pi] : std::string();
+            if (type == "fixedValue" || type == "noSlip") continue;
+            return "patch `" + patches[pi].name + "` has " + std::to_string(z.includedFaces[pi].size())
+                   + " face(s) in the zone and U `" + (type.empty() ? std::string("<unknown>") : type) + "` there";
+        }
+    }
+    return std::string();
+}
+
 void addCoriolis(
     const std::vector<Zone>&    zones,
     const std::vector<vector>&  U,

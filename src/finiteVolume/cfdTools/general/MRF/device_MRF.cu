@@ -1,6 +1,7 @@
 #include <stdexcept>
 #include <string>
 #include "device_MRF.cuh"
+#include "foam_dict.cuh"   // isCoupledInterfaceType
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -81,7 +82,8 @@ DeviceMRFZone buildDeviceMRFZone(
     const cpu::MRF::Zone&       z,
     const PrimitiveMesh&        m,
     const FvGeometry&           g,
-    const std::vector<FvPatch>& patches)
+    const std::vector<FvPatch>& patches,
+    bool                        skipCoupled)
 {
     DeviceMRFZone d;
     d.Omega  = z.Omega;
@@ -110,6 +112,7 @@ DeviceMRFZone buildDeviceMRFZone(
     std::vector<label>  flb;
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
+        if (skipCoupled && isCoupledInterfaceType(patches[pi].type)) continue;
         std::vector<char> included(patches[pi].size, 0), excluded(patches[pi].size, 0);
         if (pi < z.includedFaces.size())
         {
