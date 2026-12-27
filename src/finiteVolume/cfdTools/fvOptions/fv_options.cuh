@@ -47,10 +47,12 @@ inline bool isFoamScalarToken(const std::string& t)
 
 struct FvOptionsData
 {
-    // momentum (vectorSemiImplicitSource on field "U"): explicit per-component source Su*V/VDash, implicit Sp*V.
+    // momentum (vectorSemiImplicitSource on field "U"): Su*V/VDash, and Sp*V/VDash as fvm::SuSp takes it
+    // (fvmSup.C:268-270): a positive Sp into the diagonal, a negative one times the current U into the source
     bool                hasMomentum = false;
     std::vector<scalar> momSu[3];        // per cell, += into relaxSrc[comp]  (0 outside selection)
     std::vector<scalar> momSp;           // per cell, -= into momentum diagonal (0 outside selection / no Sp)
+    std::vector<scalar> momSpLagged;     // per cell, times the current U += into relaxSrc[comp]
     // scalar sources (scalarSemiImplicitSource), keyed by field name (k, epsilon, omega, ...).
     std::map<std::string, std::vector<scalar>> scaSu, scaSp;
     // explicitPorositySource (DarcyForchheimer): a per-iteration momentum resistance on a cellZone. NOT precomputable
@@ -164,6 +166,22 @@ inline bool function1Unread()
         {
             std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_FUNCTION1_UNREAD INJECTED: fvOptions rates and diskDir are read "
                         "as values; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_SP_IMPLICIT=1 (see the momentum source below)
+inline bool spImplicit()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_SP_IMPLICIT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_SP_IMPLICIT INJECTED: a momentum Sp goes into the diagonal at "
+                        "either sign, unscaled; this run's numbers are deliberately wrong\n");
             std::fflush(stdout);
         }
         return c;
@@ -962,14 +980,20 @@ inline FvOptionsData readFvOptions(
             fo.hasMomentum = true;
             for (int comp = 0; comp < 3; ++comp)
                 ensure(fo.momSu[comp]);
-            if (Sp != 0.0) ensure(fo.momSp);
+            // Sp/VDash (SemiImplicitSource.C:495), through fvm::SuSp: implicit where positive, explicit where negative
+            // CONTROL BRAE_CONTROL_FVOPTIONS_SP_IMPLICIT=1: Sp*V into the diagonal at either sign, as before
+            const bool asBefore = fvoptions_detail::spImplicit();
+            const scalar sp = asBefore ? Sp : Sp / VDash;
+            if (sp > 0.0 || (asBefore && sp != 0.0)) ensure(fo.momSp);
+            if (sp < 0.0 && !asBefore) ensure(fo.momSpLagged);
             for (label c : cells)
             {
                 const scalar vd = V[c] / VDash;
                 fo.momSu[0][c] += Su.x * vd;
                 fo.momSu[1][c] += Su.y * vd;
                 fo.momSu[2][c] += Su.z * vd;
-                if (Sp != 0.0) fo.momSp[c] += Sp * V[c];                  // diag -= Sp*V applied by the solver
+                if (sp > 0.0 || (asBefore && sp != 0.0)) fo.momSp[c] += sp * V[c];
+                else if (sp < 0.0) fo.momSpLagged[c] += sp * V[c];
             }
         }
         else   // scalarSemiImplicitSource: brae PARSES it but never applies it (fvOptionsAddSupScalar has no callers),

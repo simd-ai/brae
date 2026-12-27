@@ -5,8 +5,8 @@ written last: two blocks merge, anything else replaces (dictionary.C:641-670), a
   dynamicMeshDict-omegaOrder     rotatingMotion's omega (Function1New.C:36-150) as `omega { constant 0.1 } omega 0.25`,
                                  as `omega 0.1; omega { constant 0.25 }`, and as `$base; omega 0.25` where base holds the
                                  block. Wrong: the other one
-  uniformFixedValue-function1Order  p's outlet uniformValue (PatchFunction1New.C) as a constant-level sine block then a
-                                 sine word with its Coeffs, and the reverse. Wrong: the level
+  outletMappedUniformInlet-function1Order  the inlet's uniformValue as a zero constant block then a table, and as a zero
+                                 value then a table block. Wrong: no uniformValue
   turbulenceProperties-coeffOrder  kOmegaSSTCoeffs' betaStar as `betaStar { unused 1; } betaStar 0.1;` (wrong: no
                                  betaStar); the reverse, where OpenFOAM stops on a block read as a value; F3's literal
                                  lookup (Switch.C:174-182) beside `"F.*" on;`, with betaStar 0.1 (wrong: no betaStar)
@@ -15,13 +15,15 @@ written last: two blocks merge, anything else replaces (dictionary.C:641-670), a
                                  SIMPLE never asks for (fvMatrix.C:1250-1263). pimpleFoam: UFinal from a block written
                                  after ".*", and ".*" written after it. Wrong: the other one
   fvOptions-function1Dicts       vectorSemiImplicitSource's U as `{ explicit ..; implicit ..; }` (SemiImplicitSource.C:
-                                 91-166) and as its tuple; actuationDiskSource's diskDir as a Function1 block
-                                 (actuationDiskSource.C:213). Wrong: no source; diskDir (1 0 0)
+                                 91-166) and as its tuple, a negative implicit part taken explicitly (fvmSup.C:268-270),
+                                 and in volumeMode absolute (wrong: no source); actuationDiskSource's diskDir as a
+                                 Function1 block (actuationDiskSource.C:213; wrong: diskDir (1 0 0))
 
 The controls: BRAE_CONTROL_DICT_ORDER_UNREAD=1 reads a value and a block of one name as before (the order rows go red);
 BRAE_CONTROL_RELAX_FINAL_SIMPLE=1 looks a <field>Final factor up under SIMPLE (the table arm is refused);
 BRAE_CONTROL_SWITCH_PATTERN_KEYS=1 lets a pattern answer F3 (refused); BRAE_CONTROL_FVOPTIONS_FUNCTION1_UNREAD=1 reads
-fvOptions rates and diskDir as values (refused).
+fvOptions rates and diskDir as values (refused); BRAE_CONTROL_FVOPTIONS_SP_IMPLICIT=1 puts Sp into the diagonal at either
+sign, unscaled, as before.
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -67,20 +69,20 @@ def b_motion_order(fx, base):
     return arms, extra
 
 
-def b_ufv_order(fx, base):
-    """p's outlet uniformValue a sine block and a sine word, in both orders. Wrong: the level"""
+def b_outlet_mapped_order(fx, base):
+    """outletMappedUniformInlet's uniformValue (PatchFunction1New.C:44-160) a constant block then a table, and a value
+    then a table block. Wrong: no uniformValue"""
+    u = rows.u_speed(fx)
     te = rows_smisc.t_end(fx)
-    amp = 0.1 * rows.u_speed(fx) ** 2
-    coeffs = 'frequency %r; amplitude %%r; scale 1; level 0; t0 %r;' % (1.5 / te, 0.1 * te)
-    block = 'uniformValue { type sine; %s }' % (coeffs % 0.0)
-    word = 'uniformValue sine; uniformValueCoeffs { %s }' % (coeffs % amp)
-    wrong = [('p', 'outlet', 'type uniformFixedValue; uniformValue constant 0;')]
-    block_late = 'uniformValue sine; uniformValueCoeffs { %s } uniformValue { type sine; %s }' % (
-        coeffs % 0.0, coeffs % amp)
-    return [rows.arm('blockThenValue', 'p', 'outlet', [('p', 'outlet', 'type uniformFixedValue; %s %s' % (block, word))],
-                     wrong),
-            rows.arm('valueThenBlock', 'p', 'outlet', [('p', 'outlet', 'type uniformFixedValue; %s' % block_late)],
-                     wrong)]
+    table = '((0 (0 0 0)) (%r (%r 0 0)))' % (te, 0.1 * u)
+
+    def inlet(extra):
+        return [('U', 'inlet', 'type outletMappedUniformInlet; %soutlets { outlet { fraction 0.98; } } '
+                 'value uniform (%r 0 0);' % (extra, u))]
+    return [rows.arm('blockThenValue', 'U', 'inlet',
+                     inlet('uniformValue { type constant; value (0 0 0); } uniformValue table %s; ' % table), inlet('')),
+            rows.arm('valueThenBlock', 'U', 'inlet',
+                     inlet('uniformValue (0 0 0); uniformValue { type table; values %s; } ' % table), inlet(''))]
 
 
 def b_coeff_order(fx, base):
@@ -135,32 +137,39 @@ def options(body):
 
 
 def b_fvoptions(fx, base):
-    """a momentum source's U and a disk's diskDir written as Function1 dictionaries. Wrong: no source; diskDir (1 0 0)"""
+    """a momentum source's U as a dictionary of Function1s and as its tuple, its implicit part negative, which
+    fvm::SuSp takes explicitly (fvmSup.C:268-270); and in volumeMode absolute, both parts divided by the selection's
+    volume (SemiImplicitSource.C:367, :495). Wrong: no source"""
     u = rows.u_speed(fx)
     rate = 0.5 * u * u / L
-    semi = ('momentum { type vectorSemiImplicitSource; selectionMode all; volumeMode specific; sources { U %s } }')
-    none = options(semi % '((0 0 0) 0);')
+    sp = -0.1 * u / L
+    vol = L * H * D
+    semi = 'momentum { type vectorSemiImplicitSource; selectionMode all; volumeMode %s; sources { U %s } }'
+    none = options(semi % ('specific', '((0 0 0) 0);'))
     arms = []
-    for name, src in (('semiDict', '{ explicit (%r 0 0); implicit %r; }' % (rate, -0.1 * u / L)),
-                      ('semiTuple', '((%r 0 0) %r);' % (rate, -0.1 * u / L))):
+    for name, mode, src in (('semiDict', 'specific', '{ explicit (%r 0 0); implicit %r; }' % (rate, sp)),
+                            ('semiTuple', 'specific', '((%r 0 0) %r);' % (rate, sp)),
+                            ('semiAbsolute', 'absolute', '{ explicit (%r 0 0); implicit %r; }' % (rate * vol, sp * vol))):
         a = rows.arm(name, 'U', None, [], [])
-        a['system'] = options(semi % src)
+        a['system'] = options(semi % (mode, src))
         a['wrong_system'] = none
         arms.append(a)
-    if fx['app'] == 'simpleFoam':
-        disk = ('turbine { type actuationDiskSource; variant Froude; selectionMode cellSet; cellSet disk; diskArea %r; '
-                'diskDir %s; Cp 0.386; Ct 0.58; monitorMethod points; monitorCoeffs { points ((%r %r %r)); } }')
-        at = lambda d: options(disk % (H * D, d, L / 4, H / 2, D / 2))
-        a = rows.arm('diskDirDict', 'U', None, [], [])
-        a['system'] = at('{ type constant; value (0.8 0.6 0); }')
-        a['wrong_system'] = at('(1 0 0)')
-        arms.append(a)
+    if fx['app'] != 'simpleFoam':
+        return arms
+    # the monitor point inside a cell: on a vertex OpenFOAM's findCell and brae's nearest centre may part
+    disk = ('turbine { type actuationDiskSource; variant Froude; selectionMode cellSet; cellSet disk; diskArea %r; '
+            'diskDir %s; Cp 0.386; Ct 0.58; monitorMethod points; monitorCoeffs { points ((%r %r %r)); } }')
+    at = lambda d: options(disk % (H * D, d, L / 4 + 0.01, H / 2 + 0.01, D / 2))
+    a = rows.arm('diskDirDict', 'U', None, [], [])
+    a['system'] = at('{ type constant; value (0.8 0.6 0); }')
+    a['wrong_system'] = at('(1 0 0)')
+    arms.append(a)
     return arms, {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': disk_topo_set()}}
 
 
 TYPES = {
     'dynamicMeshDict-omegaOrder': ('lam', b_motion_order, 'pimpleFoam', False),
-    'uniformFixedValue-function1Order': ('any', b_ufv_order, 'pimpleFoam', False),
+    'outletMappedUniformInlet-function1Order': ('any', b_outlet_mapped_order, 'simpleFoam pimpleFoam', False),
     'turbulenceProperties-coeffOrder': ('ras', b_coeff_order, 'simpleFoam', False),
     'fvSolution-relaxationOrder': ('any', b_relax_order, 'simpleFoam pimpleFoam', False),
     'fvOptions-function1Dicts': ('any', b_fvoptions, 'simpleFoam pimpleFoam', False),

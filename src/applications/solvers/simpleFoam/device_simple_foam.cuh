@@ -1543,7 +1543,7 @@ private:
     // scalar sources keyed by field name. See setFvOptions / the unconditional hooks in step().
     bool   hasFvoMom_ = false;
     int fvoCount_ = 0;
-    DeviceBuffer<scalar> fvoMomSu_[3], fvoMomSp_;
+    DeviceBuffer<scalar> fvoMomSu_[3], fvoMomSp_, fvoMomSpLagged_, fvoMomSpLaggedU_;
     std::map<std::string, DeviceBuffer<scalar>> fvoScaSu_, fvoScaSp_;
     DevicePorosity por_;                  // explicitPorositySource (DarcyForchheimer), evaluated each iter
     // meanVelocityForce: accumulated pressure gradient gradP_ driving the mean velocity to Ubar (channel flow).

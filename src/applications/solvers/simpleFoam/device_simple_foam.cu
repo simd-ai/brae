@@ -7426,6 +7426,11 @@ SimplecSnGrad simplecSnGrad(
             const scalar bf = (kk==0)?ctl_.bodyForce.x:(kk==1)?ctl_.bodyForce.y:ctl_.bodyForce.z;
             if (bf != 0.0) deviceAxpy(bf, dm.V, relaxSrc[kk]);   // += V*g
             if (hasFvoMom_) deviceAxpy(1.0, fvoMomSu_[kk], relaxSrc[kk]);   // == fvOptions(U): explicit momentum source Su*V
+            if (fvoMomSpLagged_.size())   // a negative Sp, explicit on the current U (fvm::SuSp)
+            {
+                deviceHadamard(fvoMomSpLaggedU_, fvoMomSpLagged_, Uk_[kk]);
+                deviceAxpy(1.0, fvoMomSpLaggedU_, relaxSrc[kk]);
+            }
             if (por_.active) deviceFvoPorositySource(por_, kk, ctl_.nu, dm.V, Uk_[0], Uk_[1], Uk_[2], relaxSrc[kk]);  // porosity anisotropic remainder
             if (mvfActive_) deviceAxpy((kk==0?mvfFlowDir_.x:kk==1?mvfFlowDir_.y:mvfFlowDir_.z)*(mvfGradP0_ + mvfDGradP_), mvfMaskV_, relaxSrc[kk]);  // meanVelocityForce body force (OF addSup: flowDir*(gradP0+dGradP)*V)
             // actuationDisk: OF adds T*diskDir DIRECTLY to eqn.source() (= eqn -= ., opposite cf's relaxSrc convention,
@@ -19094,6 +19099,7 @@ SimplecSnGrad simplecSnGrad(
             for (int c = 0; c < 3; ++c)
                 fvoMomSu_[c].copyFrom(fo.momSu[c]);
             if (!fo.momSp.empty()) fvoMomSp_.copyFrom(fo.momSp);
+            if (!fo.momSpLagged.empty()) fvoMomSpLagged_.copyFrom(fo.momSpLagged);
         }
         for (const auto& s : fo.scaSu)
             fvoScaSu_[s.first].copyFrom(s.second);   // scalar (k/epsilon/...) sources
