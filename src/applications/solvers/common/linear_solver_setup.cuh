@@ -222,7 +222,7 @@ struct TurbPreconChoice
 // The series' degree for `field` when fvMatrix::relax bounds it, 0 when it does not (no relaxation
 // factor below 1, or a degree past POLY_DEG_KE_MAX). The one derivation turbPreconFor uses and the
 // rhoSimpleFoam mirror's DILU-entry policy reuses (FP-2).
-inline int neumannDegreeIfRelaxed(const FoamDict& fvSolution, const std::string& field)
+inline int neumannDegreeIfRelaxed(const FoamDict& fvSolution, const std::string& field, bool finalCorrector = true)
 {
     const FoamDict* rf = fvSolution.subDict("relaxationFactors");
     const FoamDict* eqs = rf ? rf->subDict("equations") : nullptr;
@@ -233,7 +233,11 @@ inline int neumannDegreeIfRelaxed(const FoamDict& fvSolution, const std::string&
         scalar a0 = 1;
         relaxation::factorFor(src, field, a0);
         scalar aFinal = a0;
-        relaxation::factorFor(src, field + "Final", aFinal);
+        // <field>Final is asked for on PIMPLE's final iteration only (fvMatrix.C:1250-1263)
+        if (finalCorrector || relaxation::finalUnderSimple())
+        {
+            relaxation::factorFor(src, field + "Final", aFinal);
+        }
         alpha = std::fmax(a0, aFinal);
     }
     if (!(alpha < scalar(1))) return 0;
@@ -243,7 +247,8 @@ inline int neumannDegreeIfRelaxed(const FoamDict& fvSolution, const std::string&
 inline TurbPreconChoice turbPreconFor(const FoamDict* solvers,
                                       const FoamDict& fvSolution,
                                       const std::string& field,
-                                      bool gs)
+                                      bool gs,
+                                      bool finalCorrector = true)
 {
     TurbPreconChoice c;
     if (gs) return c;                                  // a smoothSolver carries no preconditioner
@@ -258,7 +263,7 @@ inline TurbPreconChoice turbPreconFor(const FoamDict* solvers,
     // ratio is bounded by alpha, mesh-independently. Take the LARGEST factor that will be applied: a
     // `".*Final" 1.0` corrector has no bound even where the ordinary factor does
     // (neumannDegreeIfRelaxed). No bound, or more terms than are validated -> the factorisation.
-    const int deg = neumannDegreeIfRelaxed(fvSolution, field);
+    const int deg = neumannDegreeIfRelaxed(fvSolution, field, finalCorrector);
     if (deg > 0) c.polyDeg = deg;
     else         c.dilu = true;
     if (const char* e = std::getenv("BRAE_POLY_KE"))
@@ -364,7 +369,7 @@ inline void readLinearSolverControls(
         if (gs) return std::string("diagonal");            // unused: a smoothSolver has no preconditioner
         const FoamDict* sd = solvers ? solvers->subDict(f) : nullptr;
         const bool named = sd && !sd->wordOr("preconditioner", "").empty();
-        const TurbPreconChoice c = turbPreconFor(solvers, fvSolution, f, gs);
+        const TurbPreconChoice c = turbPreconFor(solvers, fvSolution, f, gs, algorithmDict == "PIMPLE");
         if (c.polyDeg > 1)
         {
             return "a degree-" + std::to_string(c.polyDeg) + " truncated Neumann series (the case names none)";
@@ -745,7 +750,8 @@ inline void readLinearSolverControls(
             // shape as item 58. Measured on validation/airFoil2D with its nuTilda entry rewritten to
             // PBiCGStab/DILU: brae printed `Jacobi-BiCGStab: Solving for nuTilda`.
             {
-                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, "nuTilda", ctl.gsK);
+                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, "nuTilda", ctl.gsK,
+                                                          algorithmDict == "PIMPLE");
                 ctl.diluKE = ch.dilu;
                 ctl.polyDegKE = ch.polyDeg;
             }
@@ -848,8 +854,9 @@ inline void readLinearSolverControls(
             {
                 const FoamDict* sk = solvers ? solvers->subDict("k") : nullptr;
                 const FoamDict* ss = solvers ? solvers->subDict(secondName) : nullptr;
-                const TurbPreconChoice kc = turbPreconFor(solvers, fvSolution, "k", ctl.gsK);
-                const TurbPreconChoice sc = turbPreconFor(solvers, fvSolution, secondName, ctl.gsEps);
+                const bool pimple = algorithmDict == "PIMPLE";
+                const TurbPreconChoice kc = turbPreconFor(solvers, fvSolution, "k", ctl.gsK, pimple);
+                const TurbPreconChoice sc = turbPreconFor(solvers, fvSolution, secondName, ctl.gsEps, pimple);
                 // The pair is solved through ONE model call and carries one preconditioner, so the two
                 // fields' answers are merged: DILU if either asks for it (it is the stronger operator),
                 // and otherwise the larger degree.
@@ -1003,8 +1010,12 @@ inline bool relaxEquationNamed(const FoamDict* d, const std::string& name, scala
     return relaxation::factorFor(d, "default", factor, false);
 }
 
-inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleControls& ctl)
+inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleControls& ctl,
+                                  bool finalCorrector = true)
 {
+    // the <field>Final factors are asked for on PIMPLE's final iteration only (fvMatrix.C:1250-1263,
+    // GeometricField.C:1099-1114): a SIMPLE solver leaves them unread, and so unrefused
+    const bool finals = finalCorrector || relaxation::finalUnderSimple();
     const FoamDict* rf  = fvSolution.subDict("relaxationFactors");
     const FoamDict* eqs = rf ? rf->subDict("equations") : nullptr;
     // B1: the pressure EQUATION relaxation, distinct from the pressure FIELD relaxation in fields{}.
@@ -1076,25 +1087,25 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     // airFoil2D under pimpleFoam, whose case names no factor, with U's inlet a plain `mixed` at
     // valueFraction 0: relaxing with 1 put p 1.2e-06 off OpenFOAM at the first step and U 1.6e-08 at
     // the inlet, where steady SIMPLE (whose factors are named) was exact.
-    ctl.relaxUFinal = 1.0;   relaxLookup(eqSrc,  "UFinal",                     ctl.relaxUFinal);
-    ctl.relaxKFinal = 1.0;   relaxLookup(eqSrc,  kName + std::string("Final"), ctl.relaxKFinal);
-    ctl.relaxEpsFinal = 1.0; relaxLookup(eqSrc,  sName + "Final",              ctl.relaxEpsFinal);
+    ctl.relaxUFinal = 1.0;
+    ctl.relaxKFinal = 1.0;
+    ctl.relaxEpsFinal = 1.0;
     ctl.relaxEquationU        = relaxEquationNamed(eqSrc, "U", ctl.relaxU);
     ctl.relaxEquationK        = relaxEquationNamed(eqSrc, kName, ctl.relaxK);
     ctl.relaxEquationEps      = relaxEquationNamed(eqSrc, sName, ctl.relaxEps);
-    ctl.relaxEquationUFinal   = relaxEquationNamed(eqSrc, "UFinal", ctl.relaxUFinal);
-    ctl.relaxEquationKFinal   = relaxEquationNamed(eqSrc, kName + std::string("Final"), ctl.relaxKFinal);
-    ctl.relaxEquationEpsFinal = relaxEquationNamed(eqSrc, sName + "Final", ctl.relaxEpsFinal);
+    ctl.relaxEquationUFinal   = finals && relaxEquationNamed(eqSrc, "UFinal", ctl.relaxUFinal);
+    ctl.relaxEquationKFinal   = finals && relaxEquationNamed(eqSrc, kName + std::string("Final"), ctl.relaxKFinal);
+    ctl.relaxEquationEpsFinal = finals && relaxEquationNamed(eqSrc, sName + "Final", ctl.relaxEpsFinal);
     if (ctl.lm)
     {
         ctl.relaxReThetat = 1.0;      relaxLookup(eqSrc, "ReThetat", ctl.relaxReThetat);
         ctl.relaxGammaInt = 1.0;      relaxLookup(eqSrc, "gammaInt", ctl.relaxGammaInt);
-        ctl.relaxReThetatFinal = 1.0; relaxLookup(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
-        ctl.relaxGammaIntFinal = 1.0; relaxLookup(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+        ctl.relaxReThetatFinal = 1.0;
+        ctl.relaxGammaIntFinal = 1.0;
         ctl.relaxEquationReThetat      = relaxEquationNamed(eqSrc, "ReThetat", ctl.relaxReThetat);
         ctl.relaxEquationGammaInt      = relaxEquationNamed(eqSrc, "gammaInt", ctl.relaxGammaInt);
-        ctl.relaxEquationReThetatFinal = relaxEquationNamed(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
-        ctl.relaxEquationGammaIntFinal = relaxEquationNamed(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+        ctl.relaxEquationReThetatFinal = finals && relaxEquationNamed(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
+        ctl.relaxEquationGammaIntFinal = finals && relaxEquationNamed(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
     }
     // Control: relax every equation the case does not name with factor 1, as brae did before.
     if (const char* c = std::getenv("BRAE_CONTROL_RELAX_UNNAMED_AS_ONE"); c && c[0] == '1')
@@ -1112,11 +1123,11 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     }
     // the last corrector's p.relax() asks for pFinal (GeometricField.C:1099-1114), a `default` answering it as any name
     ctl.relaxPFinal = 1.0;
-    if (relaxPartial)
+    if (finals && relaxPartial)
     {
         relaxLookup(fldSrc, "pFinal", ctl.relaxPFinal, /*pOnly*/!fld);
     }
-    else
+    else if (finals)
     {
         ctl.relaxPFinal = fieldRelaxation(fvSolution, "pFinal").factor;
     }
@@ -1179,7 +1190,7 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only), by
     // the one lookup every relaxation reader uses
     ctl.relaxFieldPNamed = fieldRelaxation(fvSolution, "p").on
-                        || fieldRelaxation(fvSolution, "pFinal").on;
+                        || (finals && fieldRelaxation(fvSolution, "pFinal").on);
 }
 
 // The energy equation's linear solver, which OF names "h" for sensibleEnthalpy and "e" for

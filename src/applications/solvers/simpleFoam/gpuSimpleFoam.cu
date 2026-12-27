@@ -570,7 +570,7 @@ int main(int argc, char** argv)
             ctl.luEps = false;
         }
 
-        readRelaxationFactors(fvSolution, ctl);   // shared: solvers/common/linear_solver_setup.cuh
+        readRelaxationFactors(fvSolution, ctl, false);   // shared: solvers/common/linear_solver_setup.cuh
 
         // fvSolution -> ctl, through the SHARED reader in solvers/common/linear_solver_setup.cuh.
         // This used to be an inline copy here; the compressible driver was ported from it and silently

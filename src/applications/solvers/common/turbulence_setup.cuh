@@ -585,7 +585,7 @@ inline void refuseUncarriedSSTSwitches(
     if (!kc) return;
     // with no such sub-dictionary OpenFOAM reads the switches from the model's dictionary itself (RASModel.C:72)
     const std::string where = parent->subDict(coeffsName) ? coeffsName : "the model's dictionary (no " + coeffsName + ")";
-    if (kc->switchOr("F3", false))
+    if (kc->literalSwitchOr("F3", false))
     {
         throw std::runtime_error("brae: " + model + ": " + where + " sets `F3 " + kc->wordOr("F3", "true")
                                  + "`. OpenFOAM then multiplies F23 by F3 (kOmegaSSTBase.C:103-113), which reaches nut "
@@ -825,7 +825,7 @@ inline void readTurbulenceModel(
                             "the sigma velocity-gradient invariant (SpalartAllmarasDES.C:95-120). Refusing "
                             "rather than running the vorticity form under it.");
                     }
-                    if (sc->switchOr("ft2", false))
+                    if (sc->literalSwitchOr("ft2", false))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `ft2 true` is not ported: the ft2 laminar-suppression "
@@ -1036,7 +1036,7 @@ inline void readTurbulenceModel(
                     // Switch::getOrAddToDict (SpalartAllmarasBase.C:288-295)
                     const std::string ft2 = sc->wordOr("ft2", "false");
                     if (FoamDict::switchWordsByHand() ? (ft2 == "true" || ft2 == "yes" || ft2 == "on" || ft2 == "1")
-                                                      : sc->switchOr("ft2", false))
+                                                      : sc->literalSwitchOr("ft2", false))
                         throw std::runtime_error("brae: SpalartAllmarasCoeffs ft2 is on; the ft2 laminar-suppression "
                                                  "term (ck, Ct3, Ct4 in SpalartAllmarasBase.C) is not implemented. "
                                                  "Refusing rather than running the model without it.");

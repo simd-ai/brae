@@ -6,6 +6,7 @@
 // Sufficient for reading controlDict / fvSolution / transportProperties / turbulenceProperties.
 #include "foam_token_reader.cuh"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +97,130 @@ struct FoamDict
     // asking a question about a dict is logically const.
     mutable std::set<std::string> queried;
 
+    // When each keyword's value and block were written, as parseDictBody read them (0: not known). OpenFOAM keeps one
+    // entry per keyword, the one written last (dictionary.C:641-670), and tries the newest pattern first
+    std::map<std::string, long> leafWritten;
+    std::map<std::string, long> subWritten;
+
+    // a mark later than every one before it
+    static long nextWriteMark()
+    {
+        static std::atomic<long> n{0};
+        return ++n;
+    }
+
+    // whether the pattern keyword `key` matches `name`, as find() and subDict() try every other key
+    static bool patternMatches(
+        const std::string& key,
+        const std::string& name)
+    {
+        if (key == name)
+        {
+            return false;
+        }
+        try
+        {
+            return std::regex_match(name, compileFoamRegex(key));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    // CONTROL BRAE_CONTROL_DICT_ORDER_UNREAD=1: the order of a value and a block is not read, as before
+    static bool orderUnread()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_ORDER_UNREAD") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_ORDER_UNREAD INJECTED: a keyword written as a value and as a "
+                            "block reads as before; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
+    // what OpenFOAM's search finds for `name` (dictionarySearch.C:264-299); `ordered` false where a value and a block
+    // both answer and brae does not know which was written last
+    struct Answer
+    {
+        std::string key;
+        bool found = false;
+        bool block = false;
+        bool ordered = true;
+    };
+    Answer answer(
+        const std::string& name,
+        bool patterns = true) const
+    {
+        const auto mark = [](const std::map<std::string, long>& m, const std::string& k)
+        {
+            const auto it = m.find(k);
+            return it == m.end() ? 0L : it->second;
+        };
+        Answer a;
+        std::string leafKey;
+        std::string subKey;
+        for (const auto& l : leaves)
+        {
+            leafKey = l.first == name ? name : leafKey;
+        }
+        for (const auto& s : subs)
+        {
+            subKey = s.first == name ? name : subKey;
+        }
+        // the newest among the matching keys of one kind, which find() and subDict() take as the last one listed
+        bool listedNewest = true;
+        if (leafKey.empty() && subKey.empty())
+        {
+            if (!patterns)
+            {
+                return a;
+            }
+            long newestLeaf = 0;
+            long newestSub = 0;
+            for (const auto& l : leaves)
+            {
+                if (patternMatches(l.first, name))
+                {
+                    leafKey = l.first;
+                    newestLeaf = std::max(newestLeaf, mark(leafWritten, l.first));
+                }
+            }
+            for (const auto& s : subs)
+            {
+                if (patternMatches(s.first, name))
+                {
+                    subKey = s.first;
+                    newestSub = std::max(newestSub, mark(subWritten, s.first));
+                }
+            }
+            listedNewest = (leafKey.empty() || mark(leafWritten, leafKey) == newestLeaf)
+                           && (subKey.empty() || mark(subWritten, subKey) == newestSub);
+        }
+        if (leafKey.empty() && subKey.empty())
+        {
+            return a;
+        }
+        a.found = true;
+        if (leafKey.empty() || subKey.empty())
+        {
+            a.key = leafKey.empty() ? subKey : leafKey;
+            a.block = leafKey.empty();
+            return a;
+        }
+        const long l = mark(leafWritten, leafKey);
+        const long b = mark(subWritten, subKey);
+        a.ordered = l > 0 && b > 0 && listedNewest && !orderUnread();
+        a.block = b > l;
+        a.key = a.block ? subKey : leafKey;
+        return a;
+    }
+
     const FoamDict* subDict(const std::string& key) const
     {
         queried.insert(key);
@@ -151,53 +276,24 @@ struct FoamDict
     // value (dictionaryEntry.C:70-79); find() sees leaves only, so the value getters refuse where a block answers
     void refuseBlockValue(const std::string& name) const
     {
-        bool leaf = false;
-        bool block = false;
-        for (const auto& s : subs)
-        {
-            block = block || s.first == name;
-        }
-        for (const auto& l : leaves)
-        {
-            leaf = leaf || l.first == name;
-        }
-        if ((leaf && !block) || subs.empty() || blockValueAsAbsent())
+        if (subs.empty() || blockValueAsAbsent())
         {
             return;
         }
-        std::string how = "written as a block";
-        if (!block)
+        const Answer a = answer(name);
+        if (!a.found || (!a.block && a.ordered))
         {
-            const auto matches = [&name](const std::string& key)
-            {
-                try
-                {
-                    return key != name && std::regex_match(name, compileFoamRegex(key));
-                }
-                catch (...)
-                {
-                    return false;
-                }
-            };
-            for (const auto& s : subs)
-            {
-                block = block || matches(s.first);
-            }
-            if (!block)
-            {
-                return;
-            }
-            for (const auto& l : leaves)
-            {
-                leaf = leaf || matches(l.first);
-            }
-            how = "answered by a block's pattern key";
+            return;
         }
-        if (leaf)
+        if (!a.ordered)
         {
-            how = "answered both by a value and by a block, of which OpenFOAM keeps the one written last "
-                  "(dictionary.C:641-670) and brae keeps no order";
+            throw std::runtime_error("brae: dictionary entry `" + name + "` is answered both by a value and by a block, "
+                                     "of which OpenFOAM keeps the one written last (dictionary.C:641-670), and brae "
+                                     "does not know which that is here. Refused.");
         }
+        const std::string how = a.key != name ? "answered by the block `" + a.key + "`, a pattern written after any "
+                                                "value that matches"
+                                              : std::string("written as a block, after any value of that name");
         throw std::runtime_error("brae: dictionary entry `" + name + "` is " + how + ", where a value is read: "
                                  "OpenFOAM stops on a block read as a value (dictionaryEntry.C:70-79, \"Attempt to "
                                  "return stream of primitives from a dictionary entry\"). Refused.");
@@ -283,6 +379,26 @@ struct FoamDict
             if (!unknown) return w.find_first_not_of("0", s0) != std::string::npos;
         }
         throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`");
+    }
+    // Switch::getOrAddToDict looks its key up literally (Switch.C:174-182): a pattern keyword does not answer
+    bool literalSwitchOr(const std::string& name, bool def) const
+    {
+        bool written = false;
+        for (const auto& l : leaves)
+        {
+            written = written || l.first == name;
+        }
+        for (const auto& b : subs)
+        {
+            written = written || b.first == name;
+        }
+        // CONTROL BRAE_CONTROL_SWITCH_PATTERN_KEYS=1: a pattern keyword answers too, as before
+        static const bool patterns = [] {
+            const bool c = std::getenv("BRAE_CONTROL_SWITCH_PATTERN_KEYS") != nullptr;
+            if (c) std::printf("CONTROL BRAE_CONTROL_SWITCH_PATTERN_KEYS INJECTED: a pattern keyword answers a switch\n");
+            return c;
+        }();
+        return written || patterns ? switchOr(name, def) : def;
     }
     // An entry's tokens without the head OpenFOAM's List reader takes before the values: the compound tag
     // `List<T>` (ListIO.C:186-195) and the size label of `N ( ... )` (ListIO.C:196-203), which is a size and not a
@@ -380,21 +496,47 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 // which foamDictionary resolves to heRhoThermo + perfectGas. Replacing wholesale would have
                 // left a thermoType with nothing but `type`, and brae would refuse a case OpenFOAM runs.
                 FoamDict body = parseDictBody(ts, false);
+                const long mark = FoamDict::nextWriteMark();
                 FoamDict* existing = nullptr;
                 for (auto& sd : d.subs)
                     if (sd.first == key) existing = &sd.second;
-                if (!existing)
+                // a value of that name written since the block replaced it, and this block replaces the value
+                // (dictionary.C:641-670): nothing of the earlier block is merged
+                const auto leafAt = d.leafWritten.find(key);
+                const auto subAt = d.subWritten.find(key);
+                const bool afterValue = existing && !FoamDict::orderUnread() && leafAt != d.leafWritten.end()
+                                        && subAt != d.subWritten.end() && leafAt->second > subAt->second;
+                if (!existing || afterValue)
                 {
-                    d.subs.emplace_back(key, std::move(body));
+                    if (existing)
+                    {
+                        *existing = std::move(body);
+                    }
+                    else
+                    {
+                        d.subs.emplace_back(key, std::move(body));
+                    }
+                    d.subWritten[key] = mark;
                 }
                 else
                 {
+                    // a merged block keeps its place (dictionary.C:641-650); its new entries are as written
+                    const auto copyMark = [](const std::map<std::string, long>& from, std::map<std::string, long>& to,
+                                             const std::string& k)
+                    {
+                        const auto it = from.find(k);
+                        if (it != from.end())
+                        {
+                            to[k] = it->second;
+                        }
+                    };
                     for (auto& l : body.leaves)
                     {
                         bool replaced = false;
                         for (auto& e : existing->leaves)
                             if (e.first == l.first) { e.second = l.second; replaced = true; break; }
                         if (!replaced) existing->leaves.push_back(l);
+                        copyMark(body.leafWritten, existing->leafWritten, l.first);
                         // the mark follows the value that won
                         existing->uniformLists.erase(l.first);
                         if (body.uniformLists.count(l.first))
@@ -407,7 +549,11 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                         bool replaced = false;
                         for (auto& e : existing->subs)
                             if (e.first == sb.first) { e.second = sb.second; replaced = true; break; }
-                        if (!replaced) existing->subs.push_back(sb);
+                        if (!replaced)
+                        {
+                            existing->subs.push_back(sb);
+                            copyMark(body.subWritten, existing->subWritten, sb.first);
+                        }
                     }
                 }
             }
@@ -471,6 +617,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
             d.leaves.emplace_back(key, std::move(vals));
+            d.leafWritten[key] = FoamDict::nextWriteMark();
         }
     }
     return d;

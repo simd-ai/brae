@@ -22,8 +22,10 @@
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
 #include "function1_new.cuh"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -62,6 +64,22 @@ inline bool blockUnread()
     return on;
 }
 
+// CONTROL BRAE_CONTROL_RELAX_FINAL_SIMPLE=1: a <field>Final factor is looked up under SIMPLE too, as before
+inline bool finalUnderSimple()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_RELAX_FINAL_SIMPLE") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_RELAX_FINAL_SIMPLE INJECTED: a <field>Final relaxation factor is looked up "
+                        "under SIMPLE too; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 // the keyword that answers for a name, and whether it is a block (a Function1's dictionary) or a leaf
 struct Entry
 {
@@ -70,7 +88,7 @@ struct Entry
 };
 
 // the entry for `name` in d among leaves and blocks (dictionarySearch.C:264-299): a literal keyword first, else (with
-// `patterns`) the last pattern key that matches, among the keys `eligible` admits
+// `patterns`) the newest pattern that matches, among the keys `eligible` admits; of a value and a block, the later one
 template <typename Eligible>
 inline Entry entryFor(
     const FoamDict& d,
@@ -79,6 +97,11 @@ inline Entry entryFor(
     Eligible eligible)
 {
     const bool blocks = !blockUnread();
+    const auto mark = [](const std::map<std::string, long>& m, const std::string& k)
+    {
+        const auto it = m.find(k);
+        return it == m.end() ? 0L : it->second;
+    };
     Entry leaf;
     Entry block;
     for (const auto& l : d.leaves)
@@ -110,14 +133,19 @@ inline Entry entryFor(
             return false;
         }
     };
+    // the last listed of each kind, as FoamDict::find and subDict take it, is the newest unless a merge moved one
+    bool listedNewest = true;
     const char* how = "written both as a value and as a block";
     if (leaf.key.empty() && block.key.empty() && patterns)
     {
+        long newestLeaf = 0;
+        long newestBlock = 0;
         for (const auto& l : d.leaves)
         {
             if (matches(l.first))
             {
                 leaf.key = l.first;
+                newestLeaf = std::max(newestLeaf, mark(d.leafWritten, l.first));
             }
         }
         for (const auto& b : d.subs)
@@ -125,15 +153,24 @@ inline Entry entryFor(
             if (blocks && matches(b.first))
             {
                 block = Entry{b.first, true};
+                newestBlock = std::max(newestBlock, mark(d.subWritten, b.first));
             }
         }
+        listedNewest = (leaf.key.empty() || mark(d.leafWritten, leaf.key) == newestLeaf)
+                       && (block.key.empty() || mark(d.subWritten, block.key) == newestBlock);
         how = "matched both by a value's and by a block's pattern key";
     }
     if (!leaf.key.empty() && !block.key.empty())
     {
-        throw std::runtime_error("brae: fvSolution relaxationFactors: `" + name + "` is " + how + "; OpenFOAM takes "
-                                 "the one written last (dictionarySearch.C:264-299, dictionary.C:641-670), and brae "
-                                 "keeps no order between values and blocks. Refused.");
+        const long l = mark(d.leafWritten, leaf.key);
+        const long b = mark(d.subWritten, block.key);
+        if (l == 0 || b == 0 || !listedNewest || FoamDict::orderUnread())
+        {
+            throw std::runtime_error("brae: fvSolution relaxationFactors: `" + name + "` is " + how + "; OpenFOAM "
+                                     "takes the one written last (dictionarySearch.C:264-299, dictionary.C:641-670), "
+                                     "and brae does not know which that is here. Refused.");
+        }
+        return b > l ? block : leaf;
     }
     return block.key.empty() ? leaf : block;
 }

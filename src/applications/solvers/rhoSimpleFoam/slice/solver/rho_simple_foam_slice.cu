@@ -475,7 +475,7 @@ int main(int argc, char** argv)
                 "with the wrong physics.");
 
         const std::string second = ctl.sst ? "omega" : "epsilon";
-        readRelaxationFactors(fvSolution, ctl);   // shared; adds the alpha<=0 guard this copy lacked
+        readRelaxationFactors(fvSolution, ctl, false);   // shared; adds the alpha<=0 guard this copy lacked
 
         // fvSolution -> ctl, through the SHARED reader. This driver previously read only tolP/tolU/tolKE
         // by hand and silently dropped relTol{P,U,KE}, consistent (SIMPLEC), nNonOrthogonalCorrectors,

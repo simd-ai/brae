@@ -1806,13 +1806,13 @@ inline std::string function1TypeWord(
     const FoamDict& e,
     const std::string& key)
 {
-    const FoamDict* sd = function1Detail::literalSub(e, key);
-    if (sd)
+    const function1Detail::LiteralEntry entry = function1Detail::literalEntry(e, key);
+    if (const FoamDict* sd = entry.sub)
     {
         const std::vector<std::string>* t = function1Detail::literalLeaf(*sd, "type");
         return (t && !t->empty()) ? t->front() : std::string();
     }
-    const std::vector<std::string>* v = function1Detail::literalLeaf(e, key);
+    const std::vector<std::string>* v = entry.leaf;
     if (v && !v->empty() && function1Detail::isWordToken(v->front()))
     {
         return v->front();
