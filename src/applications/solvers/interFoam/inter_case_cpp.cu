@@ -1169,6 +1169,8 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseUnportedCaseInputs(caseDir, controlDict);
     const FoamDict fvSolution  = readDict(caseDir + "/system/fvSolution");
     const FoamDict fvSchemes   = readDict(caseDir + "/system/fvSchemes");
+    // a block's `default` sub-dictionary stops OpenFOAM as it reads fvSchemes (schemesLookupDetail.C:100-122)
+    refuseSchemeDefaultDictionaries(readFvSchemesText(caseDir));
 
     f.mixture   = cpu::twoPhase::readTransportProperties(caseDir);
     // 1: the alpha field's NAME comes from `phases (water air)`, not from a convention.

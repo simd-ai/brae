@@ -1327,6 +1327,62 @@ void pathLegs()
     {
         return readDict(twice + "/system/controlDict").scalarOr("deltaT", -1) == 0.25;
     });
+    // a value naming an entry the file writes again elsewhere takes the one read where it stands (primitiveEntry.C:127-167):
+    // -entry deltaT 1 each
+    const std::string inForce = "BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED";
+    for (const auto& c : {std::make_pair("p84", "_d 1;\ndeltaT $_d;\n_d 2;\nwriteInterval 5;\n"),
+                          std::make_pair("p85", "_d 1;\ndeltaT $_d;\nfunctions { fo { type none; enabled false; _d 2; } }\n"
+                                                "writeInterval 5;\n"),
+                          std::make_pair("p86", "_t { dt 1; }\ndeltaT $_t;\n_t 2;\nwriteInterval 5;\n")})
+    {
+        const std::string at = fileCase(c.first, "controlDict", ctlHead + c.second);
+        if (std::string(c.first) == "p86")
+        {
+            // a block where the value stands is no value: refused as before
+            checkTagged(throwsWith(c.first, [&]() { readDict(at + "/system/controlDict"); }, "names _t"), forward,
+                        "p86 a value naming a block rewritten as a value: refused");
+            continue;
+        }
+        guardedTagged(std::string(c.first) + " a value naming an entry written again after it reads the one before it",
+                      inForce, [&]() { return readDict(at + "/system/controlDict").scalarOr("deltaT", -1) == 1; });
+    }
+    const std::string included = caseWith("p87", {{"controlDict", ctlHead + "#include \"extra\"\ndeltaT $_d;\n_d 2;\n"
+                                                                             "writeInterval 5;\n"},
+                                                  {"extra", "_d 1;\n"}});
+    guardedTagged("p87 a value naming an #included entry written again after it reads the included one", inForce, [&]()
+    {
+        return readDict(included + "/system/controlDict").scalarOr("deltaT", -1) == 1;
+    });
+    // fvSchemes sub-dictionaries: one no term of the case names is ignored (schemesLookupDetail.C:76-89), its statements
+    // none of the block's; one a term may look up is refused with OpenFOAM's stop (dictionaryEntry.C:70-79)
+    const std::string unused = fileCase("p88", "fvSchemes", edited("    div(phi,U) bounded Gauss linearUpwind grad(U);",
+        "    div(phi,T) { type upwind; div(phi,U) bounded Gauss upwind; }\n"
+        "    div(phi,U) bounded Gauss linearUpwind grad(U);"));
+    guardedTagged("p88 `div(phi,T) { ... }`, named for no field of the case: not refused",
+                  "BRAE_CONTROL_SCHEME_SUBDICT_ALL_REFUSED", [&]()
+    {
+        refuseSchemeTermDictionaries(unused, readFvSchemesText(unused));
+        return true;
+    });
+    for (const auto& c : {std::make_pair("p89", "laplacian(nuEff,U)"), std::make_pair("p90", "\"div\\(phi,.*\\)\"")})
+    {
+        const std::string at = fileCase(c.first, "fvSchemes", edited("    div(phi,U) bounded Gauss linearUpwind grad(U);",
+            std::string("    ") + c.second + " { a 1; }\n    div(phi,U) bounded Gauss linearUpwind grad(U);"));
+        checkTagged(throwsWith(c.first, [&]() { refuseSchemeTermDictionaries(at, readFvSchemesText(at)); },
+                               stopsOn + c.second),
+                    dropped, std::string(c.first) + " `" + c.second + " { ... }`, which a term may look up: refused");
+    }
+    // a block's `default` sub-dictionary, which OpenFOAM looks up as it reads fvSchemes (schemesLookup.C:74-96): refused
+    // by every solver's reader
+    const std::string simpleOnly = "BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY";
+    for (const auto& c : {std::make_pair("p91", "fluxRequired { default { a 1; } }\n"),
+                          std::make_pair("p92", "d2dt2Schemes { default { a 1; } }\n")})
+    {
+        const std::string at = fileCase(c.first, "fvSchemes", SCHEMES + c.second);
+        checkTagged(throwsWith(c.first, [&]() { refuseSchemeDefaultDictionaries(readFvSchemesText(at)); }, stopsOn + "default"),
+                    simpleOnly, std::string(c.first) + " `" + std::string(c.second).substr(0, 12) + "` default dictionary: "
+                    "refused by another solver's reader");
+    }
 }
 
 int runChecks()

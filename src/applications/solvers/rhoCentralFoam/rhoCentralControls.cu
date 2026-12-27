@@ -903,6 +903,8 @@ Case readRhoCentralCase(const std::string& caseDir)
 
     // ---- fvSchemes ------------------------------------------------------------------------------------------------
     const FoamDict fvSchemes = readDict(caseDir + "/system/fvSchemes");
+    // a block's `default` sub-dictionary stops OpenFOAM as it reads fvSchemes (schemesLookupDetail.C:100-122)
+    refuseSchemeDefaultDictionaries(readFvSchemesText(caseDir));
     const std::string flux = fvSchemes.wordOr("fluxScheme", "Kurganov");   // readFluxScheme.H
     if (flux != "Kurganov" && flux != "Tadmor")
         refuse("fvSchemes fluxScheme `" + flux + "` is not a valid choice; options are Tadmor, Kurganov "
