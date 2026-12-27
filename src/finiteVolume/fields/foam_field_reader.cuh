@@ -2484,6 +2484,14 @@ inline void readPatchEntry(
                     setP0Table(p, std::move(pts));
                 }
             }
+            else if (m == "{")
+            {
+                // a dictionary-form Function1, skipped whole (no ';' follows its '}'); resolveFunction1Forms reads it
+                p.unsupportedFunction1 = "p0 (a dictionary Function1)";
+                skipToSemicolon(ts, 0);
+                if (ts.peek() == ";") ts.next();
+                continue;
+            }
             else
             {
                 p.unsupportedFunction1 = m;
