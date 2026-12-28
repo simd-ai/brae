@@ -665,6 +665,12 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                     r.blockers.push_back("fvOptions declares `" + o.name + "` (" + o.type + "), a constraint the rebuilt "
                                          "path does not apply (fvOptions.constrain is not ported). Refused rather than "
                                          "run without it.");
+                // the porosity upload below takes DarcyForchheimer's d and f only
+                if (o.active && o.unsupported.empty() && o.fixedCoeff)
+                    r.blockers.push_back("fvOptions declares `" + o.name + "` (explicitPorositySource, fixedCoeff): "
+                                         "OpenFOAM adds Cd = rho*(alpha + beta*|U|) to UEqn (fixedCoeff.C:68-72); the "
+                                         "rebuilt path applies DarcyForchheimer only. Refused rather than run without "
+                                         "it; the default simpleFoam driver applies it.");
             }
             // the disks are this path's: built from readFvOptions and the mesh, below
             const std::string bad = ol.firstUnsupported({"rotorDisk", "rotorDiskSource", "actuationDiskSource"});
