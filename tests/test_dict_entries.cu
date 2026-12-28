@@ -393,18 +393,19 @@ void dictionaryLegs()
     });
 }
 
-// the pattern lookups through readDict, against foamDictionary -entry
+// the pattern lookups through readDict, against foamDictionary -entry; a replaced pattern as the solver's copy holds it
+// (solution.C:71-78, dictionary.C:875-892), its place kept and the last listed tried first
 void lookupLegs()
 {
     const std::string f13 = caseWith("p13", {{"fvSolution", HEAD
         + "relaxationFactors { equations { \".*\" 0.5; \"U.*\" 0.6; \".*\" 0.7; } }\n"
           "solvers { \".*\" { solver A; } \"U.*\" { solver B; } \".*\" { solver C; tolerance 1; } }\n"
           "other { \"U\" 0.5; U 0.6; k 0.1; \"k\" 0.2; }\n"}});
-    guarded("p13 a pattern replaced is searched first (equations/U, equations/k: 0.7)", false, [&]()
+    guarded("p13 a pattern replaced keeps its place (equations/U 0.6, equations/k 0.7)", false, [&]()
     {
         const FoamDict d = readDict(f13 + "/system/fvSolution");
         const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
-        return eq->scalarOr("U", -1) == 0.7 && eq->scalarOr("k", -1) == 0.7;
+        return eq->scalarOr("U", -1) == 0.6 && eq->scalarOr("k", -1) == 0.7;
     });
     guarded("p13b a pattern dictionary merged keeps its place (solvers/U: B, solvers/p: C)", false, [&]()
     {
@@ -1224,15 +1225,16 @@ void pathLegs()
     checkTagged(throwsWith("p62", [&]() { readDict(prim + "/system/controlDict"); },
                            "`$a/2` names an entry by its path, whose part a is no dictionary"),
                 values, "p62 `$a/2` with a a value: refused");
-    // a scoped keyword ending in a pattern replaces that pattern: -entry relaxationFactors/equations/k 0.3
+    // a scoped keyword ending in a pattern replaces that pattern in its place; the solver's copy tries "(k|epsilon)"
+    // first (solution.C:71-78): k 0.5
     const std::string pattern = fileCase("p63", "fvSolution", T_fsPatternScoped);
-    guardedTagged("p63 `\"relaxationFactors/equations/\\\"(U|k)\\\"\"` replaces the pattern", "BRAE_CONTROL_DICT_SCOPED_PATTERN_REFUSED",
+    guardedTagged("p63 `\"relaxationFactors/equations/\\\"(U|k)\\\"\"` replaces the pattern in its place", "BRAE_CONTROL_DICT_SCOPED_PATTERN_REFUSED",
                   [&]()
     {
         const FoamDict d = readDict(pattern + "/system/fvSolution");
         const FoamDict* r = d.subDict("relaxationFactors");
         const FoamDict* eq = r ? r->subDict("equations") : nullptr;
-        return eq && eq->scalarOr("k", -1) == 0.3;
+        return eq && eq->scalarOr("k", -1) == 0.5;
     });
 }
 
