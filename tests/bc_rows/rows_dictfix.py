@@ -11,10 +11,12 @@
                             _f { e2 $../_f/e; }`, shadowedAfter `_f { e 1; e2 $e; } e 2;`: deltaT 1. Wrong: deltaT 2
   controlDict-reopenedValue  `_f { e 1; } _f { e2 $e; } deltaT $_f/e2;`: the re-opened _f is read as a new dictionary
                             (entryIO.C:364-370), which holds no e, and OpenFOAM stops: "Illegal dictionary entry or
-                            environment variable name e". Refused by name, written after meshing
+                            environment variable name e" (primitiveEntry.C:160-166). brae stops with that message,
+                            written after meshing
   fvSolution-switchToken    momentumPredictor written `"yes"` (a string), `+1` (`+` is punctuation, ISstream.C:586-593)
                             and `2147483648` (past a 32-bit label, read as a scalar, ISstream.C:765-780): Switch stops on
-                            each, "Wrong token - expected bool/switch" (Switch.C:74-77, :227-246). Refused by name
+                            each, "Wrong token - expected bool/switch, found ..." (Switch.C:74-77, :227-246), and brae
+                            stops with that message
   fvSchemes-select, fvSolution-select  `select alt;` at the top level, alt holding the file's entries and one more:
                             OpenFOAM reads alt in place of the top level (schemesLookup.C:105-112, solution.C:149-158).
                             Refused by name, written after meshing
@@ -62,13 +64,24 @@ def b_path_value_scope(fx, base):
                              ('shadowedAfter', '_f { e 1; e2 $e; }\ne 2;\ndeltaT $_f/e2;\n')])
 
 
+def stop_arm(name, field, stop, what, system=None, late=None):
+    """an arm OpenFOAM stops on with `stop`, and brae must stop with OpenFOAM's message"""
+    a = rows.arm(name, field, None, [], [])
+    if system:
+        a['system'] = system
+    if late:
+        a['system_late'] = late
+    a['stop'] = (stop, what)
+    return a
+
+
 def b_reopened_value(fx, base):
-    """`$e` in a re-opened block, which OpenFOAM reads as a new dictionary (entryIO.C:364-370) and stops on: refused by
-    name, written after meshing"""
+    """`$e` in a re-opened block, which OpenFOAM reads as a new dictionary (entryIO.C:364-370) and stops on
+    (primitiveEntry.C:160-166): brae stops with its message, written after meshing"""
     c, _ = rows_dictdup.control_base(fx)
-    return [rows_dictdup.late_refusal_arm('reopened', {'controlDict': one(c, 'deltaT 1;\n',
-                                                                          '_f { e 1; }\n_f { e2 $e; }\ndeltaT $_f/e2;\n')},
-                                          r'`\$e` names e, which no dictionary open there holds, a block written again')]
+    return [stop_arm('reopened', 'U', r'Illegal dictionary entry or environment variable name e\b',
+                     'a re-opened block holds no e (primitiveEntry.C:160-166)',
+                     late={'controlDict': one(c, 'deltaT 1;\n', '_f { e 1; }\n_f { e2 $e; }\ndeltaT $_f/e2;\n')})]
 
 
 def b_switch_token(fx, base):
@@ -76,12 +89,11 @@ def b_switch_token(fx, base):
     v = fixtures.solution(fx, None)
     algo = 'PIMPLE { ' if fx['transient'] else 'SIMPLE { '
     out = []
-    for name, word, why in (('quoted', '"yes"', r'holds the string "yes" where a switch is read'),
-                            ('plusSign', '+1', r"Unknown switch \+1 for entry `momentumPredictor`: OpenFOAM reads `\+`"),
-                            ('pastLabel', '2147483648', r'Unknown switch 2147483648 for entry `momentumPredictor`: a '
-                                                        r'number past a 32-bit label')):
-        out.append(rows_dictdup.refusal_arm(name, {'fvSolution': one(v, algo, algo + 'momentumPredictor %s; ' % word)},
-                                            why))
+    for name, word, found in (('quoted', '"yes"', 'string'), ('plusSign', '+1', 'punctuation'),
+                              ('pastLabel', '2147483648', 'scalar')):
+        out.append(stop_arm(name, 'p', r'Wrong token - expected bool/switch, found %s' % found,
+                            'Switch stops on a %s (Switch.C:74-77)' % found,
+                            system={'fvSolution': one(v, algo, algo + 'momentumPredictor %s; ' % word)}))
     return out
 
 
