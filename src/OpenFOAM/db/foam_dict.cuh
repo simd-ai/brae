@@ -89,6 +89,9 @@ struct FoamDict
     // written out, `N ( v ... v )` (TokenStream::uniformListAt): the same list to every reader, but not the same
     // text, so a writer that echoes a leaf's text checks here first.
     std::set<std::string> uniformLists;
+    // The leaves whose value's first token was a quoted string, its quotes stripped by the tokenizer: a string token,
+    // which no Switch reads (Switch.C:227-246)
+    std::set<std::string> quotedValues;
 
     // Every key this dict was ever ASKED for. The point is the complement: a key that is in the file but
     // never in here is an input brae read off disk and then ignored -- the single failure mode that has
@@ -100,6 +103,12 @@ struct FoamDict
     // Each keyword's place in the dictionary's list (0: not known). OpenFOAM keeps one entry per keyword, a repeat
     // replacing it in its place or merging into it (dictionary.C:641-670, :806-848); leaves and subs keep this order
     std::map<std::string, long> listed;
+    // When each keyword's entry was last added or replaced (0: not known). A dictionary read in place tries its
+    // patterns newest first, a replaced one again first (dictionary.C:641-697); a copy tries the one listed last first
+    // (dictionary.C:111-125, :875-892). A block merged into keeps its mark (dictionary.C:641-650)
+    std::map<std::string, long> pushed;
+    // How OpenFOAM's reader holds this dictionary: 0 not known, 1 read in place, 2 copied (markHeld)
+    int held = 0;
 
     // a mark later than every one before it
     static long nextWriteMark()
@@ -185,6 +194,50 @@ struct FoamDict
         return it == listed.end() ? 0L : it->second;
     }
 
+    long pushedAt(const std::string& key) const
+    {
+        const auto it = pushed.find(key);
+        return it == pushed.end() ? 0L : it->second;
+    }
+
+    // CONTROL BRAE_CONTROL_DICT_PATTERN_ORDER_COPIED=1: every dictionary tries a replaced pattern as a copy does, at its
+    // place, as before
+    static bool patternOrderCopied()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_PATTERN_ORDER_COPIED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_PATTERN_ORDER_COPIED INJECTED: a replaced pattern is tried at its "
+                            "place in every dictionary; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
+    // `name` matched by the pattern listed last, `last`, and by the one written last, `newest`: a dictionary OpenFOAM
+    // reads in place takes `newest` (dictionary.C:641-697), a copy `last` (dictionary.C:111-125, :875-892). The files
+    // parsed here are read by readers brae does not sort into either, so where the two differ it refuses
+    std::string patternInForce(const std::string& name, const std::string& last, const std::string& newest) const
+    {
+        if (last.empty() || newest.empty() || last == newest || patternOrderCopied() || held == 2)
+        {
+            return last;
+        }
+        if (held == 1)
+        {
+            return newest;
+        }
+        throw std::runtime_error("brae: dictionary entry `" + name + "` is matched by the pattern \"" + newest
+                                 + "\", written again after the pattern \"" + last + "\" listed after it, which also "
+                                 "matches. OpenFOAM tries a pattern written again first in a dictionary it reads in "
+                                 "place (dictionary.C:641-697), and the pattern listed last first in a copy of it "
+                                 "(dictionary.C:111-125); brae does not know which this dictionary's reader holds. "
+                                 "Refused.");
+    }
+
     // an entry at its place in the list: before the first of its kind listed after it
     template <typename V>
     void insertListed(std::vector<std::pair<std::string, V>>& kind, const std::string& key, V value)
@@ -203,7 +256,8 @@ struct FoamDict
         const std::string& key,
         std::vector<std::string> vals,
         bool uniform,
-        bool merging = false)
+        bool merging = false,
+        bool quoted = false)
     {
         if (uniform)
         {
@@ -213,6 +267,15 @@ struct FoamDict
         {
             uniformLists.erase(key);
         }
+        if (quoted)
+        {
+            quotedValues.insert(key);
+        }
+        else
+        {
+            quotedValues.erase(key);
+        }
+        pushed[key] = nextWriteMark();
         if (!merging && repeatAppended())
         {
             leaves.emplace_back(key, std::move(vals));
@@ -266,6 +329,7 @@ struct FoamDict
         {
             return;
         }
+        pushed[key] = nextWriteMark();
         if (l != leaves.end() && !orderUnread())
         {
             leaves.erase(l);
@@ -298,7 +362,8 @@ struct FoamDict
             if (o.second >= 0)
             {
                 auto& l = from.leaves[static_cast<std::size_t>(o.second)];
-                putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true);
+                putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true,
+                        from.quotedValues.count(l.first) > 0);
             }
             else
             {
@@ -338,13 +403,25 @@ struct FoamDict
             {
                 return a;
             }
+            std::string newest;
             for (const auto& l : leaves)
             {
                 leafKey = patternMatches(l.first, name) ? l.first : leafKey;
+                newest = patternMatches(l.first, name) && pushedAt(l.first) >= pushedAt(newest) ? l.first : newest;
             }
             for (const auto& s : subs)
             {
                 subKey = patternMatches(s.first, name) ? s.first : subKey;
+                newest = patternMatches(s.first, name) && pushedAt(s.first) >= pushedAt(newest) ? s.first : newest;
+            }
+            const std::string last = leafKey.empty() || (!subKey.empty() && listedAt(subKey) > listedAt(leafKey))
+                                   ? subKey : leafKey;
+            if (pushedAt(newest) > 0 && patternInForce(name, last, newest) != last)
+            {
+                const bool leaf = std::any_of(leaves.begin(), leaves.end(),
+                                              [&](const auto& l) { return l.first == newest; });
+                leafKey = leaf ? newest : std::string();
+                subKey = leaf ? std::string() : newest;
             }
         }
         if (leafKey.empty() && subKey.empty())
@@ -372,14 +449,27 @@ struct FoamDict
         for (const auto& s : subs)
             if (s.first == key) return &s.second;          // literal wins (duplicates were merged at parse)
         const FoamDict* hit = nullptr;
+        std::string hitKey;
+        std::string newest;
         for (const auto& s : subs)                                              // else last regex match
         {
             if (s.first == key) continue;
             try
             {
-                if (std::regex_match(key, compileFoamRegex(s.first))) { hit = &s.second; queried.insert(s.first); }
+                if (std::regex_match(key, compileFoamRegex(s.first)))
+                {
+                    hit = &s.second;
+                    hitKey = s.first;
+                    newest = pushedAt(s.first) >= pushedAt(newest) ? s.first : newest;
+                    queried.insert(s.first);
+                }
             }
             catch (...) {}
+        }
+        if (patternInForce(key, hitKey, newest) != hitKey)
+        {
+            for (const auto& s : subs)
+                if (s.first == newest) return &s.second;
         }
         return hit;
     }
@@ -402,6 +492,8 @@ struct FoamDict
             if (l.first == name) lit = &l.second;
         if (lit) return lit;
         const std::vector<std::string>* hit = nullptr;
+        std::string hitKey;
+        std::string newest;
         for (const auto& l : leaves)                                                // else last regex match
         {
             if (l.first == name) continue;
@@ -409,9 +501,20 @@ struct FoamDict
             {
                 // A regex key that MATCHED counts as consumed -- `"(k|omega|e)" 1e-4` is one entry
                 // answering three questions, and reporting it unread would be noise, not a gap.
-                if (std::regex_match(name, compileFoamRegex(l.first))) { hit = &l.second; queried.insert(l.first); }
+                if (std::regex_match(name, compileFoamRegex(l.first)))
+                {
+                    hit = &l.second;
+                    hitKey = l.first;
+                    newest = pushedAt(l.first) >= pushedAt(newest) ? l.first : newest;
+                    queried.insert(l.first);
+                }
             }
             catch (...) {}
+        }
+        if (patternInForce(name, hitKey, newest) != hitKey)
+        {
+            for (const auto& l : leaves)
+                if (l.first == newest) return &l.second;
         }
         return hit;
     }
@@ -502,7 +605,33 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
+        for (const auto& l : leaves)
+        {
+            if (&l.second == v && quotedValues.count(l.first) && !switchStringsRead())
+            {
+                throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + v->front()
+                                         + "\" where a switch is read: OpenFOAM stops, \"Wrong token - expected "
+                                         "bool/switch, found ...: string \"" + v->front() + "\"\" (Switch.C:74-77, "
+                                         ":227-246)");
+            }
+        }
         return switchWord(v->front(), name);
+    }
+    // CONTROL BRAE_CONTROL_SWITCH_STRINGS_READ=1: a quoted word, a `+` before a label and a label past 32 bits read as
+    // a switch, as before
+    static bool switchStringsRead()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_SWITCH_STRINGS_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SWITCH_STRINGS_READ INJECTED: a quoted word, `+1` and a label past 32 "
+                            "bits read as a switch; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
     }
     // one token as Switch reads it, for the readers that hold a word rather than a dictionary
     static bool switchWord(const std::string& w, const std::string& name)
@@ -515,11 +644,30 @@ struct FoamDict
         {
             return true;
         }
-        // a label token is bool(label) (Switch.C:233-236)
+        // a label token is bool(label) (Switch.C:233-236). OpenFOAM's tokenizer starts a number at a digit or `-` only,
+        // a `+` being punctuation (ISstream.C:586-593, :712), and reads a label that fits one, else a scalar
+        // (ISstream.C:765-780; 32 bits, OpenFOAM's default WM_LABEL_SIZE): Switch stops on punctuation and on a scalar
         // CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN=1: a label other than 0 and 1 is an unknown switch
-        const std::size_t s0 = (!w.empty() && (w[0] == '-' || w[0] == '+')) ? 1 : 0;
+        if (!w.empty() && w[0] == '+' && !switchStringsRead())
+        {
+            throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: OpenFOAM reads `+` as "
+                                     "punctuation and stops, \"Wrong token - expected bool/switch, found ...: punctuation "
+                                     "'+'\" (ISstream.C:586-593, Switch.C:74-77)");
+        }
+        const std::size_t s0 = (!w.empty() && (w[0] == '-' || (w[0] == '+' && switchStringsRead()))) ? 1 : 0;
         if (w.size() > s0 && w.find_first_not_of("0123456789", s0) == std::string::npos)
         {
+            const std::size_t lead = w.find_first_not_of('0', s0);
+            const std::string digits = lead == std::string::npos ? std::string("0") : w.substr(lead);
+            const bool fits = digits.size() < 10
+                           || (digits.size() == 10 && digits <= (s0 && w[0] == '-' ? "2147483648" : "2147483647"));
+            if (!fits && !switchStringsRead())
+            {
+                throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: a number past a 32-bit "
+                                         "label, which OpenFOAM reads as a scalar and Switch stops on, \"Wrong token - "
+                                         "expected bool/switch, found ...: double " + w + "\" (ISstream.C:765-780, "
+                                         "Switch.C:74-77)");
+            }
             static const bool unknown = [] {
                 const bool c = std::getenv("BRAE_CONTROL_SWITCH_LABEL_UNKNOWN") != nullptr;
                 if (c) std::printf("CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN INJECTED: a label switch is unknown\n");
@@ -673,6 +821,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             std::vector<std::string> vals;
             int parens = 0;
             bool uniformList = false;
+            const bool quotedValue = !ts.eof() && ts.quotedAt(ts.position());
             while (!ts.eof())
             {
                 const std::string& t = ts.peek();
@@ -712,7 +861,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 throw std::runtime_error("brae: dictionary entry '" + key + "' opens a list `(` that is not closed");
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
-            d.putLeaf(key, std::move(vals), uniformList);
+            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue);
         }
     }
     return d;
@@ -724,7 +873,34 @@ inline FoamDict readDict(const std::string& path)
     // #included system/include/caseDefinition. OF expands $variables in every dictionary (a field file is just a
     // dictionary), so match that here rather than only in the field reader and fvSchemes.
     TokenStream ts(path, /*expandVars=*/true);
-    return parseDictBody(ts, true);
+    FoamDict d = parseDictBody(ts, true);
+    // the copies OpenFOAM's readers make (FoamDict::held): a turbulence model's coefficients, its `<type>Coeffs`
+    // dictionaries under RAS and LES (RASModel.C:69-72 and LESModel.C:69-72 copy RAS and LES and take the coefficients
+    // from the copy; a LES delta reads its `<type>Coeffs` there too, LESdelta.C:71-110)
+    const std::size_t s = path.find_last_of('/');
+    if (path.substr(s == std::string::npos ? 0 : s + 1) == "turbulenceProperties")
+    {
+        const std::function<void(FoamDict&)> copied = [&](FoamDict& x)
+        {
+            x.held = 2;
+            for (auto& b : x.subs)
+            {
+                copied(b.second);
+            }
+        };
+        for (auto& m : d.subs)
+        {
+            for (auto& c : m.second.subs)
+            {
+                if ((m.first == "RAS" || m.first == "LES") && c.first.size() > 6
+                    && c.first.compare(c.first.size() - 6, 6, "Coeffs") == 0)
+                {
+                    copied(c.second);
+                }
+            }
+        }
+    }
+    return d;
 }
 
 // CONTROL BRAE_CONTROL_DICT_UNFOLLOWED_UNREFUSED=1: in fvSchemes and fvSolution, a form brae's reading of repeated
@@ -1433,6 +1609,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     std::map<std::string, std::vector<Write>> writes;
     // what each write of an entry holds once read, by its path and where it is written (fvSchemes, fvSolution)
     std::map<std::pair<std::string, std::size_t>, std::string> writeContent;
+    // the other files: each value as read where it is written, its references expanded in its own dictionary
+    // (primitiveEntry.C:127-167), the last write read so far
+    std::map<std::string, std::string> readAs;
     // the mode the last #inputMode before `at` set: merge if none, or for a name it does not know (inputMode.C:113-135)
     const auto modeAt = [](const std::string& t, std::size_t at)
     {
@@ -2347,6 +2526,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     writeContent[{full, entryKeyAt}] = value;
                 }
             }
+            if (!fv && pass == 0 && !entryKey.empty() && !inSpan)
+            {
+                const std::string sc = scopeOf(useScope, useScope.size());
+                readAs[sc.empty() ? entryKey : sc + '/' + entryKey] = oneLine(out.substr(entryAt));
+            }
             entryKey.clear();
         };
         for (std::size_t i = 0; i < text.size(); )
@@ -2809,7 +2993,19 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             throw refuse(full.empty() ? std::string("which names no entry")
                                          : "whose entry " + full + " brae does not hold as one value written once");
                         }
-                        out += v->second;
+                        // the entry's value as OpenFOAM holds it: its own `$` names expanded where it is written, in its
+                        // dictionary (primitiveEntry.C:127-167), not where this reference stands
+                        // CONTROL BRAE_CONTROL_DICT_PATH_VALUE_RAW=1: the value substituted as written, as before
+                        const auto as = readAs.find(full);
+                        const bool raw = dictControl("BRAE_CONTROL_DICT_PATH_VALUE_RAW", "a value named by its path is "
+                                                     "substituted as written, its `$` names read where it is used");
+                        if (v->second.find('$') != std::string::npos && !raw
+                            && (as == readAs.end() || as->second.find('$') != std::string::npos))
+                        {
+                            throw refuse("whose entry " + full + " holds a `$` name brae did not read where that entry is "
+                                         "written");
+                        }
+                        out += v->second.find('$') != std::string::npos && !raw ? as->second : v->second;
                         i = end;
                         changed = true;
                         continue;
@@ -3003,6 +3199,26 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     else if (definitions[taken] > 1 && (l == lastWritesAt.end() || l->second.second > i))
                     {
                         why = "which the file writes again after it";
+                    }
+                    // ...and in the dictionaries open there as read so far: a block written again is read as a new
+                    // dictionary until it closes (entryIO.C:364-370), and holds none of the earlier one's entries
+                    // CONTROL BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD=1: a block written again holds the earlier one's
+                    // entries for a `$name` value, as before
+                    if (why.empty() && !entryDirectives && !dictControlInForceRefused()
+                        && !dictControl("BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD", "a controlDict block written again "
+                                        "holds the earlier one's entries for a `$name` value"))
+                    {
+                        const dictEntries::InForce open = dictEntries::inForce(text, i, name, rooted);
+                        if (!open.found)
+                        {
+                            why = "which no dictionary open there holds, a block written again being read as a new "
+                                  "dictionary (entryIO.C:364-370): unless the environment holds it, OpenFOAM stops, "
+                                  "\"Illegal dictionary entry or environment variable name " + name + "\"";
+                        }
+                        else if (open.path != read)
+                        {
+                            why = "which OpenFOAM finds as " + open.path + " where brae takes " + read;
+                        }
                     }
                     // ...where that entry holds words and no other reference copies the entry this one stands in, its
                     // words substituted
@@ -3531,7 +3747,15 @@ struct Entry
     std::string value;     // the value's text as written
     std::shared_ptr<Node> dict;
     std::string slashKey;  // an unquoted keyword holding a `/`, as written: this entry is the word before it
+    long pushed = 0;       // when it was added or last replaced (a block merged into keeps it): dictionary.C:641-697
 };
+
+// a mark later than every one before it
+inline long pushMark()
+{
+    static long n = 0;
+    return ++n;
+}
 
 struct Node
 {
@@ -3923,6 +4147,8 @@ public:
         {
             return s_;
         }
+        std::vector<std::string> at;
+        searchOrder(root, at, heldAs(at));
         std::string out;
         write(root, out, 0);
         return out;
@@ -3956,6 +4182,7 @@ public:
             if (i < 0)
             {
                 dst.entries.push_back(e);
+                dst.entries.back().pushed = pushMark();
             }
             else if (dst.entries[static_cast<std::size_t>(i)].isDict && e.isDict)
             {
@@ -4006,6 +4233,118 @@ private:
     // the dictionaries being read, the file's top level first: a scoped keyword's `..` and `/` (dictionarySearch.C:
     // 179-260); a block is added to its parent once read (entryIO.C:440-457), so none of these is reachable from the top
     std::vector<Node*> open_;
+
+    // How OpenFOAM's reader holds the dictionary at `at` of this file. Read in place, it tries its patterns newest first,
+    // one replaced again first (dictionary.C:641-697); copied, the one listed last first (dictionary.C:111-125, :875-892).
+    enum class Held
+    {
+        inPlace,
+        copied,
+        unknown
+    };
+    Held heldAs(const std::vector<std::string>& at) const
+    {
+        if (FoamDict::patternOrderCopied())
+        {
+            return Held::copied;
+        }
+        const std::size_t s = name_.find_last_of('/');
+        const std::string file = name_.substr(s == std::string::npos ? 0 : s + 1);
+        if (at.empty())
+        {
+            // Time reads controlDict in place (TimeIO.C:90-470); schemesLookup and solution their file's top level
+            // (schemesLookup.C:80, solution.C:208)
+            return file == "controlDict" || file == "fvSchemes" || file == "fvSolution" ? Held::inPlace : Held::unknown;
+        }
+        // the blocks schemesLookup copies (schemesLookupDetail.C:103) or merges into an empty one (schemesLookup.C:84-87)
+        static const std::set<std::string> schemes{"ddtSchemes", "d2dt2Schemes", "interpolationSchemes", "divSchemes",
+                                                   "gradSchemes", "lnGradSchemes", "snGradSchemes", "laplacianSchemes",
+                                                   "fluxRequired"};
+        if (file == "fvSchemes" && at.size() == 1 && schemes.count(at[0]))
+        {
+            return Held::copied;
+        }
+        // the blocks solution copies (solution.C:58, :68, :75, :136), and the algorithm's, which solutionControl reads
+        // from a copy (solutionControl.C:43, :300)
+        if (file == "fvSolution" && ((at.size() == 1 && (at[0] == "solvers" || at[0] == "cache" || at[0] == "SIMPLE"
+                                                         || at[0] == "PIMPLE" || at[0] == "PISO"
+                                                         || at[0] == "potentialFlow"))
+                                     || (at.size() == 2 && at[0] == "relaxationFactors"
+                                         && (at[1] == "fields" || at[1] == "equations"))))
+        {
+            return Held::copied;
+        }
+        return Held::unknown;
+    }
+
+    // the patterns of `node` written in the order the search OpenFOAM's reader holds tries them, the one tried first
+    // last (FoamDict::find); where brae does not know how that reader holds it and the orders differ, refused
+    void searchOrder(Node& node, std::vector<std::string>& at, Held held) const
+    {
+        std::vector<std::size_t> slots;
+        for (std::size_t i = 0; i < node.entries.size(); ++i)
+        {
+            if (node.entries[i].pattern && !node.entries[i].opaque)
+            {
+                slots.push_back(i);
+            }
+        }
+        std::vector<std::size_t> byPush = slots;
+        std::stable_sort(byPush.begin(), byPush.end(), [&](std::size_t a, std::size_t b)
+                         { return node.entries[a].pushed < node.entries[b].pushed; });
+        if (byPush != slots && held == Held::unknown)
+        {
+            // a pattern written again (pushed later) before one listed after it
+            std::size_t again = slots.front();
+            std::size_t after = slots.back();
+            for (std::size_t a = 0; a < slots.size(); ++a)
+            {
+                for (std::size_t b = a + 1; b < slots.size(); ++b)
+                {
+                    if (node.entries[slots[a]].pushed > node.entries[slots[b]].pushed)
+                    {
+                        again = slots[a];
+                        after = slots[b];
+                        a = b = slots.size();
+                    }
+                }
+            }
+            std::string where;
+            for (const std::string& k : at)
+            {
+                where += (where.empty() ? "" : "/") + k;
+            }
+            throw std::runtime_error("brae: " + name_ + ": the pattern " + node.entries[again].keyText + " in "
+                                     + (where.empty() ? std::string("the top level") : where) + " is written again "
+                                     "before the pattern " + node.entries[after].keyText + " listed after it. OpenFOAM "
+                                     "tries a pattern written again first in a dictionary it reads in place "
+                                     "(dictionary.C:641-697), and the pattern listed last first in a copy of it "
+                                     "(dictionary.C:111-125); brae does not know which of the two OpenFOAM's reader "
+                                     "of " + (where.empty() ? std::string("the top level") : where) + " holds. "
+                                     "Refused.");
+        }
+        if (byPush != slots && held == Held::inPlace)
+        {
+            std::vector<Entry> sorted;
+            for (const std::size_t i : byPush)
+            {
+                sorted.push_back(node.entries[i]);
+            }
+            for (std::size_t k = 0; k < slots.size(); ++k)
+            {
+                node.entries[slots[k]] = std::move(sorted[k]);
+            }
+        }
+        for (Entry& e : node.entries)
+        {
+            if (e.isDict && e.dict && !e.opaque)
+            {
+                at.push_back(e.pattern ? e.keyText : e.key);
+                searchOrder(*e.dict, at, held == Held::copied ? Held::copied : heldAs(at));
+                at.pop_back();
+            }
+        }
+    }
 
     // an entry an unquoted `a/b` keyword left in the dictionary read: a primitive `a` holding `/ b ...`, where brae's
     // readers would take a block or a number from it otherwise than OpenFOAM's (one a later entry replaced is gone)
@@ -4236,11 +4575,12 @@ private:
         return -1;
     }
 
-    // an entry replaced keeps its place (dictionary.C:653-654); fvSchemes and fvSolution copy their dictionaries, whose
-    // patterns are then tried last listed first (dictionary.C:111-125, solution.C:71-78, schemesLookupDetail.C:103)
+    // an entry replaced keeps its place (dictionary.C:653-654) and is tried first among the patterns of a dictionary read
+    // in place (dictionary.C:659-663); a copy tries them last listed first (searchOrder)
     static void replace(Node& node, std::size_t i, Entry e)
     {
         node.entries[i] = std::move(e);
+        node.entries[i].pushed = pushMark();
         if (node.entries[i].pattern && FoamDict::repeatAppended())
         {
             std::rotate(node.entries.begin() + static_cast<std::ptrdiff_t>(i),
@@ -4281,6 +4621,7 @@ private:
                     if (i < 0)
                     {
                         node.entries.push_back(x);
+                        node.entries.back().pushed = pushMark();
                     }
                     else if (merging && node.entries[static_cast<std::size_t>(i)].isDict && x.isDict)
                     {
@@ -4295,6 +4636,7 @@ private:
                 return true;
             }
             e.value = v.empty() ? w : w + " " + v;
+            e.pushed = pushMark();
             node.entries.push_back(std::move(e));
             if (opaque_.empty())
             {
@@ -4417,6 +4759,7 @@ private:
         i = now;
         if (i < 0)
         {
+            e.pushed = pushMark();
             in.entries.push_back(std::move(e));
             return true;
         }
@@ -4637,6 +4980,7 @@ private:
                 d.key = c;
                 d.isDict = true;
                 d.dict = std::make_shared<Node>();
+                d.pushed = pushMark();
                 at.entries.push_back(std::move(d));
                 i = static_cast<long>(at.entries.size()) - 1;
             }
@@ -5290,9 +5634,61 @@ inline bool hasIncludeDirective(const std::string& raw)
     return t.find("#include") != std::string::npos || t.find("#sinclude") != std::string::npos;
 }
 
+// fvSchemes' and fvSolution's top-level `select`: OpenFOAM looks it up literally and then reads the dictionary it names
+// in place of the top level (schemesLookup.C:105-112, read at :174 and :198; solution.C:149-158, read at :208), a block
+// there stopping it. brae's readers take the top level: refused by name. CONTROL BRAE_CONTROL_SELECT_UNREAD=1: the
+// top level read, as before
+inline void refuseSelectedDictionary(const std::string& text, const std::string& name)
+{
+    if (text.find("select") == std::string::npos
+        || dictControl("BRAE_CONTROL_SELECT_UNREAD", "fvSchemes' and fvSolution's `select` is not read"))
+    {
+        return;
+    }
+    const std::vector<dictEntries::Token> t = dictEntries::tokens(stripFoamComments(text));
+    int depth = 0;
+    bool atKey = true;
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i].text;
+        if (w == "{" || w == "}" || w == ";")
+        {
+            depth += w == "{" ? 1 : w == "}" ? -1 : 0;
+            atKey = true;
+            continue;
+        }
+        if (w == "(" || w == ")" || w == "[" || w == "]")
+        {
+            atKey = false;
+            continue;
+        }
+        if (!atKey)
+        {
+            continue;
+        }
+        atKey = false;
+        if (depth == 0 && (w == "select" || w == "\"select\""))
+        {
+            const std::string what = i + 1 < t.size() && t[i + 1].text == "{" ? std::string("a block")
+                                   : i + 1 < t.size() ? "`" + t[i + 1].text + "`" : std::string("nothing");
+            throw std::runtime_error("brae: " + name + ": the top level's `select` names " + what + ". OpenFOAM "
+                                     "looks `select` up and reads the dictionary it names in place of the top level "
+                                     "(schemesLookup.C:105-112, solution.C:149-158), and stops on anything else; brae "
+                                     "reads the top level. Refused.");
+        }
+    }
+}
+
 // The text of a dictionary file with its repeated keywords and its #inputMode, #default, #merge, #overwrite, #warn,
 // #error and #remove directives resolved as OpenFOAM reads them; `included`: it holds an #include read in place
+inline std::string resolveDictEntriesRead(const std::string& text, const std::string& name, bool included);
 inline std::string resolveDictEntries(const std::string& text, const std::string& name, bool included = false)
+{
+    const std::string out = resolveDictEntriesRead(text, name, included);
+    refuseSelectedDictionary(out, name);
+    return out;
+}
+inline std::string resolveDictEntriesRead(const std::string& text, const std::string& name, bool included)
 {
     if (dictEntriesAsWritten())
     {
@@ -5796,6 +6192,10 @@ inline std::string readFileExpanded(const std::string& path, bool resolved = tru
     // an #include is read where it stands (includeEntry.C:130-187), its entries then resolved with the file's own
     const std::string raw = ss.str();
     const std::string text = expandDictVariables(expandDictIncludes(raw, path), path);
+    if (!resolved)
+    {
+        refuseSelectedDictionary(text, path);
+    }
     return resolved ? resolveDictEntries(text, path, hasIncludeDirective(raw)) : text;
 }
 

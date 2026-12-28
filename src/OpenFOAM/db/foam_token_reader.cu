@@ -588,7 +588,8 @@ void expandUniformLists(
     std::size_t begin,
     std::size_t end,
     std::vector<std::string>& out,
-    std::vector<std::size_t>* opened)
+    std::vector<std::size_t>* opened,
+    std::vector<char>* outQuoted = nullptr)
 {
     for (std::size_t i = begin; i < end; )
     {
@@ -602,11 +603,19 @@ void expandUniformLists(
                 {
                     opened->push_back(at);
                 }
+                if (outQuoted)
+                {
+                    outQuoted->resize(out.size(), 0);
+                }
                 i = past;
                 continue;
             }
         }
         out.push_back(in[i]);
+        if (outQuoted)
+        {
+            outQuoted->push_back(quoted[i]);
+        }
         ++i;
     }
 }
@@ -750,7 +759,8 @@ std::size_t expandUniformList(
 // position of each one's `(`.
 std::vector<std::string> tokenize(
     const std::string& s,
-    std::vector<std::size_t>& uniformOpen)
+    std::vector<std::size_t>& uniformOpen,
+    std::vector<char>* quotedOut)
 {
     std::vector<std::string> t;
     std::vector<char> quoted;
@@ -811,11 +821,19 @@ std::vector<std::string> tokenize(
     uniformOpen.clear();
     if (!braceAfterLabel || std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT"))
     {
+        if (quotedOut)
+        {
+            *quotedOut = quoted;
+        }
         return t;
     }
     std::vector<std::string> out;
     out.reserve(t.size());
-    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen);
+    if (quotedOut)
+    {
+        quotedOut->clear();
+    }
+    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen, quotedOut);
     return out;
 }
 
@@ -992,7 +1010,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     if (control) txt = resolveControlDictEntries(txt, path, included);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
-    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);
+    std::vector<char> quoted;
+    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen, &quoted);
 
     // Skip the leading "FoamFile { ... }" header dict, if present.
     std::size_t i = 0;
@@ -1012,6 +1031,7 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
         i = 0; // no header, payload starts at the top
     }
     toks_.assign(all.begin() + i, all.end());
+    quoted_.assign(quoted.begin() + static_cast<std::ptrdiff_t>(std::min(i, quoted.size())), quoted.end());
     for (const std::size_t at : uniformOpen)
     {
         if (at >= i)
@@ -1019,6 +1039,11 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
             uniformOpen_.push_back(at - i);
         }
     }
+}
+
+bool TokenStream::quotedAt(std::size_t i) const
+{
+    return i < quoted_.size() && quoted_[i] != 0;
 }
 
 bool TokenStream::uniformListAt() const

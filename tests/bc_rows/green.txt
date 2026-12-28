@@ -125,6 +125,8 @@ interFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet) (
 interFoam/fvSchemes-nestedBlock	job 7359983 on 9e5331f3: gate 3.253e-10 (U outlet) (worst of 2 arms)
 interFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet)
 interFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet)
+interFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+interFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 interFoam/inletOutlet	job 6737824 on b3bbe180: gate 3.253e-10 (U outlet)
 interFoam/inletOutlet-kRestartSST	job 7291110 on bc6d9f96: gate 8.941e-10 (nut internal), restart 1.958e-09
 interFoam/interfaceCompression	job 6737824 on b3bbe180: gate 1.892e-09 (U top)
@@ -452,6 +454,7 @@ pimpleFoam/fvSchemes-listBlock	job 7359983 on 9e5331f3: gate 1.698e-11 (p intern
 pimpleFoam/fvSchemes-nestedBlock	job 7359983 on 9e5331f3: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal)
+pimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 pimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.698e-11 (p internal), 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/fvSolution-directiveScope	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
@@ -461,7 +464,9 @@ pimpleFoam/fvSolution-relaxationOrder	job 7474657 on 1b7c065c: gate 2.852e-11 (p
 pimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 6.481e-13 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-rootReference	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-scopedKeyword	job 7313294 on b22060e4: gate 1.390e-10 (p internal) (worst of 3 arms)
+pimpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 pimpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.390e-10 (p internal), 1 refusal arm, brae stops and names it
+pimpleFoam/fvSolution-switchToken	job 7507403 on 562dd2c4: 3 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string, a `+`, a double)
 pimpleFoam/fvSolution-switchWords	job 7361784 on 1cc4b4b3: gate 2.979e-11 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 6.483e-12 (p internal) (worst of 2 arms)
 pimpleFoam/inletOutlet-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 4.305e-12 (p internal) (worst of 2 arms)
@@ -859,6 +864,8 @@ rhoCentralFoam/fvSchemes-defaultDictionary	job 7477597 on 30827c9e: 2 arms, brae
 rhoCentralFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.027e-15 (p internal) (worst of 2 arms)
 rhoCentralFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.818e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.027e-15 (p internal)
+rhoCentralFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+rhoCentralFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 rhoCentralFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoCentralFoam/humidityTemperatureCoupledMixed	job 6826694 on 08e80fbc: gate 9.402e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.090e-13 (p internal)
@@ -1191,9 +1198,11 @@ rhoSimpleFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.393e-13 (k inter
 rhoSimpleFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.554e-13 (k internal) (worst of 2 arms)
 rhoSimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
 rhoSimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
+rhoSimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 rhoSimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 rhoSimpleFoam/fvSolution-relaxationFunction1	job 7361071 on 933024f1: gate 2.604e-13 (U internal) (worst of 3 arms)
 rhoSimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 9.267e-14 (k internal) (worst of 2 arms)
+rhoSimpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 rhoSimpleFoam/fvSolution-switchWords	job 7361784 on 1cc4b4b3: gate 5.852e-13 (k bottom) (worst of 3 arms)
 rhoSimpleFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoSimpleFoam/humidityTemperatureCoupledMixed	job 6808693 on c501a1ee: gate 2.342e-13 (k plate_master) (worst of 2 arms)
@@ -1468,8 +1477,11 @@ simpleFoam/controlDict-executableBlock	job 7330637 on ffe05061: gate 7.893e-12 (
 simpleFoam/controlDict-forwardRefused	job 7359984 on 9e5331f3: 3 refusal arms, brae stops and names each form
 simpleFoam/controlDict-inForce	job 7477597 on 30827c9e: gate 7.893e-12 (p internal) (worst of 4 arms)
 simpleFoam/controlDict-oneEntryInclude	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 3 arms)
+simpleFoam/controlDict-pathValueScope	job 7507403 on 562dd2c4: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/controlDict-refusalNarrowed	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 8 arms), 2 refusal arms, brae stops and names each form
+simpleFoam/controlDict-reopenedValue	job 7507403 on 562dd2c4: brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name e"
 simpleFoam/controlDict-repeatedPath	job 7359984 on 9e5331f3: gate 7.893e-12 (p internal)
+simpleFoam/controlDict-replacedPattern	job 7507403 on 562dd2c4: gate 7.893e-12 (p internal); 1 refusal arm names the pattern written again in a dictionary brae does not sort into read in place or copied
 simpleFoam/controlDict-scopedKeyword	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 3 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/controlDict-scopedSubstitution	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 2 arms), 1 refusal arm, brae stops and names it
 simpleFoam/controlDict-scopedValue	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 6 arms), 2 refusal arms, brae stops and names each form
@@ -1564,6 +1576,7 @@ simpleFoam/fvSchemes-listBlock	job 7359985 on 9e5331f3: gate 7.893e-12 (p intern
 simpleFoam/fvSchemes-nestedBlock	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
 simpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
+simpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it; under BRAE_SIMPLEFOAM_V2 1 refusal arm, brae stops and names it
 simpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.544e-11 (p internal) (worst of 5 arms), 3 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/fvSolution-blockTwice	job 7313294 on b22060e4: gate 1.490e-11 (p internal) (worst of 5 arms), brae stops with OpenFOAM's "Attempt to return primitive entry"
 simpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
@@ -1593,10 +1606,12 @@ simpleFoam/fvSolution-scopedKeywordRefused	job 7316101 on bc458bfe: brae stops w
 simpleFoam/fvSolution-scopedNameRefused	job 7295552 on c21e3d3c: 6 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-scopedPattern	job 7359985 on 9e5331f3: gate 3.298e-12 (p internal)
 simpleFoam/fvSolution-scopedValueRefused	job 7359985 on 9e5331f3: 3 refusal arms, brae stops and names each form
+simpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it; under BRAE_SIMPLEFOAM_V2 1 refusal arm, brae stops and names it
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
+simpleFoam/fvSolution-switchToken	job 7507403 on 562dd2c4: 3 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string, a `+`, a double)
 simpleFoam/fvSolution-unfollowedRefused	job 7289964 on 76d4ab4d: 17 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-verbatimValue	job 7302608 on a3df2e3c: gate 3.976e-12 (p internal) (worst of 6 arms)
 simpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 3.329e-12 (p internal) (worst of 2 arms)

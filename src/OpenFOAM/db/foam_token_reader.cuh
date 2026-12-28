@@ -103,6 +103,8 @@ public:
     // the `(` of such a list: for a writer that echoes a dictionary's text, which would otherwise echo the
     // written-out form where OpenFOAM's file holds `N{v}`.
     bool               uniformListAt() const;
+    // whether the token at `i` was a quoted string, its quotes stripped (a string token, ISstream.C:597-613)
+    bool               quotedAt(std::size_t i) const;
     // the cursor, and the token at `i` before it
     std::size_t        position() const { return pos_; }
     const std::string& tokenAt(std::size_t i) const { return toks_[i]; }
@@ -111,6 +113,7 @@ private:
     std::vector<std::string> toks_;
     std::vector<std::string> verbatim_;   // the raw bodies, indexed by the placeholder's number
     std::vector<std::size_t> uniformOpen_;   // positions in toks_ of each written-out uniform list's `(`, ascending
+    std::vector<char>        quoted_;        // per token of toks_: a quoted string
     std::size_t              pos_ = 0;
 };
 
