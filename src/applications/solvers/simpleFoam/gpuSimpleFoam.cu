@@ -882,74 +882,13 @@ int main(int argc, char** argv)
         }
         else
         {
-            const std::vector<cpu::MRF::ZoneSpec> specs = cpu::MRF::readMRFProperties(caseDir + "/constant");
-            if (specs.size() > 1)
+            // the set-up `brae check` runs too, so the two refuse alike
+            mrfZones = cpu::MRF::setUpSimpleFoamZones(caseDir, m, fvp, UFd.boundary);
+            for (const cpu::MRF::Zone& z : mrfZones)
             {
-                std::string names;
-                for (const cpu::MRF::ZoneSpec& sp : specs)
-                {
-                    names += (names.empty() ? "" : ", ") + sp.cellZone;
-                }
-                throw std::runtime_error("brae: constant/MRFProperties has " + std::to_string(specs.size())
-                                         + " active zones (cellZones " + names + "); OpenFOAM rotates every one and this "
-                                           "solver path rotates one. Refused rather than run the first alone.");
-            }
-            if (!specs.empty())
-            {
-                const auto zones = readCellZones(caseDir + "/constant/polyMesh");
-                for (const cpu::MRF::ZoneSpec& sp : specs)
-                {
-                    const auto it = zones.find(sp.cellZone);
-                    if (it == zones.end())
-                    {
-                        std::string avail;
-                        for (const auto& z : zones) avail += (avail.empty() ? "" : ", ") + z.first;
-                        throw std::runtime_error("brae: cannot find MRF cellZone " + sp.cellZone
-                                                 + " in constant/polyMesh/cellZones (zones: "
-                                                 + (avail.empty() ? std::string("none") : avail)
-                                                 + "). OpenFOAM stops here (MRFZone.C:583-590).");
-                    }
-                    mrfZones.push_back(cpu::MRF::buildZone(sp, it->second, m, fvp));
-                }
-                // a coupled patch's frame flux (MRFZoneTemplates.C:96-108) would belong on the interface flux this driver
-                // keeps apart from phi's boundary
-                for (const cpu::MRF::Zone& z : mrfZones)
-                {
-                    for (std::size_t pi = 0; pi < fvp.size() && pi < z.excludedFaces.size(); ++pi)
-                    {
-                        if (!z.excludedFaces[pi].empty() && isCoupledInterfaceType(fvp[pi].type))
-                        {
-                            throw std::runtime_error("brae MRF: the zone owns " + std::to_string(z.excludedFaces[pi].size())
-                                                     + " face(s) of the coupled patch `" + fvp[pi].name + "` (" + fvp[pi].type
-                                                     + "), whose frame flux OpenFOAM subtracts there (MRFZoneTemplates.C:96-108)"
-                                                       " and this driver does not. Refused.");
-                        }
-                    }
-                }
-                // Omega x r is forced on every included face before each UEqn (MRFZone.C:499-526, UEqn.H:3); the device
-                // does so where the condition then holds it
-                std::vector<std::string> uTypes(fvp.size());
-                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-                {
-                    const PatchFieldData<vector>* d = findPatchEntry(UFd.boundary, fvp[pi]);
-                    if (d)
-                    {
-                        uTypes[pi] = d->fileType.empty() ? d->type : d->fileType;
-                    }
-                }
-                const std::string unheld = cpu::MRF::unheldFrameVelocity(mrfZones, fvp, uTypes);
-                if (!unheld.empty())
-                {
-                    throw std::runtime_error("brae MRF: " + unheld + ". OpenFOAM sets the frame velocity on every included "
-                                             "face before each UEqn, whatever its condition (MRFZone.C:499-526, UEqn.H:3); "
-                                             "this driver holds it on a fixedValue or noSlip patch only. Refused.");
-                }
-                for (const cpu::MRF::Zone& z : mrfZones)
-                {
-                    std::printf("  MRF: cellZone %s, Omega (%.4g %.4g %.4g), origin (%.4g %.4g %.4g), %zu cells, %zu internal "
-                                "faces\n", specs.front().cellZone.c_str(), z.Omega.x, z.Omega.y, z.Omega.z, z.origin.x,
-                                z.origin.y, z.origin.z, z.cells.size(), z.internalFaces.size());
-                }
+                std::printf("  MRF: cellZone %s, Omega (%.4g %.4g %.4g), origin (%.4g %.4g %.4g), %zu cells, %zu internal "
+                            "faces\n", z.cellZone.c_str(), z.Omega.x, z.Omega.y, z.Omega.z, z.origin.x, z.origin.y,
+                            z.origin.z, z.cells.size(), z.internalFaces.size());
             }
         }
         if (mrfCfg.active)
