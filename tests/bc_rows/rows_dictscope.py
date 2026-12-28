@@ -21,7 +21,7 @@
                             OpenFOAM: "Illegal dictionary entry or environment variable name e". brae stops with that
                             message, written after meshing. otherBlock: `_s { e 1; } _f { _s { e 2; } } _f { $_s; e2
                             $e; } deltaT $_f/e2;`, where OpenFOAM adds the top-level _s to the re-opened _f and runs
-                            deltaT 1 (foamDictionary -expand) and brae took _f/_s, deltaT 2: refused by name
+                            deltaT 1 (foamDictionary -expand). Wrong: deltaT 2, _f/_s's e
   transportProperties-includeTag  tag: `nu 2e-05; #include "<constant>/nuValue"`, constant/nuValue `nu 1e-05;`:
                             OpenFOAM expands the leading tag to the case's constant/ (stringOps.C:67-120) and runs nu
                             1e-05. Wrong: nu 2e-05, the include skipped. missing: `#include "nuMissing"`, which no file
@@ -30,7 +30,8 @@
 
 The controls: BRAE_CONTROL_DICT_PLAIN_FLAT=1 reads the plain dictionaries' `$name` values through the flat map (the four
 scopedValue and scopedSplice rows go red); BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1 splices the block brae's map holds and
-leaves the values after it unchecked (keywordUnplaced runs on); BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED=1 leaves the
+leaves the values after it unchecked (keywordUnplaced runs on), and BRAE_CONTROL_DICT_SPLICED_NAME_REFUSED=1 refuses
+otherBlock's `$e`; BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED=1 leaves the
 tag as written and BRAE_CONTROL_DICT_INCLUDE_MISSING_SKIPPED=1 skips a missing include with a warning (includeTag).
 rows.py reads TYPES here (unit_types).
 """
@@ -101,15 +102,15 @@ def b_turbulence_scoped(fx, base):
 
 def b_keyword_unplaced(fx, base):
     """`$_s;` in a re-opened block, where OpenFOAM finds nothing and drops it, then `$e`: OpenFOAM stops
-    (primitiveEntry.C:160-166), and brae stops with its message, written after meshing"""
-    c, _ = rows_dictdup.control_base(fx)
+    (primitiveEntry.C:160-166), and brae stops with its message, written after meshing. otherBlock: deltaT 1. Wrong: 2"""
+    c, wrong = rows_dictdup.control_base(fx)
     return [rows_dictfix.stop_arm('reopened', 'U', r'Illegal dictionary entry or environment variable name e\b',
                                   'the re-opened _f holds no _s, and no e (primitiveEntry.C:160-166)',
                                   late={'controlDict': rows_dictfix.one(c, 'deltaT 1;\n', 'deltaT 1;\n_f { _s { e 1; } }\n'
                                                                         '_f { $_s; e2 $e; }\n')}),
-            rows_dictdup.late_refusal_arm('otherBlock', {'controlDict': rows_dictfix.one(
+            rows_dictdup.system_arm('otherBlock', 'U', {'controlDict': rows_dictfix.one(
                 c, 'deltaT 1;\n', '_s { e 1; }\n_f { _s { e 2; } }\n_f { $_s; e2 $e; }\ndeltaT $_f/e2;\n')},
-                r'`\$e` names e, which a `\$name;` keyword before it may add to a dictionary open there')]
+                {'controlDict': wrong})]
 
 
 def b_include_tag(fx, base):
