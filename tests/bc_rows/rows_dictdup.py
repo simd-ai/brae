@@ -259,9 +259,10 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             fluxHbyA `flux(HbyA) { a 1; }`, looked up, where OpenFOAM stops with "Attempt to return stream
                             of primitives from a dictionary entry" (dictionaryEntry.C:70-79): brae stops with it.
                             pimpleFoam ddt `ddt(T) { a 1; default backward; }` before `default Euler`, wrong: backward;
-                            dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332).
-                            rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under `transonic yes` (pEqn.H:
-                            14-19). Both stop OpenFOAM: brae stops with its message
+                            dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332);
+                            desFactor `interpolate(DEShybrid:Factor) { a 1; }` under kOmegaSSTDDES and DEShybrid
+                            (DEShybrid.H:334). rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under
+                            `transonic yes` (pEqn.H:14-19). Each stops OpenFOAM: brae stops with its message
   fvSchemes-defaultDictionary  a block's `default { a 1; }`, which OpenFOAM looks up and stops on as it reads fvSchemes
                             (schemesLookupDetail.C:100-122, schemesLookup.C:74-96): interFoam d2dt2Schemes and divSchemes
                             (written after setFields, which reads fvSchemes), rhoCentralFoam d2dt2Schemes and
@@ -332,14 +333,15 @@ refuses every sub-dictionary in those blocks, and unusedDictionary's run arms ar
 STATEMENTS_FILED=1 files a sub-dictionary's statements under its block, and its div arm goes red;
 BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY=1 leaves interFoam's, rhoCentralFoam's and fluxRequired's defaults unchecked,
 and defaultDictionary runs on; BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED=1 refuses inForce's values, as before;
-BRAE_CONTROL_SCHEME_FIELDS_OLD_U_PSI_UNNAMED=1 leaves U_0 and thermo:psi out of the case's fields, and unusedDictionary's
-dotInterp and psiTransonic arms run on.
+BRAE_CONTROL_SCHEME_FIELDS_INTERPOLATED_UNNAMED=1 leaves U_0, thermo:psi and DEShybrid:Factor out of the case's fields,
+and unusedDictionary's dotInterp, desFactor and psiTransonic arms run on.
 rows.py reads TYPES here (unit_types).
 """
 import re
 
 import fixtures
 import rows
+import rows_schemekeys
 
 
 def div_u(fx):
@@ -1348,12 +1350,22 @@ def b_control_repeated_path(fx, base):
                        {'controlDict': wrong})]
 
 
+def des_factor_arm(s, interp):
+    """kOmegaSSTDDES under DEShybrid with `interpolate(DEShybrid:Factor) { a 1; }`, the factor's lookup (DEShybrid.H:334)"""
+    a = dict_stop_arm('desFactor', one(one(s, interp, '    interpolate(DEShybrid:Factor) { a 1; }\n' + interp),
+                                       'div(phi,U) Gauss linearUpwind grad(U);', rows_schemekeys.DES_U),
+                      "interpolate(DEShybrid:Factor), DEShybrid's blending factor, is a dictionary")
+    a['constant'] = {'turbulenceProperties': rows_schemekeys.DDES}
+    return a
+
+
 def b_unused_dictionary(fx, base):
     """a sub-dictionary named for a term on T, which simpleFoam never looks up, before the statement it repeats inside:
     OpenFOAM looks each term's name up and ignores an entry none names (schemesLookupDetail.C:76-89). Wrong: the inner
     statement taken (skew mesh). Named for a term simpleFoam looks up, where OpenFOAM stops (dictionaryEntry.C:70-79): brae
     stops with OpenFOAM's message. pimpleFoam: ddt `ddt(T) { a 1; default backward; }` before `default Euler`. Wrong:
-    backward. pimpleFoam dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332), and
+    backward. pimpleFoam dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332),
+    desFactor `interpolate(DEShybrid:Factor) { a 1; }` under kOmegaSSTDDES and DEShybrid (DEShybrid.H:334), and
     rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under `transonic yes` (pEqn.H:14-19): brae stops with
     OpenFOAM's message"""
     s = schemes(fx)
@@ -1369,7 +1381,8 @@ def b_unused_dictionary(fx, base):
                                                                  'default Euler; }')},
                            {'fvSchemes': one(s, ddt, 'ddtSchemes { default backward; }')}),
                 dict_stop_arm('dotInterp', one(s, interp, '    dotInterpolate(S,U_0) { a 1; }\n' + interp),
-                              'dotInterpolate(S,U_0), ddtCorr\'s, is a dictionary')]
+                              'dotInterpolate(S,U_0), ddtCorr\'s, is a dictionary'), des_factor_arm(s, interp)], \
+            {'libs': ['turbulenceModelSchemes']}
     key, lu, up = div_u(fx)
     lap = 'laplacianSchemes { default Gauss linear corrected; }'
     grad = 'gradSchemes { default Gauss linear; }'

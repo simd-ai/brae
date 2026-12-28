@@ -1372,14 +1372,16 @@ void pathLegs()
                                stopsOn + c.second),
                     dropped, std::string(c.first) + " `" + c.second + " { ... }`, which a term may look up: refused");
     }
-    // ddtCorr's dotInterpolate(S,U_0) (ddtScheme.C:322-332) and the transonic interpolate(thermo:psi), looked up: refused
-    for (const auto& c : {std::make_pair("p93", "dotInterpolate(S,U_0)"), std::make_pair("p94", "interpolate(thermo:psi)")})
+    // ddtCorr's dotInterpolate(S,U_0) (ddtScheme.C:322-332), the transonic interpolate(thermo:psi) and DEShybrid's
+    // interpolate(DEShybrid:Factor) (DEShybrid.H:334), looked up: refused
+    for (const auto& c : {std::make_pair("p93", "dotInterpolate(S,U_0)"), std::make_pair("p94", "interpolate(thermo:psi)"),
+                          std::make_pair("p95", "interpolate(DEShybrid:Factor)")})
     {
         const std::string at = fileCase(c.first, "fvSchemes", edited("    default linear;\n",
             std::string("    ") + c.second + " { a 1; }\n    default linear;\n"));
         checkTagged(throwsWith(c.first, [&]() { refuseSchemeTermDictionaries(at, readFvSchemesText(at)); },
                                stopsOn + c.second),
-                    "BRAE_CONTROL_SCHEME_FIELDS_OLD_U_PSI_UNNAMED",
+                    "BRAE_CONTROL_SCHEME_FIELDS_INTERPOLATED_UNNAMED",
                     std::string(c.first) + " `" + c.second + " { ... }`, an interpolation OpenFOAM looks up: refused");
     }
     // a block's `default` sub-dictionary, which OpenFOAM looks up as it reads fvSchemes (schemesLookup.C:74-96): refused
