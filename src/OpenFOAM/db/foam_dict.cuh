@@ -1310,6 +1310,14 @@ inline bool dictControlInForceRefused()
                        "a controlDict `$name` value is refused where brae's map holds another write than the one in force");
 }
 
+// CONTROL BRAE_CONTROL_DICT_PLAIN_FLAT=1: a `$name` value in a dictionary other than fvSchemes, fvSolution and controlDict
+// takes the last entry of that name the file writes, wherever it stands, as before
+inline bool dictPlainFlat()
+{
+    return dictControl("BRAE_CONTROL_DICT_PLAIN_FLAT", "a `$name` value outside fvSchemes, fvSolution and controlDict takes "
+                       "the last entry of that name the file writes, wherever it stands");
+}
+
 namespace dictEntries
 {
 inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(const std::string& s, bool last = false);
@@ -1322,14 +1330,17 @@ struct InForce
     std::string path;
     std::string value;                // its words, single-spaced
     std::vector<std::string> chain;   // the blocks open at `at` and the key of the entry holding it
+    bool splices = false;             // a dictionary searched holds a `$name;` keyword read before `at`
 };
 
-inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted);
+// `patterns`: a keyword's search, each dictionary's literal key and then its patterns, the latest first (dictionary.C:
+// 415-444, dictionarySearch.C:262-298)
+inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted, bool patterns = false);
 inline bool referenceNames(const std::string& s, std::size_t at, const std::vector<std::string>& names);
 }
 
 inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string(),
-                                       bool controlDict = false)
+                                       bool controlDict = false, const std::string& plainName = std::string())
 {
     // 1. strip comments; a `//` in a string is no comment (ISstream.C:909-990)
     std::string raw;
@@ -1470,7 +1481,18 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     std::map<std::string, std::pair<std::size_t, std::size_t>> lastWritesAt;
     // an entry directive changes how a repeat is read (entryIO.C:193-212)
     static const std::regex directiveRe("(^|[\\s{};])#(remove|inputMode|default|merge|overwrite|warn|error)\\b");
-    const bool entryDirectives = controlDict && std::regex_search(raw, directiveRe);
+    // every other dictionary (transportProperties, thermophysicalProperties, dynamicMeshDict, the fields, ...): a `$name`
+    // value is the entry OpenFOAM has read where the value stands, in that dictionary or one above (primitiveEntry.C:
+    // 127-167, dictionarySearch.C:89-350), and a `$name;` keyword the dictionary found there (dictionary.C:415-444), as
+    // controlDict's
+    const bool plain = refuseRepeatsIn.empty() && !controlDict && !plainName.empty() && !dictPlainFlat();
+    const bool scopedValues = controlDict || plain;
+    const bool entryDirectives = scopedValues && std::regex_search(raw, directiveRe);
+    // CONTROL BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1: a controlDict `$name;` keyword takes the block brae's map holds, and
+    // the values after it are not checked, as before
+    const bool keywordUnplaced = controlDict && dictControl("BRAE_CONTROL_DICT_KEYWORD_UNPLACED", "a controlDict `$name;` "
+                                                            "keyword takes the block brae's map holds, the values after it "
+                                                            "unchecked");
     // a `$name;` keyword read before: the entries it adds are none of firstWrites'
     bool keywordAdds = false;
     auto scopeOf = [](const std::vector<std::string>& p, std::size_t depth)
@@ -1545,8 +1567,34 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         std::string val;
         std::size_t j = i + 1;
         std::string prev;
-        for (; j < toks.size() && toks[j] != ";" && toks[j] != "}"; ++j)
+        // a list is one value to its `)`, its `{`, `}` and `;` the list's own (primitiveEntryIO.C:198-256): read as blocks,
+        // a list of dictionaries -- fieldAverage's `fields ( U { mean on; } p { mean on; } );` -- closed the dictionary
+        // holding it at its first `}`, and every entry after it was recorded under the wrong scope
+        // CONTROL BRAE_CONTROL_DICT_LIST_BLOCKS_READ=1: a list's `{`, `}` and `;` read as the dictionary's, as before
+        static const bool listBlocks = std::getenv("BRAE_CONTROL_DICT_LIST_BLOCKS_READ") != nullptr
+                                    && dictControl("BRAE_CONTROL_DICT_LIST_BLOCKS_READ", "a list's `{`, `}` and `;` are "
+                                                   "read as the dictionary's when the `$` names are recorded");
+        int parens = 0;
+        for (; j < toks.size() && ((toks[j] != ";" && toks[j] != "}") || parens > 0); ++j)
         {
+            if (!listBlocks && toks[j].compare(0, 2, "#{") != 0)
+            {
+                bool quoted = false;
+                bool closes = false;
+                for (const char c : toks[j])
+                {
+                    quoted = c == '"' ? !quoted : quoted;
+                    closes = closes || (!quoted && c == ')');
+                    parens += quoted ? 0 : c == '(' ? 1 : c == ')' && parens > 0 ? -1 : 0;
+                }
+                if (parens > 0 || closes)
+                {
+                    if (!val.empty()) val += ' ';
+                    val += toks[j];
+                    prev = toks[j];
+                    continue;
+                }
+            }
             if (toks[j] == "{")
             {
                 // A '{' straight after a #directive is that directive's BODY, not a sub-dictionary:
@@ -1612,6 +1660,60 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     // the other files: each value as read where it is written, its references expanded in its own dictionary
     // (primitiveEntry.C:127-167), the last write read so far
     std::map<std::string, std::string> readAs;
+    // ...each block too, as read where it is written (the plain reader), and the keys a `$name;` keyword has added
+    std::map<std::string, std::string> blockAs;
+    std::set<std::string> splicedNames;
+    // whether the file writes a block more than once: a block written again is read as a new dictionary until it closes
+    // (entryIO.C:364-370)
+    int reopenedAt = -1;
+    const auto reopened = [&]()
+    {
+        if (reopenedAt < 0)
+        {
+            reopenedAt = 0;
+            for (const std::string& b : blockPaths)
+            {
+                const auto d = definitions.find(b);
+                reopenedAt = reopenedAt || (d != definitions.end() && d->second > 1);
+            }
+        }
+        return reopenedAt > 0;
+    };
+    // whether each `$` name of `v` finds the same entry wherever `v` is read: a path from the top level, or a name the file
+    // writes once and only at its top level
+    const auto refsSame = [&](const std::string& v)
+    {
+        for (std::size_t d = v.find('$'); d != std::string::npos; d = v.find('$', d + 1))
+        {
+            std::size_t a = d + 1;
+            a += a < v.size() && v[a] == '{' ? 1 : 0;
+            if (a < v.size() && (v[a] == '/' || v[a] == ':' || v[a] == '^'))
+            {
+                continue;
+            }
+            std::size_t b = a;
+            while (b < v.size() && (std::isalnum(static_cast<unsigned char>(v[b])) || v[b] == '_' || v[b] == '-'))
+            {
+                ++b;
+            }
+            const std::string n = v.substr(a, b - a);
+            const auto once = definitions.find(n);
+            if (n.empty() || (b < v.size() && (v[b] == '.' || v[b] == '/' || v[b] == '$' || v[b] == '{'))
+                || once == definitions.end() || once->second != 1)
+            {
+                return false;
+            }
+            for (const auto& def : definitions)
+            {
+                const std::string& f = def.first;
+                if (f.size() > n.size() && f.compare(f.size() - n.size() - 1, n.size() + 1, "/" + n) == 0)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     // the mode the last #inputMode before `at` set: merge if none, or for a name it does not know (inputMode.C:113-135)
     const auto modeAt = [](const std::string& t, std::size_t at)
     {
@@ -2400,6 +2502,14 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     // fvSchemes and fvSolution: an entry's value is recorded as read, its references resolved where it is written
     // (primitiveEntry.C:127-139, entryIO.C:265-274), patterns in the order OpenFOAM adds them (dictionary.C:690-697)
     const bool fv = !refuseRepeatsIn.empty();
+    // `plainAt` names a dictionary of the plain reader in a refusal
+    const std::string plainAt = [&]()
+    {
+        const std::size_t e = plainName.find_last_of('/');
+        const std::size_t b = e == std::string::npos || e == 0 ? std::string::npos : plainName.find_last_of('/', e - 1);
+        return b == std::string::npos ? plainName : plainName.substr(b + 1);
+    }();
+    const std::string scopedFile = controlDict ? std::string("controlDict") : plainAt;
     // an #eval's `$` names expanded in the dictionary it is read in, as it is read (evalEntry.C:105, primitiveEntryIO.C:
     // 44-56); a block `$name {` names recorded where it is written (entryIO.C:239-254)
     const bool evalHere = fv && !dictEvalDeferred() && !dictVerbatimSplit();
@@ -2611,6 +2721,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         scoped[full] = oneLine(out.substr(open));
                         writeContent[{full, keyAt}] = scoped[full];
+                    }
+                    else if (plain && pass == 0 && isIdent(closed))
+                    {
+                        blockAs[full] = oneLine(out.substr(open));
                     }
                     if (isQuoted(closed))
                     {
@@ -2835,11 +2949,13 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     ++own;
                 }
                 const bool inBody = own < useScope.size() || insideQuote(text, i);
-                keywordAdds = keywordAdds || (pass == 0 && atEntry);
+                // CONTROL BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1 (controlDict): a `$` keyword read stops the checks of every
+                // value after it, as before
+                keywordAdds = keywordAdds || (pass == 0 && atEntry && controlDict && keywordUnplaced);
                 // a value naming an entry by its path (`$a/b`, `${a/b}`, `${/a/b}`, `${../a}`, `$:a.b`, `$a.b`): controlDict's
                 // looked up as OpenFOAM does (primitiveEntry.C:127-139, dictionarySearch.C:89-350), fvSchemes' and fvSolution's refused
-                if ((controlDict || (fv && !dictUnfollowedUnrefused())) && !atEntry && !inBody
-                    && !dictControlScopedValueUnread())
+                if ((scopedValues || (fv && !dictUnfollowedUnrefused())) && !atEntry && !inBody
+                    && !(controlDict && dictControlScopedValueUnread()))
                 {
                     std::size_t end = i + (brace ? 2 : 1);
                     if (brace)
@@ -2919,7 +3035,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         const auto refuse = [&](const std::string& why)
                         {
-                            return std::runtime_error("brae: " + (fv ? refuseRepeatsIn : std::string("controlDict")) + ": `" + ref
+                            return std::runtime_error("brae: " + (fv ? refuseRepeatsIn : scopedFile) + ": `" + ref
                                                       + "` names an entry by its path, " + why
                                                       + ". OpenFOAM looks the path up from the entry's dictionary or the "
                                                       "top level, each part an entry already read, and stops where it "
@@ -3162,9 +3278,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         unscoped = hit != nullptr;
                     }
                 }
-                // controlDict: OpenFOAM substitutes the entry it has read where the value stands, in that dictionary or one
-                // above, else the environment, else stops (primitiveEntry.C:127-167); this map holds the last one written
-                if (controlDict && hit && !keyword && !inBody && pass == 0 && !keywordAdds && !dictControlForwardRead())
+                // controlDict and the other dictionaries but fvSchemes and fvSolution: OpenFOAM substitutes the entry it has
+                // read where the value stands, in that dictionary or one above, else the environment, else stops
+                // (primitiveEntry.C:127-167); this map holds the last one written
+                if (scopedValues && hit && !keyword && !inBody && pass == 0 && !keywordAdds
+                    && !(controlDict && dictControlForwardRead()))
                 {
                     if (writesAt.empty())
                     {
@@ -3174,13 +3292,21 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         lastWritesAt = dictEntries::firstWrites(text, true);
                     }
+                    // a dotted name is looked up in the value's own dictionary only, its first part first
+                    // (dictionarySearch.C:71-163)
+                    const bool dotted = plain && name.find('.') != std::string::npos;
+                    const auto writtenBefore = [&](const std::string& p)
+                    {
+                        const auto w = writesAt.find(p);
+                        return w != writesAt.end() && w->second.second <= i;
+                    };
                     std::string read;
-                    for (std::size_t k = rooted ? 1 : useScope.size() + 1; k > 0 && read.empty(); --k)
+                    for (std::size_t k = rooted ? 1 : useScope.size() + 1; k > (dotted && !rooted ? useScope.size() : 0)
+                         && read.empty(); --k)
                     {
                         const std::string sc = scopeOf(useScope, k - 1);
                         const std::string p = sc.empty() ? name : sc + '/' + name;
-                        const auto w = writesAt.find(p);
-                        if (w != writesAt.end() && w->second.second <= i)
+                        if (writtenBefore(p))
                         {
                             read = p;
                         }
@@ -3188,9 +3314,36 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     const std::string taken = hitPath ? *hitPath : varsAt[name];
                     const auto l = lastWritesAt.find(taken);
                     std::string why;
-                    if (read.empty())
+                    // the plain reader's own: an entry it cannot place as OpenFOAM reads it, which no in-force value settles
+                    bool settled = false;
+                    if (dotted)
                     {
-                        why = "which no dictionary open there holds before it";
+                        const std::string sc = rooted ? std::string() : scopeOf(useScope, useScope.size());
+                        for (std::size_t dot = name.find('.'); why.empty() && dot != std::string::npos;
+                             dot = name.find('.', dot + 1))
+                        {
+                            const std::string part = name.substr(0, dot);
+                            if (dot > 0 && writtenBefore(sc.empty() ? part : sc + '/' + part))
+                            {
+                                why = "whose first part " + part + " is an entry there, which OpenFOAM takes first "
+                                      "(dictionarySearch.C:71-163)";
+                                settled = true;
+                            }
+                        }
+                    }
+                    if (why.empty() && splicedNames.count(name))
+                    {
+                        why = "which a `$name;` keyword before it may add to a dictionary open there (dictionary.C:415-444), "
+                              "brae holding the file as written";
+                        settled = true;
+                    }
+                    if (!why.empty())
+                    {
+                    }
+                    else if (read.empty())
+                    {
+                        why = "which no dictionary open there holds before it: unless the environment holds it, OpenFOAM "
+                              "stops, \"Illegal dictionary entry or environment variable name " + name + "\"";
                     }
                     else if (taken != read)
                     {
@@ -3204,9 +3357,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     // dictionary until it closes (entryIO.C:364-370), and holds none of the earlier one's entries
                     // CONTROL BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD=1: a block written again holds the earlier one's
                     // entries for a `$name` value, as before
-                    if (why.empty() && !entryDirectives && !dictControlInForceRefused()
-                        && !dictControl("BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD", "a controlDict block written again "
-                                        "holds the earlier one's entries for a `$name` value"))
+                    if (why.empty() && !entryDirectives && !(controlDict && dictControlInForceRefused())
+                        && (controlDict || reopened())
+                        && !(controlDict && dictControl("BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD", "a controlDict block "
+                                                        "written again holds the earlier one's entries for a `$name` value")))
                     {
                         const dictEntries::InForce open = dictEntries::inForce(text, i, name, rooted);
                         if (!open.found)
@@ -3222,22 +3376,128 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                     // ...where that entry holds words and no other reference copies the entry this one stands in, its
                     // words substituted
-                    const dictEntries::InForce f = why.empty() || read.empty() || entryDirectives
-                                                   || dictControlInForceRefused()
+                    const dictEntries::InForce f = why.empty() || read.empty() || entryDirectives || settled
+                                                   || (controlDict && dictControlInForceRefused())
                                                  ? dictEntries::InForce()
                                                  : dictEntries::inForce(text, i, name, rooted);
+                    // the plain reader's: the value as read where it is written, its own `$` names expanded there
+                    // (primitiveEntry.C:127-167), the last write read before this reference
+                    const auto readAsHeld = [&](const std::string& p)
+                    {
+                        const auto as = blockPaths.count(p) ? blockAs.find(p) : readAs.find(p);
+                        return as != (blockPaths.count(p) ? blockAs.end() : readAs.end())
+                                   && !as->second.empty() && as->second.find('$') == std::string::npos
+                               ? &as->second : nullptr;
+                    };
+                    // another reference copying the entry this one stands in: the plain reader copies it as read
+                    const bool copied = f.found && !plain && dictEntries::referenceNames(text, i, f.chain);
                     if (f.found && !f.block && f.path == read && f.value.find_first_of("$#{}") == std::string::npos
-                        && !f.value.empty() && !dictEntries::referenceNames(text, i, f.chain))
+                        && !f.value.empty() && !copied)
                     {
                         inForceValue = f.value;
                         hit = &inForceValue;
                     }
+                    else if (plain && f.found && !f.block && f.path == read && !copied && readAsHeld(read))
+                    {
+                        inForceValue = *readAsHeld(read);
+                        hit = &inForceValue;
+                    }
                     else if (!why.empty())
                     {
-                        throw std::runtime_error("brae: controlDict: `" + text.substr(i, j - i) + "` names " + name + ", "
-                                                 + why + ". OpenFOAM substitutes the entry it has read where the value "
-                                                 "stands, in that dictionary or one above, else the environment, and stops "
-                                                 "where neither holds it (primitiveEntry.C:127-167). Refused.");
+                        throw std::runtime_error("brae: " + scopedFile + ": `" + text.substr(i, j - i) + "` names " + name
+                                                 + ", " + why + ". OpenFOAM substitutes the entry it has read where the "
+                                                 "value stands, in that dictionary or one above, else the environment, and "
+                                                 "stops where neither holds it (primitiveEntry.C:127-167). Refused.");
+                    }
+                    else if (plain && hit->find('$') != std::string::npos && !refsSame(*hit))
+                    {
+                        // the entry holds a `$` name: OpenFOAM's is what it read where the entry is written
+                        if (!readAsHeld(read))
+                        {
+                            throw std::runtime_error("brae: " + scopedFile + ": `" + text.substr(i, j - i) + "` names "
+                                                     + read + ", whose entry holds a `$` name brae did not read where "
+                                                     "that entry is written. OpenFOAM substitutes the entry as it read it "
+                                                     "(primitiveEntry.C:127-167). Refused.");
+                        }
+                        inForceValue = *readAsHeld(read);
+                        hit = &inForceValue;
+                    }
+                }
+                // a `$name;` keyword: the dictionary OpenFOAM finds where the keyword is read, in the dictionaries then open as
+                // read so far, the literal key first and then the patterns at each level, a block written again a new
+                // dictionary until it closes (entryIO.C:265-274, 364-370, dictionary.C:415-444); nothing found, OpenFOAM
+                // drops the keyword and reads on
+                bool ofDrops = false;
+                if (scopedValues && keyword && pass == 0 && !inBody && !name.empty() && s == i + (brace ? 2 : 1)
+                    && name.find('.') == std::string::npos && (!brace || (j > 0 && text[j - 1] == '}'))
+                    && (brace || j >= text.size() || (text[j] != '/' && text[j] != ':'))
+                    && !(controlDict && keywordUnplaced))
+                {
+                    std::size_t after = j;
+                    while (after < text.size() && std::isspace(static_cast<unsigned char>(text[after])))
+                    {
+                        ++after;
+                    }
+                    const bool namesBlock = after < text.size() && text[after] == '{';
+                    const dictEntries::InForce k = namesBlock ? dictEntries::InForce()
+                                                              : dictEntries::inForce(text, i, name, false, true);
+                    const std::string taken = !hit ? std::string() : hitPath ? *hitPath : varsAt[name];
+                    std::string why;
+                    if (namesBlock)
+                    {
+                    }
+                    else if (k.splices && (!k.found || k.path != taken))
+                    {
+                        why = "which a `$name;` keyword before it may add to a dictionary open there (dictionary.C:415-444), "
+                              "brae holding the file as written";
+                    }
+                    else if (!k.found && hit && entryDirectives)
+                    {
+                        why = "which no dictionary open there holds before it, where a directive changes what the file "
+                              "holds";
+                    }
+                    else if (!k.found && hit)
+                    {
+                        ofDrops = true;
+                        hit = nullptr;
+                    }
+                    else if (k.found && k.path != taken)
+                    {
+                        why = "which OpenFOAM finds as " + k.path + (taken.empty() ? std::string(" where brae finds none")
+                                                                                     : " where brae takes " + taken);
+                    }
+                    else if (k.found && !k.block)
+                    {
+                        why = "a value: a keyword substitution merges a dictionary in, and on a value OpenFOAM stops with "
+                              "`Attempt to return primitive entry ... as a sub-dictionary` (dictionary.C:428-436, "
+                              "primitiveEntry.C:292-298)";
+                    }
+                    else if (k.found && definitions[k.path] > 1)
+                    {
+                        why = "which the file writes more than once: OpenFOAM merges the blocks it has read before the "
+                              "keyword (dictionary.C:641-670), brae holds the last block written";
+                    }
+                    else if (k.found && plain && hit && hit->find('$') != std::string::npos && !refsSame(*hit))
+                    {
+                        // the block as read where it is written, its own `$` names expanded there (primitiveEntry.C:127-167)
+                        const auto as = blockAs.find(k.path);
+                        if (as == blockAs.end() || as->second.find('$') != std::string::npos)
+                        {
+                            why = "whose block holds a `$` name brae did not read where that block is written";
+                        }
+                        else
+                        {
+                            inForceValue = as->second;
+                            hit = &inForceValue;
+                        }
+                    }
+                    if (!why.empty())
+                    {
+                        throw std::runtime_error("brae: " + scopedFile + ": `" + text.substr(i, j - i)
+                                                 + "` as a keyword names " + name + ", " + why + ". OpenFOAM adds the "
+                                                 "entries of the dictionary it has read there, in that dictionary or one "
+                                                 "above, and drops the keyword where none holds it (entryIO.C:265-274, "
+                                                 "dictionary.C:415-444). Refused.");
                     }
                 }
                 // a dotted name: OpenFOAM looks its first part up in that dictionary only and descends, a leading `.` climbs
@@ -3504,6 +3764,26 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         body = once;
                     }
                 }
+                // the keys a keyword adds where it is read, which later values may name
+                if (scopedValues && hit && keyword && !namesBlock && pass == 0)
+                {
+                    int depth = 0;
+                    bool atKey = true;
+                    for (const std::string& t : tokenize(body))
+                    {
+                        if (t == "{" || t == "}" || t == ";")
+                        {
+                            depth += t == "{" ? 1 : t == "}" ? -1 : 0;
+                            atKey = depth == 0;
+                            continue;
+                        }
+                        if (atKey && depth == 0)
+                        {
+                            splicedNames.insert(isQuoted(t) ? t.substr(1, t.size() - 2) : t);
+                        }
+                        atKey = false;
+                    }
+                }
                 // a one-entry mode is spent on this substitution and all it adds (inputMode.C:139-187,
                 // entryIO.C:265-274): empty statements are no entry, and with nothing added it reads no later entry
                 bool firstKey = true;
@@ -3643,7 +3923,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 // (primitiveEntry.C:156-162), it does not drop it.
                 // fvSchemes and fvSolution drop it where it is read, as OpenFOAM, not where a block holding it is
                 // copied
-                if ((dropUnresolved || (fv && pass == 0 && !dictBodyRaw())) && keyword && !name.empty()
+                if ((dropUnresolved || ofDrops || (fv && pass == 0 && !dictBodyRaw())) && keyword && !name.empty()
                     && s == i + (brace ? 2 : 1))
                 {
                     // `$name` and then a '{' is a different construct -- the variable NAMES a block --
@@ -3983,7 +4263,7 @@ inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(co
     return out;
 }
 
-inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted)
+inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted, bool patterns)
 {
     InForce r;
     const std::vector<Token> t = tokens(s);
@@ -3991,6 +4271,15 @@ inline InForce inForce(const std::string& s, std::size_t at, const std::string& 
     {
         std::string key;
         std::map<std::string, std::pair<bool, std::string>> held;
+        std::vector<std::string> quoted;   // its pattern keys, in the order read
+    };
+    const auto note = [](Frame& f, const std::string& k)
+    {
+        if (k.size() >= 2 && k.front() == '"' && k.back() == '"')
+        {
+            f.quoted.erase(std::remove(f.quoted.begin(), f.quoted.end(), k), f.quoted.end());
+            f.quoted.push_back(k);
+        }
     };
     std::vector<Frame> open(1);
     for (std::size_t i = 0; i < t.size() && t[i].begin < at; ++i)
@@ -4003,6 +4292,7 @@ inline InForce inForce(const std::string& s, std::size_t at, const std::string& 
                 const std::string k = open.back().key;
                 open.pop_back();
                 open.back().held[k] = std::make_pair(true, std::string());
+                note(open.back(), k);
             }
             continue;
         }
@@ -4054,6 +4344,7 @@ inline InForce inForce(const std::string& s, std::size_t at, const std::string& 
             break;
         }
         open.back().held[w] = std::make_pair(false, words);
+        note(open.back(), w);
         i = t[k].text == ";" ? k : k - 1;
     }
     std::vector<std::string> keys;
@@ -4064,8 +4355,27 @@ inline InForce inForce(const std::string& s, std::size_t at, const std::string& 
     r.chain.insert(r.chain.begin(), keys.begin(), keys.end());
     for (std::size_t d = rooted ? 1 : open.size(); d > 0 && !r.found; --d)
     {
-        const auto h = open[d - 1].held.find(name);
-        if (h != open[d - 1].held.end())
+        const Frame& f = open[d - 1];
+        for (const auto& h : f.held)
+        {
+            r.splices = r.splices || (!h.first.empty() && h.first[0] == '$');
+        }
+        auto h = f.held.find(name);
+        for (auto q = f.quoted.rbegin(); patterns && h == f.held.end() && q != f.quoted.rend(); ++q)
+        {
+            try
+            {
+                if (std::regex_match(name, compileFoamRegex(q->substr(1, q->size() - 2))))
+                {
+                    h = f.held.find(*q);
+                }
+            }
+            catch (...)
+            {
+                r.splices = true;
+            }
+        }
+        if (h != f.held.end())
         {
             r.found = true;
             r.block = h->second.first;
@@ -4074,7 +4384,7 @@ inline InForce inForce(const std::string& s, std::size_t at, const std::string& 
             {
                 r.path += open[k].key + "/";
             }
-            r.path += name;
+            r.path += h->first;
         }
     }
     return r;
