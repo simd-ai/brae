@@ -569,6 +569,8 @@ pimpleFoam/timeVaryingUniformFixedValue	job 6783729 on c42c7be6: gate 8.242e-12 
 pimpleFoam/totalPressure	job 6737824 on b3bbe180: gate 4.125e-12 (p internal)
 pimpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 3.626e-12 (p internal)
 pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p internal)
+pimpleFoam/turbulenceProperties-kOmegaSSTDESGbyNu	job 7486917 on 4b844730: gate 4.159e-12 (p internal) (worst of 2 arms)
+pimpleFoam/turbulenceProperties-kOmegaSSTIDDESCoeffs	job 7486917 on 4b844730: gate 2.837e-12 (p internal) (worst of 5 arms), 1 arm stops where OpenFOAM stops, with its message "The delta function must be set to a IDDESDelta -based model"
 pimpleFoam/turbulentDFSEMInlet	job 6824070 on 56ad3eaa: gate 1.029e-10 (p internal), restart 1.073e-10
 pimpleFoam/turbulentDigitalFilterInlet	job 6824070 on 56ad3eaa: gate 1.688e-11 (p internal) (worst of 3 arms), restart 3.647e-12
 pimpleFoam/turbulentInlet	job 6824070 on 56ad3eaa: gate 1.362e-11 (p internal), restart 3.855e-11
