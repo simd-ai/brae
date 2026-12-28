@@ -20,11 +20,15 @@ on record here. rows.py reads TYPES and UNDER here.
                   its message
   fvOptions-timeWindow  a source with `timeStart 5; duration 5;` in a 20-step run, which OpenFOAM applies inside the
                   window only, steady iterations included (cellSetOption.C:385, cellSetOptionI.H:43-52); the steady drivers
-                  applied it at every step. Refused by name (pimpleFoam refused it already). A timeStart with no duration:
-                  OpenFOAM stops (cellSetOption.C:438-440); brae stops with its message
+                  applied it at every step. Refused by name (pimpleFoam refused it already). A window covering the run
+                  (`timeStart 0; duration 1e6;`), which OpenFOAM applies at every step: brae runs it (wrong: the source
+                  dropped). A timeStart with no duration: OpenFOAM stops (cellSetOption.C:438-440); brae stops with its
+                  message
   fvOptions-rotorProfiles  rotorDisk blade sections naming two profiles, which OpenFOAM maps each to its own
                   (profileModelList.C:79-111); brae ran every section on the first. Refused by name. A section naming a
                   profile the list does not have: OpenFOAM stops; brae stops with its message
+  fvOptions-rotorDisk  (rhoSimpleFoam) a rotorDisk, which OpenFOAM adds to the momentum equation; the rhoSimpleFoam
+                  driver read it and handed its solver none, and converged without it. Refused by name
   fvSchemes-select, fvSolution-select  a top-level `select alt;`: OpenFOAM reads the `alt` sub-dictionary in place of
                   the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name
   fvSchemes-v2Entries  (simpleFoam, also under BRAE_SIMPLEFOAM_V2) an unused `laplacian(DT,T) { ... }` sub-dictionary,
@@ -144,14 +148,18 @@ def b_temperature_selection(fx, base):
 
 
 def b_time_window(fx, base):
-    """a source acting for t in [5, 10] of a 20-step run (refused by name; brae applied it at every step), and timeStart
-    with no duration (OpenFOAM stops)"""
+    """a source acting for t in [5, 10] of a 20-step run (refused by name; brae applied it at every step), one whose window
+    covers the run (wrong: the source dropped), and timeStart with no duration (OpenFOAM stops)"""
     u = rows.u_speed(fx)
     src = 'momentum { type vectorSemiImplicitSource; selectionMode all; volumeMode specific; %s sources { U ((%r 0 0) 0); } }'
     rate = 0.5 * u * u / L
     always = options(src % ('', rate))
+    full = rows.arm('fullWindow', 'U', None, [], [])
+    full['system'] = options(src % ('timeStart 0; duration 1e6;', rate))
+    full['wrong_system'] = options('')
     return [refused_arm('window', 'U', options(src % ('timeStart 5; duration 5;', rate)), always,
                         r"only for t in \[5\.000000, 10\.000000\]"),
+            full,
             stop_arm('noDuration', 'U', options(src % ('timeStart 5;', rate)),
                      r"Entry 'duration' not found in dictionary", 'a timeStart with no duration')]
 
@@ -181,6 +189,18 @@ def b_rotor_profiles(fx, base):
         a['edits'] = [(f, 'frontAndBack', 'type symmetry;') for f in sorted(base)]
         a['system']['blockMeshDict'] = fixtures.block_mesh({'frontAndBack': 'symmetry'})
     return arms, dict(ZONES)
+
+
+def b_rotor_rho(fx, base):
+    """(rhoSimpleFoam) a rotorDisk, which the driver read and applied none of (refused by name; wrong: the source
+    dropped)"""
+    arms, extra = b_rotor_profiles(fx, base)
+    one = [a for a in arms if a['name'] == 'twoProfiles'][0]
+    one['name'] = 'rotorDisk'
+    one['system']['fvOptions'] = one['wrong_system']['fvOptions']   # the one-profile disk
+    one['wrong_system'] = options('')
+    one['refused'] = r"source 'disk' \(rotorDisk\): rhoSimpleFoam does not apply a rotorDisk"
+    return [one], extra
 
 
 def body_of(text, obj):
@@ -245,6 +265,7 @@ TYPES = {
     'fvOptions-temperatureSelection': ('any', b_temperature_selection, 'rhoSimpleFoam', False),
     'fvOptions-timeWindow': ('any', b_time_window, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-rotorProfiles': ('any', b_rotor_profiles, 'simpleFoam', False),
+    'fvOptions-rotorDisk': ('any', b_rotor_rho, 'rhoSimpleFoam', False),
     'fvSchemes-select': ('any', b_schemes_select, ALL, False),
     'fvSolution-select': ('any', b_solution_select, ALL, False),
     'fvSchemes-v2Entries': ('any', b_v2_entries, 'simpleFoam', False),
