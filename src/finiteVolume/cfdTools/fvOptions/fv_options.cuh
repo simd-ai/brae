@@ -630,7 +630,9 @@ inline bool outerKeys()
 
 // a cellSetOption's cells (cellSetOption.C:62-139, :193-347), the selection read from coeffs_ alone: `all`; cellSet, its
 // set file; cellZone, the zones `cellZones` or `cellZone` match. An empty cellSet or zone selection is OpenFOAM's
-// warning "No cells selected!", and the source acts on no cells. `why` holds OpenFOAM's stop, or the modes brae does not run
+// warning "No cells selected!", and the source acts on no cells. `why` holds OpenFOAM's stop, or the modes brae does not run.
+// `perType`: the selection BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE restores for the other types (not the semi-implicit
+// sources, which had their own)
 struct Selection
 {
     bool all = false;
@@ -645,7 +647,8 @@ inline Selection cellSetOptionCells(
     const std::map<std::string, std::vector<label>>& zones,
     std::map<std::string, std::vector<label>>& sets,
     const std::string& polyMeshDir,
-    const WrittenForms& written)
+    const WrittenForms& written,
+    bool perType = true)
 {
     Selection r;
     const function1Detail::LiteralEntry e = function1Detail::literalEntry(co, "selectionMode");
@@ -655,7 +658,7 @@ inline Selection cellSetOptionCells(
         r.all = true;
         return r;
     }
-    if (selectionPerType())
+    if (perType && selectionPerType())
     {
         if (mode == "cellZone" || mode == "cellSet")
         {
@@ -2006,9 +2009,31 @@ inline FvOptionsData readFvOptions(
             continue;
         }
 
-        // selection: all cells, a cellSet read above, or the cellZones the names match (cellSetOption.C:109-126, :269-311)
+        // selection: the cellSetOption's, as every other source type selects (fvoptions_detail::cellSetOptionCells,
+        // cellSetOption.C:62-139, :193-347): all cells, a cellSet read from its file, or the cellZones the names match
         const std::string selMode = co.wordOr("selectionMode", od.wordOr("selectionMode", "all"));
         std::vector<label> cells;
+        if (!fvoptions_detail::cellSetSkipped() && !fvoptions_detail::cellZonesExact())
+        {
+            const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets, polyMeshDir,
+                                                                                       written, false);
+            if (!sel.why.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (" + type + "): " + sel.why);
+                continue;
+            }
+            cells = sel.cells;
+            if (sel.all)
+            {
+                cells.resize(nCells);
+                for (label c = 0; c < nCells; ++c)
+                    cells[c] = c;
+            }
+        }
+        else
+        {
+        // the semi-implicit sources' own selection, as before, under BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED and
+        // BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT, which restore its two forms
         bool selected = selMode == "all";
         if (selMode == "cellZone" && !fvoptions_detail::cellSetSkipped() && !fvoptions_detail::cellZonesExact())
         {
@@ -2056,6 +2081,7 @@ inline FvOptionsData readFvOptions(
             cells.resize(nCells);
             for (label c = 0; c < nCells; ++c)
                 cells[c] = c;
+        }
         }
         if (cells.empty()) continue;
 
