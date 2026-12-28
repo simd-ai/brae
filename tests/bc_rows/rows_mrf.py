@@ -1,6 +1,5 @@
-"""MRF on simpleFoam (unit MRFZ): a zone's faces as MRFZone::setMRFFaces sorts them (MRFZone.C:48-193), the frame velocity
-on its included faces (MRFZone.C:499-526) and the zone as MRFZone::read reads it (MRFZone.C:543-596). rows.py reads TYPES.
-"""
+"""MRF on simpleFoam: faces as setMRFFaces sorts them (MRFZone.C:48-193), the frame velocity (:499-526) and the read
+(:543-596). Control: BRAE_CONTROL_MRF_LEGACY_FACES=1 turns every running arm red. rows.py reads TYPES."""
 import fixtures
 import rows
 
