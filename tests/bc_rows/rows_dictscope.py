@@ -10,7 +10,8 @@
                             Wrong: nu 2e-05, the flat map's last write
   U-scopedSplice            the inlet `{ $_inl; }`, `_inl { type fixedValue; v uniform (10 0 0); value $v; }` at the top
                             and `v uniform (20 0 0);` in the outlet's entry: OpenFOAM adds _inl as it read it, value
-                            (10 0 0). Wrong: the inlet at (20 0 0)
+                            (10 0 0); path: the inlet `{ $/_w/inl; }` and `_w { v uniform (10 0 0); inl { type
+                            fixedValue; value $v; } }`, value (10 0 0). Wrong: the inlet at (20 0 0)
   thermophysicalProperties-scopedValue  `muS 1.8e-05; _h { muS 3.6e-05; }` and `transport { mu $muS; Pr 0.7; }`: mu
                             1.8e-05. Wrong: mu 3.6e-05
   turbulenceProperties-scopedValue  `bs 0.09; _h { bs 0.18; }` and `kOmegaSSTCoeffs { betaStar $bs; }`: betaStar 0.09.
@@ -63,7 +64,12 @@ def b_u_scoped_splice(fx, base):
                                          ('U', 'outlet', base['U']['patches']['outlet'] + ' v uniform (%r 0 0);' % (2 * u))],
                  [('U', 'inlet', 'type fixedValue; value uniform (%r 0 0);' % (2 * u))])
     a['internal'] = {'U': '%s;\n%s\n_pad 0' % (base['U']['internal'], inl)}
-    return [a]
+    b = rows.arm('path', 'U', 'inlet', [('U', 'inlet', '$/_w/inl;'),
+                                        ('U', 'outlet', base['U']['patches']['outlet'] + ' v uniform (%r 0 0);' % (2 * u))],
+                 [('U', 'inlet', 'type fixedValue; value uniform (%r 0 0);' % (2 * u))])
+    b['internal'] = {'U': '%s;\n_w { v uniform (%r 0 0); inl { type fixedValue; value $v; } }\n_pad 0'
+                          % (base['U']['internal'], u)}
+    return [a, b]
 
 
 def b_thermo_scoped(fx, base):
