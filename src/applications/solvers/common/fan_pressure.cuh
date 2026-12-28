@@ -17,6 +17,7 @@
 #include "function1_new.cuh"   // rpm and dm in every Function1 form (function1New)
 #include "fv_patch.cuh"
 #include "device_simple_foam.cuh"
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -277,6 +278,16 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 const std::size_t a = file.find_first_not_of(" \t");
                 const std::size_t z = file.find_last_not_of(" \t");
                 file = (a == std::string::npos) ? "" : file.substr(a, z - a + 1);
+                // a quoted name reaches here as written, its `$` names unexpanded, and the table expands them where it
+                // opens the file (Table.C:59-64, TableFile.C:45-49, fileName::expand): $FOAM_CASE the case's absolute
+                // path, another name the environment's
+                if (file.find('$') != std::string::npos)
+                {
+                    Function1Context fc;
+                    fc.who = "fanPressure on patch " + fp.name + ": ";
+                    fc.caseDir = std::filesystem::absolute(caseDir).lexically_normal().string();
+                    file = function1Detail::expandFileName(file, fc);
+                }
                 const std::string tag = "<constant>";
                 const std::size_t k = file.find(tag);
                 if (k != std::string::npos) file.replace(k, tag.size(), caseDir + "/constant");

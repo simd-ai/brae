@@ -810,6 +810,99 @@ struct FoamDict
     }
 };
 
+// CONTROL BRAE_CONTROL_DICT_REMOVE_UNREAD=1: the plain reader's `#remove` read as an entry's keyword, its word and the
+// entry after it that entry's value, as before
+inline bool dictRemoveUnread()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_DICT_REMOVE_UNREAD") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_DICT_REMOVE_UNREAD INJECTED: a `#remove` is read as an entry's keyword; this "
+                    "run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// `#remove` (removeEntry.C:53-90): the entries of `d`, the dictionary being read, that its word, quoted pattern or list
+// of them names, read from `ts` after the directive's word
+inline void removeEntries(FoamDict& d, TokenStream& ts)
+{
+    std::vector<std::pair<std::string, bool>> keys;   // each name, and whether it is a quoted pattern
+    if (!ts.eof() && ts.peek() == "(" && !ts.quotedAt(ts.position()))
+    {
+        ts.next();
+        while (!ts.eof() && !(ts.peek() == ")" && !ts.quotedAt(ts.position())))
+        {
+            const bool q = ts.quotedAt(ts.position());
+            keys.emplace_back(ts.next(), q);
+        }
+        if (ts.eof())
+        {
+            throw std::runtime_error("brae: `#remove (` opens a list that is not closed");
+        }
+        ts.next();
+    }
+    else if (!ts.eof())
+    {
+        const bool q = ts.quotedAt(ts.position());
+        keys.emplace_back(ts.next(), q);
+    }
+    for (const auto& [k, pattern] : keys)
+    {
+        // a word ends at a `/` (wordI.H:59-71): OpenFOAM removes the word before it and reads the rest as entries
+        // (entryIO.C:174-186); a quoted `a/b` names a scoped entry (removeEntry.C:62-71), which brae does not follow
+        if (k.find('/') != std::string::npos || (!pattern && (k == "{" || k == "}" || k == ";" || k[0] == '$')))
+        {
+            throw std::runtime_error("brae: `#remove " + std::string(pattern ? "\"" : "") + k + (pattern ? "\"" : "")
+                                     + "`: brae removes the entries of its own dictionary a word, a quoted pattern or a "
+                                     "list of them names (removeEntry.C:53-90), not this. Refused.");
+        }
+        std::regex re;
+        if (pattern)
+        {
+            try
+            {
+                re = compileFoamRegex(k);
+            }
+            catch (...)
+            {
+                throw std::runtime_error("brae: `#remove \"" + k + "\"`: a pattern brae cannot compile, where OpenFOAM "
+                                         "removes every entry it matches (removeEntry.C:74-86). Refused.");
+            }
+        }
+        const auto named = [&](const std::string& key) { return pattern ? std::regex_match(key, re) : key == k; };
+        std::set<std::string> gone;
+        for (const auto& l : d.leaves)
+        {
+            if (named(l.first))
+            {
+                gone.insert(l.first);
+            }
+        }
+        for (const auto& b : d.subs)
+        {
+            if (named(b.first))
+            {
+                gone.insert(b.first);
+            }
+        }
+        d.leaves.erase(std::remove_if(d.leaves.begin(), d.leaves.end(), [&](const auto& l) { return gone.count(l.first); }),
+                       d.leaves.end());
+        d.subs.erase(std::remove_if(d.subs.begin(), d.subs.end(), [&](const auto& b) { return gone.count(b.first); }),
+                     d.subs.end());
+        for (const std::string& g : gone)
+        {
+            d.uniformLists.erase(g);
+            d.quotedValues.erase(g);
+            d.listed.erase(g);
+            d.pushed.erase(g);
+        }
+    }
+}
+
 // Parse a dict body from the token cursor. `top` = file top level (read to EOF); else read to '}'.
 inline FoamDict parseDictBody(TokenStream& ts, bool top)
 {
@@ -844,6 +937,13 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
         // an unparseable empty entry is harmless, an empty entry that eats the next one is a silently
         // ignored input. OF tolerates `;;` in hand-written dictionaries too.
         if (ts.peek() == ";") { ts.next(); continue; }
+        // the directive and its word are no entry (removeEntry.C:53-90); the entry after them is
+        if (ts.peek() == "#remove" && !ts.quotedAt(ts.position()) && !dictRemoveUnread())
+        {
+            ts.next();
+            removeEntries(d, ts);
+            continue;
+        }
         const std::string key = ts.next();
         if (ts.eof()) break;
         if (ts.peek() == "{")
@@ -1431,8 +1531,11 @@ struct InForce
 
 // `patterns`: a keyword's search, each dictionary's literal key and then its patterns, the latest first (dictionary.C:
 // 415-444, dictionarySearch.C:262-298)
-inline InForce inForce(const TextScan& s, std::size_t at, const std::string& name, bool rooted, bool patterns = false);
+// `removes`: each #remove read before `at` drops the entries it names from its dictionary (removeEntry.C:53-90)
+inline InForce inForce(const TextScan& s, std::size_t at, const std::string& name, bool rooted, bool patterns = false,
+                       bool removes = false);
 inline bool referenceNames(const std::string& s, std::size_t at, const std::vector<std::string>& names);
+inline std::vector<std::pair<std::size_t, std::string>> removedNames(const std::string& t);
 }
 
 inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string(),
@@ -1584,6 +1687,15 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     const bool plain = refuseRepeatsIn.empty() && !controlDict && !plainName.empty() && !dictPlainFlat();
     const bool scopedValues = controlDict || plain;
     const bool entryDirectives = scopedValues && std::regex_search(raw, directiveRe);
+    // the plain reader's #remove: its word, quoted pattern or list is no entry, and the entries it names are gone from its
+    // dictionary for the `$` names read after it (removeEntry.C:53-90, primitiveEntry.C:127-167)
+    static const std::regex removeRe("(^|[\\s{};])#remove\\b");
+    const bool plainRemoves = plain && std::regex_search(raw, removeRe) && !dictRemoveUnread();
+    // the words a directive reads at an entry: controlDict's, fvSchemes' and fvSolution's, and the plain reader's #remove
+    const auto argCount = [&](const std::string& w)
+    {
+        return directives ? directiveArgCount(w) : plainRemoves && w == "#remove" ? 1 : -1;
+    };
     // CONTROL BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1: a controlDict `$name;` keyword takes the block brae's map holds, and
     // the values after it are not checked, as before
     const bool keywordUnplaced = controlDict && dictControl("BRAE_CONTROL_DICT_KEYWORD_UNPLACED", "a controlDict `$name;` "
@@ -1624,7 +1736,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
             continue;
         }
         // a directive and its word, or its list `( ... )`, are no entry; the entry after them is
-        const int nargs = directives ? directiveArgCount(tk) : -1;
+        const int nargs = argCount(tk);
         if (nargs >= 0)
         {
             ++i;
@@ -2701,6 +2813,26 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         }
         return in;
     };
+    // whether the quoted string `at` stands in is an #eval's or a #calc's: its opening quote after the directive's word
+    const auto directiveString = [](const std::string& t, std::size_t at)
+    {
+        const std::size_t nl = at == 0 ? std::string::npos : t.rfind('\n', at - 1);
+        std::size_t open = std::string::npos;
+        for (std::size_t k = nl == std::string::npos ? 0 : nl + 1; k < at; ++k)
+        {
+            if (t[k] == '"' && (k == 0 || t[k - 1] != '\\'))
+            {
+                open = open == std::string::npos ? k : std::string::npos;
+            }
+        }
+        std::size_t w = open;
+        while (w != std::string::npos && w > 0 && (t[w - 1] == ' ' || t[w - 1] == '\t'))
+        {
+            --w;
+        }
+        return w != std::string::npos && w >= 5
+               && (t.compare(w - 5, 5, "#eval") == 0 || t.compare(w - 5, 5, "#calc") == 0);
+    };
     const auto oneLine = [](const std::string& t)
     {
         std::string o;
@@ -2998,7 +3130,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     atEntry = directiveWords == 0;
                     continue;
                 }
-                const int nargs = directives && atEntry ? directiveArgCount(lastWord) : -1;
+                const int nargs = atEntry ? argCount(lastWord) : -1;
                 oneEntry = nargs == 0 ? (lastWord == "#default" ? std::string("protect") : lastWord.substr(1)) : "";
                 oneEntryAt = out.size() - lastWord.size();
                 oneEntryLen = lastWord.size();
@@ -3019,6 +3151,17 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     entryKeyAt = w0;
                 }
                 atEntry = false;
+                continue;
+            }
+            // A `$` INSIDE A QUOTED STRING is the string's own text: OpenFOAM's tokenizer reads the string whole, a string
+            // token (ISstream.C:597-613, :909-990), and a primitive entry expands its variable tokens only, never a string
+            // (primitiveEntryIO.C:79-93): `x 1; y "$x";` holds y "$x". Only a directive's string is expanded, by the
+            // directive: an #eval's (evalEntry.C:105) and a #calc's (calcEntry.C:83-90, dynamicCodeContext.C:34-41).
+            // CONTROL BRAE_CONTROL_DICT_QUOTED_EXPANDED=1: expanded, as before
+            if (insideQuote(text, i) && !directiveString(text, i)
+                && !dictControl("BRAE_CONTROL_DICT_QUOTED_EXPANDED", "a `$` inside a quoted string is expanded"))
+            {
+                out += text[i++];
                 continue;
             }
             if (inSpan)
@@ -3131,6 +3274,97 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     ++own;
                 }
                 const bool inBody = own < useScope.size() || insideQuote(text, i);
+                // `${name:-word}` and `${name:+word}`: the entry OpenFOAM finds for name where the value stands, in that
+                // dictionary or one above as read so far, else the environment's (primitiveEntry.C:36-70, :87-123,
+                // :136-210). `:-` takes the word where neither holds it or what holds it is empty, `:+` takes it where
+                // it is held and not empty, and stops where neither holds it (:152-169). CONTROL
+                // BRAE_CONTROL_DICT_ALTERNATIVE_UNREAD=1: left as written, as before
+                if (brace && j + 1 < text.size() && text[j] == ':' && (text[j + 1] == '-' || text[j + 1] == '+')
+                    && !dictControl("BRAE_CONTROL_DICT_ALTERNATIVE_UNREAD", "`${name:-word}` and `${name:+word}` are "
+                                    "left as written"))
+                {
+                    const char alt = text[j + 1];
+                    const std::size_t close = text.find('}', j + 2);
+                    const std::string form = text.substr(i, close == std::string::npos ? std::string::npos : close + 1 - i);
+                    const std::string altWord = close == std::string::npos ? std::string()
+                                                                           : text.substr(j + 2, close - j - 2);
+                    const std::string where = fv ? refuseRepeatsIn : scopedFile;
+                    std::string why;
+                    if (close == std::string::npos || altWord.find_first_of("${\"'#;\\ \t\r\n") != std::string::npos)
+                    {
+                        why = "holds a word brae does not read as written: OpenFOAM expands it first and reads it as "
+                              "tokens (primitiveEntry.C:93-100, :171-175)";
+                    }
+                    else if (!prefix.empty() || name.empty() || name.find('.') != std::string::npos)
+                    {
+                        why = "names an entry by its path";
+                    }
+                    else if (atEntry)
+                    {
+                        why = "is a keyword, which OpenFOAM expands as one (entryIO.C:215-274)";
+                    }
+                    else if (inBody)
+                    {
+                        why = "stands in an expression, which OpenFOAM expands as a string (evalEntry.C:105)";
+                    }
+                    else if (pass > 0)
+                    {
+                        why = "is another entry's text copied here, where OpenFOAM expanded it as that entry was read";
+                    }
+                    else if (std::regex_search(raw, directiveRe))
+                    {
+                        why = "stands in a file holding a directive that changes which entries it holds (an #inputMode, "
+                              "#default, #merge, #overwrite, #warn, #error or #remove)";
+                    }
+                    dictEntries::InForce f;
+                    if (why.empty())
+                    {
+                        f = dictEntries::inForce(scanned(), i, name, false);
+                        if (f.splices)
+                        {
+                            why = "names " + name + ", which a `$name;` keyword before it may add (dictionary.C:415-444)";
+                        }
+                        else if (f.found && f.block)
+                        {
+                            why = "names the dictionary " + f.path;
+                        }
+                    }
+                    const char* env = f.found || !why.empty() ? nullptr : std::getenv(name.c_str());
+                    const std::string envValue = env ? env : "";
+                    const bool held = f.found ? !f.value.empty() : !envValue.empty();
+                    const bool takesWord = held ? alt == '+' : alt == '-';
+                    if (why.empty() && !takesWord && f.found && f.value.find_first_of("$#{}") != std::string::npos)
+                    {
+                        why = "names " + f.path + ", whose entry holds a `$` name or a directive brae did not read there";
+                    }
+                    // the environment's string OpenFOAM reads as tokens (ITstream::parse, primitiveEntry.C:171-175): a
+                    // `/` or a quote splits it where brae's text reads one word
+                    if (why.empty() && !takesWord && !f.found
+                        && envValue.find_first_of("/\"';{}$#\\ \t\r\n") != std::string::npos)
+                    {
+                        why = "takes the environment's " + name + ", whose value OpenFOAM reads as tokens brae does not "
+                              "split alike";
+                    }
+                    if (!why.empty())
+                    {
+                        throw std::runtime_error("brae: " + where + ": `" + form + "` " + why + ". OpenFOAM takes the entry "
+                                                 "it has read there, else the environment's, or the word after `:"
+                                                 + std::string(1, alt) + "` (primitiveEntry.C:87-210). Refused.");
+                    }
+                    if (!takesWord && !f.found && envValue.empty())
+                    {
+                        throw std::runtime_error("brae: " + where + ": `" + form + "` names " + name + ", which no "
+                                                 "dictionary open there holds, nor the environment: OpenFOAM stops, "
+                                                 "\"Illegal dictionary entry or environment variable name " + name
+                                                 + "\" (primitiveEntry.C:152-169). Refused.");
+                    }
+                    out += takesWord ? altWord : f.found ? f.value : envValue;
+                    i = close + 1;
+                    lastWord.clear();
+                    atEntry = false;
+                    changed = true;
+                    continue;
+                }
                 // CONTROL BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1 (controlDict): a `$` keyword read stops the checks of every
                 // value after it, as before
                 keywordAdds = keywordAdds || (pass == 0 && atEntry && controlDict && keywordUnplaced);
@@ -3258,6 +3492,30 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         if (fv)
                         {
                             throw refuse("which brae does not follow in this file");
+                        }
+                        // ...and a part a #remove before it names, which drops that entry (removeEntry.C:53-90)
+                        for (const auto& [at, n] : plainRemoves && pass == 0 ? dictEntries::removedNames(text)
+                                                                             : std::vector<std::pair<std::size_t, std::string>>())
+                        {
+                            const bool pattern = n.size() >= 2 && n.front() == '"' && n.back() == '"';
+                            for (const std::string& c : at < i ? comps : std::vector<std::string>())
+                            {
+                                bool named = c == n;
+                                try
+                                {
+                                    named = named || (pattern && std::regex_match(c, compileFoamRegex(n.substr(1, n.size() - 2))));
+                                }
+                                catch (...)
+                                {
+                                    named = true;
+                                }
+                                if (named)
+                                {
+                                    throw refuse("one of whose parts `#remove " + n + "` before it names, which drops "
+                                                 "that entry where it stands (removeEntry.C:53-90); brae holds the file "
+                                                 "as written");
+                                }
+                            }
                         }
                         if (pass == 0 && writesAt.empty())
                         {
@@ -3522,10 +3780,48 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                              "it, OpenFOAM stops, \"Illegal dictionary entry or environment variable "
                                              "name " + name + "\" (primitiveEntry.C:127-167). Refused.");
                 }
+                // the plain reader's file holding a #remove: the entry in force where the value stands, in that dictionary
+                // or one above, each as read so far with the entries a #remove names gone (removeEntry.C:53-90,
+                // primitiveEntry.C:127-167), its words where it holds no `$` name; brae's own reading where it takes
+                // that entry
+                bool removalRead = false;
+                if (plainRemoves && pass == 0 && !keyword && !inBody && !name.empty() && s == i + (brace ? 2 : 1)
+                    && (!brace || (j > 0 && text[j - 1] == '}')) && (brace || j >= text.size() || text[j] != '/'))
+                {
+                    const dictEntries::InForce f = dictEntries::inForce(scanned(), i, name, rooted, false, true);
+                    const std::string taken = !hit ? std::string() : hitPath ? *hitPath : varsAt[name];
+                    if (!f.found && !f.splices && !std::getenv(name.c_str()))
+                    {
+                        throw std::runtime_error("brae: " + scopedFile + ": `" + text.substr(i, j - i) + "` names " + name
+                                                 + ", which no dictionary open there holds as read so far, the entries "
+                                                 "each #remove before it names gone: unless the environment holds it, "
+                                                 "OpenFOAM stops, \"Illegal dictionary entry or environment variable "
+                                                 "name " + name + "\" (removeEntry.C:53-90, primitiveEntry.C:127-167). "
+                                                 "Refused.");
+                    }
+                    if (f.found && f.path != taken && !f.block && !f.splices && !f.value.empty()
+                        && f.value.find_first_of("$#{}") == std::string::npos)
+                    {
+                        inForceValue = f.value;
+                        hit = &inForceValue;
+                        removalRead = true;
+                    }
+                    else if (!f.found || f.path != taken)
+                    {
+                        throw std::runtime_error("brae: " + scopedFile + ": `" + text.substr(i, j - i) + "` names " + name
+                                                 + " in a file holding a #remove, which OpenFOAM looks up in the "
+                                                 "dictionaries open there as read so far, the removed entries gone "
+                                                 "(removeEntry.C:53-90, primitiveEntry.C:127-167)"
+                                                 + (f.found ? ", and finds as " + f.path : std::string())
+                                                 + (taken.empty() ? std::string() : " where brae takes " + taken)
+                                                 + (f.splices ? ", a `$name;` keyword before it able to add it" : "")
+                                                 + ". Refused.");
+                    }
+                }
                 // controlDict and the other dictionaries but fvSchemes and fvSolution: OpenFOAM substitutes the entry it has
                 // read where the value stands, in that dictionary or one above, else the environment, else stops
                 // (primitiveEntry.C:127-167); this map holds the last one written
-                if (scopedValues && hit && !keyword && !inBody && pass == 0 && !keywordAdds
+                if (scopedValues && hit && !keyword && !inBody && pass == 0 && !keywordAdds && !removalRead
                     && !(controlDict && dictControlForwardRead()))
                 {
                     if (writesAt.empty())
@@ -3714,7 +4010,8 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                     const bool namesBlock = after < text.size() && text[after] == '{';
                     const dictEntries::InForce k = namesBlock ? dictEntries::InForce()
-                                                              : dictEntries::inForce(scanned(), i, name, false, true);
+                                                              : dictEntries::inForce(scanned(), i, name, false, true,
+                                                                                     plainRemoves);
                     const std::string taken = !hit ? std::string() : hitPath ? *hitPath : varsAt[name];
                     std::string why;
                     if (namesBlock)
@@ -4594,7 +4891,8 @@ inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(co
     return out;
 }
 
-inline InForce inForce(const TextScan& s, std::size_t at, const std::string& name, bool rooted, bool patterns)
+inline InForce inForce(const TextScan& s, std::size_t at, const std::string& name, bool rooted, bool patterns,
+                       bool removes)
 {
     InForce r;
     const std::vector<Token>& t = s.t;
@@ -4639,6 +4937,7 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
         if (w.size() > 1 && w[0] == '#' && w[1] != '{')
         {
             const int n = directiveArgCount(w);
+            std::vector<std::string> named;
             if (n == 1 && i + 1 < t.size())
             {
                 ++i;
@@ -4647,6 +4946,47 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
                     while (i + 1 < t.size() && t[i].text != ")")
                     {
                         ++i;
+                        if (t[i].text != ")")
+                        {
+                            named.push_back(t[i].text);
+                        }
+                    }
+                }
+                else
+                {
+                    named.push_back(t[i].text);
+                }
+            }
+            // a word drops the entry of that name, a quoted pattern every entry it matches (removeEntry.C:60-87); a
+            // pattern brae cannot compile drops nothing here, and the reader refuses it (parseDictBody)
+            for (const std::string& rm : removes && w == "#remove" ? named : std::vector<std::string>())
+            {
+                const bool pattern = rm.size() >= 2 && rm.front() == '"' && rm.back() == '"';
+                std::regex re;
+                bool compiled = !pattern;
+                try
+                {
+                    re = pattern ? compileFoamRegex(rm.substr(1, rm.size() - 2)) : std::regex();
+                    compiled = true;
+                }
+                catch (...)
+                {
+                }
+                Frame& f = open.back();
+                for (auto h = f.held.begin(); compiled && h != f.held.end(); )
+                {
+                    const std::string& k = h->first;
+                    const std::string key = k.size() >= 2 && k.front() == '"' && k.back() == '"' ? k.substr(1, k.size() - 2)
+                                                                                               : k;
+                    if (pattern ? std::regex_match(key, re) : key == rm)
+                    {
+                        f.keyAt.erase(k);
+                        f.quoted.erase(std::remove(f.quoted.begin(), f.quoted.end(), k), f.quoted.end());
+                        h = f.held.erase(h);
+                    }
+                    else
+                    {
+                        ++h;
                     }
                 }
             }

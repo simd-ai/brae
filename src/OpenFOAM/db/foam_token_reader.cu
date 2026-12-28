@@ -994,8 +994,9 @@ std::string expandDictIncludes(const std::string& text, const std::string& path)
 
 // #eval{...} / #calc "..." -- OF src/OpenFOAM/expressions. Run AFTER $macro expansion, because the
 // bodies reference macros. An expression that cannot be evaluated exactly THROWS from evalExpression;
-// it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value.
-std::string expandEvalDirectives(const std::string& text)
+// it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value. `body`: an #eval's own
+// body, its text an expression's
+std::string expandEvalDirectives(const std::string& text, bool body = false)
 {
     if (text.find('#') == std::string::npos) return text;
     std::string out;
@@ -1049,10 +1050,25 @@ std::string expandEvalDirectives(const std::string& text)
                 // `#eval{ $kref/$nutref }` sees numbers; here $macros expand before any #eval, and the body arrived holding
                 // the inner directives' text (occDrivAerStaticMesh's 0/omega: "unexpected character '#'"). Evaluated
                 // innermost first and written at %.17g, which reads back as the same double the entry holds in OpenFOAM.
+                double value = static_cast<double>(evalExpression(
+                    expandEvalDirectives(text.substr(bodyStart, bodyEnd - bodyStart), true)));
+                // A SIGN GLUED TO THE DIRECTIVE is a token of its own: `-#eval{ -1 }` is OpenFOAM's `-` and `-1`
+                // (ISstream.C:712-775, a lone `-` punctuation, `+` always one, :586-593), which a scalar or label read
+                // takes as one number, 0 - value for `-` (Scalar.C:145-163, int32IO.C:103-120): 1. Written as text it
+                // was `--1`, which strtod reads as 0. Inside a body the text is an expression's, `2 --1` its 3.
+                // CONTROL BRAE_CONTROL_DICT_EVAL_SIGN_GLUED=1: glued, as before
+                const std::size_t n = out.size();
+                if (!body && n > 0 && (out[n - 1] == '-' || out[n - 1] == '+')
+                    && (n == 1 || std::isspace(static_cast<unsigned char>(out[n - 2])) || out[n - 2] == '('
+                        || out[n - 2] == '[' || out[n - 2] == '{' || out[n - 2] == '}' || out[n - 2] == ';')
+                    && !dictControl("BRAE_CONTROL_DICT_EVAL_SIGN_GLUED", "a sign before an #eval is glued to its "
+                                    "result as text"))
+                {
+                    value = out[n - 1] == '-' ? 0.0 - value : value;
+                    out.pop_back();
+                }
                 char buf[64];
-                std::snprintf(buf, sizeof(buf), "%.17g",
-                              static_cast<double>(evalExpression(
-                                  expandEvalDirectives(text.substr(bodyStart, bodyEnd - bodyStart)))));
+                std::snprintf(buf, sizeof(buf), "%.17g", value);
                 out += buf;
                 i = next;
                 continue;

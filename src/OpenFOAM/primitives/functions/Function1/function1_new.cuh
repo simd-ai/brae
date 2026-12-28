@@ -321,8 +321,8 @@ inline std::string expandFileName(
         const char* env = std::getenv(var.c_str());
         if (!env)
         {
-            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + var + ", which is not set "
-                                     "(stringOps::inplaceExpand stops on an unknown variable)");
+            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + var + ", which is not set: "
+                                     "OpenFOAM stops, \"Unknown variable '" + var + "'\" (stringOps.C:418-441)");
         }
         out += env;
     }
