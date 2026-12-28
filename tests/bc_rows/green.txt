@@ -1501,7 +1501,7 @@ simpleFoam/controlDict-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p inte
 simpleFoam/controlDict-executableBlock	job 7330637 on ffe05061: gate 7.893e-12 (p internal)
 simpleFoam/controlDict-forwardRefused	job 7359984 on 9e5331f3: 3 refusal arms, brae stops and names each form
 simpleFoam/controlDict-inForce	job 7477597 on 30827c9e: gate 7.893e-12 (p internal) (worst of 4 arms)
-simpleFoam/controlDict-keywordUnplaced	job 7515988 on 47d9bf74: brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name e", otherBlock refused by name
+simpleFoam/controlDict-keywordUnplaced	job 7528243 on a6542224: brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name e", otherBlock gate 7.893e-12 (p internal)
 simpleFoam/controlDict-oneEntryInclude	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/controlDict-pathValueScope	job 7507403 on 562dd2c4: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/controlDict-refusalNarrowed	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 8 arms), 2 refusal arms, brae stops and names each form
