@@ -4261,8 +4261,11 @@ private:
         {
             return Held::copied;
         }
-        // the blocks solution copies (solution.C:58, :68, :75, :136)
-        if (file == "fvSolution" && ((at.size() == 1 && (at[0] == "solvers" || at[0] == "cache"))
+        // the blocks solution copies (solution.C:58, :68, :75, :136), and the algorithm's, which solutionControl reads
+        // from a copy (solutionControl.C:43, :300)
+        if (file == "fvSolution" && ((at.size() == 1 && (at[0] == "solvers" || at[0] == "cache" || at[0] == "SIMPLE"
+                                                         || at[0] == "PIMPLE" || at[0] == "PISO"
+                                                         || at[0] == "potentialFlow"))
                                      || (at.size() == 2 && at[0] == "relaxationFactors"
                                          && (at[1] == "fields" || at[1] == "equations"))))
         {
