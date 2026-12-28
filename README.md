@@ -196,9 +196,9 @@ memory, and the build then stops with only `Error 2`.
   that cap is 43.7 M cells for simpleFoam, and 15 M to 28 M cells for pimpleFoam, rhoSimpleFoam and interFoam
   (table above).
 - **rhoSimpleFoam's default driver.** A plain `brae -case` runs rhoSimpleFoam's earlier driver. The accuracy above is
-  the OF-mirror arms', which `BRAE_RHOSIMPLEFOAM_MIRROR=cuda` (or `cpu`) selects. Converged tightly on
-  angledDuctExplicitFixedCoeff, the default driver settles 2.3e-02 from OpenFOAM's nut (epsilon 6.2e-03, U 2.6e-04),
-  where the CUDA arm is within 7.4e-07. The cause hasn't been found yet.
+  the OF-mirror arms', which `BRAE_RHOSIMPLEFOAM_MIRROR=cuda` (or `cpu`) selects. Converged to round-off on
+  angledDuctExplicitFixedCoeff, the default driver settles 2.3e-02 from OpenFOAM's nut (epsilon 6.2e-03, U 2.5e-04),
+  where the CUDA arm is within 1e-11. The cause hasn't been found yet.
 - **Not bit-identical to OpenFOAM.** The GPU sums in a different order from OpenFOAM, so agreement bottoms out at
   1e-10 to 1e-13 (relative) rather than at zero.
 - **pimpleFoam is not yet bit-reproducible run to run.** Two runs of pitzDaily with a pressure reference differ by
