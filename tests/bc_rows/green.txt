@@ -307,6 +307,7 @@ pimpleFoam/SpalartAllmarasDDES-shieldingBare	job 7477890 on 19150d7c: gate 2.008
 pimpleFoam/SpalartAllmarasDDES-shieldingLiteral	job 7506416 on 333e4f19: gate 2.063e-12 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Lookup:shielding enumeration bogus is not in enumeration"
 pimpleFoam/SpalartAllmarasDDES-usefP2Switch	job 7477890 on 19150d7c: gate 2.008e-12 (p internal), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
 pimpleFoam/SpalartAllmarasIDDES-shieldingUnread	job 7506416 on 333e4f19: gate 5.087e-12 (p internal) (worst of 3 arms)
+pimpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
 pimpleFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.064e-11 (p internal) (worst of 2 arms), restart 1.050e-11
 pimpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 1.461e-10 (p internal), restart 1.457e-10
@@ -373,6 +374,7 @@ pimpleFoam/cyclic	job 6737824 on b3bbe180: gate 4.194e-12 (p internal)
 pimpleFoam/cyclicACMI	job 6737824 on b3bbe180: gate 1.909e-10 (p internal)
 pimpleFoam/cyclicAMI	job 6737824 on b3bbe180: gate 2.792e-11 (p internal)
 pimpleFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 2.486e-11 (p ami_b); 15 refusal arms, brae stops and names each key
+pimpleFoam/cyclicAMI-quotedSwitch	job 7512980 on 731ba272: 2 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/cyclicAMI-rotational	job 6898660 on 7ef0068b: gate 4.165e-11 (p internal) (worst of 3 arms), restart 4.165e-11
 pimpleFoam/cyclicAMI-switchWords	job 7477890 on 19150d7c: gate 1.947e-11 (p internal) (worst of 2 arms)
 pimpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 3.507e-11 (p internal)
@@ -390,6 +392,7 @@ pimpleFoam/epsilonWallFunction-coeffs	job 6891030 on 57187676: gate 3.831e-11 (p
 pimpleFoam/epsilonWallFunction-coeffsLowRe	job 6891030 on 57187676: gate 1.410e-11 (p internal) (worst of 2 arms)
 pimpleFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 9.712e-12 (p internal), restart 9.712e-12
 pimpleFoam/exprFixedValue	job 6740512 on c95406fe: gate 4.972e-12 (p internal), restart 3.429e-12
+pimpleFoam/exprFixedValue-debugQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/exprFixedValue-evalOnConstructSwitch	job 7477890 on 19150d7c: gate 1.594e-12 (p internal)
 pimpleFoam/exprMixed	job 6740512 on c95406fe: gate 1.617e-11 (p internal), restart 1.617e-11
 pimpleFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 1.617e-11 (p internal) (worst of 2 arms)
@@ -705,6 +708,7 @@ pimpleFoam/timeVaryingUniformFixedValue	job 6783729 on c42c7be6: gate 8.242e-12 
 pimpleFoam/totalPressure	job 6737824 on b3bbe180: gate 4.125e-12 (p internal)
 pimpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 3.626e-12 (p internal)
 pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p internal)
+pimpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 1.698e-11 (p internal) (worst of 6 arms)
 pimpleFoam/turbulenceProperties-SpalartAllmarasIDDESDelta	job 7489950 on fcb89360: 2 arms stop where OpenFOAM stops, with its message "The delta function must be set to a IDDESDelta -based model"
 pimpleFoam/turbulenceProperties-decayPattern	job 7479368 on 68bb4e42: gate 1.698e-11 (p internal)
 pimpleFoam/turbulenceProperties-desSigmaPattern	job 7479368 on 68bb4e42: gate 1.303e-11 (p internal)
@@ -1205,6 +1209,7 @@ rhoSimpleFoam/fvOptions-semiImplicitSp	job 7480482 on 2e64d298: gate 2.259e-13 (
 rhoSimpleFoam/fvOptions-temperatureZones	job 7507627 on 052c33ca: 4 stop arms
 rhoSimpleFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal) (worst of 3 arms)
 rhoSimpleFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.554e-13 (k internal) (worst of 2 arms)
+rhoSimpleFoam/fvSchemes-otherFieldLaplacian	job 7512427 on 87fe6846: gate 1.697e-13 (k internal)
 rhoSimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
 rhoSimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
 rhoSimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
@@ -1371,6 +1376,7 @@ rhoSimpleFoam/swirlInletVelocity-tableBounds	job 6892295 on 858c3670: gate 3.622
 rhoSimpleFoam/symmetry	job 6737824 on b3bbe180: gate 2.941e-12 (p internal)
 rhoSimpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 2.941e-12 (p internal)
 rhoSimpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.997e-12 (p inlet), restart 1.067e-10
+rhoSimpleFoam/thermophysicalProperties-scopedValue	job 7511769 on 66d85a2d: gate 1.554e-13 (k internal)
 rhoSimpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 2.892e-12 (p internal), restart 1.199e-11
 rhoSimpleFoam/timeVaryingMappedFixedValue-perturb	job 6891473 on 69ab7d32: gate 1.356e-13 (k internal), restart 1.387e-13
 rhoSimpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 1.463e-13 (k internal), restart 1.137e-13
@@ -1422,6 +1428,8 @@ simpleFoam/MRFZone-start	job 7486426 on 6c4bc234: gate 9.480e-11 (p internal) (w
 simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p internal)
 simpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 3.781e-11 (p internal)
 simpleFoam/SpalartAllmaras-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
+simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
+simpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 simpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 9.003e-11 (p internal), restart 9.171e-11
 simpleFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 1.903e-11 (p internal), restart 3.658e-11
 simpleFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 3.368e-11 (p internal)
@@ -1500,6 +1508,7 @@ simpleFoam/cyclic	job 6737824 on b3bbe180: gate 1.880e-10 (p internal)
 simpleFoam/cyclicACMI	job 6737824 on b3bbe180: gate 4.736e-11 (p acmi_b)
 simpleFoam/cyclicAMI	job 6737824 on b3bbe180: gate 1.117e-10 (p top)
 simpleFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 2.736e-11 (p ami_a); 15 refusal arms, brae stops and names each key
+simpleFoam/cyclicAMI-quotedSwitch	job 7512980 on 731ba272: 2 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 simpleFoam/cyclicAMI-rotational	job 6898660 on 7ef0068b: gate 9.417e-11 (p internal) (worst of 3 arms), restart 9.417e-11
 simpleFoam/cyclicAMI-switchWords	job 7477890 on 19150d7c: gate 6.794e-12 (p internal) (worst of 2 arms)
 simpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 1.463e-10 (p ami_b)
@@ -1514,6 +1523,7 @@ simpleFoam/epsilonWallFunction-coeffs	job 6891030 on 57187676: gate 1.465e-11 (p
 simpleFoam/epsilonWallFunction-coeffsLowRe	job 6891030 on 57187676: gate 1.119e-11 (p internal) (worst of 2 arms)
 simpleFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 8.229e-12 (p internal), restart 8.229e-12
 simpleFoam/exprFixedValue	job 6740512 on c95406fe: gate 2.510e-12 (p internal), restart 2.510e-12
+simpleFoam/exprFixedValue-debugQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 simpleFoam/exprFixedValue-evalOnConstructSwitch	job 7477890 on 19150d7c: gate 1.659e-12 (p internal)
 simpleFoam/exprMixed	job 6740512 on c95406fe: gate 1.346e-11 (p internal), restart 1.346e-11
 simpleFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 2.946e-12 (p internal) (worst of 2 arms)
@@ -1820,11 +1830,13 @@ simpleFoam/timeVaryingMappedFixedValue-setAverageShift	job 6891473 on 69ab7d32: 
 simpleFoam/timeVaryingMappedFixedValue_variants	job 6785876 on 1dc54735: gate 2.529e-11 (p internal) (worst of 2 arms), restart 2.529e-11
 simpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 4.293e-12 (p internal)
 simpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.009e-12 (p internal)
+simpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 7.893e-12 (p internal) (worst of 6 arms)
 simpleFoam/turbulenceProperties-coeffOrder	job 7474657 on 1b7c065c: gate 9.988e-13 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/turbulenceProperties-decayPattern	job 7479368 on 68bb4e42: gate 7.893e-12 (p internal)
 simpleFoam/turbulenceProperties-dollarMerge	job 7479368 on 68bb4e42: gate 9.988e-13 (p internal)
 simpleFoam/turbulenceProperties-reopenedBlock	job 7479368 on 68bb4e42: gate 9.988e-13 (p internal), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/turbulenceProperties-repeatOrder	job 7479368 on 68bb4e42: gate 1.481e-11 (p internal) (worst of 2 arms)
+simpleFoam/turbulenceProperties-scopedValue	job 7511769 on 66d85a2d: gate 7.893e-12 (p internal)
 simpleFoam/turbulenceProperties-switchWords	job 7361784 on 1cc4b4b3: gate 1.397e-11 (p internal) (worst of 4 arms)
 simpleFoam/turbulentDFSEMInlet	job 6788949 on 7b0709d1: gate 7.913e-12 (p internal), restart 2.658e-11
 simpleFoam/turbulentDigitalFilterInlet	job 6788949 on 7b0709d1: gate 7.933e-12 (p internal) (worst of 3 arms), restart 1.269e-11
