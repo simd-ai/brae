@@ -2954,7 +2954,8 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 keywordAdds = keywordAdds || (pass == 0 && atEntry && controlDict && keywordUnplaced);
                 // a value naming an entry by its path (`$a/b`, `${a/b}`, `${/a/b}`, `${../a}`, `$:a.b`, `$a.b`): controlDict's
                 // looked up as OpenFOAM does (primitiveEntry.C:127-139, dictionarySearch.C:89-350), fvSchemes' and fvSolution's refused
-                if ((scopedValues || (fv && !dictUnfollowedUnrefused())) && !atEntry && !inBody
+                // ...and in the plain reader a `$a/b;` keyword too, the block it names added (dictionary.C:415-444)
+                if ((scopedValues || (fv && !dictUnfollowedUnrefused())) && (!atEntry || plain) && !inBody
                     && !(controlDict && dictControlScopedValueUnread()))
                 {
                     std::size_t end = i + (brace ? 2 : 1);
@@ -3103,6 +3104,44 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             }
                             const auto l = lastWritesAt.find(full);
                             once = l != lastWritesAt.end() && l->second.second <= i;
+                        }
+                        if (atEntry)
+                        {
+                            // a keyword: the block's entries as read where it is written
+                            if (full.empty() || v == scoped.end() || !blockPaths.count(full) || !once)
+                            {
+                                throw refuse(full.empty() ? std::string("which names no entry")
+                                             : "whose entry " + full + " brae does not hold as one block written once");
+                            }
+                            const auto as = blockAs.find(full);
+                            const bool asRead = as != blockAs.end() && as->second.find('$') == std::string::npos;
+                            if (!asRead && v->second.find('$') != std::string::npos && !refsSame(v->second))
+                            {
+                                throw refuse("whose block " + full + " holds a `$` name brae did not read where that "
+                                             "block is written");
+                            }
+                            const std::string body = asRead ? as->second : v->second;
+                            int depth = 0;
+                            bool atKey = true;
+                            for (const std::string& t : pass == 0 ? tokenize(body) : std::vector<std::string>())
+                            {
+                                if (t == "{" || t == "}" || t == ";")
+                                {
+                                    depth += t == "{" ? 1 : t == "}" ? -1 : 0;
+                                    atKey = depth == 0;
+                                    continue;
+                                }
+                                if (atKey && depth == 0)
+                                {
+                                    splicedNames.insert(isQuoted(t) ? t.substr(1, t.size() - 2) : t);
+                                }
+                                atKey = false;
+                            }
+                            out += body;
+                            i = end;
+                            changed = true;
+                            lastWord.clear();
+                            continue;
                         }
                         if (full.empty() || v == scoped.end() || blockPaths.count(full) || !once)
                         {
@@ -3409,7 +3448,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                                  "value stands, in that dictionary or one above, else the environment, and "
                                                  "stops where neither holds it (primitiveEntry.C:127-167). Refused.");
                     }
-                    else if (plain && hit->find('$') != std::string::npos && !refsSame(*hit))
+                    else if (plain && hit->find('$') != std::string::npos && (readAsHeld(read) || !refsSame(*hit)))
                     {
                         // the entry holds a `$` name: OpenFOAM's is what it read where the entry is written
                         if (!readAsHeld(read))
@@ -3477,18 +3516,18 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         why = "which the file writes more than once: OpenFOAM merges the blocks it has read before the "
                               "keyword (dictionary.C:641-670), brae holds the last block written";
                     }
-                    else if (k.found && plain && hit && hit->find('$') != std::string::npos && !refsSame(*hit))
+                    else if (k.found && plain && hit && hit->find('$') != std::string::npos)
                     {
                         // the block as read where it is written, its own `$` names expanded there (primitiveEntry.C:127-167)
                         const auto as = blockAs.find(k.path);
-                        if (as == blockAs.end() || as->second.find('$') != std::string::npos)
-                        {
-                            why = "whose block holds a `$` name brae did not read where that block is written";
-                        }
-                        else
+                        if (as != blockAs.end() && as->second.find('$') == std::string::npos)
                         {
                             inForceValue = as->second;
                             hit = &inForceValue;
+                        }
+                        else if (!refsSame(*hit))
+                        {
+                            why = "whose block holds a `$` name brae did not read where that block is written";
                         }
                     }
                     if (!why.empty())
