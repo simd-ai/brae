@@ -64,8 +64,8 @@ inline CaseRefusals deriveCaseRefusals(const std::string& caseDir, const Primiti
             // declaring `limitTemperature { active false; }` had its clamp APPLIED by brae and skipped
             // by OpenFOAM -- and, the other way, an inactive unimplemented option refused a case
             // OpenFOAM runs. fvOptions::read already reads it the same way (fvOptions_cpp.cu:125-126).
-            const std::string act = o->wordOr("active", "true");
-            if (act == "false" || act == "no" || act == "off" || act == "0") continue;
+            // in every word Switch takes (Switch.C:87-137): `n`, `f` and `none` left the option on
+            if (!o->switchOr("active", true)) continue;
             if (ty == "limitTemperature")
             {
                 // OpenFOAM reads the option's coefficients from limitTemperatureCoeffs when the option has it, else from

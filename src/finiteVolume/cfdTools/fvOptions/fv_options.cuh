@@ -179,6 +179,107 @@ inline const FoamDict& coeffsOf(const FoamDict& opt, const std::string& type)
     return opt;
 }
 
+// fvOption.C:72 reads `active` as a bool, in every word Switch takes (Switch.C:87-137); an unknown word stops it
+inline bool isActive(const FoamDict& opt)
+{
+    return opt.switchOr("active", true);
+}
+
+// cellSetOption reads selectionMode with Enum::get, no default (cellSetOption.C:362): "" when the source gives none
+inline std::string selectionModeOf(const FoamDict& co, const FoamDict& opt)
+{
+    return co.wordOr("selectionMode", opt.wordOr("selectionMode", ""));
+}
+
+inline std::string noSelectionMode(const std::string& name, const std::string& type)
+{
+    return "source '" + name + "' (" + type + "): Entry 'selectionMode' not found in dictionary; OpenFOAM reads it with "
+           "no default (cellSetOption.C:362) and stops";
+}
+
+inline std::string modeNotTaken(const std::string& name, const std::string& type, const std::string& mode,
+                                const std::string& taken)
+{
+    return "source '" + name + "' (" + type + ") selects its cells by `selectionMode " + mode + "`; brae applies it on "
+           + taken + " only";
+}
+
+// selectionMode cellZone as brae reads it: the one zone `cellZone` names. OpenFOAM reads a `cellZones` list first and
+// matches its names as words, patterns or groups (cellSetOption.C:115-126, :282-297), which brae does not; a name no zone
+// of the mesh has stops it with "No matching cellZones" (:288-297). The refusal, or "" with `cells` set
+inline std::string zoneCells(const std::string& name, const std::string& type, const FoamDict& co, const FoamDict& opt,
+                             const std::map<std::string, std::vector<label>>& zones, std::vector<label>& cells)
+{
+    if (!co.wordListOr("cellZones", opt.wordListOr("cellZones", {})).empty())
+    {
+        return "source '" + name + "' (" + type + ") names its zones in a `cellZones` list, which OpenFOAM reads before "
+               "`cellZone` and matches as patterns and groups (cellSetOption.C:115-126, :282-297); brae reads one "
+               "`cellZone`";
+    }
+    const std::string zn = co.wordOr("cellZone", opt.wordOr("cellZone", ""));
+    if (zn.empty())
+    {
+        return "source '" + name + "' (" + type + "): Entry 'cellZone' not found in dictionary; OpenFOAM reads it with "
+               "no default under selectionMode cellZone (cellSetOption.C:122-123) and stops";
+    }
+    const auto it = zones.find(zn);
+    if (it == zones.end())
+    {
+        return "source '" + name + "' (" + type + "): No matching cellZones: (" + zn + "), the mesh has no such zone; "
+               "OpenFOAM stops there (cellSetOption.C:288-297)";
+    }
+    cells = it->second;
+    return "";
+}
+
+// A semi-implicit source's field entries: OpenFOAM takes `<field> (Su Sp)` or a dictionary of `explicit`/`implicit`
+// Function1s (SemiImplicitSource.C:91-180); brae reads the tuple alone, four numbers for the vector source's U
+inline std::string semiFieldsNotTaken(const std::string& name, const std::string& type, const FoamDict& inj)
+{
+    if (!inj.subs.empty())
+    {
+        const std::string& f = inj.subs.front().first;
+        return "source '" + name + "' (" + type + ") writes its entry for " + f + " as a dictionary (explicit and "
+               "implicit Function1s, SemiImplicitSource.C:91-166); brae reads the `" + f + " (Su Sp)` tuple form only";
+    }
+    if (type == "vectorSemiImplicitSource" && inj.found("U") && inj.scalarListOr("U", {}).size() != 4)
+    {
+        return "source '" + name + "' (" + type + ") gives " + std::to_string(inj.scalarListOr("U", {}).size())
+               + " numbers for U; brae reads the `U ((Sx Sy Sz) Sp)` tuple form only";
+    }
+    return "";
+}
+
+// what of a semi-implicit source a dictionary alone tells: its field entries and its selection's mode
+inline std::string semiDictNotTaken(const std::string& name, const std::string& type, const FoamDict& co,
+                                    const FoamDict& opt)
+{
+    const std::string sm = selectionModeOf(co, opt);
+    if (sm.empty())
+    {
+        return noSelectionMode(name, type);
+    }
+    if (sm != "all" && sm != "cellZone")
+    {
+        return modeNotTaken(name, type, sm, "`all` and a `cellZone`");
+    }
+    if (sm == "cellZone" && !co.wordListOr("cellZones", opt.wordListOr("cellZones", {})).empty())
+    {
+        std::vector<label> none;
+        return zoneCells(name, type, co, opt, {}, none);
+    }
+    for (const char* key : {"injectionRateSuSp", "sources"})
+    {
+        const FoamDict* inj = co.subDict(key);
+        if (!inj) inj = opt.subDict(key);
+        if (inj)
+        {
+            return semiFieldsNotTaken(name, type, *inj);
+        }
+    }
+    return "";
+}
+
 } // namespace fvoptions_detail
 
 // Read fvOptions for a case. `zones` = cellZone name -> cells (readCellZones). `V` = cell volumes. Absent file -> empty.
@@ -212,8 +313,7 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
     {
         const FoamDict& opt = s.second;
         const std::string type = opt.wordOr("type", "");
-        const std::string act  = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;
+        if (!fvoptions_detail::isActive(opt)) continue;
         static const char* supported[] = {
             "vectorSemiImplicitSource", "explicitPorositySource", "meanVelocityForce", "limitVelocity",
             "actuationDiskSource", "rotorDisk", "rotorDiskSource", "velocityDampingConstraint",
@@ -232,6 +332,11 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             pf.unsupported.push_back(
                 "source '" + s.first + "' (" + type + ") has neither a `sources` nor an "
                 "`injectionRateSuSp` sub-dictionary, so brae found nothing to apply");
+        else if (type == "vectorSemiImplicitSource")
+        {
+            const std::string why = fvoptions_detail::semiDictNotTaken(s.first, type, co, opt);
+            if (!why.empty()) pf.unsupported.push_back(why);
+        }
         const scalar ts = opt.scalarOr("timeStart", -1e300);
         if (ts > -1e299 && ts >= scalar(0))
             pf.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
@@ -291,8 +396,7 @@ inline FvOptionsData readFvOptions(
         const bool isLimT = (type == "limitTemperature");
         const bool isFixT = (type == "fixedTemperatureConstraint");
         const bool isFixS = (type == "scalarFixedValueConstraint");
-        const std::string act = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;   // inactive -> skip (OF)
+        if (!fvoptions_detail::isActive(opt)) continue;   // inactive -> skip (OF)
         {   // the time window, if this source sets one (-1e300 sentinel = the key is absent)
             const scalar ts = opt.scalarOr("timeStart", -1e300);
             if (ts > -1e299 && ts >= scalar(0))
@@ -424,11 +528,20 @@ inline FvOptionsData readFvOptions(
         }
         if (isFixS)   // scalarFixedValueConstraint
         {
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+            const std::string selMode = fvoptions_detail::selectionModeOf(co, opt);
+            if (selMode.empty())
+            {
+                fo.unsupported.push_back(fvoptions_detail::noSelectionMode(s.first, type));
+                continue;
+            }
             if (selMode == "cellZone")
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.fixScaCells = it->second;
+                const std::string why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, fo.fixScaCells);
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
             }
             else if (selMode == "all")
             {
@@ -474,11 +587,20 @@ inline FvOptionsData readFvOptions(
                 fo.unsupported.push_back("fixedTemperatureConstraint '" + s.first + "': needs a positive `temperature`");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+            const std::string selMode = fvoptions_detail::selectionModeOf(co, opt);
+            if (selMode.empty())
+            {
+                fo.unsupported.push_back(fvoptions_detail::noSelectionMode(s.first, type));
+                continue;
+            }
             if (selMode == "cellZone")
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.fixTCells = it->second;
+                const std::string why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, fo.fixTCells);
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
             }
             else if (selMode == "all")
             {
@@ -507,11 +629,22 @@ inline FvOptionsData readFvOptions(
                 fo.unsupported.push_back("limitTemperature '" + s.first + "': needs max > min");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+            // an empty limTCells is every cell to the drivers, so a zone not found was the whole mesh
+            const std::string selMode = fvoptions_detail::selectionModeOf(co, opt);
+            if (selMode.empty())
+            {
+                fo.unsupported.push_back(fvoptions_detail::noSelectionMode(s.first, type));
+                continue;
+            }
             if (selMode == "cellZone")
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.limTCells = it->second;
+                const std::string why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, fo.limTCells);
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
+                if (fo.limTCells.empty()) continue;   // a zone with no cells limits none, as OpenFOAM's
             }
             else if (selMode != "all")
             {
@@ -529,11 +662,28 @@ inline FvOptionsData readFvOptions(
         {
             fo.limUMax = co.scalarOr("max", opt.scalarOr("max", 0.0));
             if (fo.limUMax <= 0) continue;
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+            // an empty limUCells is every cell to the drivers, so a zone not found, a cellSet or any other mode was the
+            // whole mesh
+            const std::string selMode = fvoptions_detail::selectionModeOf(co, opt);
+            if (selMode.empty())
+            {
+                fo.unsupported.push_back(fvoptions_detail::noSelectionMode(s.first, type));
+                continue;
+            }
             if (selMode == "cellZone")
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.limUCells = it->second;
+                const std::string why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, fo.limUCells);
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
+                if (fo.limUCells.empty()) continue;   // a zone with no cells limits none, as OpenFOAM's
+            }
+            else if (selMode != "all")
+            {
+                fo.unsupported.push_back(fvoptions_detail::modeNotTaken(s.first, type, selMode, "`all` and a `cellZone`"));
+                continue;
             }
             fo.limUActive = true;
             ++fo.count;
@@ -653,8 +803,31 @@ inline FvOptionsData readFvOptions(
             disk.a = 1.0 - Cp/Ct;                                        // induction (sink cancels: OF scales
                                                                          // BOTH Cp and Ct by sink_)
             {
-                const auto it = zones.find(selZoneName(co, opt));
-                if (it != zones.end()) disk.diskCells = it->second;
+                // a zone not found, `all` or another mode found no cells, and the disk was dropped
+                const std::string sm = fvoptions_detail::selectionModeOf(co, opt);
+                std::string why;
+                if (sm.empty())
+                {
+                    why = fvoptions_detail::noSelectionMode(s.first, type);
+                }
+                else if (sm == "cellZone")
+                {
+                    why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, disk.diskCells);
+                }
+                else if (sm == "cellSet")
+                {
+                    const auto it = zones.find(selZoneName(co, opt));
+                    if (it != zones.end()) disk.diskCells = it->second;
+                }
+                else
+                {
+                    why = fvoptions_detail::modeNotTaken(s.first, type, sm, "a `cellZone` and a `cellSet`");
+                }
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
             }
             if (disk.diskCells.empty()) continue;
             // monitor cells: POINTS -> findCell(upstreamPoint) (closest cell centre); cellSet/cellZone -> named zone.
@@ -686,7 +859,12 @@ inline FvOptionsData readFvOptions(
                 const auto it = zones.find(co.wordOr("cellSet", co.wordOr("cellZone", "")));
                 if (it != zones.end()) disk.monitorCells = it->second;
             }
-            if (disk.monitorCells.empty()) continue;
+            if (disk.monitorCells.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (actuationDiskSource): brae found no monitor cell for "
+                                         "monitorMethod " + mm + " (an upstreamPoint, or the named set or zone)");
+                continue;
+            }
             fo.adDisks.push_back(std::move(disk));   // every turbine, not just the first
             fo.adActive = true;
             ++fo.count;
@@ -749,10 +927,38 @@ inline FvOptionsData readFvOptions(
                 }
             }
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone","")));
-                if (it != zones.end()) rp.cells = it->second;
+                // it read `cellZone` whatever the mode: a cellSet, `all` or a zone not found found no cells and dropped it
+                const std::string sm = fvoptions_detail::selectionModeOf(co, opt);
+                std::string why;
+                if (sm.empty())
+                {
+                    why = fvoptions_detail::noSelectionMode(s.first, type);
+                }
+                else if (sm == "cellZone")
+                {
+                    why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, rp.cells);
+                }
+                else if (sm == "cellSet")
+                {
+                    const auto it = zones.find(selZoneName(co, opt));
+                    if (it != zones.end()) rp.cells = it->second;
+                }
+                else
+                {
+                    why = fvoptions_detail::modeNotTaken(s.first, type, sm, "a `cellZone` and a `cellSet`");
+                }
+                if (why.empty() && (rp.bladeR.empty() || rp.pAlpha.empty()))
+                {
+                    why = "source '" + s.first + "' (" + type + "): brae read no " + (rp.bladeR.empty() ? "blade" : "profile")
+                        + " data, which OpenFOAM reads with no default";
+                }
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
             }
-            if (rp.cells.empty() || rp.bladeR.empty() || rp.pAlpha.empty()) continue;
+            if (rp.cells.empty()) continue;
             if (rp.active) fo.unsupported.push_back("source '" + s.first + "': a 2nd rotorDisk -- brae keeps only one");
             rp.active = true;
             ++fo.count;
@@ -761,6 +967,46 @@ inline FvOptionsData readFvOptions(
 
         if (isPor)   // explicitPorositySource (DarcyForchheimer)
         {
+            // the zone: porosityModel's, the selection's zone name or, where that is empty (`all`), the coefficients'
+            // `cellZone` (explicitPorositySource.C:62, porosityModel.C:102-120). This read `cellZone` whatever the mode, and
+            // a zone not found, a missing selectionMode or a cellSet dropped the source
+            {
+                const std::string sm = fvoptions_detail::selectionModeOf(co, opt);
+                std::string why;
+                std::vector<label> pc;
+                const std::string zn = co.wordOr("cellZone", "");
+                if (sm.empty())
+                {
+                    why = fvoptions_detail::noSelectionMode(s.first, type);
+                }
+                else if (sm == "cellZone" && !co.wordListOr("cellZones", {}).empty())
+                {
+                    why = fvoptions_detail::zoneCells(s.first, type, co, co, zones, pc);
+                }
+                else if (sm == "cellZone" || sm == "all")
+                {
+                    if (zn.empty())
+                    {
+                        why = "source '" + s.first + "' (" + type + "): Entry 'cellZone' not found in dictionary; "
+                              "OpenFOAM reads it with no default (cellSetOption.C:122-123, porosityModel.C:102-106) and stops";
+                    }
+                    else if (zones.find(zn) == zones.end())
+                    {
+                        why = "source '" + s.first + "' (" + type + "): " + (sm == "all" ? "Cannot find porous cellZone "
+                              + zn : "No matching cellZones: (" + zn + ")") + ", the mesh has no such zone; OpenFOAM "
+                              "stops there (" + (sm == "all" ? "porosityModel.C:108-120" : "cellSetOption.C:288-297") + ")";
+                    }
+                }
+                else
+                {
+                    why = fvoptions_detail::modeNotTaken(s.first, type, sm, "`all` and a `cellZone`");
+                }
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back(why);
+                    continue;
+                }
+            }
             const std::string pm = co.wordOr("type", "");
             if (pm != "DarcyForchheimer" && pm != "fixedCoeff")   // powerLaw would silently apply ZERO resistance
             {
@@ -841,14 +1087,21 @@ inline FvOptionsData readFvOptions(
             continue;
         }
 
-        // selection: all cells, or a named cellZone.
-        const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+        // selection: all cells, or a named cellZone. Any other selection, a missing selectionMode or a zone the mesh does
+        // not have found no cells, and the source was dropped
+        const std::string selMode = fvoptions_detail::selectionModeOf(co, opt);
         std::vector<label> cells;
-        if (selMode == "cellZone")
         {
-            const std::string zn = co.wordOr("cellZone", opt.wordOr("cellZone", ""));
-            const auto it = zones.find(zn);
-            if (it != zones.end()) cells = it->second;
+            std::string why = fvoptions_detail::semiDictNotTaken(s.first, type, co, opt);
+            if (why.empty() && selMode == "cellZone")
+            {
+                why = fvoptions_detail::zoneCells(s.first, type, co, opt, zones, cells);
+            }
+            if (!why.empty())
+            {
+                fo.unsupported.push_back(why);
+                continue;
+            }
         }
         if (cells.empty() && selMode == "all")
         {
