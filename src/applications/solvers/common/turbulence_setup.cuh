@@ -760,7 +760,7 @@ inline void readTurbulenceModel(
                     std::printf("  LES delta vanDriest around %s: kappa=%.4g Aplus=%.4g Cdelta=%.4g calcInterval=%d\n",
                                 geo.c_str(), ctl.vdKappa, ctl.vdAplus, ctl.vdCdelta, ctl.vdCalcInterval);
                 }
-                else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // IDDES computes its own (maxDeltaxyz-based) length scale internally
+                else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // the IDDES models take IDDESDelta alone (below)
                     // Refused, not substituted: the filter width IS the model on an LES, and this used to
                     // print a warning and run cubeRootVol under the case's own `delta` (item 16e).
                     throw std::runtime_error("brae: LES delta '" + delta + "' is not ported (cubeRootVol, "
@@ -866,6 +866,9 @@ inline void readTurbulenceModel(
                     }
                     if (saIddes)
                     {
+                        if (delta != "IDDESDelta")   // SpalartAllmarasIDDES.C:43-47, from its constructor (:211)
+                            throw std::runtime_error("brae: SpalartAllmarasIDDES with `delta " + delta + "`: The delta function must "
+                                                     "be set to a IDDESDelta -based model, as OpenFOAM stops (SpalartAllmarasIDDES.C:43-47)");
                         // SpalartAllmarasIDDES's own five (SpalartAllmarasIDDES.C:165-209; defaults 8, 3, 3.55,
                         // 1.63, true -- SpalartAllmarasCoeffs carries them).
                         // BRAE_CONTROL_SA_IDDES_SST_DEFAULTS=1 starts from 20 / 5 / 1.87, kOmegaSSTIDDES's, which

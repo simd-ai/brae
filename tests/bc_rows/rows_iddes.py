@@ -20,6 +20,10 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
                   kOmegaSSTBase's limit (kOmegaSSTBase.C:183-196), which the DES family does not apply (kOmegaSSTDES.C:154-163,
                   kOmegaSSTDDES.C:124-133). Wrong: CDESkom 0.78 and CDESkeps 0.61, so the premise shows the DES length acts
 
+  turbulenceProperties-SpalartAllmarasIDDESDelta
+      deltaCubeRootVol, deltaMaxDeltaxyz  SpalartAllmarasIDDES under `delta cubeRootVol` and `delta maxDeltaxyz`, on which
+                  OpenFOAM stops (SpalartAllmarasIDDES.C:43-47, from its constructor at :211); brae stops with its message
+
 CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
 from the omega before its solve. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the limit under the DES family too. rows.py
 reads TYPES here (unit_types).
@@ -101,7 +105,34 @@ def b_des_gbynu(fx, base):
             for name, m in (('DES', 'kOmegaSSTDES'), ('DDES', 'kOmegaSSTDDES'))]
 
 
+def sa_iddes(delta):
+    """turbulenceProperties: SpalartAllmarasIDDES under LES on the given delta"""
+    body = 'LESModel SpalartAllmarasIDDES; turbulence on; printCoeffs off; delta %s;' % delta
+    return fixtures.header('dictionary', 'turbulenceProperties') + 'simulationType LES;\nLES { %s }\n' % body
+
+
+def nu_tilda():
+    """nuTilda, which SpalartAllmarasDES reads MUST_READ before the delta is checked"""
+    return dict(cls='volScalarField', dims='[0 2 -1 0 0 0 0]', internal='uniform 1e-4', patches={
+        'inlet': 'type fixedValue; value uniform 1e-4;', 'outlet': 'type zeroGradient;',
+        'top': 'type fixedValue; value uniform 0;', 'bottom': 'type fixedValue; value uniform 0;',
+        'frontAndBack': 'type empty;'})
+
+
+def b_sa_iddes_delta(fx, base):
+    """SpalartAllmarasIDDES on a delta that is not IDDESDelta, where OpenFOAM stops"""
+    arms = []
+    for name, delta in (('deltaCubeRootVol', 'cubeRootVol'), ('deltaMaxDeltaxyz', 'maxDeltaxyz')):
+        s = rows.arm(name, 'nuTilda', None, [], [])
+        s['constant'] = {'turbulenceProperties': sa_iddes(delta)}
+        s['stop'] = (r'The delta function must be set to a IDDESDelta -based model',
+                     'SpalartAllmarasIDDES under delta %s' % delta)
+        arms.append(s)
+    return arms, {'fields': {'nuTilda': nu_tilda()}}
+
+
 TYPES = {
     'turbulenceProperties-kOmegaSSTIDDESCoeffs': ('ras', b_iddes, 'pimpleFoam', False),
     'turbulenceProperties-kOmegaSSTDESGbyNu': ('ras', b_des_gbynu, 'pimpleFoam', False),
+    'turbulenceProperties-SpalartAllmarasIDDESDelta': ('ras', b_sa_iddes_delta, 'pimpleFoam', False),
 }
