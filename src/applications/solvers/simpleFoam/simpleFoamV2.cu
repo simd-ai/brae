@@ -1074,6 +1074,28 @@ int runSimpleFoamV2(const std::string& caseDir)
                         "` is not in constant/polyMesh/cellZones.");
                 mrfZones.push_back(cpu::MRF::buildZone(sp, it->second, m, fvp));
             }
+            // set here once, where OpenFOAM forces it before each UEqn (MRFZone.C:499-526, UEqn.H:3): held only by a
+            // fixedValue or noSlip, so an included face on any other condition is refused
+            {
+                const FieldData<vector> UFd = readField<vector>(caseDir + "/" + startTime + "/U");
+                std::vector<std::string> uTypes(fvp.size());
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const PatchFieldData<vector>* d = findPatchEntry(UFd.boundary, fvp[pi]);
+                    if (d)
+                    {
+                        uTypes[pi] = d->fileType.empty() ? d->type : d->fileType;
+                    }
+                }
+                const std::string unheld = cpu::MRF::unheldFrameVelocity(mrfZones, fvp, uTypes);
+                if (!unheld.empty())
+                {
+                    throw std::runtime_error("simpleFoam v2 MRF: " + unheld + ". OpenFOAM sets the frame velocity on every "
+                                             "included face before each UEqn, whatever its condition (MRFZone.C:499-526, "
+                                             "UEqn.H:3); this path sets it once, which holds on a fixedValue or noSlip "
+                                             "patch only. Refused.");
+                }
+            }
             cpu::MRF::correctBoundaryVelocity(f.U, mrfZones, fvp);
             for (const cpu::MRF::Zone& z : mrfZones)
             {

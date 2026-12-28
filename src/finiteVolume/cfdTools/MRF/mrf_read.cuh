@@ -102,8 +102,8 @@ inline MRFConfig readMRFProperties(const std::string& constantDir)
     for (const auto& s : d.subs)
     {
         const FoamDict& mrf = s.second;
-        const std::string act = mrf.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;
+        // a Switch (MRFZone.C:553), so `active y;` and `active t;` rotate too
+        if (!mrf.switchOr("active", true)) continue;
         c.active = true;
         c.cellZone = mrf.wordOr("cellZone", "");
         c.omega = mrf.scalarOr("omega", 0.0);
@@ -115,8 +115,7 @@ inline MRFConfig readMRFProperties(const std::string& constantDir)
     std::vector<std::string> active;
     for (const auto& s : d.subs)
     {
-        const std::string act = s.second.wordOr("active", "yes");
-        if (act == "yes" || act == "true" || act == "on" || act == "1")
+        if (s.second.switchOr("active", true))
         {
             active.push_back(s.first);
         }

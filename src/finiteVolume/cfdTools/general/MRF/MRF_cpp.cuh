@@ -99,6 +99,13 @@ void correctBoundaryVelocity(
     const std::vector<Zone>&    zones,
     const std::vector<FvPatch>& patches);
 
+// The first included patch whose U condition (uTypes, per patch) does not hold the frame velocity from one UEqn to
+// the next, described for a refusal; empty when every included face is on a fixedValue or noSlip patch.
+std::string unheldFrameVelocity(
+    const std::vector<Zone>&        zones,
+    const std::vector<FvPatch>&     patches,
+    const std::vector<std::string>& uTypes);
+
 // MRFZoneList::DDt, as UEqn.H adds it: source -= V*(Omega x U) on the zone cells.
 void addCoriolis(
     const std::vector<Zone>&    zones,
