@@ -16,13 +16,14 @@
 # all round but the inlet and the outlet; nu 1e-4, U 10 at the inlet. Each model starts from OpenFOAM's own steady RANS
 # (simpleFoam, 50 iterations: kOmegaSST for the kOmegaSST family, SpalartAllmaras for the SpalartAllmaras family), then
 # pimpleFoam, backward, 2 x 2, 5 steps of 1e-4, written every step at 17 digits, every solve tight (p 1e-14, the rest 1e-13,
-# relTol 0). delta cubeRootVol.
-#   SDD kOmegaSSTDDES   SDE kOmegaSSTDES   ADD SpalartAllmarasDDES   ADE SpalartAllmarasDES
+# relTol 0). delta cubeRootVol, deltaCoeff 1; IDDESDelta for SDI and SIK.
+#   SDD kOmegaSSTDDES   SDE kOmegaSSTDES   ADD SpalartAllmarasDDES   ADE SpalartAllmarasDES   SDI kOmegaSSTIDDES (IDDESDelta)
 # PREMISE, asserted from OpenFOAM's own runs: each DES model's fields differ from its RAS model's (the limiter acts), and each
 # DDES from its DES (the shielding acts).
 #
 #   SDK SDD with kOmegaSSTDDESCoeffs { CDESkom 0.9; CDESkeps 0.5; Cd1 15; kappa 0.38; } (the omega wall function keeps the wall
 #       patch's kappa 0.41: OpenFOAM's takes the patch's own, omegaWallFunctionFvPatchScalarField.C:191-193)
+#   SIK SDI with kOmegaSSTIDDESCoeffs { CDESkom 0.9; CDESkeps 0.5; kappa 0.38; Cdt1 15; Cdt2 2.5; Cl 4; Ct 2.2; }
 #   SRA kOmegaSST, ARA SpalartAllmaras: the RAS closures on the same starts (ARA's nutUSpaldingWallFunction walls show the wall
 #       nut held across the two outer correctors, as OpenFOAM holds nut's patch values until correctNut)
 #   SRP SRA with simpleFoam's phi at iteration 50 carried over, which is not flux(U). On backward's first step OpenFOAM applies
@@ -35,6 +36,8 @@
 #   BRAE_CONTROL_DES_F2_SHIELDING=1        SDD: max(lRAS/(CDES delta) (1 - F2), 1) from the omega before its solve
 #   BRAE_CONTROL_DES_AS_DDES=1             SDE and ADE: plain DES with DDES's delay function
 #   BRAE_CONTROL_SST_DES_OLD_COEFFS=1      SDK: CDES1/CDES2 at 0.78/0.61, the dictionary's kappa on the walls
+#   BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1    SDI and SIK: CDES1/CDES2, Cdt1/Cl/Ct only, the length scale before the omega solve,
+#                                          kOmegaSSTBase's GbyNu limit
 #   BRAE_CONTROL_NUT_BOUNDARY_ONE_USE=1    ARA: the wall nut evaluated again at the second outer corrector
 #   BRAE_CONTROL_BACKWARD_FIRST_NO_DDTCORR=1  SRP: no fvc::ddtCorr on backward's first step
 # PREMISE for SRP: OpenFOAM from the start with the phi file differs from OpenFOAM without it (SRA) at step 1.
@@ -46,6 +49,8 @@
 #   against SDD 8.4e-03. 42 s.
 #   SRP (job 5861987): develop 5b2b4144 1.17 (p internal at step 1; phi 4.4e-02), after 2.2e-13 (phi 1.9e-15); the other arms'
 #   numbers unchanged to the digit. Control 1.17, premise 5.7e-01 (p at step 1).
+#   SDI, SIK: develop 881041ee 5.1e-04, 5.8e-03 (k internal at step 5), after (18f740c4) 3.6e-13, 2.9e-13 (p; phi 2.4e-15).
+#   Control 5.1e-04, 5.8e-03; premises IDDES against DDES 2.0e-02, SIK against SDI 6.1e-03.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -183,10 +188,12 @@ def transient(case, start, model, coeffs=''):
     if model in ('kOmegaSST', 'SpalartAllmaras'):
         tp = 'simulationType  RAS;\nRAS\n{\n    RASModel        %s;\n    turbulence      on;\n    printCoeffs     on;\n}\n' % model
     else:
-        tp = ('simulationType  LES;\nLES\n{\n    LESModel        %s;\n    turbulence      on;\n    printCoeffs     on;\n'
-              '    delta           cubeRootVol;\n    cubeRootVolCoeffs\n    {\n        deltaCoeff      1;\n    }\n%s}\n'
-              % (model, ('    %sCoeffs\n    {\n%s    }\n' % (model, ''.join('        %-15s %s;\n' % tuple(kv.split('='))
-                                                                       for kv in coeffs.split()))) if coeffs else ''))
+        # IDDES runs on IDDESDelta only (kOmegaSSTIDDES.C:43-47)
+        delta = ('    delta           IDDESDelta;\n' if model.endswith('IDDES') else
+                 '    delta           cubeRootVol;\n    cubeRootVolCoeffs\n    {\n        deltaCoeff      1;\n    }\n')
+        tp = ('simulationType  LES;\nLES\n{\n    LESModel        %s;\n    turbulence      on;\n    printCoeffs     on;\n%s%s}\n'
+              % (model, delta, ('    %sCoeffs\n    {\n%s    }\n' % (model, ''.join('        %-15s %s;\n' % tuple(kv.split('='))
+                                                                         for kv in coeffs.split()))) if coeffs else ''))
     write(case, 'constant/turbulenceProperties', 'dictionary', tp)
 
 
@@ -220,6 +227,8 @@ mkcase()
 # SDK's coefficients, all of them read by OpenFOAM's kOmegaSSTDDES: the DES blend, the delay function and its kappa (which the
 # omega wall function does not take)
 SDK="CDESkom=0.9 CDESkeps=0.5 Cd1=15 kappa=0.38"
+# SIK's, all of them read by OpenFOAM's kOmegaSSTIDDES (kOmegaSSTDES.C:202-228, kOmegaSSTIDDES.C:160-204)
+SIK="CDESkom=0.9 CDESkeps=0.5 kappa=0.38 Cdt1=15 Cdt2=2.5 Cl=4 Ct=2.2"
 fields() { [ "$1" = sst ] && echo "p U k omega nut" || echo "p U nuTilda nut"; }
 
 # PREMISE: OpenFOAM's DES differs from its RAS, and its DDES from its DES
@@ -268,6 +277,19 @@ judge()   # <arm> <family> <model> [coeffs]
 judge SDD sst kOmegaSSTDDES
 judge SDE sst kOmegaSSTDES
 judge SDK sst kOmegaSSTDDES "$SDK"
+# kOmegaSSTIDDES on IDDESDelta, at its defaults and with SIK's coefficients
+mkcase of-kOmegaSSTIDDES sst kOmegaSSTIDDES
+ofrun "$W/of-kOmegaSSTIDDES" pimpleFoam || { echo "FAIL: OpenFOAM kOmegaSSTIDDES"; tail -5 "$W/of-kOmegaSSTIDDES/log"; exit 1; }
+d=$(python3 "$CMP" "$W/of-kOmegaSSTDDES" "$W/of-kOmegaSSTIDDES" "$LAST" $(fields sst) | awk '/^MAX/{print $2, $4, $5}')
+python3 -c "import sys; sys.exit(0 if float('${d%% *}') > float('$PREMISE') else 1)" \
+    && say "premise: OpenFOAM kOmegaSSTIDDES differs from OpenFOAM kOmegaSSTDDES at $LAST ($d)" PASS \
+    || say "premise: OpenFOAM kOmegaSSTIDDES differs from OpenFOAM kOmegaSSTDDES at $LAST ($d)" FAIL
+judge SDI sst kOmegaSSTIDDES
+judge SIK sst kOmegaSSTIDDES "$SIK"
+d=$(python3 "$CMP" "$W/SDI-of" "$W/SIK-of" "$LAST" $(fields sst) | awk '/^MAX/{print $2, $4, $5}')
+python3 -c "import sys; sys.exit(0 if float('${d%% *}') > float('$PREMISE') else 1)" \
+    && say "premise: OpenFOAM kOmegaSSTIDDES with SIK's coefficients differs from its defaults at $LAST ($d)" PASS \
+    || say "premise: OpenFOAM kOmegaSSTIDDES with SIK's coefficients differs from its defaults at $LAST ($d)" FAIL
 d=$(python3 "$CMP" "$W/SDD-of" "$W/SDK-of" "$LAST" $(fields sst) | awk '/^MAX/{print $2, $4, $5}')
 python3 -c "import sys; sys.exit(0 if float('${d%% *}') > float('$PREMISE') else 1)" \
     && say "premise: OpenFOAM kOmegaSSTDDES with SDK's coefficients differs from its defaults at $LAST ($d)" PASS \
@@ -301,6 +323,8 @@ control BRAE_CONTROL_DES_F2_SHIELDING=1 SDD sst kOmegaSSTDDES "$LAST" k internal
 control BRAE_CONTROL_DES_AS_DDES=1 SDE sst kOmegaSSTDES "$LAST" k internal
 control BRAE_CONTROL_DES_AS_DDES=1 ADE sa SpalartAllmarasDES "$LAST" nut internal
 control BRAE_CONTROL_SST_DES_OLD_COEFFS=1 SDK sst kOmegaSSTDDES "$LAST" k internal "$SDK"
+control BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1 SDI sst kOmegaSSTIDDES "$LAST" k internal
+control BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1 SIK sst kOmegaSSTIDDES "$LAST" k internal "$SIK"
 control BRAE_CONTROL_NUT_BOUNDARY_ONE_USE=1 ARA sa SpalartAllmaras 0.0001 nut walls
 KEEP_PHI=1 control BRAE_CONTROL_BACKWARD_FIRST_NO_DDTCORR=1 SRP sst kOmegaSST 0.0001 p internal
 

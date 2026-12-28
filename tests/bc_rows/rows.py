@@ -917,6 +917,40 @@ def case_solver():
     return out
 
 
+# An opt-in driver a green row's gate also runs under, registered beside the row (tests/cmake/bc_rows.cmake): the
+# variable, set to 1 for brae, and the test name's suffix
+UNDER_VARS = {'BRAE_SIMPLEFOAM_V2': 'v2'}
+
+
+def under():
+    """every unit's UNDER (rows_<unit>.py: row -> (variable, why)), checked: a known row, one of UNDER_VARS, a reason,
+    and no row whose id the variant's test name would take"""
+    import glob
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    for path in sorted(glob.glob(os.path.join(here, 'rows_*.py'))):
+        mod = importlib.import_module(os.path.splitext(os.path.basename(path))[0])
+        for rid, entry in getattr(mod, 'UNDER', {}).items():
+            if rid in out:
+                sys.exit('%s: %s already runs under %s' % (os.path.basename(path), rid, out[rid][0]))
+            out[rid] = entry
+    known = set(rows())
+    cs = case_solver()
+    for rid, (var, why) in out.items():
+        if rid not in known:
+            sys.exit('UNDER names %s, which rows.py does not have' % rid)
+        if rid in cs:
+            sys.exit('%s runs under a case solver, which its %s variant would drop' % (rid, var))
+        if var not in UNDER_VARS:
+            sys.exit('%s: %s is not one of %s' % (rid, var, ' '.join(sorted(UNDER_VARS))))
+        if not why.strip():
+            sys.exit('%s: a row run under %s says why' % (rid, var))
+        if '%s-%s' % (rid, UNDER_VARS[var]) in known:
+            sys.exit('%s: its %s variant would take the test name of the row %s-%s' % (rid, var, rid, UNDER_VARS[var]))
+    return out
+
+
 def rows():
     out = {}
     for typ, (closure, builder, solvers, restart) in unit_types().items():
@@ -982,6 +1016,10 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['--list-registered-case-solver']:
         cs = case_solver()
         print('\n'.join(r for r in registered() if r in cs))
+    elif sys.argv[1:2] == ['--list-registered-under']:
+        # `<row> <variable> <suffix>` for each green row an opt-in driver also runs
+        un = under()
+        print('\n'.join('%s %s %s' % (r, un[r][0], UNDER_VARS[un[r][0]]) for r in registered() if r in un))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:

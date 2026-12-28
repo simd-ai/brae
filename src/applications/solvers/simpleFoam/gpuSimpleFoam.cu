@@ -18,6 +18,7 @@
 #include "foam_field_writer.cuh"
 #include "forces.cuh"
 #include "mrf_read.cuh"
+#include "MRF_cpp.cuh"   // cpu::MRF: MRFZoneList as OpenFOAM reads and classifies it
 #include "fv_options.cuh"
 #include "turbulent_inlet.cuh"
 #include "solution_health.cuh"
@@ -871,9 +872,28 @@ int main(int argc, char** argv)
         startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
         startMappedFromValue<scalar>(tf.eps.boundary);
 
-        // MRF rotating zone (constant/MRFProperties + polyMesh/cellZones), if present
-        const MRFConfig mrfCfg = readMRFProperties(caseDir + "/constant");
+        // MRF as MRFZone reads and classifies it (MRFZone.C:48-193, :543-596), after createPhi.H (createFields.H:29, :45).
+        // CONTROL BRAE_CONTROL_MRF_LEGACY_FACES=1: mrf_zone.cuh's classification and mrfCorrectBoundaryVelocity instead
+        static const bool mrfLegacyFaces = std::getenv("BRAE_CONTROL_MRF_LEGACY_FACES") != nullptr;
+        MRFConfig mrfCfg;
         MRFZone mrfZone;
+        std::vector<cpu::MRF::Zone> mrfZones;
+        if (mrfLegacyFaces)
+        {
+            std::printf("CONTROL BRAE_CONTROL_MRF_LEGACY_FACES INJECTED: mrf_zone.cuh's MRF face classification\n");
+            mrfCfg = readMRFProperties(caseDir + "/constant");
+        }
+        else
+        {
+            // the set-up `brae check` runs too, so the two refuse alike
+            mrfZones = cpu::MRF::setUpSimpleFoamZones(caseDir, m, fvp, UFd.boundary);
+            for (const cpu::MRF::Zone& z : mrfZones)
+            {
+                std::printf("  MRF: cellZone %s, Omega (%.4g %.4g %.4g), origin (%.4g %.4g %.4g), %zu cells, %zu internal "
+                            "faces\n", z.cellZone.c_str(), z.Omega.x, z.Omega.y, z.Omega.z, z.origin.x, z.origin.y,
+                            z.origin.z, z.cells.size(), z.internalFaces.size());
+            }
+        }
         if (mrfCfg.active)
         {
             const auto zones = readCellZones(caseDir + "/constant/polyMesh");
@@ -986,6 +1006,7 @@ int main(int argc, char** argv)
             return 0;
         }
         if (mrfCfg.active) solver.setMRF(mrfZone, m, g, mrfCfg.nonRotatingPatches);
+        if (!mrfZones.empty()) solver.setMRFZones(mrfZones, m, g);
 
         // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled
         // once; applied each SIMPLE iteration in the momentum predictor). The snippet's time is the iteration's (the loop

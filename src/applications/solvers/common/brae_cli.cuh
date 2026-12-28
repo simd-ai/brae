@@ -23,7 +23,8 @@
 #include "start_time.cuh"
 #include "solid_body_motion.cuh"   // readMeshMotion: what pimpleFoam refuses of a dynamicMeshDict
 #include "velocity_component_laplacian.cuh"   // readVelocityComponentLaplacian: pimpleFoam's other motion solver
-#include "mrf_read.cuh"            // readMRFProperties: the zones simpleFoam rotates
+#include "mrf_read.cuh"            // readMRFProperties: pimpleFoam's refusal of an active zone
+#include "MRF_cpp.cuh"             // setUpSimpleFoamZones: simpleFoam's MRF set-up
 #include "fv_options.cuh"          // readFvOptions: what every solver here refuses of an fvOptions
 #include "patch_entry_lookup.cuh"  // findPatchEntry: the entry a patch takes, the solver's rule
 #include "pimple_controls.cuh"
@@ -296,11 +297,17 @@ inline std::vector<Capability> capabilities()
     for (const std::string& m : lesModelNames())
     {
         const bool plainDes = (m == "kOmegaSSTDES" || m == "SpalartAllmarasDES");
-        v.push_back(cap("turbulence", m, plainDes ? "approximated" : "implemented", "pimpleFoam", "1 GPU",
-                        plainDes ? "LES; runs with DDES shielding, which OpenFOAM's plain DES has not" : "LES"));
+        v.push_back(cap("turbulence", m, "implemented", "pimpleFoam", "1 GPU",
+                        plainDes ? "LES; plain DES, no DDES delay (SpalartAllmarasDES.C:137-150, kOmegaSSTDES.C:115-122)"
+                                 : "LES"));
     }
+    // which models readTurbulenceModel takes each delta under
+    const std::map<std::string, std::string> deltaUse = {
+        {"cubeRootVol", "Smagorinsky, WALE, DES and DDES; the IDDES models stop on it, as OpenFOAM's do"},
+        {"maxDeltaxyz", "DES and DDES; refused under Smagorinsky and WALE; the IDDES models stop on it, as OpenFOAM's do"},
+        {"IDDESDelta", "the IDDES models, hmax maxDeltaxyz or maxDeltaxyzCubeRoot; refused under the others"}};
     for (const std::string& d : lesDeltaNames())
-        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", "IDDES makes its own length scale"));
+        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", deltaUse.at(d)));
     v.push_back(cap("turbulence", "laminar (Stokes)", "implemented", "simpleFoam pimpleFoam rhoSimpleFoam interFoam", "1 GPU",
                     "Maxwell and generalizedNewtonian powerLaw per solver (readLaminarModel's envelope)"));
     // boundary conditions: the factory's list
@@ -916,15 +923,47 @@ inline int checkCommand(int argc, char** argv)
         });
     }
 
-    // MRF, through the reader simpleFoam calls (mrf_read.cuh): one active zone runs; a second is refused, by the solver and so
-    // here. pimpleFoam applies none, and refuses an active zone at its setup.
+    // MRF: simpleFoam's own set-up on the mesh and the start time's U, so check refuses what the solver refuses; on a case
+    // with no mesh yet, its read alone. pimpleFoam applies none, and refuses an active zone at its setup.
     if ((app == "simpleFoam" || app == "pimpleFoam") && std::filesystem::exists(caseDir + "/constant/MRFProperties"))
     {
         checkStep(r, "MRF", [&]() {
-            const MRFConfig mrf = readMRFProperties(caseDir + "/constant");
-            if (mrf.active && app == "pimpleFoam")
-                throw std::runtime_error("constant/MRFProperties has an active zone, and pimpleFoam does not apply MRF");
-            return mrf.active ? std::string("one rotating zone, cellZone ") + mrf.cellZone : std::string("no active zone");
+            if (app == "pimpleFoam")
+            {
+                if (readMRFProperties(caseDir + "/constant").active)
+                    throw std::runtime_error("constant/MRFProperties has an active zone, and pimpleFoam does not apply MRF");
+                return std::string("no active zone");
+            }
+            const std::vector<cpu::MRF::ZoneSpec> specs = cpu::MRF::readSimpleFoamZones(caseDir + "/constant");
+            if (specs.empty()) return std::string("no active zone");
+            const std::string what = "one rotating zone, cellZone " + specs.front().cellZone;
+            const std::string poly = caseDir + "/constant/polyMesh";
+            if (!std::filesystem::exists(poly + "/owner") && !std::filesystem::exists(poly + "/owner.gz"))
+                return what + "; its faces are classified once the case has a mesh";
+            PrimitiveMesh m;
+            m.read(poly);
+            m.runMappedWallsAsWalls();
+            // the patches' addressing as buildPatches gives the solver, without the geometry no check reads
+            std::vector<FvPatch> patches;
+            for (const PatchInfo& pi : m.patches())
+            {
+                FvPatch ap;
+                ap.name = pi.name;
+                ap.type = pi.type;
+                ap.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
+                ap.inGroups = pi.inGroups;
+                ap.start = pi.start;
+                ap.size = pi.size;
+                ap.faceCells.assign(m.owner().begin() + pi.start, m.owner().begin() + pi.start + pi.size);
+                patches.push_back(std::move(ap));
+            }
+            const std::string start = resolveStartTime(caseDir, controlDict).name;
+            const FieldData<vector> U = readField<vector>(caseDir + "/" + start + "/U");
+            const std::vector<cpu::MRF::Zone> zones = cpu::MRF::setUpSimpleFoamZones(caseDir, m, patches, U.boundary);
+            std::size_t moving = 0;
+            for (const auto& f : zones.front().includedFaces) moving += f.size();
+            return what + ": " + std::to_string(zones.front().cells.size()) + " cells, " + std::to_string(moving)
+                   + " boundary face(s) moving with the frame";
         });
     }
 

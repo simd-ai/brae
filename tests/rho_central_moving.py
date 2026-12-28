@@ -12,6 +12,8 @@
   rho_central_moving.py restart <from case> <time> <case>
       a restart directory: <from case>'s system, constant and its <time> directory (points, fields, cellMotionUx,
       pointMotionUx, uniform/time), controlDict startFrom startTime at <time>
+  rho_central_moving.py end <case> <time>
+      controlDict endTime <time>
 """
 import os
 import re
@@ -57,5 +59,7 @@ if __name__ == "__main__":
         setup(a[1], a[2])
     elif len(a) == 4 and a[0] == "restart":
         restart(a[1], a[2], a[3])
+    elif len(a) == 3 and a[0] == "end":
+        edit(f"{a[1]}/system/controlDict", r"^(endTime\s+)\S+;", r"\g<1>%s;" % a[2])
     else:
         raise SystemExit(__doc__)

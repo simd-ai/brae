@@ -6654,6 +6654,15 @@ void memxSays(
         // fail-proof has to be able to see. It also matches OpenFOAM when the momentum predictor is off
         // -- solve() is never called, so there are no `Solving for U` lines at all.
         for (int kk = 0; kk < 3; ++kk) res.solvedU[kk] = 0;
+        // MRF.correctBoundaryVelocity(U), UEqn.H:3: the included faces take Omega x (Cf - origin), forced
+        // (MRFZone.C:524), before anything below reads U's patches
+        if (mrfUFaces_.size())
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceScatterCells(mrfUFrame_[k], mrfUFaces_, dbU_.comp[k].refValue);
+            }
+        }
         // BRAE_MEMX_MOM_LIFE: this function's temporaries handed back at their last read
         static const bool memxLife = memx::on("BRAE_MEMX_MOM_LIFE");
         static bool memxLifeSaid = false;
@@ -8029,6 +8038,13 @@ void memxSays(
         {
             makeGradP();
         }
+        // MRF.DDt(U) is one explicit field of U as the assembly finds it (UEqn.H:8), while this loop solves each
+        // component before it assembles the next: the zones' Coriolis reads U from before the first solve
+        DeviceBuffer<scalar> mrfU[3];
+        if (!mrfZones_.empty())
+        {
+            for (int k = 0; k < 3; ++k) deviceCopy(mrfU[k], Uk_[k]);
+        }
         for (int kk = 0; kk < 3; ++kk)   // (#5 OpenMP-parallel momentum was tried + benchmarked -> 136x SLOWER, reverted)
         {
             DeviceBuffer<scalar> dIC,dBC,lIC,lBC;
@@ -8102,6 +8118,7 @@ void memxSays(
                 stageDump("stage_mom_srcx_t" + std::to_string(timeIndex_), relaxSrc[kk]);
             }
             if (mrf_.active) deviceMrfCoriolis(mrf_, dm.V, Uk_[0], Uk_[1], Uk_[2], kk, relaxSrc[kk]);   // MRF Coriolis: -V*(Omega x U)_kk on zone cells
+            if (!mrfZones_.empty()) deviceMrfCoriolisZone(mrfZones_, dm.V, mrfU[0], mrfU[1], mrfU[2], kk, relaxSrc[kk]);   // + MRF.DDt(U), UEqn.H:8
             // Explicit momentum corrections (linearUpwind deferred + non-orth laplacian) go into relaxSrc so they
             // feed BOTH the predictor solve AND H()/HbyA, OF's UEqn.H() includes them. Adding them only to the
             // predictor source leaves the corrector inconsistent and the U residual plateaus (does NOT reach 1e-6).
@@ -8194,6 +8211,11 @@ void memxSays(
             const scalar bf = (kk==0)?ctl_.bodyForce.x:(kk==1)?ctl_.bodyForce.y:ctl_.bodyForce.z;
             if (bf != 0.0) deviceAxpy(bf, dm.V, relaxSrc[kk]);   // += V*g
             if (hasFvoMom_) deviceAxpy(1.0, fvoMomSu_[kk], relaxSrc[kk]);   // == fvOptions(U): explicit momentum source Su*V
+            if (fvoMomSpLagged_.size())   // a negative Sp, explicit on the current U (fvm::SuSp)
+            {
+                deviceHadamard(fvoMomSpLaggedU_, fvoMomSpLagged_, Uk_[kk]);
+                deviceAxpy(1.0, fvoMomSpLaggedU_, relaxSrc[kk]);
+            }
             if (por_.active) deviceFvoPorositySource(por_, kk, ctl_.nu, dm.V, Uk_[0], Uk_[1], Uk_[2], relaxSrc[kk]);  // porosity anisotropic remainder
             if (mvfActive_) deviceAxpy((kk==0?mvfFlowDir_.x:kk==1?mvfFlowDir_.y:mvfFlowDir_.z)*(mvfGradP0_ + mvfDGradP_), mvfMaskV_, relaxSrc[kk]);  // meanVelocityForce body force (OF addSup: flowDir*(gradP0+dGradP)*V)
             // actuationDisk: OF adds T*diskDir DIRECTLY to eqn.source() (= eqn -= ., opposite cf's relaxSrc convention,
@@ -8521,7 +8543,7 @@ void memxSays(
         static const bool fixedFluxFrozen = std::getenv("BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN") != nullptr;
         // MRF.relative belongs inside constrainPressure (constrainPressure.C:70) and is not in the kernel: on a
         // rotating zone the relative flux at a wall does not cancel
-        if (mrf_.active)
+        if (mrf_.active || !mrfZones_.empty())
         {
             throw std::runtime_error(
                 "brae: fixedFluxPressure together with MRF needs MRF.relative inside constrainPressure "
@@ -9819,6 +9841,7 @@ void memxSays(
         if (stageDumpActive() && stageDumpFirstOnly("phiHbyA")) stageDump("stage_phiHbyA", phiHi);
         if (stageDumpActive() && stageDumpFirstOnly("phiHbyAb")) stageDump("stage_phiHbyAb", phiHb);
         if (mrf_.active) deviceMrfApplyFrameFlux(mrf_, +1.0, phiHi, phiHb);   // MRF.makeRelative(phiHbyA) before pressure
+        if (!mrfZones_.empty()) deviceMrfMakeRelative(mrfZones_, phiHi, phiHb);   // MRF.makeRelative(phiHbyA), pEqn.H:5
         // rhoSimpleFoam's constrainPressure(p, rho, U, phiHbyA, rhorAUf|rhorAtU, MRF), on the mass flux just weighted and
         // BEFORE adjustPhi and the SIMPLEC flux (pEqn.H:8-12 then :54, pcEqn.H:10-16 then :62-64), where the incompressible
         // pEqn.H calls it after both: the SIMPLEC term's snGrad(p) reads the gradient set here. MEASURED on the bc_rows
@@ -20119,6 +20142,61 @@ void memxSays(
         // MOVING MESH in transient solvers, not MRF). So there is no MRF x AMI pattern to support here.
     }
 
+    void DeviceSimpleSolver::setMRFZones(
+        const std::vector<cpu::MRF::Zone>& zones,
+        const PrimitiveMesh& m,
+        const FvGeometry& g)
+    {
+        mrfZones_.clear();
+        // the included faces' frame velocity in dbU_'s face order (coupled patches skipped); a face two zones include takes
+        // the later one's, as MRFZoneList applies them in order
+        std::map<label, vector> frame;
+        for (const cpu::MRF::Zone& z : zones)
+        {
+            mrfZones_.push_back(buildDeviceMRFZone(z, m, g, fvp_, /*skipCoupled=*/true));
+            if (!z.active)
+            {
+                continue;
+            }
+            label start = 0;
+            for (std::size_t pi = 0; pi < fvp_.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp_[pi].type))
+                {
+                    continue;
+                }
+                if (pi < z.includedFaces.size())
+                {
+                    for (label i : z.includedFaces[pi])
+                    {
+                        frame[start + i] = cross(z.Omega, fvp_[pi].Cf[i] - z.origin);
+                    }
+                    // the wall functions' G reads that wall velocity through Uw.snGrad() at the turbulence correction
+                    // (omegaWallFunctionFvPatchScalarField.C:329, epsilonWallFunctionFvPatchScalarField.C:331)
+                    if (!z.includedFaces[pi].empty() && fvp_[pi].type == "wall")
+                    {
+                        wall_.refreshUw = true;
+                    }
+                }
+                start += fvp_[pi].size;
+            }
+        }
+        std::vector<label> faces;
+        std::vector<scalar> fr[3];
+        for (const auto& e : frame)
+        {
+            faces.push_back(e.first);
+            fr[0].push_back(e.second.x);
+            fr[1].push_back(e.second.y);
+            fr[2].push_back(e.second.z);
+        }
+        mrfUFaces_.copyFrom(faces);
+        for (int k = 0; k < 3; ++k)
+        {
+            mrfUFrame_[k].copyFrom(fr[k]);
+        }
+    }
+
     void DeviceSimpleSolver::setFvOptions(const FvOptionsData& fo)
     {
         hasFvoMom_ = fo.hasMomentum;
@@ -20127,6 +20205,7 @@ void memxSays(
             for (int c = 0; c < 3; ++c)
                 fvoMomSu_[c].copyFrom(fo.momSu[c]);
             if (!fo.momSp.empty()) fvoMomSp_.copyFrom(fo.momSp);
+            if (!fo.momSpLagged.empty()) fvoMomSpLagged_.copyFrom(fo.momSpLagged);
         }
         for (const auto& s : fo.scaSu)
             fvoScaSu_[s.first].copyFrom(s.second);   // scalar (k/epsilon/...) sources

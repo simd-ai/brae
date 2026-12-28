@@ -15,8 +15,8 @@
 #     model brae does not implement (v2f); `bounded backward` on pimpleFoam; `ddt(U) backward` beside `default Euler` on
 #     pimpleFoam (its pair, `ddt(U) Euler`, is accepted); `grad(p) cellLimited leastSquares 1`, a limiter no grad(p) site
 #     applies (its pairs, `default leastSquares` and `grad(T) leastSquares`, are accepted); a PIMPLE control pimpleFoam does
-#     not read; and a
-#     directory that is no case (exit 3)
+#     not read; an MRF zone over half an inletOutlet outlet, and one with no origin (the zone with the outlet nonRotating and
+#     movingWallVelocity walls accepted); and a directory that is no case (exit 3)
 #   command words beside case directories: a case directory called run, check, solvers or capabilities still runs as that case
 #   on `brae <word>` (and brae says so), while `brae <word> -case ...` / `--json` is the command; `brae run -case D` refuses an
 #   unknown application exactly as `brae -case D` does
@@ -256,6 +256,59 @@ rc=$?
 [ $rc = 2 ] && grep -q "2 active zones (MRF_A, MRF_B)" "$WORK/ctl-mrf2.log" \
     && ok "CONTROL two active MRF zones refused by check (exit 2), as simpleFoam refuses them" \
     || bad "CONTROL mrf2" "exit $rc: $(tail -n 3 "$WORK/ctl-mrf2.log" | tr '\n' ' ')"
+
+# simpleFoam's own MRF set-up, which check runs: a zone over the cells of half the outlet, an inletOutlet there, is refused as
+# the solver refuses it, and so is a zone with no origin; the zone with the outlet nonRotating and movingWallVelocity walls runs
+mrfcase()   # <dir> <nonRotatingPatches> <origin entry> <wall U entry>
+{
+    rm -rf "$1"
+    cp -r "$steady" "$1"
+    python3 - "$1" "$2" "$3" "$4" << 'PY6'
+import re, sys
+d, nonrot, origin, wall = sys.argv[1:5]
+t = open(d + '/constant/polyMesh/owner').read()
+t = re.sub(r'//[^\n]*', '', t[t.index('}', t.index('FoamFile')) + 1:])
+m = re.search(r'(\d+)\s*\(', t)
+owner = [int(x) for x in t[m.end():t.index(')', m.end())].split()]
+o = re.search(r'outlet\s*\{[^}]*nFaces\s+(\d+);[^}]*startFace\s+(\d+);', open(d + '/constant/polyMesh/boundary').read())
+n, s0 = int(o.group(1)), int(o.group(2))
+cells = sorted(set(owner[s0:s0 + n // 2]))
+open(d + '/constant/polyMesh/cellZones', 'w').write(
+    'FoamFile { version 2.0; format ascii; class regIOobject; location "constant/polyMesh"; object cellZones; }\n'
+    '1\n(\nrotor\n{\n    type cellZone;\n    cellLabels List<label> %d\n(\n%s\n)\n;\n}\n)\n' % (len(cells), '\n'.join(map(str, cells))))
+open(d + '/constant/MRFProperties', 'w').write(
+    'FoamFile { version 2.0; format ascii; class dictionary; object MRFProperties; }\n'
+    'MRF1 { cellZone rotor; active yes; nonRotatingPatches (%s); %s axis (0 0 1); omega 10; }\n' % (nonrot, origin))
+p = d + '/0/U'
+s = open(p).read()
+s2 = re.sub(r'(outlet\s*\{)[^}]*\}', r'\1 type inletOutlet; inletValue uniform (0 0 0); value uniform (0 0 0); }', s)
+for w in ('upperWall', 'lowerWall'):
+    s2 = re.sub(r'(%s\s*\{)[^}]*\}' % w, r'\1 %s }' % wall, s2)
+assert s2 != s
+open(p, 'w').write(s2)
+PY6
+}
+mrfcase "$WORK/ctl-mrfio" "" "origin (0.29 0 0);" "type noSlip;"
+"$BIN" check -case "$WORK/ctl-mrfio" > "$WORK/ctl-mrfio.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "patch \`outlet\` has [0-9]* face(s) in the zone and U \`inletOutlet\` there" "$WORK/ctl-mrfio.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/ctl-mrfio.log" \
+    && ok "CONTROL an MRF zone over half an inletOutlet outlet refused by check (exit 2), as simpleFoam refuses it" \
+    || bad "CONTROL mrfio" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/ctl-mrfio.log" | tr '\n' ' ')"
+mrfcase "$WORK/ctl-mrforigin" "outlet" "" "type noSlip;"
+"$BIN" check -case "$WORK/ctl-mrforigin" > "$WORK/ctl-mrforigin.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "zone \`MRF1\` has no \`origin\` of three components" "$WORK/ctl-mrforigin.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/ctl-mrforigin.log" \
+    && ok "CONTROL an MRF zone with no origin refused by check (exit 2), as simpleFoam refuses it" \
+    || bad "CONTROL mrforigin" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/ctl-mrforigin.log" | tr '\n' ' ')"
+mrfcase "$WORK/arm-mrf" "outlet" "origin (0.29 0 0);" "type movingWallVelocity; value uniform (0 0 0);"
+"$BIN" check -case "$WORK/arm-mrf" > "$WORK/arm-mrf.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-mrf.log" \
+    && grep -qE "\[ok +\] MRF +one rotating zone, cellZone rotor: [0-9]+ cells" "$WORK/arm-mrf.log" \
+    && ok "the zone with the outlet nonRotating and movingWallVelocity walls accepted (exit $rc, SUPPORTED)" \
+    || bad "mrf arm" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/arm-mrf.log" | tr '\n' ' ')"
 
 # the multi-GPU mode with no multi-GPU layer installed: refused by name (`brae check -parallel` checks the execution mode the run
 # will use, brief #15)

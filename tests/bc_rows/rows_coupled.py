@@ -79,6 +79,8 @@ def b_cyclic_ami(fx, base):
     typ = 'cyclicAMI'
     if fx['fluid'] == 'twoPhase':
         e = values(base, 'ami_a', typ) + values(base, 'ami_b', typ)
+        # outlet U zeroGradient: inletOutlet here amplifies 1e-12 to 2e-4 in OpenFOAM itself
+        e += [('U', 'outlet', 'type zeroGradient;')]
         w = rows.open_patch(base, fx, 'ami_a', 'type slip;') + rows.open_patch(base, fx, 'ami_b', 'type slip;')
         arm = rows.arm('U_pair', 'U', 'ami_a', e, w)
         arm['system'] = {'blockMeshDict': ami_cut_mesh(True)}
