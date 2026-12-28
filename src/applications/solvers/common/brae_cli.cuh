@@ -941,15 +941,15 @@ inline int checkCommand(int argc, char** argv)
             std::vector<FvPatch> patches;
             for (const PatchInfo& pi : m.patches())
             {
-                FvPatch p;
-                p.name = pi.name;
-                p.type = pi.type;
-                p.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
-                p.inGroups = pi.inGroups;
-                p.start = pi.start;
-                p.size = pi.size;
-                p.faceCells.assign(m.owner().begin() + pi.start, m.owner().begin() + pi.start + pi.size);
-                patches.push_back(std::move(p));
+                FvPatch ap;
+                ap.name = pi.name;
+                ap.type = pi.type;
+                ap.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
+                ap.inGroups = pi.inGroups;
+                ap.start = pi.start;
+                ap.size = pi.size;
+                ap.faceCells.assign(m.owner().begin() + pi.start, m.owner().begin() + pi.start + pi.size);
+                patches.push_back(std::move(ap));
             }
             const std::string start = resolveStartTime(caseDir, controlDict).name;
             const FieldData<vector> U = readField<vector>(caseDir + "/" + start + "/U");

@@ -612,3 +612,11 @@ MappedSampling ms hasOffsets  # same
 MappedSampling ms distance  # same
 MappedSampling ms hasDistance  # same
 MappedSampling ms other  # same
+
+# brae check's MRF step builds the patches' addressing alone: cpu::MRF::setUpSimpleFoamZones classifies the zone's
+# faces from it and reads no patch geometry
+FvPatch ap Cf  # never read from this site's patches (see above)
+FvPatch ap nf  # same
+FvPatch ap magSf  # same
+FvPatch ap deltaCoeffs  # same
+FvPatch ap ppMin  # same
