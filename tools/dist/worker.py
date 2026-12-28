@@ -5,10 +5,10 @@
 
 DIR/queue/<id>.json is a batch: {"id", "tests": [names], "units": n, "exclusive": bool, "locks": [names]}. Each of N
 slots claims the oldest batch (an atomic rename into claimed/), runs its tests one after another and writes
-done/<id>.json; a test's JUnit file and log are in done/<id>.d/. A free slot takes the next batch at once. DIR/STOP
+done/<id>.json; the k-th test's JUnit file and log are done/<id>.d/t<k>.xml and .log. A free slot takes the next batch at once. DIR/STOP
 ends the worker when the queue is empty; DIR/heartbeat is touched every 2 s while it runs.
 
-Each test runs as `ctest -R '^<name>$'` with BRAE_TEST_NAME set, in the slot's copy of the build tree's
+Each test runs as `ctest -R '^<name>$'` (escaped for CMake) with BRAE_TEST_NAME set, in the slot's copy of the build tree's
 CTestTestfile.cmake files: the commands, properties and environment are ctest's own, only ctest's Testing/ files are
 per slot. ctest's TIMEOUT, SKIP_RETURN_CODE, WILL_FAIL and the pass and fail expressions apply as in the build tree.
 
@@ -31,7 +31,12 @@ import time
 import xml.etree.ElementTree as ET
 
 FORMAT = 'brae-dist-1'
-NAME = re.compile(r'[A-Za-z0-9_.+-]+')
+NAME = re.compile(r'[^\s/\\]+')        # a ctest test name: no whitespace and no path separator
+
+
+def ctest_regex(name):
+    """a ctest -R expression that selects exactly this name (CMake's regular expressions, not Python's)"""
+    return '^' + re.sub(r'([\^$.\[\]*+?|()\\])', r'\\\1', name) + '$'
 
 
 def sha_file(path):
@@ -145,11 +150,11 @@ def run_batch(a, slot_dir, bid, spec):
     out = os.path.join(a.dir, 'done', bid + '.d')
     os.makedirs(out, exist_ok=True)
     res = {}
-    for n in spec['tests']:
-        junit = os.path.join(out, n + '.xml')
+    for k, n in enumerate(spec['tests']):
+        junit = os.path.join(out, 't%03d.xml' % k)
         t0 = time.time()
-        with open(os.path.join(out, n + '.log'), 'wb') as f:
-            rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', '^%s$' % re.escape(n), '--no-tests=error',
+        with open(os.path.join(out, 't%03d.log' % k), 'wb') as f:
+            rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
                                  '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=dict(os.environ, BRAE_TEST_NAME=n)).returncode
         st, secs, raw = junit_case(junit, n)

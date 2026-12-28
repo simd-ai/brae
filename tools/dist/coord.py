@@ -41,7 +41,7 @@ BATCH_S = (30.0, 90.0)      # the batch size for shorter tests, shrinking to TAI
 TAIL_S = 8.0
 LOST_S = 120.0              # a machine whose heartbeat is this old has stopped
 PREFETCH = 1                # batches a machine holds beyond its slots
-NAME = re.compile(r'[A-Za-z0-9_.+-]+')
+NAME = re.compile(r'[^\s/\\]+')        # what tools/dist/worker.py can select exactly
 
 
 def now():
@@ -423,9 +423,11 @@ class Coordinator:
                              'gpu': (m.ident or {}).get('gpu'), 'arch': (m.ident or {}).get('arch')})
         done = [b for b in self.batches.values() if 'done' in b]
         slowest = max(done, key=lambda b: b.get('wall') or 0) if done else None
-        ok = (counts.get('failed', 0) == 0 and not self.duplicates and not self.unexpected and not unconfirmed
-              and all(r.get('status') in ('passed', 'skipped') for r in tests.values()))
-        doc = {'format': 'brae-dist-summary-1', 'ok': ok, 'makespan_s': round(end, 1), 'counts': counts,
+        elsewhere = set(open(a.judged_elsewhere).read().split()) if a.judged_elsewhere else set()
+        ok = (not self.duplicates and not self.unexpected and not unconfirmed
+              and all(r.get('status') in ('passed', 'skipped') or (n in elsewhere and r.get('machine'))
+                      for n, r in tests.items()))
+        doc = {'format': 'brae-dist-summary-1', 'ok': ok, 'judged_elsewhere': sorted(elsewhere), 'makespan_s': round(end, 1), 'counts': counts,
                'duplicates': self.duplicates, 'unexpected': self.unexpected, 'late': self.late,
                'unconfirmed_skips': unconfirmed, 'machines': machines, 'batches': self.batches, 'tests': tests,
                'events': self.events, 't0': self.t0}
@@ -444,7 +446,8 @@ class Coordinator:
                 statistics.median(waits), max(waits)))
         for n, r in sorted(tests.items()):
             if r.get('status') not in ('passed', 'skipped') or n in unconfirmed:
-                lines.append('  %s %s on %s %s' % (r.get('status'), n, r.get('machine'), r.get('why') or ''))
+                lines.append('  %s %s on %s %s%s' % (r.get('status'), n, r.get('machine'), r.get('why') or '',
+                                                     ' (judged by its own checker)' if n in elsewhere else ''))
         for what in ('duplicates', 'unexpected', 'late'):
             if doc[what]:
                 lines.append('%s: %s' % (what, doc[what][:10]))
@@ -461,7 +464,8 @@ class Coordinator:
             case = None
             m = next((x for x in self.machines if x.name == r.get('machine')), None)
             if m and r.get('batch'):
-                p = os.path.join(m.dir, 'done', r['batch'] + '.d', n + '.xml')
+                k = self.batches[r['batch']]['tests'].index(n)
+                p = os.path.join(m.dir, 'done', r['batch'] + '.d', 't%03d.xml' % k)
                 try:
                     for c in ET.parse(p).getroot().iter('testcase'):
                         if c.get('name') == n:
@@ -495,6 +499,8 @@ def main():
     ap.add_argument('--commit', help='refuse a machine whose checkout is another commit')
     ap.add_argument('--t0', type=float, help='the epoch the run counts from (the dispatch)')
     ap.add_argument('--deadline', type=float, help='seconds from t0 after which what has not run fails')
+    ap.add_argument('--judged-elsewhere', help='a file of test names whose ctest failure another checker judges '
+                    '(the known-red gates: tools/known_red_check.py --log); their ctest verdict does not decide the run')
     ap.add_argument('--poll', type=float, default=1.0)
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')
     a = ap.parse_args()
