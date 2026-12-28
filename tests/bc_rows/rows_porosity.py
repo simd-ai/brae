@@ -5,7 +5,9 @@ v2412. rows.py reads TYPES here.
                   anisotropic Forchheimer, fixedCoeff's alpha, beta and rhoRef, and an anisotropic alpha and beta with
                   negative components in a rotated coordinateSystem (angledDuctExplicitFixedCoeff's form). OpenFOAM takes
                   the explicit part from U as the equation was assembled (DarcyForchheimerTemplates.C:52-57); the device
-                  solver read each component after the previous one was solved. Wrong: the source dropped
+                  solver read each component after the previous one was solved. Wrong: the source dropped. Under
+                  BRAE_SIMPLEFOAM_V2 the fixedCoeff arms are refused by name (the rebuilt path ran them with no
+                  resistance)
   fvOptions-porosityDarcyForchheimer  (rhoSimpleFoam) Darcy and Forchheimer, whose Cd OpenFOAM builds from the per-cell
                   laminar mu and density (DarcyForchheimer.C:195-209); the default driver's kernel took the kinematic
                   viscosity and density 1. Refused by name. Wrong: the source dropped
@@ -16,6 +18,7 @@ import rows_semisp
 
 L = fixtures.L
 
+V2 = 'BRAE_SIMPLEFOAM_V2'
 ZONES = {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_semisp.half_zone()}}
 AXES = 'coordinateSystem { origin (0 0 0); e1 (1 0 0); e2 (0 1 0); }'
 ROTATED = 'coordinateSystem { origin (0 0 0); e1 (0.70710678 0.70710678 0); e2 (0 0 1); }'
@@ -49,7 +52,13 @@ def b_porosity(fx, base):
         forms.append(('fixedRhoRef', 'fixedCoeff', 'alpha (50 50 50); beta (0 0 0); rhoRef 1.3; ' + AXES))
     else:
         forms = darcy_forchheimer(f) + forms
-    return [gate_arm(*form) for form in forms], dict(ZONES)
+    arms = [gate_arm(*form) for form in forms]
+    if fx['app'] == 'simpleFoam':
+        for a in arms:
+            if a['name'].startswith('fixed'):
+                a['refused_under'] = (V2, r"fvOptions declares `porous` \(explicitPorositySource, fixedCoeff\): OpenFOAM "
+                                          r"adds Cd = rho\*\(alpha \+ beta\*\|U\|\) to UEqn")
+    return arms, dict(ZONES)
 
 
 def b_darcy_forchheimer_rho(fx, base):
@@ -66,4 +75,8 @@ def b_darcy_forchheimer_rho(fx, base):
 TYPES = {
     'fvOptions-porosity': ('any', b_porosity, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-porosityDarcyForchheimer': ('any', b_darcy_forchheimer_rho, 'rhoSimpleFoam', False),
+}
+
+UNDER = {
+    'simpleFoam/fvOptions-porosity': (V2, 'simpleFoamV2.cu builds its own porosity from the host reader'),
 }
