@@ -1550,6 +1550,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     std::map<std::string, std::vector<Write>> writes;
     // what each write of an entry holds once read, by its path and where it is written (fvSchemes, fvSolution)
     std::map<std::pair<std::string, std::size_t>, std::string> writeContent;
+    // the other files: each value as read where it is written, its references expanded in its own dictionary
+    // (primitiveEntry.C:127-167), the last write read so far
+    std::map<std::string, std::string> readAs;
     // the mode the last #inputMode before `at` set: merge if none, or for a name it does not know (inputMode.C:113-135)
     const auto modeAt = [](const std::string& t, std::size_t at)
     {
@@ -2464,6 +2467,11 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     writeContent[{full, entryKeyAt}] = value;
                 }
             }
+            if (!fv && pass == 0 && !entryKey.empty() && !inSpan)
+            {
+                const std::string sc = scopeOf(useScope, useScope.size());
+                readAs[sc.empty() ? entryKey : sc + '/' + entryKey] = oneLine(out.substr(entryAt));
+            }
             entryKey.clear();
         };
         for (std::size_t i = 0; i < text.size(); )
@@ -2926,7 +2934,19 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             throw refuse(full.empty() ? std::string("which names no entry")
                                          : "whose entry " + full + " brae does not hold as one value written once");
                         }
-                        out += v->second;
+                        // the entry's value as OpenFOAM holds it: its own `$` names expanded where it is written, in its
+                        // dictionary (primitiveEntry.C:127-167), not where this reference stands
+                        // CONTROL BRAE_CONTROL_DICT_PATH_VALUE_RAW=1: the value substituted as written, as before
+                        const auto as = readAs.find(full);
+                        const bool raw = dictControl("BRAE_CONTROL_DICT_PATH_VALUE_RAW", "a value named by its path is "
+                                                     "substituted as written, its `$` names read where it is used");
+                        if (v->second.find('$') != std::string::npos && !raw
+                            && (as == readAs.end() || as->second.find('$') != std::string::npos))
+                        {
+                            throw refuse("whose entry " + full + " holds a `$` name brae did not read where that entry is "
+                                         "written");
+                        }
+                        out += v->second.find('$') != std::string::npos && !raw ? as->second : v->second;
                         i = end;
                         changed = true;
                         continue;
