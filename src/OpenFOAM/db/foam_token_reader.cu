@@ -317,6 +317,13 @@ static std::string expandIncludeTag(const std::string& s, const std::string& bas
         const std::string found = resolveEtc(file);
         return found.empty() ? s : found;   // not found: the name as written, which no file holds
     }
+    if (tag.compare(0, 4, "etc:") == 0)
+    {
+        // <etc:[ugoa]+>: the user, group or other etc entry findEtcEntry picks (stringOps.C:118-123)
+        throw std::runtime_error("brae: the #include path \"" + s + "\" starts with the tag <" + tag + ">, which "
+                                 "OpenFOAM expands to its user, group or other etc directory (stringOps.C:118-123); "
+                                 "brae does not expand this tag. Refused.");
+    }
     if (tag != "case" && tag != "constant" && tag != "system")
     {
         return s;

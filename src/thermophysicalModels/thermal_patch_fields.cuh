@@ -411,6 +411,16 @@ inline std::string thermalWordOr(
     return (v && v->size() == 1) ? v->front() : def;
 }
 
+// A switch entry, or `def`: a quoted string stops OpenFOAM (Switch.C:227-246)
+inline bool thermalSwitchOr(
+    const FoamDict& e,
+    const std::string& key,
+    const std::string& def)
+{
+    const std::vector<std::string>* v = thermalEntry(e, key);
+    return FoamDict::switchAt(thermalWordOr(e, key, def), key, v && e.leafQuoted(v));
+}
+
 // A list of scalars, `(a b c)` or `n (a b c)` (ListIO.C:210-290)
 inline std::vector<scalar> thermalScalarList(
     const FoamDict& e,
@@ -682,7 +692,7 @@ inline void readThermalCoupledPatch(
         {
             try
             {
-                return ofSwitchToken(thermalWordOr(e, key, "false"), key);
+                return thermalSwitchOr(e, key, "false");
             }
             catch (const std::exception& x)
             {
@@ -764,7 +774,7 @@ inline void readThermalCoupledPatch(
     // a bool through Switch (:101): every spelling OpenFOAM takes, anything else its own "Unknown switch" stop
     try
     {
-        tp.baffleActivated = ofSwitchToken(thermalWordOr(e, "baffleActivated", "true"), "baffleActivated");
+        tp.baffleActivated = thermalSwitchOr(e, "baffleActivated", "true");
     }
     catch (const std::exception& x)
     {
