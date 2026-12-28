@@ -233,8 +233,11 @@ public:
         for (const auto& s : functions->subs)
         {
             const std::string type = s.second.wordOr("type", "");
+            // getOrDefault("enabled", true), a bool read through Switch (functionObjectList.C:1047, bool.C:53-57)
             const std::string enabled = s.second.wordOr("enabled", "true");
-            if (enabled == "false" || enabled == "no" || enabled == "off" || enabled == "n" || enabled == "f")
+            if (FoamDict::switchWordsByHand()
+                    ? (enabled == "false" || enabled == "no" || enabled == "off" || enabled == "n" || enabled == "f")
+                    : !s.second.switchOr("enabled", true))
             {
                 noticeApplied("functions/" + s.first, "enabled " + enabled + ": not constructed, as OpenFOAM does not construct it");
                 continue;
@@ -437,6 +440,16 @@ private:
 class Time
 {
 public:
+    // get<word> of writeCompression (TimeIO.C:392-398): a number is not a word, and OpenFOAM stops (wordIO.C:66-80)
+    // CONTROL BRAE_CONTROL_SWITCH_WORDS_HAND=1: not read, as before
+    static void readWriteCompression(const FoamDict& controlDict)
+    {
+        const std::vector<std::string>* v = controlDict.find("writeCompression");
+        if (FoamDict::switchWordsByHand() || !v || v->empty() || !FoamDict::notWordToken(v->front())) return;
+        throw std::runtime_error("brae: controlDict's `writeCompression " + v->front() + "` is a number. OpenFOAM reads "
+                                 "the entry as a word and stops: \"Wrong token type - expected word, found\"");
+    }
+
     // OWNING constructor: Time builds its own WriteControl and resolves startFrom, exactly as OF's
     // Time::setControls() does (Time.C:149-188 for startFrom, TimeIO.C:277 for writeControl). Neither is
     // a solver's business -- OF's simpleFoam.C/pimpleFoam.C/rhoSimpleFoam.C mention neither.
@@ -455,6 +468,7 @@ public:
          bool readFunctions = true)
       : owned_(controlDict), wc_(&owned_), nSteps_(0)
     {
+        readWriteCompression(controlDict);
         const StartTime start = resolveStartTime(caseDir, controlDict);
         startName_ = start.name;
         owned_.setStartTime(static_cast<scalar>(start.value));
@@ -538,6 +552,7 @@ public:
          const std::vector<std::string>& appliedOutside = {})
       : owned_(controlDict), wc_(wc ? wc : &owned_), nSteps_(nSteps)
     {
+        readWriteCompression(controlDict);
         startValue_ = wc_->startTime();
         endTime_ = controlDict.scalarOr("endTime", std::numeric_limits<scalar>::max());
         for (const auto& t : types) functionObjects_.registerType(t.first, t.second);

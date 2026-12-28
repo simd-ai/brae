@@ -83,8 +83,11 @@ WaveMakerPointPatchVectorField::WaveMakerPointPatchVectorField(
     waveAngle_ = dict.scalarOr("waveAngle", scalar(0));
     startTime_ = dict.scalarOr("startTime", startTime);
     rampTime_ = requiredScalar(dict, patchName, "rampTime");
+    // getOrDefault<bool> (waveMakerPointPatchVectorField.C:187), read through Switch (bool.C:53-57)
     const std::string secondOrder = dict.wordOr("secondOrder", "false");
-    secondOrder_ = (secondOrder == "true" || secondOrder == "yes" || secondOrder == "on" || secondOrder == "1");
+    secondOrder_ = FoamDict::switchWordsByHand()
+        ? (secondOrder == "true" || secondOrder == "yes" || secondOrder == "on" || secondOrder == "1")
+        : dict.switchOr("secondOrder", false);
     nPaddle_ = dict.intOr("nPaddle", 1);
     hadValue_ = dict.found("value");
 

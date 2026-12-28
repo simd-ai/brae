@@ -843,11 +843,20 @@ inline void readTurbulenceModel(
                     // ZDES2020 (Deck & Renard 2020) multiplies the standard fd by a second shielding built
                     // from grad(nuTilda).n and grad(|curl U|).n -- a different model, not a coefficient.
                     // IDDES has its own length scale and never calls fd, so the selector does not apply there.
-                    if (dc)
+                    // Every SpalartAllmarasDDES reads usefP2, whatever its shielding (SpalartAllmarasDDES.C:267-274)
+                    if (model == "SpalartAllmarasDDES" && !FoamDict::switchWordsByHand())
                     {
-                        const std::string sh = dc->wordOr("shielding", "standard");
-                        ctl.saCoeffs.Cd1 = dc->scalarOr("Cd1", ctl.saCoeffs.Cd1);
-                        ctl.saCoeffs.Cd2 = dc->scalarOr("Cd2", ctl.saCoeffs.Cd2);
+                        (void)sc->literalSwitchOr("usefP2", false);
+                    }
+                    // shielding and its coefficients come from coeffDict_ too (SpalartAllmarasDDES.C:207-274)
+                    // CONTROL BRAE_CONTROL_DDES_COEFFS_SUBDICT_ONLY=1: from the Coeffs sub-dictionary alone, as before
+                    static const bool zSubOnly = std::getenv("BRAE_CONTROL_DDES_COEFFS_SUBDICT_ONLY") != nullptr;
+                    const FoamDict* zc = zSubOnly ? dc : sc;
+                    if (zc)
+                    {
+                        const std::string sh = zc->wordOr("shielding", "standard");
+                        ctl.saCoeffs.Cd1 = zc->scalarOr("Cd1", ctl.saCoeffs.Cd1);
+                        ctl.saCoeffs.Cd2 = zc->scalarOr("Cd2", ctl.saCoeffs.Cd2);
                         if (sh == "ZDES2020")
                         {
                             if (saIddes)
@@ -856,11 +865,14 @@ inline void readTurbulenceModel(
                                     "length scale and never evaluates the DDES shielding function, so the entry "
                                     "would have no effect. Remove it or select SpalartAllmarasDDES.");
                             ctl.saCoeffs.zdes     = true;
-                            ctl.saCoeffs.Cd3      = dc->scalarOr("Cd3", ctl.saCoeffs.Cd3);
-                            ctl.saCoeffs.Cd4      = dc->scalarOr("Cd4", ctl.saCoeffs.Cd4);
-                            ctl.saCoeffs.betaZDES = dc->scalarOr("betaZDES", ctl.saCoeffs.betaZDES);
-                            const std::string fp2 = dc->wordOr("usefP2", "false");
-                            ctl.saCoeffs.usefP2   = (fp2 == "true" || fp2 == "yes" || fp2 == "on" || fp2 == "1");
+                            ctl.saCoeffs.Cd3      = zc->scalarOr("Cd3", ctl.saCoeffs.Cd3);
+                            ctl.saCoeffs.Cd4      = zc->scalarOr("Cd4", ctl.saCoeffs.Cd4);
+                            ctl.saCoeffs.betaZDES = zc->scalarOr("betaZDES", ctl.saCoeffs.betaZDES);
+                            // Switch::getOrAddToDict (SpalartAllmarasDDES.C:267-274)
+                            const std::string fp2 = zc->wordOr("usefP2", "false");
+                            ctl.saCoeffs.usefP2   = FoamDict::switchWordsByHand()
+                                ? (fp2 == "true" || fp2 == "yes" || fp2 == "on" || fp2 == "1")
+                                : zc->literalSwitchOr("usefP2", false);
                         }
                         else if (sh != "standard")
                             throw std::runtime_error(

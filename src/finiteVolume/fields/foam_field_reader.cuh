@@ -45,15 +45,7 @@ inline bool ofSwitchToken(
     const std::string& v,
     const char*        key)
 {
-    if (v == "true" || v == "yes" || v == "on" || v == "any" || v == "1" || v == "t" || v == "y")
-    {
-        return true;
-    }
-    if (v == "false" || v == "no" || v == "off" || v == "none" || v == "0" || v == "f" || v == "n")
-    {
-        return false;
-    }
-    throw std::runtime_error("Unknown switch " + v + " for entry `" + std::string(key) + "`");
+    return FoamDict::switchWord(v, key);
 }
 
 template <typename T> inline T readFoamValue(TokenStream& ts);
@@ -3714,9 +3706,11 @@ inline void readPatchEntry(
         }
         else if (key == "useImplicit")
         {
-            // an OpenFOAM Switch (Switch.C): true/false, on/off, yes/no, y/n, t/f, 1/0
+            // a bool read through Switch (fvPatchFieldBase.C:109, bool.C:53-57)
             const std::string v = ts.next();
-            p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
+            p.useImplicit = FoamDict::switchWordsByHand()
+                ? (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1")
+                : ofSwitchToken(v, "useImplicit");
             ts.expect(";");
         }
         else if (key == "inletDirection")   // the pressure-directed inlets, mandatory there
