@@ -21,13 +21,15 @@ add_test(NAME rho_central_shocktube_vs_openfoam
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_shocktube_vs_openfoam.sh)
 set_tests_properties(rho_central_shocktube_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;rhocentral" TIMEOUT 900
                      ENVIRONMENT "BRAE_RCF_BIN=$<TARGET_FILE:brae_rhoCentralFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# wedge and forwardstep: 1.5 x the slowest GB10 run, or its run at full clocks (482 s, 790 s) x 4.66, the ratio the
+# wedge gate measured on a GB10 at reduced clocks (2248 s), where that is longer
 add_test(NAME rho_central_wedge_vs_openfoam
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_wedge_vs_openfoam.sh)
-set_tests_properties(rho_central_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;rhocentral" TIMEOUT 2400
+set_tests_properties(rho_central_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;rhocentral" TIMEOUT 3600
                      ENVIRONMENT "BRAE_RCF_BIN=$<TARGET_FILE:brae_rhoCentralFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 add_test(NAME rho_central_forwardstep_vs_openfoam
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_forwardstep_vs_openfoam.sh)
-set_tests_properties(rho_central_forwardstep_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;rhocentral" TIMEOUT 2400
+set_tests_properties(rho_central_forwardstep_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;rhocentral" TIMEOUT 5700
                      ENVIRONMENT "BRAE_RCF_BIN=$<TARGET_FILE:brae_rhoCentralFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 add_test(NAME rho_central_restart_vs_openfoam
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_restart_vs_openfoam.sh)

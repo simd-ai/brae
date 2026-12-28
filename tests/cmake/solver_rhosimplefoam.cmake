@@ -1048,11 +1048,12 @@ target_link_libraries(test_rho_kepsilon_cpp PRIVATE brae_core)
 #     `corrected` -- a silent scheme substitution, and the last 5e-06.
 add_test(NAME rho_kepsilon_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_kepsilon_vs_openfoam.sh)
+# 1.5 x its run at full GB10 clocks (526 s) x 4.66, the ratio the wedge gate measured on a GB10 at reduced clocks
 set_tests_properties(rho_simple_end_to_end_vs_openfoam PROPERTIES
                      ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
                      SKIP_RETURN_CODE 77
                      DEPENDS test_rho_simple_step_cpp
-                     TIMEOUT 1800)
+                     TIMEOUT 3900)
 
 # div(phi,k)/div(phi,epsilon) `Gauss limitedLinear 1` end to end: sbMatched mutated to the scheme
 # validation/squareBend actually ships, BOTH codes run under the mutation, so the oracle converges under
@@ -1061,11 +1062,12 @@ set_tests_properties(rho_simple_end_to_end_vs_openfoam PROPERTIES
 # oracle: upwind must miss the k/epsilon bound, which is also the non-vacuity statement.
 add_test(NAME rho_turb_limitedlinear_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_turb_limitedlinear_vs_openfoam.sh)
+# 1.5 x its run at full GB10 clocks (776 s) x 4.66, as rho_simple_end_to_end
 set_tests_properties(rho_turb_limitedlinear_vs_openfoam PROPERTIES
                      ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
                      SKIP_RETURN_CODE 77
                      DEPENDS test_rho_simple_step_cpp
-                     TIMEOUT 2400)
+                     TIMEOUT 5700)
 
 # The non-orthogonal corrector loop (`while (simple.correctNonOrthogonal())`), which the _cpp driver
 # used to skip entirely -- one pressure solve whatever the case named. Compared at a matched EARLY
