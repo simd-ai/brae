@@ -47,10 +47,18 @@ FvOptionsData readOne(
     const std::string& entries,
     const std::map<std::string, std::vector<label>>& zones,
     const std::vector<scalar>& V,
-    label nC)
+    label nC,
+    const std::string& setName = "",
+    const std::string& setCells = "")
 {
     const std::string c = root + "/" + name;
-    std::system(("rm -rf " + c + " && mkdir -p " + c + "/constant").c_str());
+    std::system(("rm -rf " + c + " && mkdir -p " + c + "/constant/polyMesh/sets").c_str());
+    if (!setName.empty())
+    {
+        // a cellSet as topoSet writes it: OpenFOAM's cellSetOption reads the set's own file (cellSetOption.C:275)
+        std::ofstream st(c + "/constant/polyMesh/sets/" + setName);
+        st << "FoamFile { version 2.0; format ascii; class cellSet; object " << setName << "; }\n" << setCells << "\n";
+    }
     std::ofstream o(c + "/constant/fvOptions");
     o << "FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n"
       << "momentumSource\n{\n    type meanVelocityForce;\n" << entries << "\n}\n";
@@ -90,7 +98,7 @@ int main()
     std::map<std::string, std::vector<label>> zones;
     zones["inZone"] = {1, 2, 3};
     zones["other"] = {6};
-    zones["inSet"] = {4, 5};   // a cellSet the shared resolver has adopted under its own name
+    zones["inSet"] = {6};      // a cellZone named as the cellSet below: the set's file, not the zone, is the selection
     zones["emptyZone"] = {};
 
     taken(readOne(root, "all", "selectionMode all; fields (U); Ubar (1 0 0);", zones, V, nC), "selectionMode all", {});
@@ -98,7 +106,8 @@ int main()
           "cellZone inZone", {1, 2, 3});
     taken(readOne(root, "zones", "selectionMode cellZone; cellZones (other inZone); fields (U); Ubar (1 0 0);", zones, V, nC),
           "cellZones (other inZone): their union", {1, 2, 3, 6});
-    taken(readOne(root, "set", "selectionMode cellSet; cellSet inSet; fields (U); Ubar (1 0 0);", zones, V, nC),
+    taken(readOne(root, "set", "selectionMode cellSet; cellSet inSet; fields (U); Ubar (1 0 0);", zones, V, nC, "inSet",
+                  "2 ( 4 5 )"),
           "cellSet inSet", {4, 5});
 
     refused(readOne(root, "nozone", "selectionMode cellZone; cellZone nowhere; fields (U); Ubar (1 0 0);", zones, V, nC),

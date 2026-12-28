@@ -17,12 +17,26 @@ volumeMode to specific, found the blocks and U through patterns and beside the C
   fvOptions-diskDirZero          actuationDiskSource's diskDir (0 0 0), as a value and as a Function1 block: OpenFOAM
                                  stops, and brae must stop with its message
   fvOptions-semiSelection        the source's cells a cellSet, and a cellZones list. Wrong: no source
+  fvOptions-cellSetFile          the cellSet read from its file (cellSetOption.C:269-277): a set beside a same-named zone
+                                 of other cells (wrong: the source on the zone), a set of no cells, on which OpenFOAM
+                                 warns "No cells selected!" and runs (wrong: the source on every cell), and no set file,
+                                 where OpenFOAM stops and brae must stop with its message
+  fvOptions-selectionModeRequired  selectionMode absent, beside the Coeffs it is read from, not a mode, and absent from
+                                 a limitVelocity: OpenFOAM stops (cellSetOption.C:362, Enum.C:156-175), and brae must
+                                 stop with its message
+  fvOptions-cellZonesMatch       cellZones a wordRes, cellZone a wordRe (cellSetOption.C:115-126, :284-311): a name that
+                                 matches no zone beside one that does, a pattern in cellZones and in cellZone (wrong: no
+                                 source); a single word where the list is read, and names matching no zone: OpenFOAM
+                                 stops, and brae must stop with its message
 
 The controls: BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES=1 reads injectionRateSuSp's dictionaries with explicit/implicit
 (stops); BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT=1 defaults volumeMode to specific (runs);
 BRAE_CONTROL_FVOPTIONS_SOURCES_PATTERNS=1 lets patterns and the option dictionary answer (applies the source, or runs);
 BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1 runs a zero diskDir as (1 0 0); BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED=1
-skips a source on a cellSet or cellZones (no source).
+skips a source on a cellSet or cellZones (no source); BRAE_CONTROL_FVOPTIONS_CELLSET_AS_ZONE=1 takes a cellSet from a
+same-named cellZone and refuses an empty set; BRAE_CONTROL_FVOPTIONS_SELECTION_MODE_DEFAULT=1 defaults selectionMode to
+all (runs); BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT=1 matches cellZones by exact names, each required, and reads a word
+as a list.
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -135,7 +149,73 @@ def b_semi_selection(fx, base):
     return arms, {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
 
 
+def semi_at(fx, sel):
+    su, sp = rates(fx)
+    return options('momentum { type vectorSemiImplicitSource; %s volumeMode specific; sources { U ((%r 0 0) %r); } }'
+                   % (sel, su, sp))
+
+
+def set_topo_set():
+    """a cell set `src` over the channel's first quarter, a zone `src` made from an earlier set `src` over its first half,
+    and a set `emp` of no cell"""
+    return fixtures.header('dictionary', 'topoSetDict') + """
+actions
+(
+    { name src; type cellSet; action new; source boxToCell; box (-1e3 -1e3 -1e3) (%r 1e3 1e3); }
+    { name src; type cellZoneSet; action new; source setToCellZone; set src; }
+    { name src; type cellSet; action new; source boxToCell; box (-1e3 -1e3 -1e3) (%r 1e3 1e3); }
+    { name emp; type cellSet; action new; source boxToCell; box (1e3 -1e3 -1e3) (2e3 1e3 1e3); }
+);
+""" % (L / 2, L / 4)
+
+
+def b_cell_set_file(fx, base):
+    """the source's cellSet read from its own file, cellSet(mesh_, zoneName()) (cellSetOption.C:269-277): `src` over the
+    first quarter beside a zone `src` over the first half (wrong: the source on the zone); `emp`, no cell, on which
+    OpenFOAM warns "No cells selected!" and runs (wrong: the source on every cell); `nosuch`, no file: OpenFOAM stops"""
+    return [arm_of('setNotZone', semi_at(fx, 'selectionMode cellSet; cellSet src;'),
+                   semi_at(fx, 'selectionMode cellZone; cellZone src;')),
+            arm_of('setEmpty', semi_at(fx, 'selectionMode cellSet; cellSet emp;'), semi_at(fx, 'selectionMode all;')),
+            arm_of('setMissing', semi_at(fx, 'selectionMode cellSet; cellSet nosuch;'),
+                   stop=(r'cannot find file', 'the set is read from constant/polyMesh/sets (cellSetOption.C:275)'))], \
+        {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': set_topo_set()}}
+
+
+def b_selection_mode(fx, base):
+    """selectionMode read from coeffs_ with Enum::get, literally and with no default (cellSetOption.C:362, Enum.C:156-175):
+    absent, beside the Coeffs, not a mode, and absent from a limitVelocity: OpenFOAM stops"""
+    su, sp = rates(fx)
+    src = 'volumeMode specific; sources { U ((%r 0 0) %r); }' % (su, sp)
+    missing = (r"Entry 'selectionMode' not found in dictionary", 'selectionMode is required (cellSetOption.C:362)')
+    return [arm_of('absent', options('momentum { type vectorSemiImplicitSource; %s }' % src), stop=missing),
+            arm_of('besideCoeffs', options('momentum { type vectorSemiImplicitSource; selectionMode all; '
+                                           'vectorSemiImplicitSourceCoeffs { %s } }' % src), stop=missing),
+            arm_of('notAMode', options('momentum { type vectorSemiImplicitSource; selectionMode bogus; %s }' % src),
+                   stop=(r'Lookup:selectionMode enumeration bogus is not in enumeration',
+                         'selectionMode is one of seven modes (cellSetOption.C:46-59)')),
+            arm_of('limitVelocity', options('limitU { type limitVelocity; max 100; }'), stop=missing)]
+
+
+def b_cell_zones_match(fx, base):
+    """cellZones a wordRes, read when present and not empty, else cellZone, a wordRe; the zones any name matches taken
+    (cellSetOption.C:115-126, :284-311, ZoneMesh.C:530-640): `(halfZone noSuchZone)`, `("half.*")` and `cellZone
+    "half.*"` select halfZone (wrong: no source). `cellZones halfZone;`, a word where the list is read, and `(nothing
+    "no.*")`, matching no zone: OpenFOAM stops"""
+    at = lambda sel: semi_at(fx, 'selectionMode cellZone; ' + sel)
+    return [arm_of('nameMissing', at('cellZones (halfZone noSuchZone);'), NONE),
+            arm_of('pattern', at('cellZones ("half.*");'), NONE),
+            arm_of('zonePattern', at('cellZone "half.*";'), NONE),
+            arm_of('word', at('cellZones halfZone;'),
+                   stop=(r"incorrect first token, expected <int> or '\(', found", 'cellZones is a list (ListIO.C)')),
+            arm_of('noneMatch', at('cellZones (nothing "no.*");'),
+                   stop=(r'No matching cellZones', 'no name matches a zone (cellSetOption.C:289-300)'))], \
+        {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
+
+
 TYPES = {
+    'fvOptions-cellSetFile': ('any', b_cell_set_file, 'simpleFoam pimpleFoam', False),
+    'fvOptions-selectionModeRequired': ('any', b_selection_mode, 'simpleFoam pimpleFoam', False),
+    'fvOptions-cellZonesMatch': ('any', b_cell_zones_match, 'simpleFoam pimpleFoam', False),
     'fvOptions-semiSelection': ('any', b_semi_selection, 'simpleFoam pimpleFoam', False),
     'fvOptions-injectionRateSuSpDict': ('any', b_susp_dict, 'simpleFoam pimpleFoam', False),
     'fvOptions-volumeMode': ('any', b_volume_mode, 'simpleFoam pimpleFoam', False),
