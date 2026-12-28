@@ -10,8 +10,9 @@ the equations (deltaT 1 here: iteration k at t = k). brae's steady drivers appli
   fvOptions-diskWindow      actuationDiskSource (Froude, diskDir (1 0 0)) on the cell set `disk`, its window starting
                             and ending mid-run as above. Wrong: the disk at every iteration. Also run under
                             BRAE_SIMPLEFOAM_V2, whose loop switches the disk by its window
-  fvOptions-mvfWindow       meanVelocityForce on every cell, Ubar 1.5 times the inlet's, its window starting and ending
-                            mid-run as above; an inactive option is neither corrected nor constrained
+  fvOptions-mvfWindow       meanVelocityForce on the cell set `lower`, the channel's lower half, Ubar 1.2 times the
+                            inlet's (on every cell the mean is the inlet's, and the gradient grows without bound), its
+                            window starting and ending mid-run as above; an inactive option is neither corrected nor constrained
                             (fvOptionListTemplates.C:371-389), so its gradient holds and its Properties file is not
                             written (meanVelocityForce.C:55, :186). Wrong: the force at every iteration
 
@@ -66,11 +67,22 @@ def b_disk_window(fx, base):
     return windowed(at), {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictorder.disk_topo_set()}}
 
 
+def lower_topo_set():
+    """a cell set `lower` over the channel's lower half, across its length"""
+    return fixtures.header('dictionary', 'topoSetDict') + """
+actions
+(
+    { name lower; type cellSet; action new; source boxToCell; box (-1 -1 -1) (%r %r 1); }
+);
+""" % (fixtures.L + 1, fixtures.H / 2)
+
+
 def b_mvf_window(fx, base):
     """meanVelocityForce on for part of a steady run, by its time window. Wrong: on throughout"""
-    ubar = 1.5 * rows.u_speed(fx)
-    force = 'drive { type meanVelocityForce; selectionMode all; %s fields (U); Ubar (%r 0 0); }'
-    return windowed(lambda window: rows_fvsource.options(force % (window, ubar)))
+    ubar = 1.2 * rows.u_speed(fx)
+    force = 'drive { type meanVelocityForce; selectionMode cellSet; cellSet lower; %s fields (U); Ubar (%r 0 0); }'
+    return (windowed(lambda window: rows_fvsource.options(force % (window, ubar))),
+            {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': lower_topo_set()}})
 
 
 TYPES = {
