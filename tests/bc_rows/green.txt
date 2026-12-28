@@ -304,7 +304,9 @@ pimpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 3.929e-11 (p int
 pimpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 2.150e-11 (p internal)
 pimpleFoam/SpalartAllmaras-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
 pimpleFoam/SpalartAllmarasDDES-shieldingBare	job 7477890 on 19150d7c: gate 2.008e-12 (p internal)
+pimpleFoam/SpalartAllmarasDDES-shieldingLiteral	job 7506416 on 333e4f19: gate 2.063e-12 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Lookup:shielding enumeration bogus is not in enumeration"
 pimpleFoam/SpalartAllmarasDDES-usefP2Switch	job 7477890 on 19150d7c: gate 2.008e-12 (p internal), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
+pimpleFoam/SpalartAllmarasIDDES-shieldingUnread	job 7506416 on 333e4f19: gate 5.087e-12 (p internal) (worst of 3 arms)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
 pimpleFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.064e-11 (p internal) (worst of 2 arms), restart 1.050e-11
 pimpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 1.461e-10 (p internal), restart 1.457e-10
@@ -439,12 +441,17 @@ pimpleFoam/freestreamVelocity-UStartLimited	job 7218715 on 41e13e2a: gate 2.792e
 pimpleFoam/freestreamVelocity-UStartLimitedKEpsilon	job 7269001 on adef34e5: gate 4.665e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.360e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 7.456e-12 (p internal), restart 1.279e-11
+pimpleFoam/fvOptions-cellSetFile	job 7506416 on 333e4f19: gate 1.698e-11 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "cannot find file"
+pimpleFoam/fvOptions-cellZonesMatch	job 7506416 on 333e4f19: gate 2.310e-12 (p internal) (worst of 3 arms), 3 stop arms
+pimpleFoam/fvOptions-coeffsOnly	job 7507627 on 052c33ca: 1 stop arm
 pimpleFoam/fvOptions-function1Dicts	job 7474657 on 1b7c065c: gate 9.571e-12 (p internal) (worst of 3 arms)
 pimpleFoam/fvOptions-injectionRateSuSpDict	job 7479368 on 68bb4e42: gate 9.571e-12 (p internal) (worst of 2 arms)
+pimpleFoam/fvOptions-selectionModeRequired	job 7506416 on 333e4f19: 4 stop arms
 pimpleFoam/fvOptions-semiImplicitSp	job 7478808 on f504e415: gate 2.350e-11 (p internal) (worst of 5 arms)
 pimpleFoam/fvOptions-semiSelection	job 7479368 on 68bb4e42: gate 2.310e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvOptions-sourcesLiteral	job 7479368 on 68bb4e42: gate 1.698e-11 (p internal) (worst of 2 arms), 2 arms, brae stops with OpenFOAM's "Entry 'sources' not found in dictionary"
 pimpleFoam/fvOptions-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
+pimpleFoam/fvOptions-typeZones	job 7507627 on 052c33ca: 7 stop arms
 pimpleFoam/fvOptions-volumeMode	job 7479368 on 68bb4e42: 2 arms, brae stops with OpenFOAM's "Entry 'volumeMode' not found in dictionary", brae stops with OpenFOAM's "Lookup:volumeMode enumeration bogus is not in enumeration"
 pimpleFoam/fvSchemes-dictionaryEntry	job 7359983 on 9e5331f3: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry" (4 arms: div(phi,U), default twice, ddt(U))
 pimpleFoam/fvSchemes-executableBlock	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal)
@@ -456,6 +463,7 @@ pimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 3.359e-12 (p in
 pimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal)
 pimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
 pimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.698e-11 (p internal), 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
+pimpleFoam/fvSchemes-unusedLaplacian	job 7507627 on 052c33ca: gate 2.630e-10 (nut internal)
 pimpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/fvSolution-directiveScope	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-executableBlock	job 7289964 on 76d4ab4d: gate 1.698e-11 (p internal) (worst of 4 arms)
@@ -1194,6 +1202,7 @@ rhoSimpleFoam/freestreamPressure-useImplicit	job 6893220 on ba50bd17: gate 4.418
 rhoSimpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 2.191e-12 (k internal)
 rhoSimpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 4.134e-13 (alphat outlet), restart 4.000e-13
 rhoSimpleFoam/fvOptions-semiImplicitSp	job 7480482 on 2e64d298: gate 2.259e-13 (U internal) (worst of 5 arms)
+rhoSimpleFoam/fvOptions-temperatureZones	job 7507627 on 052c33ca: 4 stop arms
 rhoSimpleFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal) (worst of 3 arms)
 rhoSimpleFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.554e-13 (k internal) (worst of 2 arms)
 rhoSimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
@@ -1559,13 +1568,18 @@ simpleFoam/freestreamVelocity-UStartLimitedKEpsilon	job 7269001 on adef34e5: gat
 simpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.811e-12 (p internal) (worst of 2 arms)
 simpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 1.276e-11 (p internal), restart 1.435e-11
 simpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.588e-11 (p internal), restart 1.883e-11
+simpleFoam/fvOptions-cellSetFile	job 7506416 on 333e4f19: gate 7.893e-12 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "cannot find file"
+simpleFoam/fvOptions-cellZonesMatch	job 7506416 on 333e4f19: gate 2.990e-13 (p internal) (worst of 3 arms), 3 stop arms
+simpleFoam/fvOptions-coeffsOnly	job 7507627 on 052c33ca: 1 stop arm
 simpleFoam/fvOptions-diskDirZero	job 7479368 on 68bb4e42: 2 arms, brae stops with OpenFOAM's "Actuator disk surface-normal vector is zero"
 simpleFoam/fvOptions-function1Dicts	job 7474657 on 1b7c065c: gate 2.358e-11 (p internal) (worst of 4 arms)
 simpleFoam/fvOptions-injectionRateSuSpDict	job 7479368 on 68bb4e42: gate 2.358e-11 (p internal) (worst of 2 arms)
+simpleFoam/fvOptions-selectionModeRequired	job 7506416 on 333e4f19: 4 stop arms
 simpleFoam/fvOptions-semiImplicitSp	job 7478808 on f504e415: gate 2.357e-11 (p internal) (worst of 5 arms)
 simpleFoam/fvOptions-semiSelection	job 7479368 on 68bb4e42: gate 2.990e-13 (p internal) (worst of 2 arms)
 simpleFoam/fvOptions-sourcesLiteral	job 7479368 on 68bb4e42: gate 7.893e-12 (p internal) (worst of 2 arms), 2 arms, brae stops with OpenFOAM's "Entry 'sources' not found in dictionary"
 simpleFoam/fvOptions-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
+simpleFoam/fvOptions-typeZones	job 7507627 on 052c33ca: gate 8.281e-12 (p internal), 7 stop arms
 simpleFoam/fvOptions-volumeMode	job 7479368 on 68bb4e42: 2 arms, brae stops with OpenFOAM's "Entry 'volumeMode' not found in dictionary", brae stops with OpenFOAM's "Lookup:volumeMode enumeration bogus is not in enumeration"
 simpleFoam/fvSchemes-defaultDictionary	job 7477597 on 30827c9e: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/fvSchemes-dictionaryEntry	job 7359985 on 9e5331f3: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry" (4 arms: div(phi,U), default three times)
@@ -1578,6 +1592,8 @@ simpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.324e-11 (p in
 simpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
 simpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it; under BRAE_SIMPLEFOAM_V2 1 refusal arm, brae stops and names it
 simpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.544e-11 (p internal) (worst of 5 arms), 3 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
+simpleFoam/fvSchemes-unusedLaplacian	job 7507627 on 052c33ca: gate 1.544e-11 (p internal); under BRAE_SIMPLEFOAM_V2 gate 1.544e-11 (p internal)
+simpleFoam/fvSchemes-v2Dictionaries	job 7506416 on 333e4f19: gate 1.544e-11 (p internal), 1 refusal arm, 3 stop arms; under BRAE_SIMPLEFOAM_V2 gate 1.544e-11 (p internal), 1 refusal arm, 3 stop arms
 simpleFoam/fvSolution-blockTwice	job 7313294 on b22060e4: gate 1.490e-11 (p internal) (worst of 5 arms), brae stops with OpenFOAM's "Attempt to return primitive entry"
 simpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/fvSolution-caretReference	job 7316101 on bc458bfe: gate 3.298e-12 (p internal) (worst of 3 arms)

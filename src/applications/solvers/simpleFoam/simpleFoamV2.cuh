@@ -74,6 +74,7 @@ struct LaplacianScheme
     // the correction entirely and maps to corrected = false.
     scalar      limitCoeff = 0.0;
     std::string unsupported;
+    std::string mixed;   // the laplacians' statements differ: which, as written (this driver runs one setting)
 };
 LaplacianScheme laplacianScheme(const std::string& caseDir);
 

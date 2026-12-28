@@ -2632,7 +2632,8 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     std::string kw;
                     words >> kw;
                     std::string start;   // what every name a quoted pattern matches starts with
-                    if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
+                    const bool quotedKw = fvSchemeKeyQuoted(kw);
+                    if (quotedKw)
                     {
                         kw = kw.substr(1, kw.size() - 2);
                         // CONTROL BRAE_CONTROL_SCHEME_LAP_PATTERN_COUNTED=1: every pattern counted as the flow's
@@ -2649,6 +2650,27 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                                   || kw == "laplacian(diffusivity,cellDisplacement)" || kw == "laplacian(gammaRad,G)"
                                   || start.rfind("laplacian(diffusivity,", 0) == 0
                                   || start.rfind("laplacian(gammaRad,", 0) == 0;
+                    // ...and a literal entry naming no field of the case (`laplacian(DT,T)` with no T): no term looks
+                    // it up, and OpenFOAM ignores it (schemesLookupDetail.C:76-89)
+                    // CONTROL BRAE_CONTROL_SCHEME_LAP_UNUSED_COUNTED=1: such an entry counted as the flow's, as before
+                    if (!ownEntryLap && kw != "default" && !quotedKw
+                        && !schemeControlOn("BRAE_CONTROL_SCHEME_LAP_UNUSED_COUNTED",
+                                            "a laplacianSchemes entry naming no field of the case is counted"))
+                    {
+                        static thread_local std::string fieldsCase;
+                        static thread_local std::set<std::string> fields;
+                        if (fieldsCase != caseDir)
+                        {
+                            fields = schemeCaseFields(caseDir);
+                            fieldsCase = caseDir;
+                        }
+                        bool names = false;
+                        for (const std::string& o : schemeKeyOperands(kw))
+                        {
+                            names = names || fields.count(o) > 0;
+                        }
+                        ownEntryLap = !names;
+                    }
                 }
                 if (inLap && !ownEntryLap)
                 {

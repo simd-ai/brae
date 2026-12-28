@@ -19,11 +19,14 @@
 #include "rotor_disk.cuh"
 #include "time_dict_writer.cuh"   // writeDictFile: meanVelocityForce's uniform/<name>Properties
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -260,6 +263,502 @@ inline bool cellSetSkipped()
     return on;
 }
 
+// CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_AS_ZONE=1: a cellSet taken from a same-named cellZone, and an empty set
+// refused, as before
+inline bool cellSetAsZone()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_CELLSET_AS_ZONE") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_AS_ZONE INJECTED: a cellSet is taken from a same-named "
+                        "cellZone; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_SELECTION_MODE_DEFAULT=1: selectionMode defaults to all, as before
+inline bool selectionModeDefaulted()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_SELECTION_MODE_DEFAULT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_SELECTION_MODE_DEFAULT INJECTED: selectionMode defaults to all; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT=1: a semi-implicit source's cellZones matched by exact names, each
+// required, and a single word read as a list, as before
+inline bool cellZonesExact()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT INJECTED: cellZones are matched by exact names; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// cellSetOption reads selectionMode from coeffs_ with Enum::get, literally and with no default (cellSetOption.C:362,
+// Enum.C:156-175): "" when it is there and one of the modes, else OpenFOAM's stop
+inline std::string selectionModeStop(const FoamDict& co)
+{
+    if (selectionModeDefaulted())
+    {
+        return std::string();
+    }
+    const function1Detail::LiteralEntry e = function1Detail::literalEntry(co, "selectionMode");
+    if (e.sub)
+    {
+        return "Attempt to return stream of primitives from a dictionary entry selectionMode, where OpenFOAM stops "
+               "(dictionaryEntry.C:70-79)";
+    }
+    if (!e.leaf || e.leaf->empty())
+    {
+        return "Entry 'selectionMode' not found in dictionary, where OpenFOAM stops (cellSetOption.C:362, "
+               "dictionaryTemplates.C:325-330)";
+    }
+    static const char* const modes[] = {"all", "geometric", "points", "movingPoints", "cellSet", "cellZone", "cellType"};
+    for (const char* m : modes)
+    {
+        if (e.leaf->front() == m)
+        {
+            return std::string();
+        }
+    }
+    return "Lookup:selectionMode enumeration " + e.leaf->front() + " is not in enumeration: (all geometric points "
+           "movingPoints cellSet cellZone cellType), where OpenFOAM stops (cellSetOption.C:46-59, Enum.C:164-171)";
+}
+
+// constant/polyMesh/sets/<name>, which cellSet(mesh, name) reads (cellSetOption.C:275); OpenFOAM stops without it
+inline bool cellSetFileExists(const std::string& polyMeshDir, const std::string& name)
+{
+    const std::string p = polyMeshDir + "/sets/" + name;
+    return !name.empty() && (std::filesystem::exists(p) || std::filesystem::exists(p + ".gz"));
+}
+
+// whether any cellZone names a group (`inGroups`): ZoneMesh::indices matches a name against the groups too
+// (ZoneMesh.C:530-640), which readCellZones does not read
+inline bool cellZoneGroupsWritten(const std::string& polyMeshDir)
+{
+    for (const char* f : {"/cellZones", "/cellZones.gz"})
+    {
+        std::ifstream in(polyMeshDir + f, std::ios::binary);
+        if (!in.good())
+        {
+            continue;
+        }
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (text.find("inGroups") != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the words of a dictionary file as written, quoted and bare: brae's tokens carry no quotes (the tokenizer strips them),
+// and a wordRe is a pattern when quoted, a literal name when bare (wordRe.H)
+struct WrittenForms
+{
+    std::set<std::string> quoted;
+    std::set<std::string> bare;
+};
+
+inline WrittenForms writtenForms(const std::string& path)
+{
+    WrittenForms w;
+    std::ifstream in(path, std::ios::binary);
+    const std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    for (std::size_t i = 0; i < t.size(); )
+    {
+        const char c = t[i];
+        if (c == '/' && i + 1 < t.size() && t[i + 1] == '/')
+        {
+            while (i < t.size() && t[i] != '\n') ++i;
+        }
+        else if (c == '/' && i + 1 < t.size() && t[i + 1] == '*')
+        {
+            const std::size_t e = t.find("*/", i + 2);
+            i = e == std::string::npos ? t.size() : e + 2;
+        }
+        else if (c == '"')
+        {
+            std::string q;
+            for (++i; i < t.size() && t[i] != '"' && t[i] != '\n'; ++i)
+            {
+                if (t[i] == '\\' && i + 1 < t.size()) ++i;
+                q += t[i];
+            }
+            ++i;
+            w.quoted.insert(q);
+        }
+        else if (std::isspace(static_cast<unsigned char>(c)) || c == ';' || c == '(' || c == ')' || c == '{' || c == '}')
+        {
+            ++i;
+        }
+        else
+        {
+            std::string b;
+            while (i < t.size() && !std::isspace(static_cast<unsigned char>(t[i])) && t[i] != ';' && t[i] != '"'
+                   && t[i] != '(' && t[i] != ')' && t[i] != '{' && t[i] != '}')
+            {
+                b += t[i++];
+            }
+            w.bare.insert(b);
+        }
+    }
+    return w;
+}
+
+// the names of a cellZone selection: `cellZones`, a wordRes, when present and not empty, else `cellZone`
+// (cellSetOption.C:115-126); false with OpenFOAM's stop in `why`
+inline bool selectionZoneNames(const FoamDict& co, std::vector<std::string>& names, std::string& why)
+{
+    if (const std::vector<std::string>* t = co.find("cellZones"))   // readIfPresent: a List<wordRe> (ListIO.C:139-207)
+    {
+        const std::vector<std::string> body = FoamDict::listBody(*t);
+        const bool list = !t->empty() && (t->front() == "(" || t->front().rfind("List<", 0) == 0
+                                          || body.size() < t->size());
+        if (!t->empty() && !list)
+        {
+            why = "cellZones `" + t->front() + "` is a word where a list is read: incorrect first token, expected "
+                  "<int> or '(', found " + t->front() + ", where OpenFOAM stops (ListIO.C:139-207)";
+            return false;
+        }
+        for (const std::string& w : body)
+        {
+            if (w != "(" && w != ")")
+            {
+                names.push_back(w);
+            }
+        }
+    }
+    if (names.empty())
+    {
+        const std::vector<std::string>* z = co.find("cellZone");
+        if (!z || z->empty())
+        {
+            why = "Entry 'cellZone' not found in dictionary, where OpenFOAM stops (cellSetOption.C:124)";
+            return false;
+        }
+        names.push_back(z->front());
+    }
+    return true;
+}
+
+// the cells of the zones `names` match, each a wordRe (ZoneMesh::indices, ZoneMesh.C:530-640), into `all`, and the names
+// matching none into `passed`; false when none matches, or with what brae cannot tell in `why`
+inline bool matchZoneNames(
+    const std::vector<std::string>& names,
+    const std::map<std::string, std::vector<label>>& zones,
+    const std::string& polyMeshDir,
+    const WrittenForms& written,
+    std::set<label>& all,
+    std::string& passed,
+    std::string& why)
+{
+    const bool groups = cellZoneGroupsWritten(polyMeshDir);
+    bool any = false;
+    for (const std::string& n : names)
+    {
+        // a name with a regular expression's characters selects other zones as a pattern than as a literal only if
+        // some zone matches it and is not named it; then how it was written decides, or brae refuses
+        bool pattern = false;
+        if (n.find_first_of(".*+?|()[]{}^$\\") != std::string::npos)
+        {
+            bool differs = false;
+            try
+            {
+                const std::regex re = compileFoamRegex(n);
+                for (const auto& z : zones)
+                {
+                    differs = differs || (z.first != n && std::regex_match(z.first, re));
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+            const bool q = written.quoted.count(n) > 0;
+            const bool b = written.bare.count(n) > 0;
+            if (differs && q == b)
+            {
+                why = "cellZones name `" + n + "`: OpenFOAM matches it as a pattern if quoted and as a name if bare "
+                      "(wordRe.H), and brae cannot tell from fvOptions how it was written";
+                return false;
+            }
+            pattern = differs && q;
+        }
+        if (groups && (pattern || zones.find(n) == zones.end()))
+        {
+            why = "cellZones " + n + ": the mesh's cellZones name groups (inGroups), which OpenFOAM matches as well "
+                  "(ZoneMesh.C:530-640) and brae does not read";
+            return false;
+        }
+        bool hit = false;
+        if (pattern)
+        {
+            const std::regex re = compileFoamRegex(n);
+            for (const auto& z : zones)
+            {
+                if (std::regex_match(z.first, re))
+                {
+                    all.insert(z.second.begin(), z.second.end());
+                    hit = true;
+                }
+            }
+        }
+        else if (const auto it = zones.find(n); it != zones.end())
+        {
+            all.insert(it->second.begin(), it->second.end());
+            hit = true;
+        }
+        any = any || hit;
+        if (!hit)
+        {
+            passed += (passed.empty() ? "" : " ") + n;
+        }
+    }
+    return any;
+}
+
+// cellSetOption's cellZone selection (cellSetOption.C:115-126, :278-311): `cellZones`, a wordRes, when present and not
+// empty, else `cellZone`, a wordRe. A quoted name is a pattern; the zones any name matches are taken, a name matching
+// none is passed over, and none matching stops OpenFOAM ("No matching cellZones"). Fills `cells` (sorted) or says why
+// not in `why`: OpenFOAM's stop, or what brae cannot tell (a group; a name read both ways that `written` cannot place)
+inline void selectCellZones(
+    const FoamDict& co,
+    const std::map<std::string, std::vector<label>>& zones,
+    const std::string& polyMeshDir,
+    const WrittenForms& written,
+    std::vector<label>& cells,
+    std::string& why)
+{
+    std::vector<std::string> names;
+    if (!selectionZoneNames(co, names, why))
+    {
+        return;
+    }
+    std::set<label> all;
+    std::string passed;
+    if (!matchZoneNames(names, zones, polyMeshDir, written, all, passed, why))
+    {
+        if (why.empty())
+        {
+            std::string valid;
+            for (const auto& z : zones)
+            {
+                valid += (valid.empty() ? "" : " ") + z.first;
+            }
+            why = "No matching cellZones: (" + passed + "), valid zones: (" + valid + "), where OpenFOAM stops "
+                  "(cellSetOption.C:289-300)";
+        }
+        return;
+    }
+    if (!passed.empty())
+    {
+        std::printf("  fvOptions: cellZones (%s) match no zone; the zones the other names match are taken, as OpenFOAM "
+                    "takes them (cellSetOption.C:284-311)\n", passed.c_str());
+    }
+    cells.assign(all.begin(), all.end());
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE=1: the sources other than the semi-implicit ones take one exact
+// cellZone or cellSet name, a name not in the mesh no cells, as before
+inline bool selectionPerType()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE INJECTED: a source takes one exact zone name, "
+                        "a missing one no cells; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_REQUIRED_KEYS_DEFAULTED=1: limitVelocity's max, limitTemperature's min and max,
+// fixedTemperatureConstraint's mode and a window's duration read with defaults, as before
+inline bool requiredKeysDefaulted()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_REQUIRED_KEYS_DEFAULTED") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_REQUIRED_KEYS_DEFAULTED INJECTED: required source entries are "
+                        "defaulted; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_OUTER_KEYS=1: a source's entries also read from the option dictionary beside its
+// <type>Coeffs, as before
+inline bool outerKeys()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_OUTER_KEYS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_OUTER_KEYS INJECTED: a source's entries are read beside its "
+                        "Coeffs too; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// a cellSetOption's cells (cellSetOption.C:62-139, :193-347), the selection read from coeffs_ alone: `all`; cellSet, its
+// set file; cellZone, the zones `cellZones` or `cellZone` match. An empty cellSet or zone selection is OpenFOAM's
+// warning "No cells selected!", and the source acts on no cells. `why` holds OpenFOAM's stop, or the modes brae does not run
+struct Selection
+{
+    bool all = false;
+    std::vector<label> cells;
+    std::string first;   // zoneName(): the first name of a cellSet or cellZone selection (cellSetOptionI.H:77-80)
+    std::string why;
+};
+
+inline Selection cellSetOptionCells(
+    const FoamDict& co,
+    const FoamDict& opt,
+    const std::map<std::string, std::vector<label>>& zones,
+    std::map<std::string, std::vector<label>>& sets,
+    const std::string& polyMeshDir,
+    const WrittenForms& written)
+{
+    Selection r;
+    const function1Detail::LiteralEntry e = function1Detail::literalEntry(co, "selectionMode");
+    const std::string mode = e.leaf && !e.leaf->empty() ? e.leaf->front() : std::string("all");
+    if (mode == "all")
+    {
+        r.all = true;
+        return r;
+    }
+    if (selectionPerType())
+    {
+        if (mode == "cellZone" || mode == "cellSet")
+        {
+            r.first = co.wordOr(mode, opt.wordOr(mode, ""));
+            const auto& pool = mode == "cellSet" && sets.count(r.first) ? sets : zones;
+            const auto it = pool.find(r.first);
+            if (it != pool.end())
+            {
+                r.cells = it->second;
+            }
+        }
+        else
+        {
+            r.why = "selectionMode " + mode + ": brae selects cells by all, cellZone and cellSet";
+        }
+        return r;
+    }
+    if (mode == "cellSet")
+    {
+        const std::vector<std::string>* t = co.find("cellSet");
+        if (!t || t->empty())
+        {
+            r.why = "Entry 'cellSet' not found in dictionary, where OpenFOAM stops (cellSetOption.C:112)";
+            return r;
+        }
+        r.first = t->front();
+        if (sets.find(r.first) == sets.end())
+        {
+            if (!cellSetFileExists(polyMeshDir, r.first))
+            {
+                r.why = "selectionMode cellSet '" + r.first + "': there is no constant/polyMesh/sets/" + r.first
+                        + ", and OpenFOAM stops, cannot find file (cellSetOption.C:275)";
+                return r;
+            }
+            sets[r.first] = readCellSet(polyMeshDir, r.first);
+        }
+        r.cells = sets[r.first];
+    }
+    else if (mode == "cellZone")
+    {
+        std::vector<std::string> names;
+        if (!selectionZoneNames(co, names, r.why))
+        {
+            return r;
+        }
+        r.first = names.front();
+        selectCellZones(co, zones, polyMeshDir, written, r.cells, r.why);
+    }
+    else
+    {
+        r.why = "selectionMode " + mode + ": brae selects cells by all, cellZone and cellSet";
+        return r;
+    }
+    if (r.why.empty() && r.cells.empty())
+    {
+        std::printf("  fvOptions: selectionMode %s %s selects no cells (OpenFOAM: \"No cells selected!\"); the source "
+                    "acts on none\n", mode.c_str(), r.first.c_str());
+    }
+    return r;
+}
+
+// porosityModel's own cells (porosityModel.C:94-115): the zones its name matches, a wordRe; the name is the source's
+// zoneName(), else (selectionMode all) the Coeffs' `cellZone`. None matching stops OpenFOAM
+inline bool porosityZoneCells(
+    const FoamDict& co,
+    const Selection& sel,
+    const std::map<std::string, std::vector<label>>& zones,
+    const std::string& polyMeshDir,
+    const WrittenForms& written,
+    std::vector<label>& cells,
+    std::string& why)
+{
+    std::string name = sel.first;
+    if (name.empty())
+    {
+        const std::vector<std::string>* t = co.find("cellZone");
+        if (!t || t->empty())
+        {
+            why = "Entry 'cellZone' not found in dictionary, where OpenFOAM stops (porosityModel.C:105)";
+            return false;
+        }
+        name = t->front();
+    }
+    std::set<label> all;
+    std::string passed;
+    if (!matchZoneNames({name}, zones, polyMeshDir, written, all, passed, why))
+    {
+        if (why.empty())
+        {
+            std::string valid;
+            for (const auto& z : zones)
+            {
+                valid += (valid.empty() ? "" : " ") + z.first;
+            }
+            why = "Cannot find porous cellZone " + name + ", valid zones: (" + valid + "), where OpenFOAM stops "
+                  "(porosityModel.C:110-120)";
+        }
+        return false;
+    }
+    cells.assign(all.begin(), all.end());
+    return true;
+}
+
 // CONTROL BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1: a zero diskDir runs as (1 0 0), as before
 inline bool diskDirZeroRuns()
 {
@@ -380,6 +879,12 @@ inline bool optionActive(const FoamDict& opt)
                                          : opt.switchOr("active", true);
 }
 
+// where a cellSetOption reads timeStart and duration: coeffs_ (cellSetOption.C:438-441)
+inline const FoamDict& windowDict(const FoamDict& opt, const std::string& type)
+{
+    return outerKeys() ? opt : coeffsOf(opt, type);
+}
+
 } // namespace fvoptions_detail
 
 // Read fvOptions for a case. `zones` = cellZone name -> cells (readCellZones). `V` = cell volumes. Absent file -> empty.
@@ -436,9 +941,10 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
                                          + "\" (SemiImplicitSource.C:556-563)");
             }
         }
-        const scalar ts = opt.scalarOr("timeStart", -1e300);
+        const FoamDict& wd = fvoptions_detail::windowDict(opt, type);
+        const scalar ts = wd.scalarOr("timeStart", -1e300);
         if (ts > -1e299 && ts >= scalar(0))
-            pf.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
+            pf.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
     }
     return pf;
 }
@@ -456,6 +962,9 @@ inline FvOptionsData readFvOptions(
     // Local copy: a cellSet resolved below is adopted into this map under its own name, so every
     // source branch can look it up exactly as it looks up a cellZone -- one lookup path, both modes.
     std::map<std::string, std::vector<label>> zones = zonesIn;
+    // the cellSets selectionMode cellSet names, read from constant/polyMesh/sets by name (cellSetOption.C:269-277); a
+    // cellZone of the same name is another selection and does not answer for it
+    std::map<std::string, std::vector<label>> sets;
     const std::string polyMeshDir = caseDir + "/constant/polyMesh";
     std::string path = caseDir + "/system/fvOptions";
     {
@@ -468,6 +977,7 @@ inline FvOptionsData readFvOptions(
         }
     }
     const FoamDict d = readDict(path);
+    const fvoptions_detail::WrittenForms written = fvoptions_detail::writtenForms(path);
 
     auto ensure = [&](std::vector<scalar>& v) { if (v.empty()) v.assign(nCells, 0.0); };
 
@@ -497,9 +1007,17 @@ inline FvOptionsData readFvOptions(
         const bool isFixS = (type == "scalarFixedValueConstraint");
         if (!fvoptions_detail::optionActive(opt)) continue;   // inactive -> skip (OF)
         {   // the time window, if this source sets one (-1e300 sentinel = the key is absent)
-            const scalar ts = opt.scalarOr("timeStart", -1e300);
+            const FoamDict& wd = fvoptions_detail::windowDict(opt, type);
+            if (wd.found("timeStart") && !wd.found("duration") && type != "radiation"
+                && !fvoptions_detail::requiredKeysDefaulted())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (" + type + "): timeStart without duration: Entry "
+                                         "'duration' not found in dictionary, where OpenFOAM stops (cellSetOption.C:440)");
+                continue;
+            }
+            const scalar ts = wd.scalarOr("timeStart", -1e300);
             if (ts > -1e299 && ts >= scalar(0))
-                fo.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
+                fo.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
         }
         if (type == "radiation" && takeRadiation)
         {
@@ -512,33 +1030,73 @@ inline FvOptionsData readFvOptions(
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
-        // selection cells by selectionMode: cellZone -> named zone; cellSet -> the same-named cellZone (topoSet usually
-        // creates both, e.g. turbineSiting actuationDisk1/2); all -> whole domain. Fail loud if a named set/zone is absent.
+        // every entry but `active` is read from coeffs_, the <type>Coeffs dictionary when there is one (fvOptionIO.C:31-39)
+        static const FoamDict noEntries;
+        const FoamDict& od = fvoptions_detail::outerKeys() ? opt : noEntries;
+        // the name a selection reads: the zone of cellZone, the set of cellSet (read from its file below); none for all
         auto selZoneName = [&](const FoamDict& c, const FoamDict& o) -> std::string {
             const std::string sm = c.wordOr("selectionMode", o.wordOr("selectionMode", "all"));
             if (sm == "cellZone") return c.wordOr("cellZone", o.wordOr("cellZone", ""));
-            if (sm == "cellSet")  return c.wordOr("cellSet",  o.wordOr("cellSet",  ""));   // mapped to the same-named cellZone
+            if (sm == "cellSet")  return c.wordOr("cellSet",  o.wordOr("cellSet",  ""));
             return "";
         };
-        // selectionMode cellSet: resolved through the SHARED resolver, as OF does in cellSetOption
-        // (cellSetOption.H:175) rather than per source. Previously this required a same-named cellZone
-        // to exist, so simpleFoam/turbineSiting -- whose actuationDiskSource[Froude] brae already
-        // implements -- was refused outright for want of a file reader. Reading the set makes it work
-        // for EVERY source type at once, which is why it belongs here and not in the disk branch.
-        if (co.wordOr("selectionMode", opt.wordOr("selectionMode", "all")) == "cellSet")
+        // every source brae applies is a cellSetOption, whose constructor reads selectionMode from coeffs_ with no default
+        // (cellSetOption.C:362): a source without one stops OpenFOAM, where brae ran it on every cell
         {
-            const std::string cs = co.wordOr("cellSet", opt.wordOr("cellSet", ""));
-            if (zones.find(cs) == zones.end())
+            const std::string stop = fvoptions_detail::selectionModeStop(co);
+            if (!stop.empty())
             {
-                const CellSelection sel = resolveCellSelection(polyMeshDir, "cellSet", cs, zones);
-                if (!sel.ok)
-                {
-                    fo.unsupported.push_back("source '" + s.first + "' " + sel.reason);
-                    continue;
-                }
-                zones[cs] = sel.cells;   // adopt it under its own name; every branch below reads `zones`
+                fo.unsupported.push_back("source '" + s.first + "' (" + type + "): " + stop);
+                continue;
             }
         }
+        // selectionMode cellSet: the set constant/polyMesh/sets/<cellSet>, read once by name for every source type
+        // (cellSet(mesh_, zoneName()), cellSetOption.C:269-277). A missing file stops OpenFOAM; an empty set is a warning
+        // ("No cells selected!", :339-347) and the source acts on no cells
+        if (co.wordOr("selectionMode", od.wordOr("selectionMode", "all")) == "cellSet")
+        {
+            const std::string cs = co.wordOr("cellSet", od.wordOr("cellSet", ""));
+            if (cs.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (" + type + "): Entry 'cellSet' not found in "
+                                         "dictionary, where OpenFOAM stops (cellSetOption.C:112)");
+                continue;
+            }
+            if (fvoptions_detail::cellSetAsZone())
+            {
+                if (zones.find(cs) == zones.end())
+                {
+                    const CellSelection sel = resolveCellSelection(polyMeshDir, "cellSet", cs, zones);
+                    if (!sel.ok)
+                    {
+                        fo.unsupported.push_back("source '" + s.first + "' " + sel.reason);
+                        continue;
+                    }
+                    zones[cs] = sel.cells;
+                }
+                sets[cs] = zones[cs];
+            }
+            else if (sets.find(cs) == sets.end())
+            {
+                if (!fvoptions_detail::cellSetFileExists(polyMeshDir, cs))
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' selectionMode cellSet '" + cs + "': there is no "
+                                             "constant/polyMesh/sets/" + cs + ", and OpenFOAM stops, cannot find file "
+                                             "(cellSetOption.C:275; run topoSet first, or check the name)");
+                    continue;
+                }
+                sets[cs] = readCellSet(polyMeshDir, cs);
+                if (sets[cs].empty())
+                {
+                    std::printf("  fvOptions source '%s': cellSet %s holds no cells (OpenFOAM: \"No cells selected!\"); "
+                                "the source acts on none\n", s.first.c_str(), cs.c_str());
+                }
+            }
+        }
+        // the cells a selection by name gives: a cellSet's from `sets`, a cellZone's from `zones`
+        auto selPool = [&](const std::string& mode) -> const std::map<std::string, std::vector<label>>& {
+            return mode == "cellSet" ? sets : zones;
+        };
 
         if (isMvf)   // meanVelocityForce (channel-flow driver)
         {
@@ -548,7 +1106,7 @@ inline FvOptionsData readFvOptions(
             // stops with "No matching cellZones" when they match none in the mesh (:284-299). brae dropped the source without
             // a word when Ubar was not three numbers, and took every cell for a zone it did not find, for a cellSet and for a
             // missing selectionMode: the force then drove the mean over the whole domain (tests/test_mvf_selection.cu)
-            const std::vector<scalar> ub = co.scalarListOr("Ubar", opt.scalarListOr("Ubar", {}));
+            const std::vector<scalar> ub = co.scalarListOr("Ubar", od.scalarListOr("Ubar", {}));
             if (ub.size() != 3)
             {
                 fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) has no Ubar vector ("
@@ -556,70 +1114,32 @@ inline FvOptionsData readFvOptions(
                                          "and stops");
                 continue;
             }
-            const std::vector<std::string> fields = co.wordListOr("fields", opt.wordListOr("fields", {}));
+            const std::vector<std::string> fields = co.wordListOr("fields", od.wordListOr("fields", {}));
             if (fields.size() != 1 || fields.front() != "U")
             {
                 fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) names " + std::to_string(fields.size())
                                          + " fields; OpenFOAM requires exactly one (it stops otherwise) and brae drives U");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", ""));
-            if (selMode == "cellZone" || selMode == "cellSet")
             {
-                // a cellSet has been put into `zones` under its own name by the shared resolver above
-                std::vector<std::string> wanted = selMode == "cellSet"
-                    ? std::vector<std::string>{co.wordOr("cellSet", opt.wordOr("cellSet", ""))}
-                    : co.wordListOr("cellZones", opt.wordListOr("cellZones", {}));
-                if (wanted.empty())
+                const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                           polyMeshDir, written);
+                if (!sel.why.empty())
                 {
-                    wanted.push_back(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                }
-                std::set<label> picked;
-                std::string missing;
-                for (const std::string& zn : wanted)
-                {
-                    const auto it = zones.find(zn);
-                    if (zn.empty() || it == zones.end())
-                    {
-                        missing += (missing.empty() ? "" : ", ") + (zn.empty() ? std::string("(none named)") : zn);
-                        continue;
-                    }
-                    picked.insert(it->second.begin(), it->second.end());
-                }
-                if (!missing.empty() && picked.empty())
-                {
-                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): no " + selMode + " " + missing
-                                             + " in the mesh (OpenFOAM: \"No matching cellZones\", and it stops)");
-                    continue;
-                }
-                // OpenFOAM takes the zones the names match, as words, patterns or zone groups (zones.indices, cellSetOption.C:
-                // 287), and passes over a name that matches none; brae matches names exactly, so it cannot tell such a name
-                // from a pattern or a group whose cells it would leave out
-                if (!missing.empty())
-                {
-                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): " + selMode + " " + missing
-                                             + " is not a zone in the mesh, and brae does not match zone names as patterns "
-                                             "or groups as OpenFOAM does");
+                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): " + sel.why);
                     continue;
                 }
                 // an empty selection is not the whole mesh: OpenFOAM divides by its zero volume (meanVelocityForce.C:140)
-                if (picked.empty())
+                if (!sel.all && sel.cells.empty())
                 {
-                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): its " + selMode
-                                             + " selects no cells (OpenFOAM: \"No cells selected!\", then a zero volume)");
+                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): its selection selects no cells "
+                                             "(OpenFOAM: \"No cells selected!\", then a zero volume)");
                     continue;
                 }
-                fo.mvfCells.assign(picked.begin(), picked.end());
+                fo.mvfCells = sel.cells;   // empty: all, the whole domain
             }
-            else if (selMode != "all")
-            {
-                fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) selects its cells by `selectionMode "
-                                         + (selMode.empty() ? std::string("(none: OpenFOAM requires one)") : selMode)
-                                         + "`; brae implements all, cellZone and cellSet");
-                continue;
-            }   // all: empty mvfCells -> whole domain
             fo.mvfUbar = vector{ub[0], ub[1], ub[2]};
-            fo.mvfRelax = co.scalarOr("relaxation", opt.scalarOr("relaxation", 1.0));
+            fo.mvfRelax = co.scalarOr("relaxation", od.scalarOr("relaxation", 1.0));
             fo.mvfName = s.first;
             fo.mvfActive = true;
             ++fo.count;
@@ -627,27 +1147,25 @@ inline FvOptionsData readFvOptions(
         }
         if (isFixS)   // scalarFixedValueConstraint
         {
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
-            if (selMode == "cellZone")
+            const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                       polyMeshDir, written);
+            if (!sel.why.empty())
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.fixScaCells = it->second;
+                fo.unsupported.push_back("source '" + s.first + "' (scalarFixedValueConstraint): " + sel.why);
+                continue;
             }
-            else if (selMode == "all")
+            fo.fixScaCells = sel.cells;
+            if (sel.all)
             {
                 fo.fixScaCells.resize(nCells);
                 for (label c = 0; c < nCells; ++c) fo.fixScaCells[c] = c;
             }
-            else
-            {
-                fo.unsupported.push_back("scalarFixedValueConstraint '" + s.first + "': selectionMode '"
-                                         + selMode + "' -- brae supports all|cellZone");
-                continue;
-            }
+            if (fo.fixScaCells.empty()) continue;   // no cells: nothing to constrain
             const FoamDict* fvd = co.subDict("fieldValues");
-            if (!fvd || fo.fixScaCells.empty())
+            if (!fvd)
             {
-                fo.unsupported.push_back("scalarFixedValueConstraint '" + s.first + "': needs a fieldValues sub-dict");
+                fo.unsupported.push_back("source '" + s.first + "' (scalarFixedValueConstraint): keyword fieldValues is "
+                                         "undefined, where OpenFOAM stops (FixedValueConstraint.C:58)");
                 continue;
             }
             for (const auto& lv : fvd->leaves)   // OF iterates the fieldValues sub-dict entry by entry
@@ -664,37 +1182,51 @@ inline FvOptionsData readFvOptions(
 
         if (isFixT)   // fixedTemperatureConstraint (mode uniform)
         {
-            const std::string mode = co.wordOr("mode", opt.wordOr("mode", "uniform"));
+            // mode, an Enum of coeffs_ with no default, and the uniform temperature, a Function1 of coeffs_
+            // (fixedTemperatureConstraint.C:57-58, :73, :83)
+            const function1Detail::LiteralEntry me = function1Detail::literalEntry(co, "mode");
+            const std::string mode = me.leaf && !me.leaf->empty() ? me.leaf->front()
+                                   : fvoptions_detail::requiredKeysDefaulted() ? std::string("uniform")
+                                   : fvoptions_detail::outerKeys() ? opt.wordOr("mode", "uniform") : std::string();
+            if (mode.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (fixedTemperatureConstraint): Entry 'mode' not found "
+                                         "in dictionary, where OpenFOAM stops (fixedTemperatureConstraint.C:73)");
+                continue;
+            }
+            if (mode != "uniform" && mode != "lookup")
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (fixedTemperatureConstraint): Lookup:mode enumeration "
+                                         + mode + " is not in enumeration: (uniform lookup), where OpenFOAM stops "
+                                         "(fixedTemperatureConstraint.C:57-58, :73)");
+                continue;
+            }
             if (mode != "uniform")
             {
                 fo.unsupported.push_back("fixedTemperatureConstraint '" + s.first + "': mode '" + mode
                                          + "' -- brae supports `uniform` (lookup reads another T field)");
                 continue;
             }
-            fo.fixTTemp = co.scalarOr("temperature", opt.scalarOr("temperature", 0.0));
+            fo.fixTTemp = co.scalarOr("temperature", od.scalarOr("temperature", 0.0));
             if (!(fo.fixTTemp > 0))
             {
                 fo.unsupported.push_back("fixedTemperatureConstraint '" + s.first + "': needs a positive `temperature`");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
-            if (selMode == "cellZone")
+            const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                       polyMeshDir, written);
+            if (!sel.why.empty())
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.fixTCells = it->second;
+                fo.unsupported.push_back("source '" + s.first + "' (fixedTemperatureConstraint): " + sel.why);
+                continue;
             }
-            else if (selMode == "all")
+            fo.fixTCells = sel.cells;
+            if (sel.all)
             {
                 fo.fixTCells.resize(nCells);
                 for (label c = 0; c < nCells; ++c) fo.fixTCells[c] = c;
             }
-            else
-            {
-                fo.unsupported.push_back("fixedTemperatureConstraint '" + s.first + "': selectionMode '"
-                                         + selMode + "' -- brae supports all|cellZone");
-                continue;
-            }
-            if (fo.fixTCells.empty()) continue;
+            if (fo.fixTCells.empty()) continue;   // no cells: nothing to constrain
             fo.fixTActive = true;
             ++fo.count;
             continue;
@@ -702,27 +1234,36 @@ inline FvOptionsData readFvOptions(
 
         if (isLimT)   // limitTemperature (clamp T into [min, max] via the energy variable)
         {
-            // OF reads them as plain `min`/`max` on the option dict (limitTemperature.C read()).
-            fo.limTMin = co.scalarOr("min", opt.scalarOr("min", 0.0));
-            fo.limTMax = co.scalarOr("max", opt.scalarOr("max", 0.0));
+            // min and max, read from coeffs_ with no default (limitTemperature.C:96-97)
+            bool missing = false;
+            for (const char* k : {"min", "max"})
+            {
+                if (!co.found(k) && !od.found(k) && !missing && !fvoptions_detail::requiredKeysDefaulted())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (limitTemperature): Entry '" + k + "' not found in "
+                                             "dictionary, where OpenFOAM stops (limitTemperature.C:96-97)");
+                    missing = true;
+                }
+            }
+            if (missing) continue;
+            fo.limTMin = co.scalarOr("min", od.scalarOr("min", 0.0));
+            fo.limTMax = co.scalarOr("max", od.scalarOr("max", 0.0));
             if (!(fo.limTMax > fo.limTMin))
             {
                 fo.unsupported.push_back("limitTemperature '" + s.first + "': needs max > min");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
-            if (selMode == "cellZone")
+            const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                       polyMeshDir, written);
+            if (!sel.why.empty())
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.limTCells = it->second;
-            }
-            else if (selMode != "all")
-            {
-                fo.unsupported.push_back("limitTemperature '" + s.first + "': selectionMode '" + selMode
-                                         + "' -- brae supports all|cellZone");
+                fo.unsupported.push_back("source '" + s.first + "' (limitTemperature): " + sel.why);
                 continue;
             }
-            fo.limTAllCells = (selMode == "all");
+            // an empty limTCells is the whole mesh to the solver: a selection of no cells limits nothing
+            if (!sel.all && sel.cells.empty() && !fvoptions_detail::selectionPerType()) continue;
+            fo.limTCells = sel.cells;
+            fo.limTAllCells = sel.all;
             fo.limTActive = true;
             ++fo.count;
             continue;
@@ -730,14 +1271,34 @@ inline FvOptionsData readFvOptions(
 
         if (isLim)   // limitVelocity (clamp |U| <= max)
         {
-            fo.limUMax = co.scalarOr("max", opt.scalarOr("max", 0.0));
-            if (fo.limUMax <= 0) continue;
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
-            if (selMode == "cellZone")
+            // max, read from coeffs_ with no default (limitVelocity.C:90)
+            if (!co.found("max") && !od.found("max") && fvoptions_detail::requiredKeysDefaulted())
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.limUCells = it->second;
+                continue;   // as before: no max, no source
             }
+            if (!co.found("max") && !od.found("max"))
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (limitVelocity): Entry 'max' not found in dictionary, "
+                                         "where OpenFOAM stops (limitVelocity.C:90)");
+                continue;
+            }
+            fo.limUMax = co.scalarOr("max", od.scalarOr("max", 0.0));
+            if (fo.limUMax <= 0)
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (limitVelocity): max " + std::to_string(fo.limUMax)
+                                         + ", which OpenFOAM applies as a limit of every speed to it; brae runs max > 0");
+                continue;
+            }
+            const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                       polyMeshDir, written);
+            if (!sel.why.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (limitVelocity): " + sel.why);
+                continue;
+            }
+            // an empty limUCells is every cell to the solver: a selection of no cells limits nothing
+            if (!sel.all && sel.cells.empty()) continue;
+            fo.limUCells = sel.cells;
             fo.limUActive = true;
             ++fo.count;
             continue;
@@ -749,63 +1310,31 @@ inline FvOptionsData readFvOptions(
             // name the cells, every zone they match taken (a zone that matches none stops OpenFOAM); C defaults to 1; the
             // field is U unless UNames/U says otherwise. This took a missing or non-positive UMax as "no option" and dropped
             // it, and a missing selectionMode, an unknown one or a cellZone not in the mesh as the whole mesh.
-            if (!co.found("UMax") && !opt.found("UMax"))
+            if (!co.found("UMax") && !od.found("UMax"))
             {
-                fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint) has no UMax; OpenFOAM reads it "
-                                         "with no default and stops");
+                fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint): Entry 'UMax' not found in "
+                                         "dictionary, where OpenFOAM stops (velocityDampingConstraint.C:168)");
                 continue;
             }
-            fo.vdcUMax = co.scalarOr("UMax", opt.scalarOr("UMax", 0.0));
-            fo.vdcC = co.scalarOr("C", opt.scalarOr("C", 1.0));
-            const std::string field = co.wordOr("U", opt.wordOr("U", "U"));
-            const std::vector<std::string> names = co.wordListOr("UNames", opt.wordListOr("UNames", {field}));
+            fo.vdcUMax = co.scalarOr("UMax", od.scalarOr("UMax", 0.0));
+            fo.vdcC = co.scalarOr("C", od.scalarOr("C", 1.0));
+            const std::string field = co.wordOr("U", od.wordOr("U", "U"));
+            const std::vector<std::string> names = co.wordListOr("UNames", od.wordListOr("UNames", {field}));
             if (names.size() != 1 || names.front() != "U")
             {
                 fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint) damps fields other than U");
                 continue;
             }
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", ""));
-            if (selMode == "all")
             {
-                fo.vdcAll = true;
-            }
-            else if (selMode == "cellZone" || selMode == "cellSet")
-            {
-                // cellZone: `cellZones (...)` or `cellZone` (cellSetOption.C, setSelection); cellSet: its set, which the shared
-                // resolver above has put into `zones` under its own name
-                std::vector<std::string> wanted = selMode == "cellSet"
-                    ? std::vector<std::string>{co.wordOr("cellSet", opt.wordOr("cellSet", ""))}
-                    : co.wordListOr("cellZones", opt.wordListOr("cellZones", {}));
-                if (wanted.empty())
+                const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                           polyMeshDir, written);
+                if (!sel.why.empty())
                 {
-                    wanted.push_back(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                }
-                std::set<label> picked;
-                std::string missing;
-                for (const std::string& zn : wanted)
-                {
-                    const auto it = zones.find(zn);
-                    if (zn.empty() || it == zones.end())
-                    {
-                        missing += (missing.empty() ? "" : ", ") + (zn.empty() ? std::string("(none named)") : zn);
-                        continue;
-                    }
-                    picked.insert(it->second.begin(), it->second.end());
-                }
-                if (!missing.empty())
-                {
-                    fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint): no " + selMode + " " + missing
-                                             + " in the mesh (OpenFOAM: \"No matching cellZones\", and it stops)");
+                    fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint): " + sel.why);
                     continue;
                 }
-                fo.vdcCells.assign(picked.begin(), picked.end());
-            }
-            else
-            {
-                fo.unsupported.push_back("source '" + s.first + "' (velocityDampingConstraint) selects its cells by `selectionMode "
-                                         + (selMode.empty() ? std::string("(none: OpenFOAM requires one)") : selMode)
-                                         + "`; brae implements all, cellZone and cellSet");
-                continue;
+                fo.vdcAll = sel.all;
+                fo.vdcCells = sel.cells;   // empty and not all: damps nothing
             }
             fo.vdcActive = true;
             ++fo.count;
@@ -873,10 +1402,21 @@ inline FvOptionsData readFvOptions(
             disk.a = 1.0 - Cp/Ct;                                        // induction (sink cancels: OF scales
                                                                          // BOTH Cp and Ct by sink_)
             {
-                const auto it = zones.find(selZoneName(co, opt));
-                if (it != zones.end()) disk.diskCells = it->second;
+                const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                           polyMeshDir, written);
+                if (!sel.why.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (actuationDiskSource): " + sel.why);
+                    continue;
+                }
+                disk.diskCells = sel.cells;
+                if (sel.all)
+                {
+                    disk.diskCells.resize(nCells);
+                    for (label c = 0; c < nCells; ++c) disk.diskCells[c] = c;
+                }
             }
-            if (disk.diskCells.empty()) continue;
+            if (disk.diskCells.empty()) continue;   // no cells: no force
             // a direction below SMALL stops OpenFOAM where the force is first computed (actuationDiskSource.C:235-250)
             const scalar dirMag = std::sqrt(dirGiven.x*dirGiven.x + dirGiven.y*dirGiven.y + dirGiven.z*dirGiven.z);
             if (dirMag < 1e-15 && !fvoptions_detail::diskDirZeroRuns())
@@ -912,10 +1452,27 @@ inline FvOptionsData readFvOptions(
                     disk.monitorCells = { best };
                 }
             }
-            else   // cellSet/cellZone monitor
+            else if (fvoptions_detail::cellSetAsZone())   // cellSet/cellZone monitor, a zone of the name, as before
             {
                 const auto it = zones.find(co.wordOr("cellSet", co.wordOr("cellZone", "")));
                 if (it != zones.end()) disk.monitorCells = it->second;
+            }
+            else   // monitorMethod cellSet: cellSet(mesh_, zoneName()), the selection's name read as a set (actuationDiskSource.C:146-152)
+            {
+                const std::string mn = selZoneName(co, od);
+                if (sets.find(mn) == sets.end() && fvoptions_detail::cellSetFileExists(polyMeshDir, mn))
+                {
+                    sets[mn] = readCellSet(polyMeshDir, mn);
+                }
+                const auto it = sets.find(mn);
+                if (it == sets.end())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (actuationDiskSource) monitors the cellSet '" + mn
+                                             + "', and there is no constant/polyMesh/sets/" + mn + ": OpenFOAM stops, "
+                                             "cannot find file (actuationDiskSource.C:146-152)");
+                    continue;
+                }
+                disk.monitorCells = it->second;
             }
             if (disk.monitorCells.empty()) continue;
             fo.adDisks.push_back(std::move(disk));   // every turbine, not just the first
@@ -980,8 +1537,19 @@ inline FvOptionsData readFvOptions(
                 }
             }
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone","")));
-                if (it != zones.end()) rp.cells = it->second;
+                const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                           polyMeshDir, written);
+                if (!sel.why.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (rotorDisk): " + sel.why);
+                    continue;
+                }
+                rp.cells = sel.cells;
+                if (sel.all)
+                {
+                    rp.cells.resize(nCells);
+                    for (label c = 0; c < nCells; ++c) rp.cells[c] = c;
+                }
             }
             if (rp.cells.empty() || rp.bladeR.empty() || rp.pAlpha.empty()) continue;
             if (rp.active) fo.unsupported.push_back("source '" + s.first + "': a 2nd rotorDisk -- brae keeps only one");
@@ -999,11 +1567,31 @@ inline FvOptionsData readFvOptions(
                                          + "' -- brae supports DarcyForchheimer and fixedCoeff");
                 continue;
             }
+            // the source's own selection, then the porosity model's zone (explicitPorositySource.C:57-62,
+            // porosityModel.C:94-120): the resistance acts on the zones the zone's name matches
+            std::vector<label> porCells;
+            {
+                const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
+                                                                                           polyMeshDir, written);
+                std::string why = sel.why;
+                if (why.empty() && fvoptions_detail::selectionPerType())
+                {
+                    const auto it = zones.find(co.wordOr("cellZone", ""));
+                    if (it != zones.end()) porCells = it->second;
+                }
+                else if (why.empty())
+                {
+                    fvoptions_detail::porosityZoneCells(co, sel, zones, polyMeshDir, written, porCells, why);
+                }
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (explicitPorositySource): " + why);
+                    continue;
+                }
+            }
+            if (porCells.empty()) continue;   // a zone of no cells: no resistance
             if (pm == "fixedCoeff")
             {
-                const std::string zn2 = co.wordOr("cellZone", "");
-                const auto it2 = zones.find(zn2);
-                if (it2 == zones.end() || it2->second.empty()) continue;
                 const FoamDict* fcp = co.subDict("fixedCoeffCoeffs");
                 const FoamDict& fc = fcp ? *fcp : co;
                 auto last3 = [](const std::vector<scalar>& a) -> vector
@@ -1046,16 +1634,13 @@ inline FvOptionsData readFvOptions(
                 };
                 rot(al, fo.porAlphaT);
                 rot(be, fo.porBetaT);
-                fo.porCells = it2->second;
+                fo.porCells = porCells;
                 if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
                 fo.porActive = true;
                 fo.porFixed  = true;
                 ++fo.count;
                 continue;
             }
-            const std::string zn = co.wordOr("cellZone", "");
-            const auto it = zones.find(zn);
-            if (it == zones.end() || it->second.empty()) continue;
             const FoamDict* dfp = co.subDict("DarcyForchheimerCoeffs");
             const FoamDict& df = dfp ? *dfp : co;
             // d/f are dimensionedVectors: "d  d [dims] (vx vy vz)"; the value vector is the LAST 3 numbers.
@@ -1065,22 +1650,34 @@ inline FvOptionsData readFvOptions(
             };
             fo.porD = adjustNeg(last3(df.scalarListOr("d", {})));
             fo.porF = adjustNeg(last3(df.scalarListOr("f", {})));
-            fo.porCells = it->second;
+            fo.porCells = porCells;
             if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
             fo.porActive = true;
             ++fo.count;
             continue;
         }
 
-        // selection: all cells, a cellZone, or a cellSet adopted under its name above (cellSetOption.C:109-126, :269-300)
-        const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
+        // selection: all cells, a cellSet read above, or the cellZones the names match (cellSetOption.C:109-126, :269-311)
+        const std::string selMode = co.wordOr("selectionMode", od.wordOr("selectionMode", "all"));
         std::vector<label> cells;
         bool selected = selMode == "all";
-        const std::vector<std::string> zoneList = selMode == "cellZone" && !fvoptions_detail::cellSetSkipped()
-                                                ? co.wordListOr("cellZones", {}) : std::vector<std::string>();
-        if (!zoneList.empty())
+        if (selMode == "cellZone" && !fvoptions_detail::cellSetSkipped() && !fvoptions_detail::cellZonesExact())
         {
-            // cellZones before cellZone, the union of the zones (cellSetOption.C:115-126, :278-300)
+            std::string why;
+            fvoptions_detail::selectCellZones(co, zones, polyMeshDir, written, cells, why);
+            if (!why.empty())
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (" + type + "): " + why);
+                continue;
+            }
+            selected = true;
+        }
+        const std::vector<std::string> zoneList = selMode == "cellZone" && !fvoptions_detail::cellSetSkipped()
+                                                          && fvoptions_detail::cellZonesExact()
+                                                ? co.wordListOr("cellZones", {}) : std::vector<std::string>();
+        if (!selected && !zoneList.empty())
+        {
+            // cellZones before cellZone, the union of the zones by exact name, each required, as before
             std::set<label> all;
             selected = true;
             for (const std::string& zn : zoneList)
@@ -1091,11 +1688,12 @@ inline FvOptionsData readFvOptions(
             }
             if (selected) cells.assign(all.begin(), all.end());
         }
-        else if (selMode == "cellZone" || (selMode == "cellSet" && !fvoptions_detail::cellSetSkipped()))
+        else if (!selected && (selMode == "cellZone" || (selMode == "cellSet" && !fvoptions_detail::cellSetSkipped())))
         {
-            const std::string zn = co.wordOr(selMode, opt.wordOr(selMode, ""));
-            const auto it = zones.find(zn);
-            selected = it != zones.end();
+            const std::string zn = co.wordOr(selMode, od.wordOr(selMode, ""));
+            const auto& pool = selPool(selMode);
+            const auto it = pool.find(zn);
+            selected = it != pool.end();
             if (selected) cells = it->second;
         }
         if (!selected && !fvoptions_detail::cellSetSkipped())
@@ -1113,7 +1711,7 @@ inline FvOptionsData readFvOptions(
         if (cells.empty()) continue;
 
         // volumeMode has no default, a word of coeffs_ found literally (SemiImplicitSource.C:534, Enum.C:156-175)
-        std::string volumeMode = co.wordOr("volumeMode", opt.wordOr("volumeMode", "specific"));
+        std::string volumeMode = co.wordOr("volumeMode", od.wordOr("volumeMode", "specific"));
         if (isVec && !fvoptions_detail::volumeModeDefaulted())
         {
             const function1Detail::LiteralEntry vm = function1Detail::literalEntry(co, "volumeMode");
