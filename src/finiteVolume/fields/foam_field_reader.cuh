@@ -1502,6 +1502,22 @@ inline void setP0Table(PatchFieldData<T>& p, std::vector<std::pair<scalar, scala
     }
 }
 
+// CONTROL BRAE_CONTROL_P0_EARLIER_KEPT=1: a p0 written again keeps what the earlier p0 left, as before
+inline bool p0EarlierKept()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_P0_EARLIER_KEPT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_P0_EARLIER_KEPT INJECTED: a p0 written twice keeps the earlier one's form "
+                        "beside the later; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 // A table Function1's list of (x y) pairs, `N ( ... )` or `( ... )` (ListIO.C), up to and including its ')'.
 template <typename T>
 inline void readFanCurveValues(TokenStream& ts, PatchFieldData<T>& p)
@@ -1955,6 +1971,9 @@ inline void readPatchEntry(
     PatchFieldData<T>& p)
 {
     ts.expect("{");
+    // what the last p0 entry set: its unevaluated form's mark, and whether it read a table inline
+    std::string p0Mark;
+    bool p0Inline = false;
     while (ts.peek() != "}")
     {
         const std::string key = ts.next();
@@ -2425,6 +2444,25 @@ inline void readPatchEntry(
         }
         else if (key == "p0")   // totalPressure reference p0 (reuse the inletValue slot)
         {
+            // one p0, the one written last (dictionary.C:641-670): what an earlier p0 left goes
+            if (p.hasP0 && !p0EarlierKept())
+            {
+                if (!p0Mark.empty() && p.unsupportedFunction1 == p0Mark)
+                {
+                    p.unsupportedFunction1.clear();
+                }
+                if (p0Inline)
+                {
+                    p.p0Function1 = Function1();
+                    p.hasP0Function1 = false;
+                }
+                if (p.totalRefKey == "p0")
+                {
+                    p.totalRefKey.clear();
+                }
+            }
+            p0Mark.clear();
+            p0Inline = false;
             p.hasP0 = true;
             // p0 is a Function1 on uniformTotalPressure: it may be `table (...)`,
             // `polynomial`, `csvFile`, an expression -- not just a field value.
@@ -2466,7 +2504,7 @@ inline void readPatchEntry(
                     // tokeniser error (queue item 20). Provisionally unsupported until the
                     // p0Coeffs entry below is parsed, so a `table;` with no coefficients is
                     // still refused by name rather than run at zero.
-                    if (!p.hasP0Function1) p.unsupportedFunction1 = "table (no p0Coeffs entry)";
+                    if (!p.hasP0Function1) p.unsupportedFunction1 = p0Mark = "table (no p0Coeffs entry)";
                 }
                 else
                 {
@@ -2482,19 +2520,20 @@ inline void readPatchEntry(
                     }
                     ts.expect(")");
                     setP0Table(p, std::move(pts));
+                    p0Inline = true;
                 }
             }
             else if (m == "{")
             {
                 // a dictionary-form Function1, skipped whole (no ';' follows its '}'); resolveFunction1Forms reads it
-                p.unsupportedFunction1 = "p0 (a dictionary Function1)";
+                p.unsupportedFunction1 = p0Mark = "p0 (a dictionary Function1)";
                 skipToSemicolon(ts, 0);
                 if (ts.peek() == ";") ts.next();
                 continue;
             }
             else
             {
-                p.unsupportedFunction1 = m;
+                p.unsupportedFunction1 = p0Mark = m;
                 ts.next();
                 skipToSemicolon(ts, 0);
             }

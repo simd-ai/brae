@@ -132,7 +132,8 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
 // off. CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: any omegaInf
 inline bool sstDecayUncarried(const FoamDict& kc)
 {
-    if (!kc.switchOr("decayControl", false)) return false;
+    // Switch::getOrAddToDict, a literal lookup (kOmegaSSTBase.C:408-416, Switch.C:174-182)
+    if (!kc.literalSwitchOr("decayControl", false)) return false;
     static const bool zeroRefused = std::getenv("BRAE_CONTROL_SST_DECAY_ZERO_REFUSED") != nullptr;
     if (zeroRefused)
     {

@@ -1,0 +1,106 @@
+"""One entry per keyword and literal switches (unit DICTLIT). OpenFOAM keeps one entry per keyword, the one written last
+(dictionary.C:641-670), and Switch::getOrAddToDict looks its key up literally (Switch.C:174-182), so a pattern keyword
+does not answer it. brae kept an earlier p0's form beside a later one and refused both orders, asked for a <field>Final
+factor under BRAE_SIMPLEFOAM_V2's SIMPLE, and let a pattern answer decayControl and useSigma.
+
+  uniformTotalPressure-p0TwoForms  the inlet's p0 (uniformTotalPressureFvPatchScalarField.C:68) as a table then a
+                                 constant block (OpenFOAM: the block), and as a constant block then a table (OpenFOAM:
+                                 the table). Wrong: the other one
+  fvSolution-finalTableGamg      simpleFoam with GAMG on U, k and omega and `".*Final"` a table, which SIMPLE never asks
+                                 for (fvMatrix.C:1250-1263). Under BRAE_SIMPLEFOAM_V2=1 the turbulence preconditioner's
+                                 choice asked for kFinal and refused the table. Wrong: ".*" 0.7
+  turbulenceProperties-decayPattern  kOmegaSSTCoeffs { "decayContro." on; omegaInf ..; kInf ..; }: decayControl is
+                                 looked up literally (kOmegaSSTBase.C:408-416), so OpenFOAM runs with it off. Wrong:
+                                 decayControl on, written literally
+  turbulenceProperties-desSigmaPattern  kOmegaSSTDDES with kOmegaSSTDDESCoeffs { "useSigm." on; }: useSigma is looked up
+                                 literally (kOmegaSSTDES.C:195-199), so it is off. Wrong: useSigma on, written literally
+
+SpalartAllmarasDES's lowReCorrection and useSigma and SpalartAllmarasIDDES's fe are read the same way, literally
+(SpalartAllmarasDES.C:195-217, SpalartAllmarasIDDES.C:203-207); the fixtures hold no nuTilda, so no row runs them.
+
+The controls: BRAE_CONTROL_P0_EARLIER_KEPT=1 keeps an earlier p0's form beside the later (both arms refused);
+BRAE_CONTROL_RELAX_FINAL_SIMPLE=1 with BRAE_SIMPLEFOAM_V2=1 asks for kFinal under SIMPLE (refused);
+BRAE_CONTROL_SWITCH_PATTERN_KEYS=1 lets a pattern answer a switch (decayControl and useSigma refused).
+rows.py reads TYPES here (unit_types).
+"""
+import re
+
+import fixtures
+import rows
+import rows_dictget
+import rows_dictswitch
+import rows_prs
+import rows_schemekeys
+import rows_smisc
+
+
+def b_p0_two_forms(fx, base):
+    """uniformTotalPressure's p0 a table then a constant block, and a constant block then a table. Wrong: the other"""
+    pf = rows.pressure(fx)
+    patch, p0, _ = rows_prs.total_site(fx)
+    rise = 0.3 * (p0 - rows_prs.level(fx))
+    table = 'p0 table ((0 %r) (%r %r));' % (p0, rows_smisc.t_end(fx), p0 + rise)
+    block = 'p0 { type constant; value %r; }' % p0
+    tail = 'value uniform %r;' % rows_prs.level(fx)
+    entry = lambda body: 'type uniformTotalPressure; %s %s' % (body, tail)
+    arms = []
+    for name, right, wrong in (('tableThenBlock', table + ' ' + block, table),
+                               ('blockThenTable', block + ' ' + table, 'p0 constant %r;' % p0)):
+        e, types = rows_prs.total_edits(fx, base, entry(right))
+        arms.append(rows.arm(name, pf, patch, e, [(pf, patch, entry(wrong))], types))
+    return arms
+
+
+SOLV = ('"(U|k|omega|epsilon)(|Final)" { solver smoothSolver; smoother symGaussSeidel; nSweeps 1; tolerance 1e-13; '
+        'relTol 0; maxIter 5000; }')
+GAMG = '"(U|k|omega|epsilon)(|Final)" { solver GAMG; smoother GaussSeidel; tolerance 1e-13; relTol 0; maxIter 5000; }'
+
+
+def b_final_table_gamg(fx, base):
+    """GAMG on U, k and omega, the equations relaxed 0.9 beside `".*Final"` a table SIMPLE never asks for. Wrong:
+    ".*" 0.7"""
+    v = rows_dictget.one(rows_dictget.solution(fx), SOLV, GAMG)
+    line = rows_dictget.relax_line(v)
+    at = lambda eq: {'fvSolution': v.replace(line, 'relaxationFactors { equations { %s } }' % eq)}
+    final = '".*Final" { type table; values ((0 1) (100 1)); }'
+    return [rows_dictget.system_arm('finalTable', 'k', at('U 0.9; ".*" 0.9; %s' % final), at('U 0.9; ".*" 0.7;'))]
+
+
+def inlet_value(base, field):
+    return float(re.search(r'uniform (\S+);', base[field]['patches']['inlet']).group(1))
+
+
+def b_decay_pattern(fx, base):
+    """decayControl answered by a pattern, with omegaInf and kInf the inlet's: off. Wrong: decayControl on"""
+    sources = 'omegaInf %r; kInf %r;' % (inlet_value(base, 'omega'), inlet_value(base, 'k'))
+    turb = lambda coeffs: {'turbulenceProperties': rows_dictswitch.turbulence(fx, 'on', 'kOmegaSSTCoeffs { %s %s } '
+                                                                              % (coeffs, sources))}
+    a = rows.arm('decayPattern', 'k', None, [], [])
+    a['constant'] = turb('"decayContro." on;')
+    a['wrong_constant'] = turb('decayControl on;')
+    return [a]
+
+
+def ddes(coeffs):
+    return rows_schemekeys.DDES.replace('cubeRootVolCoeffs { deltaCoeff 1; } }',
+                                        'cubeRootVolCoeffs { deltaCoeff 1; } kOmegaSSTDDESCoeffs { %s } }' % coeffs)
+
+
+def b_des_sigma_pattern(fx, base):
+    """kOmegaSSTDDES's useSigma answered by a pattern: off. Wrong: useSigma on"""
+    sk = rows_schemekeys
+    s = sk.sub(sk.schemes(fx), sk.turb_lines(fx), '    %s %s;\n' % (sk.turb_pattern(fx), sk.ll(fx)))
+    a = rows.arm('sigmaPattern', 'k', None, [], [])
+    a['system'] = {'fvSchemes': s}
+    a['wrong_system'] = {'fvSchemes': s}
+    a['constant'] = {'turbulenceProperties': ddes('"useSigm." on;')}
+    a['wrong_constant'] = {'turbulenceProperties': ddes('useSigma on;')}
+    return [a]
+
+
+TYPES = {
+    'uniformTotalPressure-p0TwoForms': ('any', b_p0_two_forms, 'simpleFoam pimpleFoam', False),
+    'fvSolution-finalTableGamg': ('ras', b_final_table_gamg, 'simpleFoam', False),
+    'turbulenceProperties-decayPattern': ('ras', b_decay_pattern, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'turbulenceProperties-desSigmaPattern': ('ras', b_des_sigma_pattern, 'pimpleFoam', False),
+}

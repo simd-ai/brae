@@ -2325,7 +2325,8 @@ int runSimpleFoamV2(const std::string& caseDir)
             // and the two copies of the policy had already drifted apart in three ways. One function,
             // two callers.
             {
-                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE);
+                // SIMPLE never asks for <field>Final (fvMatrix.C:1250-1263); BRAE_CONTROL_RELAX_FINAL_SIMPLE=1 does
+                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE, false);
                 diluKE = ch.dilu;
                 polyDegKE = ch.polyDeg;
             }

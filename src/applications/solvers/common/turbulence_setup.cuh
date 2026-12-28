@@ -810,15 +810,16 @@ inline void readTurbulenceModel(
                     // fwStar is SpalartAllmarasDES's (SpalartAllmarasDES.C:220-228) and feeds psi, which every
                     // model of the family multiplies its LES length by
                     ctl.saCoeffs.fwStar = sc->scalarOr("fwStar", ctl.saCoeffs.fwStar);
-                    // ...and three switches of the family brae runs at their defaults alone
-                    if (!sc->switchOr("lowReCorrection", true))
+                    // ...and three switches of the family brae runs at their defaults alone, each looked up literally
+                    // (SpalartAllmarasDES.C:195-217, Switch.C:174-182)
+                    if (!sc->literalSwitchOr("lowReCorrection", true))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `lowReCorrection false` is not ported: psi is then the Zero "
                             "field OpenFOAM constructs (SpalartAllmarasDES.C:49-63), and brae's psi is the "
                             "low-Re correction. Refusing rather than running the correction under it.");
                     }
-                    if (sc->switchOr("useSigma", false))
+                    if (sc->literalSwitchOr("useSigma", false))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `useSigma true` is not ported: Stilda is then built from "
@@ -885,7 +886,8 @@ inline void readTurbulenceModel(
                         ctl.saCoeffs.Cdt2 = sc->scalarOr("Cdt2", ctl.saCoeffs.Cdt2);
                         ctl.saCoeffs.Cl = sc->scalarOr("Cl", ctl.saCoeffs.Cl);
                         ctl.saCoeffs.Ct = sc->scalarOr("Ct", ctl.saCoeffs.Ct);
-                        ctl.saCoeffs.fe = sc->switchOr("fe", ctl.saCoeffs.fe);
+                        // a literal lookup (SpalartAllmarasIDDES.C:203-207)
+                        ctl.saCoeffs.fe = sc->literalSwitchOr("fe", ctl.saCoeffs.fe);
                         // Cw and hmax are IDDESDelta's (readIddesDelta)
                         ctl.saCoeffs.Cw = readIddesDelta(*les, dc, ctl.saCoeffs.Cw, ctl);
                     }
@@ -918,7 +920,8 @@ inline void readTurbulenceModel(
                     // useSigma rebuilds S2 and GbyNu0 from the sigma invariant and moves DDES's Cd1 to 22 (kOmegaSSTDES.C:193-200,
                     // kOmegaSSTDDES.C:57-86, 163-176): not carried, so refused rather than run without it
                     const FoamDict* sdc = les->optionalSubDict(model + "Coeffs");
-                    if (sdc->switchOr("useSigma", false))
+                    // a literal lookup (kOmegaSSTDES.C:195-199)
+                    if (sdc->literalSwitchOr("useSigma", false))
                         throw std::runtime_error("brae: " + model + " with `useSigma true` is not ported (the sigma invariant "
                                                  "in S2 and GbyNu0, kOmegaSSTDDES.C:57-86); refusing rather than running "
                                                  "without it");
