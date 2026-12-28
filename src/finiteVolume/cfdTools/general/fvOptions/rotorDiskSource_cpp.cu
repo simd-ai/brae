@@ -169,7 +169,7 @@ void rotorForce(
         if (alphaEff >  PI) alphaEff -= TWOPI;
         if (alphaEff < -PI) alphaEff += TWOPI;
 
-        // the two sections' profiles, weighted as the twist (rotorDiskSourceTemplates.C:124-137)
+        // the two sections' profiles, weighted as the twist (rotorDiskSourceTemplates.C:117-129)
         const int a1 = rd.profStart[rd.prof1[i]], n1 = rd.profStart[rd.prof1[i] + 1] - a1;
         const int a2 = rd.profStart[rd.prof2[i]], n2 = rd.profStart[rd.prof2[i] + 1] - a2;
         const scalar Cd1 = tableAt(alphaEff, rd.pAlpha, rd.pCd, a1, n1);

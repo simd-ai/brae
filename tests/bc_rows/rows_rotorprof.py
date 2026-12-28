@@ -5,12 +5,12 @@ no drag (Cd 0): on the 2-D fixture a drag acts along the rotor's tangent, which 
 
   fvOptions-rotorDiskProfiles  two blade sections, at radius 0 on profileA and at the channel's half-height on profileB,
                             a lift four times A's. Each section takes the profile its name finds in the list
-                            (profileModelList.C:79-111) and a cell between them the two by its radius (bladeModel.C:
-                            43-90, :176-196, rotorDiskSourceTemplates.C:93, :117-129). Wrong: both sections on profileA. A section on
+                            (profileModelList.C:72-114) and a cell between them the two by its radius (bladeModel.C:
+                            43-87, :176-190, rotorDiskSourceTemplates.C:93, :117-129). Wrong: both sections on profileA. A section on
                             profileC, which the list does not hold: OpenFOAM stops, "Profile profileC could not be found
                             in profile list" (profileModelList.C:100-107), and brae stops with that message
   fvOptions-rotorDiskRequired  the blade's data empty ("No blade data specified", bladeModel.C:130-134), profileB's data
-                            empty ("No profile data specified", lookupProfile.C:120-124), and each of nBlades, rpm,
+                            empty ("No profile data specified", lookupProfile.C:131-135), and each of nBlades, rpm,
                             tipEffect, origin, axis, refDirection and rhoRef left out ("Entry '...' not found in
                             dictionary", rotorDiskSource.C:543-549, :342-344, :489): OpenFOAM stops on each, and brae
                             stops with its message
@@ -78,7 +78,7 @@ def b_required(fx, base):
                                   'the blade has no section (bladeModel.C:130-134)',
                                   system=rotor(blade='{ data (); }')),
             rows_dictfix.stop_arm('profileDataEmpty', 'U', r'No profile data specified',
-                                  'a lookup profile has no row (lookupProfile.C:120-124)',
+                                  'a lookup profile has no row (lookupProfile.C:131-135)',
                                   system=rotor(profiles='{ profileA { type lookup; data ((-90 0 -0.5) (90 0 0.5)); } '
                                                         'profileB { type lookup; data (); } }'))]
     for key in ('nBlades', 'rpm', 'tipEffect', 'origin', 'axis', 'refDirection', 'rhoRef'):

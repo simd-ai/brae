@@ -114,7 +114,7 @@ void rotorForceKernel(
     scalar alphaEff = alphaGeom - atan2(-Uz_ax, Uy_az);
     if (alphaEff > 3.14159265358979323846)  alphaEff -= 6.28318530717958647692;
     if (alphaEff < -3.14159265358979323846) alphaEff += 6.28318530717958647692;
-    // the two sections' profiles at alphaEff, weighted as the blade's twist (rotorDiskSourceTemplates.C:124-137)
+    // the two sections' profiles at alphaEff, weighted as the blade's twist (rotorDiskSourceTemplates.C:117-129)
     const int a1 = profStart[prof1[i]], n1 = profStart[prof1[i] + 1] - a1;
     const int a2 = profStart[prof2[i]], n2 = profStart[prof2[i] + 1] - a2;
     const scalar Cd1 = lookupCdl(alphaEff, pA + a1, pCd + a1, n1);

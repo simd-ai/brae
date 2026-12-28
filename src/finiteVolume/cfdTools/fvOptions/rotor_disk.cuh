@@ -4,7 +4,7 @@
 // Per disk cell each iteration (OF rotorDiskSource::calculate): in the cylindrical frame (e1 radial, e2 azimuthal,
 // e3 axis) Uc=(e1.U, e2.U, e3.U); Uc.x=0; Uc.y = r*omega - Uc.y; alphaEff = (theta0+twist) - atan2(-Uc.z, Uc.y);
 // (Cd,Cl) from the profiles of the two blade sections bracketing r, weighted as the twist (rotorDiskSourceTemplates.C:
-// 124-137); f = 0.5*|Uc|^2*chord*nBlades*area/r/(2pi); localForce=(0,-f*Cd, tip*f*Cl);
+// 117-129); f = 0.5*|Uc|^2*chord*nBlades*area/r/(2pi); localForce=(0,-f*Cd, tip*f*Cl);
 // force = transform(Rcyl, localForce) = -f*Cd*e2 + tip*f*Cl*e3; eqn -= force -> cf relaxSrc -= force.
 #include "cf_types.cuh"
 #include "device_buffer.cuh"
@@ -26,7 +26,7 @@ struct DeviceRotorDisk {
     DeviceBuffer<scalar> pAlpha, pCd, pCl; int nProf = 0;
     DeviceBuffer<int>    profStart;
     // per disk cell: the profiles of the blade sections bracketing its radius and the weight of the second
-    // (bladeModel::interpolate, bladeModel.C:177-191: i1, i2, invDr; profileID, profileModelList.C:79-111)
+    // (bladeModel::interpolate, bladeModel.C:176-190: i1, i2, invDr; profileID, profileModelList.C:72-114)
     DeviceBuffer<int>    prof1, prof2;
     DeviceBuffer<scalar> profW;
 };
@@ -44,7 +44,7 @@ struct RotorDiskParams {                  // filled by readFvOptions
     std::vector<int>    bladeProfile;                     // each blade section's profile; empty: the first for every one
 };
 
-// OF bladeModel::interpolateWeights (bladeModel.C:43-82): the sections bracketing r and the second's weight
+// OF bladeModel::interpolateWeights (bladeModel.C:43-87): the sections bracketing r and the second's weight
 inline void rotorBladeWeights(scalar r, const std::vector<scalar>& R, int& i1, int& i2, scalar& w)
 {
     const int m = static_cast<int>(R.size());

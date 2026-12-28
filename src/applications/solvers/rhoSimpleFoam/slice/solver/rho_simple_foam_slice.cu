@@ -441,12 +441,12 @@ int main(int argc, char** argv)
         }
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
         // rotorDisk: readFvOptions reads it, and this driver never hands it to the solver (no setRotorDisk), where
-        // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:500-522). Refused rather than
+        // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:505-532). Refused rather than
         // run without it. CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
         if (fvo.rotor.active && !fvoptions_detail::rotorDefaults())
         {
             throw std::runtime_error("brae: fvOptions rotorDisk on rhoSimpleFoam: this driver does not apply the rotor's "
-                                     "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:500-522). "
+                                     "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:505-532). "
                                      "Refused.");
         }
         // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
