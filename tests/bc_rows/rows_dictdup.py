@@ -273,6 +273,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   fvSchemes-unusedLaplacian  `laplacian(DT,T) Gauss linear uncorrected;` beside a corrected default, on a case with no T
                             (skew mesh): no term looks it up, and OpenFOAM runs every laplacian corrected (wrong:
                             uncorrected); simpleFoam under BRAE_SIMPLEFOAM_V2 as well
+  fvSchemes-otherFieldLaplacian  the same entry on rhoSimpleFoam, whose case holds T: no term looks it up, and OpenFOAM
+                            runs every laplacian corrected (wrong: uncorrected)
   fvSchemes-defaultDictionary  a block's `default { a 1; }`, which OpenFOAM looks up and stops on as it reads fvSchemes
                             (schemesLookupDetail.C:100-122, schemesLookup.C:74-96): interFoam d2dt2Schemes and divSchemes
                             (written after setFields, which reads fvSchemes), rhoCentralFoam d2dt2Schemes and
@@ -296,7 +298,8 @@ BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae ru
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
 word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 under BRAE_SIMPLEFOAM_V2=1 lets the rebuilt
 path's scheme helpers fall back past the #if refusal; BRAE_CONTROL_SCHEME_LAP_UNUSED_COUNTED=1 counts a laplacian entry
-naming no field of the case as the flow's, and unusedLaplacian is refused; BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1 under BRAE_SIMPLEFOAM_V2=1 leaves
+naming no field of the case as the flow's, and unusedLaplacian is refused; BRAE_CONTROL_SCHEME_LAP_OTHER_FIELD_COUNTED=1
+counts one for a field no flow laplacian solves, and otherFieldLaplacian is refused; BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1 under BRAE_SIMPLEFOAM_V2=1 leaves
 fvSchemes' sub-dictionaries unrefused and searches laplacianSchemes as text, and v2Dictionaries goes red; BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1 leaves `${_${FOAM_EXECUTABLE}}`
 unexpanded, and the executableBlock rows are refused; BRAE_CONTROL_DICT_ROOT_REF_NEAREST=1 takes the nearer relaxU, and
 rootReference goes red; BRAE_CONTROL_DICT_DIRECTIVE_SWALLOWS=1 reads a directive line with the entry after it, and
@@ -1549,6 +1552,7 @@ TYPES = {
     'fvSchemes-defaultDictionary': ('any', b_default_dictionary, 'simpleFoam interFoam rhoCentralFoam', False),
     'fvSchemes-v2Dictionaries': ('any', b_v2_dictionaries, 'simpleFoam', False),
     'fvSchemes-unusedLaplacian': ('any', b_unused_laplacian, 'simpleFoam pimpleFoam', False),
+    'fvSchemes-otherFieldLaplacian': ('any', b_unused_laplacian, 'rhoSimpleFoam', False),
     'controlDict-inForce': ('any', b_control_in_force, 'simpleFoam', False),
 }
 

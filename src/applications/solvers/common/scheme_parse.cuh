@@ -2665,9 +2665,23 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                             fieldsCase = caseDir;
                         }
                         bool names = false;
-                        for (const std::string& o : schemeKeyOperands(kw))
+                        const std::vector<std::string> ops = schemeKeyOperands(kw);
+                        for (const std::string& o : ops)
                         {
                             names = names || fields.count(o) > 0;
+                        }
+                        // ...or one whose field no laplacian of these drivers solves (`laplacian(DT,T)` beside
+                        // rhoSimpleFoam's T): every term's name ends in the field it solves (fvmLaplacian.C:252, :285)
+                        // CONTROL BRAE_CONTROL_SCHEME_LAP_OTHER_FIELD_COUNTED=1: such an entry counted, as before
+                        static const std::set<std::string> solved = {
+                            "U", "p", "p_rgh", "pcorr", "Phi", "k", "omega", "epsilon", "nuTilda", "ReThetat",
+                            "gammaInt", "h", "e", "he", "v2", "f", "R", "kl", "kt"};
+                        if (names && !ops.empty() && !solved.count(ops.back())
+                            && !schemeControlOn("BRAE_CONTROL_SCHEME_LAP_OTHER_FIELD_COUNTED",
+                                                "a laplacianSchemes entry for a field no flow laplacian solves is "
+                                                "counted"))
+                        {
+                            names = false;
                         }
                         ownEntryLap = !names;
                     }
