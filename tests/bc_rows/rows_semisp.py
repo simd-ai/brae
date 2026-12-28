@@ -49,5 +49,5 @@ def b_semi_sp(fx, base):
 
 
 TYPES = {
-    'fvOptions-semiImplicitSp': ('any', b_semi_sp, 'simpleFoam pimpleFoam', False),
+    'fvOptions-semiImplicitSp': ('any', b_semi_sp, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
 }
