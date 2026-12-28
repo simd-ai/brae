@@ -413,6 +413,55 @@ void kOmegaSSTIDDESfactorKernel(
 }
 
 
+// kOmegaSSTIDDES's epsilonByk = sqrt(k)/dTilda (kOmegaSSTDES.C:125-134, kOmegaSSTIDDES.C:93-130), handed over as FDES = lRAS/dTilda;
+// alpha (:54-58), ft, fl, fdt (:61-88), r (kOmegaSSTDES.C:59-74), delta as IDDESDelta (IDDESDelta.C:111-124)
+__global__
+void kOmegaSSTIDDESdTildaKernel(
+    int nC, const scalar* __restrict__ k, const scalar* __restrict__ om, const scalar* __restrict__ F1,
+    const scalar* __restrict__ gradU, const scalar* __restrict__ nut, const scalar* __restrict__ y,
+    const scalar* __restrict__ hmax, const scalar* __restrict__ hwn, scalar nu, KOmegaSSTCoeffs co, scalar* __restrict__ FDES)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= nC) return;
+    const scalar small = 1e-15;                                       // OpenFOAM's SMALL (double)
+    scalar g2 = 0;
+    for (int q = 0; q < 9; ++q)
+    {
+        const scalar gq = gradU[q * nC + c];
+        g2 += gq * gq;
+    }
+    const scalar magGradU = sqrt(g2);
+    const scalar lRAS = sqrt(k[c]) / (co.betaStar * om[c]);
+    const scalar CDES = F1[c] * (co.CDESkom - co.CDESkeps) + co.CDESkeps;
+    const scalar hm = hmax[c];
+    const scalar delta = fmin(fmax(fmax(co.Cw * y[c], co.Cw * hm), hwn[c]), hm);
+    const scalar lLES = CDES * delta;
+    const scalar ky = co.desKappa * y[c];
+    const scalar rDen = fmax(magGradU, small) * (ky * ky);
+    const scalar rdt = fmin(nut[c] / rDen, scalar(10));
+    const scalar rdl = fmin(nu / rDen, scalar(10));
+    const scalar alpha = fmax(scalar(0.25) - y[c] / hm, scalar(-5));
+    const scalar expTerm = exp(alpha * alpha);
+    const scalar fB = fmin(scalar(2) * pow(expTerm, scalar(-9)), scalar(1));
+    const scalar fdt = scalar(1) - tanh(pow(co.Cdt1 * rdt, co.Cdt2));
+    const scalar fdTilda = fmax(scalar(1) - fdt, fB);
+    scalar dTilda;
+    if (co.iddesFe)
+    {
+        const scalar fe1 = scalar(2) * pow(expTerm, (alpha >= scalar(0)) ? scalar(-11.09) : scalar(-9));
+        const scalar at = co.Ct * co.Ct * rdt;
+        const scalar ft = tanh(at * at * at);
+        const scalar fl = tanh(pow(co.Cl * co.Cl * rdl, scalar(10)));
+        const scalar fe = fmax(fe1 - scalar(1), scalar(0)) * (scalar(1) - fmax(ft, fl));
+        dTilda = fmax(fdTilda * (scalar(1) + fe) * lRAS + (scalar(1) - fdTilda) * lLES, small);
+    }
+    else
+    {
+        dTilda = fmax((scalar(1) - fdTilda) * lLES + fdTilda * lRAS, small);
+    }
+    FDES[c] = lRAS / dTilda;
+}
+
 // omega wall function (BINOMIAL n=2 default): omega0 = sqrt(omegaVis^2 + omegaLog^2), scattered to wall cells
 // with cornerWeight invNw. G0 IDENTICAL to the epsilon wall function. Clone of device_kepsilon wallFnKernel.
 __global__
@@ -1223,6 +1272,18 @@ void deviceKOmegaSSTIDDESfactor(int nC, const DeviceBuffer<scalar>& k, const Dev
     cudaCheck(cudaGetLastError(), "kOmegaSSTIDDESfactor");
 }
 
+// kOmegaSSTIDDES: FDES = lRAS/dTilda as OpenFOAM's epsilonByk makes it (kOmegaSSTIDDESdTildaKernel above)
+void deviceKOmegaSSTIDDESdTildaFactor(int nC, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega,
+    const DeviceBuffer<scalar>& F1, const DeviceBuffer<scalar>& gradU, const DeviceBuffer<scalar>& nut,
+    const DeviceBuffer<scalar>& y, const DeviceBuffer<scalar>& hmax, const DeviceBuffer<scalar>& hwn, scalar nu,
+    const KOmegaSSTCoeffs& co, DeviceBuffer<scalar>& FDES)
+{
+    FDES.resize(nC);
+    kOmegaSSTIDDESdTildaKernel<<<nBlocks(nC), TPB>>>(nC, k.data(), omega.data(), F1.data(), gradU.data(),
+        nut.data(), y.data(), hmax.data(), hwn.data(), nu, co, FDES.data());
+    cudaCheck(cudaGetLastError(), "kOmegaSSTIDDESdTilda");
+}
+
 
 // ---- kOmegaSST + Langtry-Menter transition (moved from device_kepsilon.cu; uses the SST helpers above + the scaffold) ----
 
@@ -1607,11 +1668,12 @@ void deviceKOmegaSSTCorrect(
     // omega before its solve -- a shielding OpenFOAM's kOmegaSSTDDES does not have; see tests/pimple_des_step_vs_openfoam.sh
     static const bool desF2Shielding = std::getenv("BRAE_CONTROL_DES_F2_SHIELDING") != nullptr;
     const bool iddesHere = des && iddes && hmax && hwn;
+    const bool iddesOld = iddesHere && sstIddesOldCoeffs();
     if (des)
     {
-        if (iddesHere)   // kOmegaSST-IDDES: the improved (WMLES) length scale (needs the SST nut + hmax + hwn + gradU + y)
+        if (iddesOld)   // the control's IDDES length scale, from the omega before its solve
             deviceKOmegaSSTIDDESfactor(nC, k, omega, F1, gradU, nut, y, *hmax, *hwn, nu, co, FDES);
-        else if (desF2Shielding)
+        else if (desF2Shielding && !iddesHere)
             deviceKOmegaSSTDESfactor(nC, k, omega, dm.V, F1, F2, co, FDES, lesDelta);
     }
 
@@ -1620,8 +1682,13 @@ void deviceKOmegaSSTCorrect(
     deviceBlend(F1, co.gamma1, co.gamma2, gamma);
     DeviceBuffer<scalar> beta;
     deviceBlend(F1, co.beta1,  co.beta2,  beta);
+    // the DES family's GbyNu is GbyNu0, unlimited (kOmegaSSTDES.C:154-163, kOmegaSSTDDES.C:124-133)
+    // CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: kOmegaSSTBase's limit (kOmegaSSTBase.C:183-196) under DES too
+    static const bool desGbyNuLimited = std::getenv("BRAE_CONTROL_DES_GBYNU_LIMITED") != nullptr;
+    const bool gbyNuLimited = !des || desGbyNuLimited || iddesOld;
     DeviceBuffer<scalar> GbyNu0lim;
-    deviceGbyNuLimit(GbyNu0, omega, F2, S2, co, GbyNu0lim);
+    if (gbyNuLimited) deviceGbyNuLimit(GbyNu0, omega, F2, S2, co, GbyNu0lim);
+    const DeviceBuffer<scalar>& GbyNuOmega = gbyNuLimited ? GbyNu0lim : GbyNu0;
     DeviceBuffer<scalar> DomegaEff;
     deviceDEff(F1, nut, co.alphaOmega1, co.alphaOmega2, rho ? scalar(0) : nu, DomegaEff);
     if (rho && muLam) scaleDEffCompressible(*rho, *muLam, DomegaEff);
@@ -1692,7 +1759,7 @@ void deviceKOmegaSSTCorrect(
     const scalar oEqnGradLimit = turbGradControl().eqn ? scalar(0) : gradLim.eField;
     deviceSolveScalarTransport(dm, dbOmega, omega, "omega", DomegaEff, phiInt, phiBnd, divPhi, boundedEps, limitedOmega, linearUpwindOmega, nonOrth, twoBykOmega,
                                relaxOmega, omegaStop, keCheckEvery, gsEps,
-                               [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ deviceOmegaReaction(dm.V, gamma, beta, GbyNu0lim, F1, CD, omega, divU, diag, src, rho); },
+                               [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ deviceOmegaReaction(dm.V, gamma, beta, GbyNuOmega, F1, CD, omega, divU, diag, src, rho); },
                                &wall, &omega0, ami, cyc, sDdt, DomB.size() ? &DomB : nullptr, gradLim.eLU,
                                true, fvoEMask, fvoEVal,
                                // limField/limGrad* null (a scalar builds its own limiter), precon null
@@ -1709,6 +1776,8 @@ void deviceKOmegaSSTCorrect(
     // kOmegaSSTDES / kOmegaSSTDDES: kEqn's epsilonByk = sqrt(k)/dTilda, from the omega just solved (kOmegaSSTBase.C:600)
     if (des && !iddesHere && !desF2Shielding)
         deviceKOmegaSSTDESdTildaFactor(nC, k, omega, dm.V, F1, gradU, nut, y, nu, co, FDES, lesDelta);
+    if (iddesHere && !iddesOld)
+        deviceKOmegaSSTIDDESdTildaFactor(nC, k, omega, F1, gradU, nut, y, *hmax, *hwn, nu, co, FDES);
 
     // k's updateCoeffs, where kEqn's fvMatrix constructor runs it (kOmegaSSTBase.C:600), after F1's patch half and the omega
     // equation read k's boundary as the last updateCoeffs left it

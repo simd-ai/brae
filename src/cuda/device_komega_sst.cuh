@@ -149,5 +149,10 @@ void deviceKOmegaSSTIDDESfactor(int nC, const DeviceBuffer<scalar>& k, const Dev
     const DeviceBuffer<scalar>& F1, const DeviceBuffer<scalar>& gradU, const DeviceBuffer<scalar>& nut,
     const DeviceBuffer<scalar>& y, const DeviceBuffer<scalar>& hmax, const DeviceBuffer<scalar>& hwn, scalar nu,
     const KOmegaSSTCoeffs& co, DeviceBuffer<scalar>& FDES);
+// kOmegaSSTIDDES's FDES = lRAS/dTilda (kOmegaSSTIDDES.C:93-130), from the omega just solved
+void deviceKOmegaSSTIDDESdTildaFactor(int nC, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega,
+    const DeviceBuffer<scalar>& F1, const DeviceBuffer<scalar>& gradU, const DeviceBuffer<scalar>& nut,
+    const DeviceBuffer<scalar>& y, const DeviceBuffer<scalar>& hmax, const DeviceBuffer<scalar>& hwn, scalar nu,
+    const KOmegaSSTCoeffs& co, DeviceBuffer<scalar>& FDES);
 
 } // namespace brae

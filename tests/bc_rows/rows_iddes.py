@@ -1,0 +1,72 @@
+"""kOmegaSSTIDDES's coefficients (unit IDDES), pimpleFoam's channel under LES. OpenFOAM v2412 reads them from
+LES.optionalSubDict(type() + "Coeffs") (LESModel.C:72): CDESkom 0.82, CDESkeps 0.60 and the model's kappa 0.41, which
+only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 20, Cdt2 3, Cl 5, Ct 1.87 and fe on (kOmegaSSTIDDES.C:160-204).
+IDDESDelta reads Cw 0.15 and hmax from LES.optionalSubDict("IDDESDeltaCoeffs") (IDDESDelta.C:142-176). The wall
+functions take their own patch's kappa and E, never the model's (omegaWallFunctionFvPatchScalarField.C:191-193).
+
+  turbulenceProperties-kOmegaSSTIDDESCoeffs
+      defaults    no coefficients. Wrong: CDESkom 0.78 and CDESkeps 0.61, the values brae ran under keys CDES1/CDES2
+      coeffs      every model coefficient in kOmegaSSTIDDESCoeffs, Cw and hmax's deltaCoeff in IDDESDeltaCoeffs. Wrong:
+                  the defaults
+      flat        the coefficients written in LES{} with no kOmegaSSTIDDESCoeffs. Wrong: the defaults
+      feOff       fe false, the length scale without fe (kOmegaSSTIDDES.C:124-129). Wrong: fe on
+      wallCoeffs  kappa 0.40 and E 9.0 on the top wall's omega and nut, kappa 0.38 and E 8.0 in the model's dictionary.
+                  Wrong: the model's kappa and E on both walls
+      deltaCubeRootVol  `delta cubeRootVol`, on which OpenFOAM stops (kOmegaSSTIDDES.C:43-47); brae stops with its message
+
+CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
+from the omega before its solve. rows.py reads TYPES here (unit_types).
+"""
+import fixtures
+import rows
+
+COEFFS = 'CDESkom 0.9; CDESkeps 0.5; kappa 0.38; Cdt1 15; Cdt2 2.5; Cl 4; Ct 2.2;'
+FLAT = 'CDESkom 0.9; CDESkeps 0.5; Cdt1 15; Cdt2 2.5; Cl 4; Ct 2.2;'
+DELTA = 'Cw 0.2; hmax maxDeltaxyz; maxDeltaxyzCoeffs { deltaCoeff 1.8; }'
+WALL = 'kappa 0.40; E 9.0;'
+MODEL = 'kappa 0.38; E 8.0;'
+
+
+def iddes(coeffs='', flat='', delta='IDDESDelta', delta_coeffs=''):
+    """turbulenceProperties: kOmegaSSTIDDES under LES, its coefficients, IDDESDelta's, and entries flat in LES{}"""
+    body = 'LESModel kOmegaSSTIDDES; turbulence on; printCoeffs off; delta %s;' % delta
+    if delta_coeffs:
+        body += ' IDDESDeltaCoeffs { %s }' % delta_coeffs
+    if coeffs:
+        body += ' kOmegaSSTIDDESCoeffs { %s }' % coeffs
+    if flat:
+        body += ' ' + flat
+    return fixtures.header('dictionary', 'turbulenceProperties') + 'simulationType LES;\nLES { %s }\n' % body
+
+
+def model_arm(name, right, wrong):
+    a = rows.arm(name, 'k', None, [], [])
+    a['constant'] = {'turbulenceProperties': right}
+    a['wrong_constant'] = {'turbulenceProperties': wrong}
+    return a
+
+
+def b_iddes(fx, base):
+    """kOmegaSSTIDDES's coefficients from kOmegaSSTIDDESCoeffs, from LES{} itself and at their defaults, fe off,
+    the walls' own kappa and E, and a delta OpenFOAM stops on"""
+    arms = [model_arm('defaults', iddes(), iddes('CDESkom 0.78; CDESkeps 0.61;')),
+            model_arm('coeffs', iddes(COEFFS, delta_coeffs=DELTA), iddes()),
+            model_arm('flat', iddes(flat=FLAT), iddes()),
+            model_arm('feOff', iddes('fe false;'), iddes())]
+    om = rows.base_value(base, 'omega', 'top')
+    entry = lambda f, keys: ('type omegaWallFunction; %s value %s;' % (keys, om) if f == 'omega'
+                             else 'type nutkWallFunction; %s value uniform 0;' % keys)
+    w = rows.arm('wallCoeffs', 'omega', 'top', [(f, 'top', entry(f, WALL)) for f in ('omega', 'nut')],
+                 [(f, p, entry(f, MODEL)) for f in ('omega', 'nut') for p in rows.walls(fx)])
+    w['constant'] = {'turbulenceProperties': iddes(MODEL)}
+    arms.append(w)
+    s = rows.arm('deltaCubeRootVol', 'k', None, [], [])
+    s['constant'] = {'turbulenceProperties': iddes(delta='cubeRootVol')}
+    s['stop'] = (r'The delta function must be set to a IDDESDelta -based model', 'kOmegaSSTIDDES under delta cubeRootVol')
+    arms.append(s)
+    return arms
+
+
+TYPES = {
+    'turbulenceProperties-kOmegaSSTIDDESCoeffs': ('ras', b_iddes, 'pimpleFoam', False),
+}
