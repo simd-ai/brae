@@ -5,11 +5,12 @@
                             `$` its own text (ISstream.C:909-990), which an entry does not expand (primitiveEntryIO.C:79-93):
                             Switch stops on the string, "Wrong token - expected bool/switch, found ... string \"$_mp\""
                             (Switch.C:74-77), and brae stops with that message
-  fanPressure-quotedFile    caseVariable: `fanCurve { type table; file "$FOAM_CASE/constant/fanCurveFile"; }`, the table
-                            expanding its file name where it opens it (Table.C:59-64, fileName::expand): the file's curve.
-                            Wrong: the inline curve alone. unsetVariable: `file "$_fanDir/fanCurveFile"`, a name the
-                            environment does not hold: OpenFOAM stops, "Unknown variable '_fanDir'" (stringOps.C:418-441),
-                            and brae stops with that message
+  fanPressure-quotedFile    the quoted file name reaches the fan as written, and its table expands it where it opens the
+                            file (Table.C:59-64, fileName::expand), where brae opened `./$FOAM_CASE/...`. caseVariable:
+                            `fanCurve { type table; file "$FOAM_CASE/constant/fanCurveFile"; }`: the file's curve. Wrong:
+                            the inline curve alone. unsetVariable: `file "$_fanDir/fanCurveFile"`, a name the environment
+                            does not hold: OpenFOAM stops, "Unknown variable '_fanDir'" (stringOps.C:418-441), and brae
+                            stops with that message
   transportProperties-removeRead  #remove drops the entries it names as the file is read (removeEntry.C:53-90), each `$`
                             name then looked up in what is left (primitiveEntry.C:127-167): removeOwn `nuS 1e-05; _b { nuS
                             2e-05; #remove nuS z $nuS; } nu $_b/z;`, removeAbsent `nuS 1e-05; _b { #remove nuS z $nuS; }
@@ -28,10 +29,11 @@
                             its own, `-` and `-u` (ISstream.C:712-775), which a scalar's read takes as 0 - (-u)
                             (Scalar.C:145-163): the inlet at u. Wrong: the inlet at 2u
 
-The controls: BRAE_CONTROL_DICT_QUOTED_EXPANDED=1 expands a `$` inside a quoted string (quotedName and quotedFile's
-unsetVariable go red); BRAE_CONTROL_DICT_REMOVE_UNREAD=1 leaves #remove unread in these dictionaries (removeRead);
-BRAE_CONTROL_DICT_ALTERNATIVE_UNREAD=1 leaves `${name:-word}` and `${name:+word}` unread (the alternativeName rows);
-BRAE_CONTROL_DICT_EVAL_SIGN_GLUED=1 glues the sign to the #eval's result as text, `--u` (evalSign).
+The controls: BRAE_CONTROL_DICT_QUOTED_EXPANDED=1 expands a `$` inside a quoted string (quotedName goes red);
+BRAE_CONTROL_FAN_FILE_UNEXPANDED=1 opens the fan's file name as written (quotedFile); BRAE_CONTROL_DICT_REMOVE_UNREAD=1
+leaves #remove unread in these dictionaries (removeRead); BRAE_CONTROL_DICT_ALTERNATIVE_UNREAD=1 leaves `${name:-word}`
+and `${name:+word}` unread (the alternativeName rows); BRAE_CONTROL_DICT_EVAL_SIGN_GLUED=1 glues the sign to the #eval's
+result as text, `--u` (evalSign).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
