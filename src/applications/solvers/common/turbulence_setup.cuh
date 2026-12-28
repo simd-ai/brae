@@ -558,7 +558,7 @@ inline const std::vector<std::string>& lesModelNames()
 
 inline const std::vector<std::string>& lesDeltaNames()
 {
-    static const std::vector<std::string> n = {"cubeRootVol", "maxDeltaxyz"};
+    static const std::vector<std::string> n = {"cubeRootVol", "maxDeltaxyz", "IDDESDelta"};
     return n;
 }
 

@@ -297,11 +297,17 @@ inline std::vector<Capability> capabilities()
     for (const std::string& m : lesModelNames())
     {
         const bool plainDes = (m == "kOmegaSSTDES" || m == "SpalartAllmarasDES");
-        v.push_back(cap("turbulence", m, plainDes ? "approximated" : "implemented", "pimpleFoam", "1 GPU",
-                        plainDes ? "LES; runs with DDES shielding, which OpenFOAM's plain DES has not" : "LES"));
+        v.push_back(cap("turbulence", m, "implemented", "pimpleFoam", "1 GPU",
+                        plainDes ? "LES; plain DES, no DDES delay (SpalartAllmarasDES.C:137-150, kOmegaSSTDES.C:115-122)"
+                                 : "LES"));
     }
+    // which models readTurbulenceModel takes each delta under
+    const std::map<std::string, std::string> deltaUse = {
+        {"cubeRootVol", "Smagorinsky, WALE, DES and DDES; the IDDES models stop on it, as OpenFOAM's do"},
+        {"maxDeltaxyz", "DES and DDES; refused under Smagorinsky and WALE; the IDDES models stop on it, as OpenFOAM's do"},
+        {"IDDESDelta", "the IDDES models, hmax maxDeltaxyz or maxDeltaxyzCubeRoot; refused under the others"}};
     for (const std::string& d : lesDeltaNames())
-        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", "IDDES makes its own length scale"));
+        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", deltaUse.at(d)));
     v.push_back(cap("turbulence", "laminar (Stokes)", "implemented", "simpleFoam pimpleFoam rhoSimpleFoam interFoam", "1 GPU",
                     "Maxwell and generalizedNewtonian powerLaw per solver (readLaminarModel's envelope)"));
     // boundary conditions: the factory's list
