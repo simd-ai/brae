@@ -155,7 +155,9 @@ struct FoamDict
                             "deep, a value it meets kept; this run's numbers are deliberately wrong\n");
                 std::fflush(stdout);
             }
-            return c;
+            // the two controls that read repeats as before take the one-level merge with them
+            return c || std::getenv("BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN") != nullptr
+                   || std::getenv("BRAE_CONTROL_DICT_CONTROL_REPEATS_UNREAD") != nullptr;
         }();
         return on;
     }
