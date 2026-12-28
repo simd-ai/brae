@@ -363,16 +363,26 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
 }
 
 
-// cellSetOption::isActive (cellSetOption.C:385, cellSetOptionI.H:43-52): a source with a time window acts only inside it,
-// a steady run's iterations included; the steady drivers apply every source on every iteration. Throws, by name
-inline void refuseSteadyTimeWindows(const FvOptionsData& fo, const std::string& solver)
+// a windowed source acts only inside its window, steady iterations included (cellSetOptionI.H:43-52), and the steady drivers
+// apply it on every iteration: a window not covering [startTime, endTime] is refused, pimpleFoam's rule (gpuPimpleFoam.cu:197)
+inline std::vector<std::string> steadyWindowsNotCovering(const FvOptionsData& fo, scalar startTime, scalar endTime)
 {
-    if (fo.windows.empty()) return;
-    std::string msg = "brae: " + solver + ": fvOptions this steady driver cannot apply:";
+    std::vector<std::string> out;
     for (const auto& w : fo.windows)
-        msg += "\n  - source '" + w.name + "' acts only for t in [" + std::to_string(w.start) + ", "
-             + std::to_string(w.start + w.duration) + "] (timeStart, duration; cellSetOptionI.H:43-52), the steady "
-               "iterations included; this driver applies it on every iteration";
+        if (w.start > startTime || w.start + w.duration < endTime)
+            out.push_back("source '" + w.name + "' acts only for t in [" + std::to_string(w.start) + ", "
+                          + std::to_string(w.start + w.duration) + "] (timeStart, duration; cellSetOptionI.H:43-52), the "
+                          "steady iterations included, which does not cover this run [" + std::to_string(startTime) + ", "
+                          + std::to_string(endTime) + "]; this driver applies it on every iteration");
+    return out;
+}
+
+inline void refuseSteadyTimeWindows(const FvOptionsData& fo, const std::string& solver, scalar startTime, scalar endTime)
+{
+    const std::vector<std::string> why = steadyWindowsNotCovering(fo, startTime, endTime);
+    if (why.empty()) return;
+    std::string msg = "brae: " + solver + ": fvOptions this steady driver cannot apply:";
+    for (const auto& w : why) msg += "\n  - " + w;
     throw std::runtime_error(msg);
 }
 

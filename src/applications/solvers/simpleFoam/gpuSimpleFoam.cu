@@ -1019,7 +1019,7 @@ int main(int argc, char** argv)
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
-        refuseSteadyTimeWindows(fvo, "simpleFoam");
+        refuseSteadyTimeWindows(fvo, "simpleFoam", startTimeValue, controlDict.scalarOr("endTime", 1000));
         // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
         // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
         // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and

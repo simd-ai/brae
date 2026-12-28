@@ -929,11 +929,12 @@ inline int checkCommand(int argc, char** argv)
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
             std::vector<std::string> refused = fo.unsupported;
-            if (app == "simpleFoam" || app == "rhoSimpleFoam")   // refuseSteadyTimeWindows, the steady drivers'
-                for (const auto& w : fo.windows)
-                    refused.push_back("source '" + w.name + "' acts only inside its timeStart and duration "
-                                      "(cellSetOptionI.H:43-52), the steady iterations included; " + app + " applies it on "
-                                      "every iteration");
+            if ((app == "simpleFoam" || app == "rhoSimpleFoam") && !fo.windows.empty())   // refuseSteadyTimeWindows'
+            {
+                const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
+                for (const std::string& w : steadyWindowsNotCovering(fo, start, controlDict.scalarOr("endTime", 1000)))
+                    refused.push_back(w);
+            }
             if (!refused.empty())
             {
                 std::string all;

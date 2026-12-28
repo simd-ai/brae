@@ -3,6 +3,7 @@
 #include "fv_matrix_ops.cuh"
 #include "cell_selection.cuh"   // resolveCellSelection: OF cellSetOption::setSelection, already ported for MRF
 #include "mrf_read.cuh"         // readCellZones
+#include "start_time.cuh"       // resolveStartTime: the run a source's time window is held against
 #include <cmath>
 #include <filesystem>
 
@@ -245,6 +246,26 @@ std::string porosityNotAsWritten(
 }
 }   // namespace
 
+std::string windowNotCovering(const std::string& caseDir, const FoamDict& coeffs)
+{
+    if (!coeffs.found("timeStart")) return "";
+    if (!coeffs.found("duration"))
+    {
+        return "gives timeStart without duration: Entry 'duration' not found in dictionary; OpenFOAM reads it with no "
+               "default (cellSetOption.C:438-440) and stops";
+    }
+    const scalar ts = coeffs.scalarOr("timeStart", -1);
+    const scalar dur = coeffs.scalarOr("duration", 0);
+    if (ts < scalar(0)) return "";   // always on (cellSetOptionI.H:43-52)
+    const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
+    const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
+    const scalar end = controlDict.scalarOr("endTime", 0);
+    if (ts <= start && ts + dur >= end) return "";
+    return "acts only for t in [" + std::to_string(ts) + ", " + std::to_string(ts + dur) + "] (timeStart, duration; "
+           "cellSetOptionI.H:43-52), which does not cover this run [" + std::to_string(start) + ", "
+           + std::to_string(end) + "]; brae applies it at every step";
+}
+
 OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
 {
     (void)m;
@@ -312,10 +333,13 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
             const FoamDict& cs = cc ? *cc : d;
             if (cs.found("timeStart"))
             {
-                o.unsupported = o.type + ": acts only inside its timeStart and duration (cellSetOptionI.H:43-52); this "
-                                "reader applies it at every step";
-                list.options.push_back(o);
-                continue;
+                const std::string why = windowNotCovering(caseDir, cs);
+                if (!why.empty())
+                {
+                    o.unsupported = o.type + ": " + why;
+                    list.options.push_back(o);
+                    continue;
+                }
             }
             if (!cs.found("selectionMode"))
             {
