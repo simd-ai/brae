@@ -943,10 +943,9 @@ try
     // calls, so this driver only ever had to READ them and hand them over -- it refused instead, which
     // cost pimpleFoam/laminar/planarPoiseuille and pimpleFoam/LES/periodicPlaneChannel.
     //
-    // What a transient driver must add over the steady one is the TIME WINDOW. OF's cellSetOption is
-    // active only for timeStart <= t <= timeStart + duration; steady has no time and ignores it, but
-    // marching a windowed source outside its window is exactly the silent wrong physics the refusal
-    // existed to prevent. brae bakes every source into one set of buffers, so it cannot switch an
+    // The TIME WINDOW: OF's cellSetOption is active only for timeStart <= t <= timeStart + duration
+    // (cellSetOptionI.H:43-52), and marching a windowed source outside its window is exactly the silent
+    // wrong physics the refusal existed to prevent. brae bakes every source into one set of buffers, so it cannot switch an
     // individual one on and off mid-run: a window that does not cover the whole run is refused, and one
     // that does is applied unconditionally, which is the same thing OF computes.
     FvOptionsData fvo;
