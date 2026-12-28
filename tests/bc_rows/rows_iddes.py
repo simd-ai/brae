@@ -1,8 +1,9 @@
-"""kOmegaSSTIDDES's coefficients (unit IDDES), pimpleFoam's channel under LES. OpenFOAM v2412 reads them from
-LES.optionalSubDict(type() + "Coeffs") (LESModel.C:72): CDESkom 0.82, CDESkeps 0.60 and the model's kappa 0.41, which
-only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 20, Cdt2 3, Cl 5, Ct 1.87 and fe on (kOmegaSSTIDDES.C:160-204).
-IDDESDelta reads Cw 0.15 and hmax from LES.optionalSubDict("IDDESDeltaCoeffs") (IDDESDelta.C:142-176). The wall
-functions take their own patch's kappa and E, never the model's (omegaWallFunctionFvPatchScalarField.C:191-193).
+"""kOmegaSSTIDDES's coefficients (unit IDDES), pimpleFoam's channel under LES from a sheared start (les_start). OpenFOAM
+v2412 reads them from LES.optionalSubDict(type() + "Coeffs") (LESModel.C:72): CDESkom 0.82, CDESkeps 0.60 and the
+model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 20, Cdt2 3, Cl 5, Ct 1.87 and fe on
+(kOmegaSSTIDDES.C:160-204). IDDESDelta reads Cw 0.15 and hmax from LES.optionalSubDict("IDDESDeltaCoeffs")
+(IDDESDelta.C:142-176). The wall functions take their own patch's kappa and E, never the model's
+(omegaWallFunctionFvPatchScalarField.C:191-193).
 
   turbulenceProperties-kOmegaSSTIDDESCoeffs
       defaults    no coefficients. Wrong: CDESkom 0.78 and CDESkeps 0.61, the values brae ran under keys CDES1/CDES2
@@ -39,26 +40,39 @@ def iddes(coeffs='', flat='', delta='IDDESDelta', delta_coeffs=''):
     return fixtures.header('dictionary', 'turbulenceProperties') + 'simulationType LES;\nLES { %s }\n' % body
 
 
-def model_arm(name, right, wrong):
+def les_start(fx):
+    """a sheared start, U from 0.6 to 1.4 times the inlet's across the channel, k 1e-4 and omega 5: r (kOmegaSSTDES.C:59-74)
+    is small away from the walls, so dTilda is IDDES's LES length and GbyNu0 is above kOmegaSSTBase's limit (:183-196)"""
+    u = rows.u_speed(fx)
+    cells = []
+    for j in range(fixtures.NY):
+        y = (j + 0.5) * fixtures.H / fixtures.NY
+        cells += ['(%r 0 0)' % (u * (0.6 + 0.8 * y / fixtures.H))] * fixtures.NX
+    return {'U': 'nonuniform List<vector> %d(%s)' % (len(cells), ' '.join(cells)), 'k': 'uniform 1e-4', 'omega': 'uniform 5'}
+
+
+def model_arm(fx, name, right, wrong):
     a = rows.arm(name, 'k', None, [], [])
     a['constant'] = {'turbulenceProperties': right}
     a['wrong_constant'] = {'turbulenceProperties': wrong}
+    a['internal'] = les_start(fx)
     return a
 
 
 def b_iddes(fx, base):
     """kOmegaSSTIDDES's coefficients from kOmegaSSTIDDESCoeffs, from LES{} itself and at their defaults, fe off,
     the walls' own kappa and E, and a delta OpenFOAM stops on"""
-    arms = [model_arm('defaults', iddes(), iddes('CDESkom 0.78; CDESkeps 0.61;')),
-            model_arm('coeffs', iddes(COEFFS, delta_coeffs=DELTA), iddes()),
-            model_arm('flat', iddes(flat=FLAT), iddes()),
-            model_arm('feOff', iddes('fe false;'), iddes())]
+    arms = [model_arm(fx, 'defaults', iddes(), iddes('CDESkom 0.78; CDESkeps 0.61;')),
+            model_arm(fx, 'coeffs', iddes(COEFFS, delta_coeffs=DELTA), iddes()),
+            model_arm(fx, 'flat', iddes(flat=FLAT), iddes()),
+            model_arm(fx, 'feOff', iddes('fe false;'), iddes())]
     om = rows.base_value(base, 'omega', 'top')
     entry = lambda f, keys: ('type omegaWallFunction; %s value %s;' % (keys, om) if f == 'omega'
                              else 'type nutkWallFunction; %s value uniform 0;' % keys)
     w = rows.arm('wallCoeffs', 'omega', 'top', [(f, 'top', entry(f, WALL)) for f in ('omega', 'nut')],
                  [(f, p, entry(f, MODEL)) for f in ('omega', 'nut') for p in rows.walls(fx)])
     w['constant'] = {'turbulenceProperties': iddes(MODEL)}
+    w['internal'] = les_start(fx)
     arms.append(w)
     s = rows.arm('deltaCubeRootVol', 'k', None, [], [])
     s['constant'] = {'turbulenceProperties': iddes(delta='cubeRootVol')}
