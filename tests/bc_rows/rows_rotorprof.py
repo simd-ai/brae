@@ -1,7 +1,9 @@
 """rotorDisk's blade sections, their profiles and its required entries (unit ROTORPROF). A rotor on the zone `disk`
 across the channel's middle, its axis the flow's (1 0 0) through the channel's centre line, refDirection (0 1 0), 3
-blades at 1000 rpm, fixedTrim theta0 5, flat (flapCoeffs 0), local inflow, tipEffect 0.96, rhoRef 1. The profiles have
-no drag (Cd 0): on the 2-D fixture a drag acts along the rotor's tangent, which is the empty direction.
+blades at 1000 rpm, fixedTrim theta0 5, flat (flapCoeffs 0), local inflow, tipEffect 0.96, rhoRef 1. frontAndBack is a
+symmetry patch: on an empty one OpenFOAM's setFaceArea reads the patch's face areas, which it does not hold, past their
+end (rotorDiskSource.C:195-225) and crashes. The profiles have no drag (Cd 0), which would act along the rotor's tangent,
+the channel's one-cell depth.
 
   fvOptions-rotorDiskProfiles  two blade sections, at radius 0 on profileA and at the channel's half-height on profileB,
                             a lift four times A's. Each section takes the profile its name finds in the list
@@ -55,7 +57,15 @@ def rotor(blade=None, profiles=None, without=None):
 
 
 def extra():
-    return {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictorder.disk_topo_set()}}
+    return {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictorder.disk_topo_set()},
+            'patch_types': {'frontAndBack': 'symmetry'}}
+
+
+def symmetric(arms, base):
+    """frontAndBack a symmetry patch on every field, the condition and its wrong form"""
+    for a in arms:
+        a['edits'] = [(f, 'frontAndBack', 'type symmetry;') for f in sorted(base)]
+    return arms
 
 
 def b_profiles(fx, base):
@@ -68,7 +78,7 @@ def b_profiles(fx, base):
         'profileUnknown', 'U', r'Profile profileC could not be found in profile list',
         'a section names a profile the list does not hold (profileModelList.C:100-107)',
         system=rotor(blade='{ data ((profileA (0 0 0.05)) (profileC (%r 0 0.05))); }' % (H / 2)))
-    return [a, unknown], extra()
+    return symmetric([a, unknown], base), extra()
 
 
 def b_required(fx, base):
@@ -84,7 +94,7 @@ def b_required(fx, base):
     for key in ('nBlades', 'rpm', 'tipEffect', 'origin', 'axis', 'refDirection', 'rhoRef'):
         arms.append(rows_dictfix.stop_arm('no_' + key, 'U', r"Entry '%s' not found in dictionary" % key,
                                           '%s is read with no default' % key, system=rotor(without=key)))
-    return arms, extra()
+    return symmetric(arms, base), extra()
 
 
 TYPES = {
