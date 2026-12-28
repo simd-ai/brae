@@ -21,7 +21,7 @@ on record here. rows.py reads TYPES and UNDER here.
   fvSchemes-select, fvSolution-select  a top-level `select alt;`: OpenFOAM reads the `alt` sub-dictionary in place of
                   the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name
   fvSchemes-v2Entries  (simpleFoam, also under BRAE_SIMPLEFOAM_V2) an unused `laplacian(DT,T) { ... }` sub-dictionary,
-                  which OpenFOAM ignores (the default path refuses it as two snGrad schemes), and a named
+                  which OpenFOAM ignores (the default path refuses its `a 1` as a laplacian scheme), and a named
                   `laplacian(nuEff,U)` beside `default`, which the default path runs as OpenFOAM does (skew mesh; wrong:
                   uncorrected): the opt-in driver searched the block's text, and refuses both by name
 
@@ -184,8 +184,8 @@ def b_v2_entries(fx, base):
         a['wrong_system'] = wrong
         a['refused_under'] = (V2, pattern)
         arms.append(a)
-    # the default path reads the sub-dictionary's statements as the block's and refuses the two snGrad schemes
-    arms[0]['refused'] = r"laplacianSchemes names `corrected`, `uncorrected`: this driver takes one snGrad scheme"
+    # the default path reads the sub-dictionary's `a 1` as a laplacian scheme and refuses its snGrad by name
+    arms[0]['refused'] = r"fvSchemes ` a 1`: its snGrad scheme is none of corrected, uncorrected, orthogonal and limited"
     return arms, {'geometry': 'skew'}
 
 
