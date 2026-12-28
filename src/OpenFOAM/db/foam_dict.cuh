@@ -5626,9 +5626,61 @@ inline bool hasIncludeDirective(const std::string& raw)
     return t.find("#include") != std::string::npos || t.find("#sinclude") != std::string::npos;
 }
 
+// fvSchemes' and fvSolution's top-level `select`: OpenFOAM looks it up literally and then reads the dictionary it names
+// in place of the top level (schemesLookup.C:105-112, read at :174 and :198; solution.C:149-158, read at :208), a block
+// there stopping it. brae's readers take the top level: refused by name. CONTROL BRAE_CONTROL_SELECT_UNREAD=1: the
+// top level read, as before
+inline void refuseSelectedDictionary(const std::string& text, const std::string& name)
+{
+    if (text.find("select") == std::string::npos
+        || dictControl("BRAE_CONTROL_SELECT_UNREAD", "fvSchemes' and fvSolution's `select` is not read"))
+    {
+        return;
+    }
+    const std::vector<dictEntries::Token> t = dictEntries::tokens(stripFoamComments(text));
+    int depth = 0;
+    bool atKey = true;
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i].text;
+        if (w == "{" || w == "}" || w == ";")
+        {
+            depth += w == "{" ? 1 : w == "}" ? -1 : 0;
+            atKey = true;
+            continue;
+        }
+        if (w == "(" || w == ")" || w == "[" || w == "]")
+        {
+            atKey = false;
+            continue;
+        }
+        if (!atKey)
+        {
+            continue;
+        }
+        atKey = false;
+        if (depth == 0 && (w == "select" || w == "\"select\""))
+        {
+            const std::string what = i + 1 < t.size() && t[i + 1].text == "{" ? std::string("a block")
+                                   : i + 1 < t.size() ? "`" + t[i + 1].text + "`" : std::string("nothing");
+            throw std::runtime_error("brae: " + name + ": the top level's `select` names " + what + ". OpenFOAM "
+                                     "looks `select` up and reads the dictionary it names in place of the top level "
+                                     "(schemesLookup.C:105-112, solution.C:149-158), and stops on anything else; brae "
+                                     "reads the top level. Refused.");
+        }
+    }
+}
+
 // The text of a dictionary file with its repeated keywords and its #inputMode, #default, #merge, #overwrite, #warn,
 // #error and #remove directives resolved as OpenFOAM reads them; `included`: it holds an #include read in place
+inline std::string resolveDictEntriesRead(const std::string& text, const std::string& name, bool included);
 inline std::string resolveDictEntries(const std::string& text, const std::string& name, bool included = false)
+{
+    const std::string out = resolveDictEntriesRead(text, name, included);
+    refuseSelectedDictionary(out, name);
+    return out;
+}
+inline std::string resolveDictEntriesRead(const std::string& text, const std::string& name, bool included)
 {
     if (dictEntriesAsWritten())
     {
@@ -6132,6 +6184,10 @@ inline std::string readFileExpanded(const std::string& path, bool resolved = tru
     // an #include is read where it stands (includeEntry.C:130-187), its entries then resolved with the file's own
     const std::string raw = ss.str();
     const std::string text = expandDictVariables(expandDictIncludes(raw, path), path);
+    if (!resolved)
+    {
+        refuseSelectedDictionary(text, path);
+    }
     return resolved ? resolveDictEntries(text, path, hasIncludeDirective(raw)) : text;
 }
 
