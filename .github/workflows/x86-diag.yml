@@ -1,0 +1,48 @@
+# Measurement run on a rented x86-64 H100: builds brae, then holds the machine while test timings, concurrency and
+# OpenFOAM reference replay are measured from outside the job. Runs only on ci-pilot/* branches and a runner labelled
+# brae-pilot. Not a gate: nothing is waived or loosened.
+name: x86-diag
+
+on:
+  push:
+    branches: ['ci-pilot/**']
+
+permissions:
+  contents: read
+
+jobs:
+  x86-diag:
+    name: x86-diag
+    runs-on: [self-hosted, brae-pilot, X64]
+    timeout-minutes: 255
+    env:
+      OMPI_MCA_hwloc_base_binding_policy: none
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          { echo '### Machine'; echo '```'
+            uname -m; nproc; free -g | head -2; df -h / /tmp | tail -2
+            grep -m1 'model name' /proc/cpuinfo || true
+            nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv,noheader
+            g++ --version | head -1; echo "CXXFLAGS=${CXXFLAGS:-}"
+            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Toolchain and GPU
+        run: echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native
+
+      - name: Build
+        run: |
+          s=$(date +%s)
+          cmake --build build -j "$(nproc)"
+          echo "### Build: $(( $(date +%s) - s )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Hold the machine for the measurements (outside the job)
+        run: |
+          for i in $(seq 1 1440); do [ -f /tmp/dci1-done ] && exit 0; sleep 10; done
+          echo "not released within 240 min"
