@@ -89,10 +89,12 @@ def b_switch_token(fx, base):
     v = fixtures.solution(fx, None)
     algo = 'PIMPLE { ' if fx['transient'] else 'SIMPLE { '
     out = []
-    for name, word, found in (('quoted', '"yes"', 'string'), ('plusSign', '+1', 'punctuation'),
-                              ('pastLabel', '2147483648', 'scalar')):
-        out.append(stop_arm(name, 'p', r'Wrong token - expected bool/switch, found %s' % found,
-                            'Switch stops on a %s (Switch.C:74-77)' % found,
+    # OpenFOAM's message names the token after its line (`found on line 17: string "yes"`), which brae does not
+    # count: brae must say the message's start, OpenFOAM must say the token
+    for name, word, found in (('quoted', '"yes"', 'string "yes"'), ('plusSign', '+1', "punctuation '\\+'"),
+                              ('pastLabel', '2147483648', 'double 2147483648')):
+        out.append(stop_arm(name, 'p', r'Wrong token - expected bool/switch, found(?= on line \d+: %s)' % found,
+                            'Switch stops on a %s (Switch.C:74-77)' % found.split()[0],
                             system={'fvSolution': one(v, algo, algo + 'momentumPredictor %s; ' % word)}))
     return out
 
