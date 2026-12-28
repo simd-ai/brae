@@ -16,6 +16,13 @@ opposite, or were refused, or ran where OpenFOAM stops.
   SpalartAllmarasDDES-shieldingBare  shielding ZDES2020 and usefP2 written in LES{} with no SpalartAllmarasDDESCoeffs:
                             OpenFOAM reads them from coeffDict_ (LESModel.C:72), brae read the sub-dictionary alone and
                             ran the standard shielding. Wrong: the standard shielding
+  SpalartAllmarasIDDES-shieldingUnread  shielding, Cd1, Cd2, usefP2 written for SpalartAllmarasIDDES, in LES{} and in its
+                            Coeffs, a word not a shielding among them: only SpalartAllmarasDDES reads them
+                            (SpalartAllmarasDDES.C:206-275), and OpenFOAM runs the IDDES. Wrong: SpalartAllmarasDDES
+                            with the ZDES2020 shielding
+  SpalartAllmarasDDES-shieldingLiteral  shielding found literally (Enum.C:179-219): under a pattern keyword OpenFOAM runs
+                            the standard shielding (wrong: ZDES2020); `shielding bogus` stops it, and brae must stop with
+                            its message; SpalartAllmarasDES reads none of them (wrong: SpalartAllmarasDDES)
   waveMaker-secondOrderSwitch  the piston's secondOrder written `t` (waveMakerPointPatchVectorField.C:187). Wrong: the
                             first-order stroke
   solidBodyMotionDisplacement-omegaEntry  oscillatingRotatingMotion's omega, a scalar readEntry
@@ -42,6 +49,7 @@ opposite, or were refused, or ran where OpenFOAM stops.
 The control: BRAE_CONTROL_SWITCH_WORDS_HAND=1 compares these switches against the few words by hand again,
 BRAE_CONTROL_MOTION_OMEGA_SCALAR=1 reads omega as the last token of its value again, and
 BRAE_CONTROL_DDES_COEFFS_SUBDICT_ONLY=1 reads the DDES shielding from the sub-dictionary alone again: the rows go red.
+BRAE_CONTROL_SA_SHIELDING_ANY_MODEL=1 reads the shielding under every model of the family, through patterns, again.
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -148,6 +156,41 @@ def b_shielding_bare(fx, base):
     coeffDict_, LESDict_.optionalSubDict(type + "Coeffs") (LESModel.C:72, SpalartAllmarasDDES.C:207-274). Wrong: the
     standard shielding"""
     return [ddes_arm('shielding_bare', fx, ddes('shielding ZDES2020; usefP2 true;', bare=True), ddes('', bare=True))], \
+        rows_norm.sa_extra(fx)
+
+
+def sa_les(model, delta, coeffs, bare=False):
+    """a SpalartAllmaras LES model on `delta`, its coefficients in <model>Coeffs or (bare) in LES{} itself"""
+    where = '    %s\n' % coeffs if bare else '    %sCoeffs { %s }\n' % (model, coeffs)
+    return fixtures.header('dictionary', 'turbulenceProperties') + (
+        'simulationType LES;\nLES { LESModel %s; turbulence on; printCoeffs off; %s\n%s}\n' % (model, delta, where))
+
+
+IDDES_DELTA = 'delta IDDESDelta; IDDESDeltaCoeffs { hmax maxDeltaxyz; maxDeltaxyzCoeffs {} }'
+CRV_DELTA = 'delta cubeRootVol; cubeRootVolCoeffs { deltaCoeff 1; }'
+
+
+def b_iddes_shielding(fx, base):
+    """SpalartAllmarasIDDES, which derives from SpalartAllmarasDES and reads none of shielding, Cd1-Cd4, betaZDES and
+    usefP2 (SpalartAllmarasIDDES.C:165-209; SpalartAllmarasDDES.C:206-275 alone does): `shielding ZDES2020; usefP2
+    true;` in LES{}, `shielding ZDES2020; Cd1 20; Cd2 5;` and `shielding bogus; usefP2 maybe;` in its Coeffs. Wrong:
+    SpalartAllmarasDDES with the ZDES2020 shielding"""
+    wrong = ddes('shielding ZDES2020; usefP2 true;', bare=True)
+    iddes = lambda c, bare=False: sa_les('SpalartAllmarasIDDES', IDDES_DELTA, c, bare)
+    return [ddes_arm('flat', fx, iddes('shielding ZDES2020; usefP2 true;', True), wrong),
+            ddes_arm('coeffs', fx, iddes('shielding ZDES2020; Cd1 20; Cd2 5;'), wrong),
+            ddes_arm('bogus', fx, iddes('shielding bogus; usefP2 maybe;'), wrong)], rows_norm.sa_extra(fx)
+
+
+def b_ddes_shielding_literal(fx, base):
+    """SpalartAllmarasDDES's shielding, an Enum found literally (Enum.C:179-219): `"shield.*" ZDES2020;` runs the standard
+    shielding (wrong: ZDES2020), `shielding bogus` stops OpenFOAM. SpalartAllmarasDES reads none of these: `shielding
+    bogus; usefP2 maybe;` in its Coeffs runs (wrong: SpalartAllmarasDDES)"""
+    b = ddes_arm('bogus', fx, ddes('shielding bogus;'), None)
+    b['stop'] = (r'Lookup:shielding enumeration bogus is not in enumeration',
+                 'shielding is standard or ZDES2020 (SpalartAllmarasDDES.C:206-214, Enum.C:209-215)')
+    return [ddes_arm('pattern', fx, ddes('"shield.*" ZDES2020;'), ddes('shielding ZDES2020;')), b,
+            ddes_arm('desBogus', fx, sa_les('SpalartAllmarasDES', CRV_DELTA, 'shielding bogus; usefP2 maybe;'), ddes(''))], \
         rows_norm.sa_extra(fx)
 
 
@@ -272,6 +315,8 @@ TYPES = {
     'U-useImplicitSwitch': ('any', b_use_implicit, 'pimpleFoam', False),
     'SpalartAllmarasDDES-usefP2Switch': ('ras', b_usefp2, 'pimpleFoam', False),
     'SpalartAllmarasDDES-shieldingBare': ('ras', b_shielding_bare, 'pimpleFoam', False),
+    'SpalartAllmarasIDDES-shieldingUnread': ('ras', b_iddes_shielding, 'pimpleFoam', False),
+    'SpalartAllmarasDDES-shieldingLiteral': ('ras', b_ddes_shielding_literal, 'pimpleFoam', False),
     'waveMaker-secondOrderSwitch': ('lam', b_wave_maker_switch, 'interFoam', False),
     'solidBodyMotionDisplacement-omegaEntry': ('lam', b_omega_entry, 'interFoam', False),
     'cyclicAMI-switchWords': ('lam', b_ami_switch, ALL5, False),

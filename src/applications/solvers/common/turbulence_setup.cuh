@@ -833,16 +833,25 @@ inline void readTurbulenceModel(
                             "term (SpalartAllmarasBase.C:76-100, :289-296) is not implemented. Refusing "
                             "rather than running the model without it.");
                     }
-                    // OF v2412 SpalartAllmarasDDES carries a `shielding` selector (standard | ZDES2020).
-                    // ZDES2020 (Deck & Renard 2020) multiplies the standard fd by a second shielding built
-                    // from grad(nuTilda).n and grad(|curl U|).n, which moves the RANS/LES switch -- it is a
-                    // different model, not a coefficient. brae runs the standard fd, so SAY so: an
-                    // unimplemented input read off disk and silently dropped is the failure mode this
-                    // project keeps its notices for. NACA4412 is the tutorial that asks for it.
-                    // OF v2412 SpalartAllmarasDDES carries a `shielding` selector (standard | ZDES2020).
-                    // ZDES2020 (Deck & Renard 2020) multiplies the standard fd by a second shielding built
-                    // from grad(nuTilda).n and grad(|curl U|).n -- a different model, not a coefficient.
-                    // IDDES has its own length scale and never calls fd, so the selector does not apply there.
+                    // OF v2412 SpalartAllmarasDDES carries a `shielding` selector (standard | ZDES2020). ZDES2020 (Deck &
+                    // Renard 2020) multiplies the standard fd by a second shielding built from grad(nuTilda).n and
+                    // grad(|curl U|).n -- a different model, not a coefficient. Only SpalartAllmarasDDES reads it and its
+                    // coefficients Cd1-Cd4, betaZDES and usefP2 (SpalartAllmarasDDES.C:206-275); SpalartAllmarasDES and
+                    // SpalartAllmarasIDDES (which derives from SpalartAllmarasDES) read none of them, so there an entry of
+                    // these names is ignored, as OpenFOAM ignores it. shielding is an Enum read with getOrDefault, its key
+                    // found literally (Enum.C:179-219). CONTROL BRAE_CONTROL_SA_SHIELDING_ANY_MODEL=1: read under every
+                    // model of the family, through patterns, as before
+                    static const bool shieldAny = [] {
+                        const bool c = std::getenv("BRAE_CONTROL_SA_SHIELDING_ANY_MODEL") != nullptr;
+                        if (c)
+                        {
+                            std::printf("CONTROL BRAE_CONTROL_SA_SHIELDING_ANY_MODEL INJECTED: the DDES shielding is read "
+                                        "under every SpalartAllmaras DES model, through patterns; this run's numbers are "
+                                        "deliberately wrong\n");
+                            std::fflush(stdout);
+                        }
+                        return c;
+                    }();
                     // Every SpalartAllmarasDDES reads usefP2, whatever its shielding (SpalartAllmarasDDES.C:267-274)
                     if (model == "SpalartAllmarasDDES" && !FoamDict::switchWordsByHand())
                     {
@@ -852,9 +861,30 @@ inline void readTurbulenceModel(
                     // CONTROL BRAE_CONTROL_DDES_COEFFS_SUBDICT_ONLY=1: from the Coeffs sub-dictionary alone, as before
                     static const bool zSubOnly = std::getenv("BRAE_CONTROL_DDES_COEFFS_SUBDICT_ONLY") != nullptr;
                     const FoamDict* zc = zSubOnly ? dc : sc;
-                    if (zc)
+                    if (zc && (model == "SpalartAllmarasDDES" || shieldAny))
                     {
-                        const std::string sh = zc->wordOr("shielding", "standard");
+                        std::string sh = "standard";
+                        if (shieldAny)
+                        {
+                            sh = zc->wordOr("shielding", "standard");
+                        }
+                        else
+                        {
+                            for (const auto& b : zc->subs)
+                            {
+                                if (b.first == "shielding")
+                                    throw std::runtime_error(
+                                        "brae: " + model + ": Attempt to return stream of primitives from a dictionary "
+                                        "entry shielding, where OpenFOAM stops (dictionaryEntry.C:70-79)");
+                            }
+                            for (const auto& l : zc->leaves)
+                            {
+                                if (l.first == "shielding" && !l.second.empty())
+                                {
+                                    sh = l.second.front();
+                                }
+                            }
+                        }
                         ctl.saCoeffs.Cd1 = zc->scalarOr("Cd1", ctl.saCoeffs.Cd1);
                         ctl.saCoeffs.Cd2 = zc->scalarOr("Cd2", ctl.saCoeffs.Cd2);
                         if (sh == "ZDES2020")
@@ -874,11 +904,16 @@ inline void readTurbulenceModel(
                                 ? (fp2 == "true" || fp2 == "yes" || fp2 == "on" || fp2 == "1")
                                 : zc->literalSwitchOr("usefP2", false);
                         }
-                        else if (sh != "standard")
+                        else if (sh != "standard" && shieldAny)
                             throw std::runtime_error(
                                 "brae: SpalartAllmarasDDES `shielding " + sh + "` is not implemented "
                                 "(brae has `standard` and `ZDES2020`). The shielding function decides where "
                                 "the model leaves RANS for LES, so running another one is a different answer.");
+                        else if (sh != "standard")
+                            throw std::runtime_error(
+                                "brae: " + model + ": Lookup:shielding enumeration " + sh + " is not in enumeration: "
+                                "(standard ZDES2020), where OpenFOAM stops (SpalartAllmarasDDES.C:206-214, "
+                                "Enum.C:209-215)");
                     }
                     if (saIddes)
                     {
