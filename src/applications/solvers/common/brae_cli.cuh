@@ -901,7 +901,26 @@ inline int checkCommand(int argc, char** argv)
     if (legacyFamily && (std::filesystem::exists(caseDir + "/system/fvOptions") || std::filesystem::exists(caseDir + "/constant/fvOptions")))
     {
         checkStep(r, "fvOptions", [&]() {
-            const std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            // a case not meshed yet has no zones to look in: each zone a source names is taken as found and empty, so a zone
+            // the mesh lacks is the run's refusal, not check's
+            if (!std::filesystem::exists(caseDir + "/constant/polyMesh/faces") &&
+                !std::filesystem::exists(caseDir + "/constant/polyMesh/faces.gz"))
+            {
+                const std::string p = std::filesystem::exists(caseDir + "/system/fvOptions") ? caseDir + "/system/fvOptions"
+                                                                                            : caseDir + "/constant/fvOptions";
+                std::vector<const FoamDict*> todo{};
+                const FoamDict d = readDict(p);
+                todo.push_back(&d);
+                while (!todo.empty())
+                {
+                    const FoamDict* x = todo.back();
+                    todo.pop_back();
+                    for (const auto& l : x->leaves)
+                        if (l.first == "cellZone" && l.second.size() == 1) zones.emplace(l.second[0], std::vector<label>{});
+                    for (const auto& s : x->subs) todo.push_back(&s.second);
+                }
+            }
             label n = 0;
             for (const auto& z : zones)
                 for (const label c : z.second)
