@@ -62,30 +62,6 @@ foreach(_row ${_bc_rows_cs})
                          LABELS "case-solver;bc-row")
 endforeach()
 
-# A green row also run under an opt-in driver (rows.py UNDER): its gate again through tests/default_path_run.sh with
-# that variable at 1, as bc_row_<row>_<suffix>, so the driver's arms run wherever the row does
-execute_process(COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py --list-registered-under
-                OUTPUT_VARIABLE _bc_rows_under
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-                RESULT_VARIABLE _bc_rows_under_rc)
-if(NOT _bc_rows_under_rc EQUAL 0)
-    message(FATAL_ERROR "tests/bc_rows/rows.py --list-registered-under failed (${_bc_rows_under_rc})")
-endif()
-string(REPLACE "\n" ";" _bc_rows_under "${_bc_rows_under}")
-foreach(_entry ${_bc_rows_under})
-    string(REPLACE " " ";" _entry "${_entry}")
-    list(GET _entry 0 _row)
-    list(GET _entry 1 _var)
-    list(GET _entry 2 _sfx)
-    string(REPLACE "/" "_" _name "${_row}")
-    string(REPLACE "-" "_" _name "${_name}")
-    add_test(NAME bc_row_${_name}_${_sfx}
-             COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae> ${_var}=1
-                     ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/row_gate.py ${_row})
-    set_tests_properties(bc_row_${_name}_${_sfx} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
-                         LABELS "default-path;bc-row")
-endforeach()
-
 # atmNutkWallFunction's entries on the row's own cases (tests/bc_rows/atm_nutk_entries.py): a missing z0 refused by name as
 # OpenFOAM refuses it at the read, and boundNut written as OpenFOAM writes it, in the four drivers that carry the row
 add_test(NAME bc_row_atmNutkWallFunction_entries
@@ -110,3 +86,27 @@ add_test(NAME bc_row_write_index_restart
                  ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/write_index_restart.py)
 set_tests_properties(bc_row_write_index_restart PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                      LABELS "default-path;bc-row")
+
+# A green row also run under an opt-in driver (rows.py UNDER): its gate again through tests/default_path_run.sh with
+# that variable at 1, as bc_row_<row>_<suffix>, so the driver's arms run wherever the row does
+execute_process(COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py --list-registered-under
+                OUTPUT_VARIABLE _bc_rows_under
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _bc_rows_under_rc)
+if(NOT _bc_rows_under_rc EQUAL 0)
+    message(FATAL_ERROR "tests/bc_rows/rows.py --list-registered-under failed (${_bc_rows_under_rc})")
+endif()
+string(REPLACE "\n" ";" _bc_rows_under "${_bc_rows_under}")
+foreach(_entry ${_bc_rows_under})
+    string(REPLACE " " ";" _entry "${_entry}")
+    list(GET _entry 0 _row)
+    list(GET _entry 1 _var)
+    list(GET _entry 2 _sfx)
+    string(REPLACE "/" "_" _name "${_row}")
+    string(REPLACE "-" "_" _name "${_name}")
+    add_test(NAME bc_row_${_name}_${_sfx}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae> ${_var}=1
+                     ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/row_gate.py ${_row})
+    set_tests_properties(bc_row_${_name}_${_sfx} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                         LABELS "default-path;bc-row")
+endforeach()
