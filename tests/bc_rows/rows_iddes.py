@@ -11,6 +11,9 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
                   the defaults
       flat        the coefficients written in LES{} with no kOmegaSSTIDDESCoeffs. Wrong: the defaults
       feOff       fe false, the length scale without fe (kOmegaSSTIDDES.C:124-129). Wrong: fe on
+      cdt2        Cdt2 5 alone, fdt's power (kOmegaSSTIDDES.C:81-87). Wrong: the default 3
+      fePattern   `"f." false;`: fe is looked up literally (kOmegaSSTIDDES.C:196-203, Switch.C:174-182), so it stays on.
+                  Wrong: fe false, written literally
       wallCoeffs  kappa 0.40 and E 9.0 on the top wall's omega and nut, kappa 0.38 and E 8.0 in the model's dictionary.
                   Wrong: the model's kappa and E on both walls
       deltaCubeRootVol  `delta cubeRootVol`, on which OpenFOAM stops (kOmegaSSTIDDES.C:43-47); brae stops with its message
@@ -27,7 +30,8 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
 
 CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
 from the omega before its solve; it restores kOmegaSSTBase's GbyNu limit too. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the
-limit under the DES family too. rows.py reads TYPES here (unit_types).
+limit under the DES family too. CONTROL BRAE_CONTROL_SWITCH_PATTERN_KEYS=1: a pattern answers fe. rows.py reads TYPES here
+(unit_types).
 """
 import fixtures
 import rows
@@ -72,11 +76,13 @@ def model_arm(fx, name, right, wrong):
 
 def b_iddes(fx, base):
     """kOmegaSSTIDDES's coefficients from kOmegaSSTIDDESCoeffs, from LES{} itself and at their defaults, fe off,
-    the walls' own kappa and E, and a delta OpenFOAM stops on"""
+    Cdt2 alone, fe answered by a pattern, the walls' own kappa and E, and a delta OpenFOAM stops on"""
     arms = [model_arm(fx, 'defaults', iddes(), iddes('CDESkom 0.78; CDESkeps 0.61;')),
             model_arm(fx, 'coeffs', iddes(COEFFS, delta_coeffs=DELTA), iddes()),
             model_arm(fx, 'flat', iddes(flat=FLAT), iddes()),
-            model_arm(fx, 'feOff', iddes('fe false;'), iddes())]
+            model_arm(fx, 'feOff', iddes('fe false;'), iddes()),
+            model_arm(fx, 'cdt2', iddes('Cdt2 5;'), iddes()),
+            model_arm(fx, 'fePattern', iddes('"f." false;'), iddes('fe false;'))]
     om = rows.base_value(base, 'omega', 'top')
     entry = lambda f, keys: ('type omegaWallFunction; %s value %s;' % (keys, om) if f == 'omega'
                              else 'type nutkWallFunction; %s value uniform 0;' % keys)
