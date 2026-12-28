@@ -551,8 +551,8 @@ namespace {   // reopened
 
 // What this driver's text reads of fvSchemes cannot tell apart: a sub-dictionary in a block schemesLookup populates
 // (schemesLookupDetail.C:92-122), which OpenFOAM stops on where a term looks it up ("Attempt to return stream of primitives
-// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89), and a named laplacianSchemes
-// entry, which a laplacian looks up ahead of `default` (:76-89) and this driver never does. The blockers, by name
+// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89). laplacianSchemes is read by
+// statement, each term by its own name (laplacianScheme), and is not refused here. The blockers, by name
 std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
 {
     std::vector<std::string> out;
@@ -587,7 +587,7 @@ std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
         if (c == '{')
         {
             const std::string key = trimmed(buf);
-            if (stack.size() == 1 && populated.count(stack.front()))
+            if (stack.size() == 1 && populated.count(stack.front()) && stack.front() != "laplacianSchemes")
             {
                 out.push_back("fvSchemes " + stack.front() + " `" + key + " { ... }` is a sub-dictionary. OpenFOAM stops "
                               "on one a term looks up (Attempt to return stream of primitives from a dictionary entry, "
@@ -604,14 +604,6 @@ std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
         }
         else if (c == ';')
         {
-            const std::string st = trimmed(buf);
-            const std::string key = st.substr(0, st.find_first_of(" \t\r\n"));
-            if (stack.size() == 1 && stack.front() == "laplacianSchemes" && !key.empty() && key != "default")
-            {
-                out.push_back("laplacianSchemes names `" + key + "`, which a laplacian looks up ahead of `default` "
-                              "(schemesLookupDetail.C:76-89); this driver runs every laplacian on `default`. Refused "
-                              "rather than run a named scheme under another's.");
-            }
             buf.clear();
         }
         else

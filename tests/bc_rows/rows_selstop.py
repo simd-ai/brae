@@ -42,9 +42,9 @@ on record here. rows.py reads TYPES and UNDER here.
                   the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name.
                   The arms are built here and run in rows_dictfix's rows of these names, as their `selectAlt` arm
   fvSchemes-v2Entries  (simpleFoam, also under BRAE_SIMPLEFOAM_V2) an unused `laplacian(DT,T) { ... }` sub-dictionary,
-                  which OpenFOAM ignores (the default path refuses its `a 1` as a laplacian scheme), and a named
-                  `laplacian(nuEff,U)` beside `default`, which the default path runs as OpenFOAM does (skew mesh; wrong:
-                  uncorrected): the opt-in driver searched the block's text, and refuses both by name
+                  which OpenFOAM ignores, and a named `laplacian(nuEff,U)` beside `default` (skew mesh; wrong:
+                  uncorrected): both drivers read laplacianSchemes by statement and run both as OpenFOAM does
+                  (fvSchemes-v2Dictionaries, fvSchemes-unusedLaplacian)
 
 The refused arms' wrong forms are what brae ran before: the source dropped, the limit on every cell, the top level's
 settings. OpenFOAM's runs of them against the arm's input are on record in green.txt's line for the row.
@@ -254,24 +254,18 @@ V2 = 'BRAE_SIMPLEFOAM_V2'
 
 def b_v2_entries(fx, base):
     """(skew mesh) an unused `laplacian(DT,T) { ... }` sub-dictionary, and `laplacian(nuEff,U)` named beside `default`,
-    refused by name under BRAE_SIMPLEFOAM_V2. Wrong: uncorrected"""
+    run on both drivers. Wrong: uncorrected"""
     s = fixtures.schemes(fx, None)
     lap = 'laplacianSchemes { default Gauss linear corrected; }'
     assert lap in s
     wrong = {'fvSchemes': s.replace(lap, 'laplacianSchemes { default Gauss linear uncorrected; }')}
     arms = []
-    for name, inner, pattern in (
-            ('subDictionary', 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }',
-             r"fvSchemes laplacianSchemes `laplacian\(DT,T\) \{ \.\.\. \}` is a sub-dictionary"),
-            ('named', 'laplacian(nuEff,U) Gauss linear corrected;',
-             r"laplacianSchemes names `laplacian\(nuEff,U\)`")):
+    for name, inner in (('subDictionary', 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }'),
+                        ('named', 'laplacian(nuEff,U) Gauss linear corrected;')):
         a = rows.arm(name, 'U', None, [], [])
         a['system'] = {'fvSchemes': s.replace(lap, 'laplacianSchemes { default Gauss linear corrected; %s }' % inner)}
         a['wrong_system'] = wrong
-        a['refused_under'] = (V2, pattern)
         arms.append(a)
-    # the default path reads the sub-dictionary's `a 1` as a laplacian scheme and refuses its snGrad by name
-    arms[0]['refused'] = r"fvSchemes ` a 1`: its snGrad scheme is none of corrected, uncorrected, orthogonal and limited"
     return arms, {'geometry': 'skew'}
 
 
