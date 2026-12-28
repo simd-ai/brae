@@ -109,17 +109,31 @@ class Machine:
         self.free = units
         self.running = 0
         self.locks = set()
+        self.waiting = []           # batches waiting, in the order they asked
         self.cv = threading.Condition()
 
     def acquire(self, units, exclusive, locks):
+        """Units in the order batches ask for them: a batch that needs many waits only for running ones to end, never
+        for later, smaller ones (they took the units first before, and a 10-unit gate claimed at the start ran last).
+        A batch waiting for a lock does not hold the line."""
         units = self.units if exclusive else min(max(1, units), self.units)
         locks = set(locks)
+        me = object()
         with self.cv:
-            self.cv.wait_for(lambda: (self.running == 0 if exclusive else self.free >= units)
-                             and not (self.locks & locks))
+            self.waiting.append((me, units, exclusive, locks))
+
+            def my_turn():
+                for w, u, ex, lk in self.waiting:
+                    if self.locks & lk:
+                        continue
+                    return w is me and (self.running == 0 if ex else self.free >= u)
+                return False
+            self.cv.wait_for(my_turn)
+            self.waiting = [x for x in self.waiting if x[0] is not me]
             self.free -= units
             self.running += 1
             self.locks |= locks
+            self.cv.notify_all()        # the next in line may fit too
         return units, locks
 
     def release(self, held):

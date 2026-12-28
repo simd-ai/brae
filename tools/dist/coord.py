@@ -231,8 +231,16 @@ class Coordinator:
         cands = [self.tests[n] for n in self.order if self.eligible(self.tests[n], m)]
         if not cands:
             return None
-        # a test only this kind may judge goes first: the others can wait for any machine
-        cands.sort(key=lambda t: (len(t.kinds) > 1, -t.est[m.kind]))
+        # a test only this kind may judge goes first: the others can wait for any machine. A test behind a lock is due
+        # as early as its lock's remaining chain is long: the tests of one lock run one at a time on each machine, so
+        # the chain, spread over this kind's machines, must start at once to end with everything else
+        live = sum(1 for x in self.machines if x.kind == m.kind and x.ident and not x.lost) or 1
+        chain = {}
+        for t in cands:
+            for lk in t.locks:
+                chain[lk] = chain.get(lk, 0.0) + t.est[m.kind]
+        due = lambda t: max([t.est[m.kind]] + [chain[lk] / live for lk in t.locks])     # noqa: E731
+        cands.sort(key=lambda t: (len(t.kinds) > 1, -due(t)))
         first = next((t for t in cands if not (t.locks & held) and (not t.exclusive or not m.inflight)), None)
         if first is None:
             return None
