@@ -314,7 +314,8 @@ static std::string expandIncludeTag(const std::string& s, const std::string& bas
     const std::string file = e + 2 <= s.size() ? s.substr(std::min(e + 2, s.size())) : std::string();
     if (tag == "etc")
     {
-        return resolveEtc(file);
+        const std::string found = resolveEtc(file);
+        return found.empty() ? s : found;   // not found: the name as written, which no file holds
     }
     if (tag != "case" && tag != "constant" && tag != "system")
     {
@@ -510,7 +511,9 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                                          : (!rel.empty() && rel[0] == '/') ? rel        // absolute (fName.isAbsolute())
                                          : (baseDir + "/" + rel);                       // relative -> dir/fName
                         std::ifstream f(path);
-                        if (f.good())
+                        // a directory opens as an empty stream here, where OpenFOAM's IFstream fails on it
+                        std::error_code dirEc;
+                        if (f.good() && !std::filesystem::is_directory(path, dirEc))
                         {
                             std::ostringstream ss;
                             ss << f.rdbuf();
