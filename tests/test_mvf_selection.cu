@@ -11,8 +11,7 @@
 // nowhere` -> "No matching cellZones: (nowhere)"; `Ubar (1 0)` -> "Wrong token type - expected scalar value"; no Ubar,
 // no selectionMode, no fields -> "Entry '...' not found", each a FATAL ERROR before the first step. selectionMode all
 // and `cellZone inZone` construct the source, and so does `cellZones (inZone nowhere)`: a name that matches nothing
-// is passed over when another matches. brae matches zone names exactly (OpenFOAM's are words, patterns or groups), so
-// it refuses that last form by name rather than guess.
+// is passed over when another matches, and brae takes inZone as OpenFOAM does.
 //
 // Each refusal leg is RED on the reader before this change: it returned no unsupported entry (and, for the zone
 // and selection legs, an active source over every cell).
@@ -112,9 +111,10 @@ int main()
 
     refused(readOne(root, "nozone", "selectionMode cellZone; cellZone nowhere; fields (U); Ubar (1 0 0);", zones, V, nC),
             "cellZone nowhere", "No matching cellZones");
-    refused(readOne(root, "somezones", "selectionMode cellZone; cellZones (inZone nowhere); fields (U); Ubar (1 0 0);", zones,
-                    V, nC),
-            "cellZones (inZone nowhere)", "patterns");
+    // a name matching no zone is passed over when another matches (cellSetOption.C:284-311)
+    taken(readOne(root, "somezones", "selectionMode cellZone; cellZones (inZone nowhere); fields (U); Ubar (1 0 0);", zones,
+                  V, nC),
+          "cellZones (inZone nowhere): inZone", {1, 2, 3});
     refused(readOne(root, "emptyzone", "selectionMode cellZone; cellZone emptyZone; fields (U); Ubar (1 0 0);", zones, V, nC),
             "cellZone emptyZone (no cells)", "selects no cells");
     refused(readOne(root, "shortubar", "selectionMode all; fields (U); Ubar (1 0);", zones, V, nC), "Ubar (1 0)", "Ubar");

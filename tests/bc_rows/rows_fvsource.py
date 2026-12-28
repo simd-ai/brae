@@ -24,6 +24,17 @@ volumeMode to specific, found the blocks and U through patterns and beside the C
   fvOptions-selectionModeRequired  selectionMode absent, beside the Coeffs it is read from, not a mode, and absent from
                                  a limitVelocity: OpenFOAM stops (cellSetOption.C:362, Enum.C:156-175), and brae must
                                  stop with its message
+  fvOptions-typeZones            every other source type's cells read as a cellSetOption's (cellSetOption.C:62-139):
+                                 limitVelocity, velocityDampingConstraint, meanVelocityForce, explicitPorositySource and
+                                 scalarFixedValueConstraint on a zone not in the mesh, limitVelocity without max, a
+                                 porosity under selectionMode all without its cellZone (porosityModel.C:105): OpenFOAM
+                                 stops, and brae must stop with its message; (simpleFoam) a porosity on `cellZone
+                                 "half.*"`, its zone a wordRe (wrong: no source)
+  fvOptions-temperatureZones     (rhoSimpleFoam) fixedTemperatureConstraint and limitTemperature on a zone not in the
+                                 mesh, the constraint without mode, limitTemperature without min: OpenFOAM stops, and
+                                 brae must stop with its message
+  fvOptions-coeffsOnly           a limitVelocity's max beside its Coeffs, which OpenFOAM does not read there
+                                 (fvOptionIO.C:37, limitVelocity.C:90): OpenFOAM stops, and brae must stop with its message
   fvOptions-cellZonesMatch       cellZones a wordRes, cellZone a wordRe (cellSetOption.C:115-126, :284-311): a name that
                                  matches no zone beside one that does, a pattern in cellZones and in cellZone (wrong: no
                                  source); a bare `half.*`, a name; a single word where the list is read, and names
@@ -36,7 +47,10 @@ BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1 runs a zero diskDir as (1 0 0); BRAE_
 skips a source on a cellSet or cellZones (no source); BRAE_CONTROL_FVOPTIONS_CELLSET_AS_ZONE=1 takes a cellSet from a
 same-named cellZone and refuses an empty set; BRAE_CONTROL_FVOPTIONS_SELECTION_MODE_DEFAULT=1 defaults selectionMode to
 all (runs); BRAE_CONTROL_FVOPTIONS_CELLZONES_EXACT=1 matches cellZones by exact names, each required, and reads a word
-as a list.
+as a list. BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE=1 takes one exact name for the other types, a missing one no
+cells (typeZones and temperatureZones go red); BRAE_CONTROL_FVOPTIONS_REQUIRED_KEYS_DEFAULTED=1 defaults limitVelocity's
+max, limitTemperature's min and max and the constraint's mode (typeZones and temperatureZones go red);
+BRAE_CONTROL_FVOPTIONS_OUTER_KEYS=1 reads the entries beside the Coeffs too (coeffsOnly goes red).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -214,7 +228,62 @@ def b_cell_zones_match(fx, base):
         {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
 
 
+NO_ZONE = 'selectionMode cellZone; cellZone noSuchZone;'
+NO_MATCH = (r'No matching cellZones', 'the zone is not in the mesh (cellSetOption.C:289-300)')
+DARCY = ('explicitPorositySourceCoeffs { type DarcyForchheimer; %s DarcyForchheimerCoeffs { d d [0 -2 0 0 0 0 0] '
+         '(%r %r %r); f f [0 -1 0 0 0 0 0] (0 0 0); coordinateSystem { origin (0 0 0); e1 (1 0 0); e2 (0 1 0); } } }')
+
+
+def source(body):
+    return options('src { %s }' % body)
+
+
+def b_type_zones(fx, base):
+    """the cells of the other source types, a cellSetOption's (cellSetOption.C:62-139, :193-347), and a porosity's own
+    zone (porosityModel.C:94-120): a zone not in the mesh, limitVelocity without max, a porosity under selectionMode all
+    without its cellZone: OpenFOAM stops. simpleFoam: a porosity on `cellZone "half.*"` (wrong: no source)"""
+    d = 50.0 / (L * L)
+    arms = [arm_of('limitVelocity', source('type limitVelocity; %s max 100;' % NO_ZONE), stop=NO_MATCH),
+            arm_of('limitVelocityMax', source('type limitVelocity; selectionMode all;'),
+                   stop=(r"Entry 'max' not found in dictionary", 'max has no default (limitVelocity.C:90)')),
+            arm_of('velocityDamping', source('type velocityDampingConstraint; %s UMax 100;' % NO_ZONE), stop=NO_MATCH),
+            arm_of('meanVelocityForce', source('type meanVelocityForce; %s fields (U); Ubar (0.1 0 0);' % NO_ZONE),
+                   stop=NO_MATCH),
+            arm_of('fixedValueK', source('type scalarFixedValueConstraint; %s fieldValues { k 0.01; }' % NO_ZONE),
+                   stop=NO_MATCH),
+            arm_of('porosity', source('type explicitPorositySource; ' + DARCY % (NO_ZONE, d, d, d)), stop=NO_MATCH),
+            arm_of('porosityAll', source('type explicitPorositySource; ' + DARCY % ('selectionMode all;', d, d, d)),
+                   stop=(r"Entry 'cellZone' not found in dictionary", 'the porosity reads its zone (porosityModel.C:105)'))]
+    if fx['app'] == 'simpleFoam':
+        arms.append(arm_of('porosityPattern', source('type explicitPorositySource; ' + DARCY % (
+            'selectionMode cellZone; cellZone "half.*";', d, d, d)), NONE))
+    return arms, {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
+
+
+def b_temperature_zones(fx, base):
+    """(rhoSimpleFoam) fixedTemperatureConstraint and limitTemperature on a zone not in the mesh, the constraint without
+    mode (fixedTemperatureConstraint.C:73), limitTemperature without min (limitTemperature.C:96): OpenFOAM stops"""
+    return [arm_of('fixedTemperature', source('type fixedTemperatureConstraint; %s mode uniform; temperature 350;'
+                                              % NO_ZONE), stop=NO_MATCH),
+            arm_of('limitTemperature', source('type limitTemperature; %s min 200; max 400;' % NO_ZONE), stop=NO_MATCH),
+            arm_of('fixedTemperatureMode', source('type fixedTemperatureConstraint; selectionMode all; temperature 350;'),
+                   stop=(r"Entry 'mode' not found in dictionary", 'mode has no default (fixedTemperatureConstraint.C:73)')),
+            arm_of('limitTemperatureMin', source('type limitTemperature; selectionMode all; max 400;'),
+                   stop=(r"Entry 'min' not found in dictionary", 'min has no default (limitTemperature.C:96)'))], \
+        {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
+
+
+def b_coeffs_only(fx, base):
+    """a limitVelocity's max beside its limitVelocityCoeffs, where OpenFOAM reads every entry but active
+    (fvOptionIO.C:37, limitVelocity.C:90): OpenFOAM stops"""
+    return [arm_of('maxBeside', source('type limitVelocity; max 100; limitVelocityCoeffs { selectionMode all; }'),
+                   stop=(r"Entry 'max' not found in dictionary", 'max is read from the Coeffs (limitVelocity.C:90)'))]
+
+
 TYPES = {
+    'fvOptions-typeZones': ('any', b_type_zones, 'simpleFoam pimpleFoam', False),
+    'fvOptions-temperatureZones': ('any', b_temperature_zones, 'rhoSimpleFoam', False),
+    'fvOptions-coeffsOnly': ('any', b_coeffs_only, 'simpleFoam pimpleFoam', False),
     'fvOptions-cellSetFile': ('any', b_cell_set_file, 'simpleFoam pimpleFoam', False),
     'fvOptions-selectionModeRequired': ('any', b_selection_mode, 'simpleFoam pimpleFoam', False),
     'fvOptions-cellZonesMatch': ('any', b_cell_zones_match, 'simpleFoam pimpleFoam', False),
