@@ -3210,7 +3210,8 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         if (!open.found)
                         {
                             why = "which no dictionary open there holds, a block written again being read as a new "
-                                  "dictionary (entryIO.C:364-370)";
+                                  "dictionary (entryIO.C:364-370): unless the environment holds it, OpenFOAM stops, "
+                                  "\"Illegal dictionary entry or environment variable name " + name + "\"";
                         }
                         else if (open.path != read)
                         {
