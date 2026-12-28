@@ -440,6 +440,7 @@ int main(int argc, char** argv)
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam");
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "

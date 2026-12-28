@@ -928,11 +928,17 @@ inline int checkCommand(int argc, char** argv)
             const std::vector<scalar> V(static_cast<std::size_t>(n), scalar(1));
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
-            if (!fo.unsupported.empty())
+            std::vector<std::string> refused = fo.unsupported;
+            if (app == "simpleFoam" || app == "rhoSimpleFoam")   // refuseSteadyTimeWindows, the steady drivers'
+                for (const auto& w : fo.windows)
+                    refused.push_back("source '" + w.name + "' acts only inside its timeStart and duration "
+                                      "(cellSetOptionI.H:43-52), the steady iterations included; " + app + " applies it on "
+                                      "every iteration");
+            if (!refused.empty())
             {
                 std::string all;
-                for (const std::string& u : fo.unsupported) all += "\n              " + u;
-                throw std::runtime_error(std::to_string(fo.unsupported.size()) + " fvOptions source(s) brae cannot apply:" + all);
+                for (const std::string& u : refused) all += "\n              " + u;
+                throw std::runtime_error(std::to_string(refused.size()) + " fvOptions source(s) brae cannot apply:" + all);
             }
             std::string what = std::to_string(fo.count) + " source(s)";
             if (fo.vdcActive)

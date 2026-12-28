@@ -2711,6 +2711,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
         }
         const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "simpleFoam (BRAE_SIMPLEFOAM_V2)");
         // A source brae recognises by name but cannot apply here would otherwise run as if it were not
         // in the case at all -- a turbine site with no turbines converges perfectly well.
         if (!fvo.unsupported.empty())

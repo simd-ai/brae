@@ -179,6 +179,23 @@ inline const FoamDict& coeffsOf(const FoamDict& opt, const std::string& type)
     return opt;
 }
 
+// a cellSetOption's time window, read from its coefficients (cellSetOption.C:436-440): timeStart if present, then duration
+// with no default. radiation is an fv::option and has none. The refusal, or "" with `ts` < 0 for no window
+inline std::string windowOf(const std::string& name, const std::string& type, const FoamDict& co, scalar& ts, scalar& dur)
+{
+    ts = -1;
+    dur = 0;
+    if (type == "radiation" || !co.found("timeStart")) return "";
+    if (!co.found("duration"))
+    {
+        return "source '" + name + "' (" + type + ") gives timeStart without duration: Entry 'duration' not found in "
+               "dictionary; OpenFOAM reads it with no default (cellSetOption.C:438-440) and stops";
+    }
+    ts = co.scalarOr("timeStart", -1);
+    dur = co.scalarOr("duration", 0);
+    return "";
+}
+
 // fvOption.C:72 reads `active` as a bool, in every word Switch takes (Switch.C:87-137); an unknown word stops it
 inline bool isActive(const FoamDict& opt)
 {
@@ -337,13 +354,27 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             const std::string why = fvoptions_detail::semiDictNotTaken(s.first, type, co, opt);
             if (!why.empty()) pf.unsupported.push_back(why);
         }
-        const scalar ts = opt.scalarOr("timeStart", -1e300);
-        if (ts > -1e299 && ts >= scalar(0))
-            pf.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
+        scalar ts, dur;
+        const std::string why = fvoptions_detail::windowOf(s.first, type, co, ts, dur);
+        if (!why.empty()) pf.unsupported.push_back(why);
+        else if (ts >= scalar(0)) pf.windows.push_back({s.first, ts, dur});
     }
     return pf;
 }
 
+
+// cellSetOption::isActive (cellSetOption.C:385, cellSetOptionI.H:43-52): a source with a time window acts only inside it,
+// a steady run's iterations included; the steady drivers apply every source on every iteration. Throws, by name
+inline void refuseSteadyTimeWindows(const FvOptionsData& fo, const std::string& solver)
+{
+    if (fo.windows.empty()) return;
+    std::string msg = "brae: " + solver + ": fvOptions this steady driver cannot apply:";
+    for (const auto& w : fo.windows)
+        msg += "\n  - source '" + w.name + "' acts only for t in [" + std::to_string(w.start) + ", "
+             + std::to_string(w.start + w.duration) + "] (timeStart, duration; cellSetOptionI.H:43-52), the steady "
+               "iterations included; this driver applies it on every iteration";
+    throw std::runtime_error(msg);
+}
 
 inline FvOptionsData readFvOptions(
     const std::string& caseDir,
@@ -397,10 +428,15 @@ inline FvOptionsData readFvOptions(
         const bool isFixT = (type == "fixedTemperatureConstraint");
         const bool isFixS = (type == "scalarFixedValueConstraint");
         if (!fvoptions_detail::isActive(opt)) continue;   // inactive -> skip (OF)
-        {   // the time window, if this source sets one (-1e300 sentinel = the key is absent)
-            const scalar ts = opt.scalarOr("timeStart", -1e300);
-            if (ts > -1e299 && ts >= scalar(0))
-                fo.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
+        {   // the time window, if this source sets one (a negative timeStart is always on, cellSetOptionI.H:43-52)
+            scalar ts, dur;
+            const std::string why = fvoptions_detail::windowOf(s.first, type, fvoptions_detail::coeffsOf(opt, type), ts, dur);
+            if (!why.empty())
+            {
+                fo.unsupported.push_back(why);
+                continue;
+            }
+            if (ts >= scalar(0)) fo.windows.push_back({s.first, ts, dur});
         }
         if (type == "radiation" && takeRadiation)
         {
@@ -912,9 +948,34 @@ inline FvOptionsData readFvOptions(
                     rp.bladeChord.push_back(bd[k+2]);
                 }
             }
-            // profiles: the first profile sub-dict, data = list of (alpha Cd Cl) -> groups of 3 (alpha deg->rad)
+            // profiles: the first profile sub-dict, data = list of (alpha Cd Cl) -> groups of 3 (alpha deg->rad). OpenFOAM
+            // maps each blade section to the profile it names (profileModelList.C:79-111); brae runs every section on this one
+            std::string profileWhy;
             if (const FoamDict* pf = co.subDict("profiles"))
             {
+                if (pf->subs.size() > 1)
+                {
+                    profileWhy = "source '" + s.first + "' (" + type + ") has " + std::to_string(pf->subs.size())
+                               + " profiles; OpenFOAM maps each blade section to the profile it names "
+                                 "(profileModelList.C:79-111), brae runs every section on the first (`"
+                               + pf->subs[0].first + "`)";
+                }
+                else if (!pf->subs.empty())
+                {
+                    const FoamDict* bl = co.subDict("blade");
+                    const std::vector<std::string>* toks = bl ? bl->find("data") : nullptr;
+                    for (std::size_t k = 0; toks && k < toks->size() && profileWhy.empty(); ++k)
+                    {
+                        std::string w;
+                        for (const char c : (*toks)[k]) if (c != '(' && c != ')') w += c;
+                        char* e = nullptr;
+                        std::strtod(w.c_str(), &e);
+                        if (!w.empty() && (e == w.c_str() || *e != '\0') && w != pf->subs[0].first)
+                            profileWhy = "source '" + s.first + "' (" + type + ") blade data names profile `" + w
+                                       + "`, which its profiles do not have: OpenFOAM stops (Profile " + w + " could "
+                                         "not be found in profile list, profileModelList.C:95-104)";
+                    }
+                }
                 if (!pf->subs.empty())
                 {
                     const std::vector<scalar> pd = wholeNums(pf->subs[0].second.find("data"));
@@ -952,6 +1013,7 @@ inline FvOptionsData readFvOptions(
                     why = "source '" + s.first + "' (" + type + "): brae read no " + (rp.bladeR.empty() ? "blade" : "profile")
                         + " data, which OpenFOAM reads with no default";
                 }
+                if (why.empty()) why = profileWhy;
                 if (!why.empty())
                 {
                     fo.unsupported.push_back(why);

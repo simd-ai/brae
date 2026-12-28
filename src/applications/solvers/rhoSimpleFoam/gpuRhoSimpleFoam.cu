@@ -1073,6 +1073,7 @@ int main(int argc, char** argv)
         }
         // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam");
         if (fvo.radiation.size() > 1)
         {
             throw std::runtime_error("brae: fvOptions names " + std::to_string(fvo.radiation.size()) + " radiation "

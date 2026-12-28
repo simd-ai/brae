@@ -310,6 +310,13 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
         {
             const FoamDict* cc = d.subDict(o.type + "Coeffs");
             const FoamDict& cs = cc ? *cc : d;
+            if (cs.found("timeStart"))
+            {
+                o.unsupported = o.type + ": acts only inside its timeStart and duration (cellSetOptionI.H:43-52); this "
+                                "reader applies it at every step";
+                list.options.push_back(o);
+                continue;
+            }
             if (!cs.found("selectionMode"))
             {
                 o.unsupported = o.type + ": Entry 'selectionMode' not found in dictionary; OpenFOAM reads it with no "
