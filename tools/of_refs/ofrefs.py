@@ -27,9 +27,17 @@ now; any difference is a miss and OpenFOAM runs. The record holds what the run c
 written, files and directories removed), its stdout and stderr in order, and its exit status. A run that writes
 outside its case directory, reads a pipe, or ends on a signal is never recorded.
 
-INTEGRITY. Blobs are stored by the SHA-256 of their bytes and checked when read. With BRAE_OF_REFS_MANIFEST set, a
-record is used only when its SHA-256 is in that manifest; a record present but not listed, or a blob whose bytes do
-not match, fails the run (exit 4): a corrupt or untrusted reference is never replayed and never skipped silently.
+INTEGRITY. Blobs are stored by the SHA-256 of their bytes, a pathset by the SHA-256 of its text, and both are checked
+when read. A record names its own place in the store (prekey, pathset, digest). replay and strict need a trusted
+manifest (BRAE_OF_REFS_MANIFEST, written by `publish`): a record is used only when the manifest lists its SHA-256 at
+the path it was found at. A record not listed, listed elsewhere (moved or swapped), a pathset or blob whose bytes do
+not match, or a blob missing, fails the run (exit 4) before anything in the case changes: a corrupt, stale-placed or
+untrusted reference is never replayed and never skipped silently. generate reads only the store it is writing.
+
+    ofrefs.py publish <staging> <store> <manifest>   copy every sound record of a trusted run into the store and
+                                                     add it to the manifest (prints the manifest's SHA-256)
+    ofrefs.py index <manifest> <log>...              which records each test used: {test: [record path]}
+    ofrefs.py pack <store> <manifest> <index> <test>...   a tar on stdout of exactly those tests' records and blobs
 """
 import errno
 import hashlib
@@ -215,8 +223,16 @@ def is_session(path):
     return False
 
 
+def cuda_cache(path):
+    """the CUDA driver's JIT cache (~/.nv), which a CUDA-aware Open MPI touches when it starts: it holds compiled GPU
+    code, never anything an OpenFOAM run computes from"""
+    home = os.environ.get('HOME', '')
+    return bool(home) and (path == home + '/.nv' or path.startswith(home + '/.nv/'))
+
+
 def ignored(path):
-    return path.startswith(IGNORED_PREFIXES) or path in ('/dev', '/proc', '/sys', '/tmp') or is_session(path)
+    return (path.startswith(IGNORED_PREFIXES) or path in ('/dev', '/proc', '/sys', '/tmp') or is_session(path)
+            or cuda_cache(path))
 
 
 def platform_tag():
@@ -268,14 +284,24 @@ def anchor_of(argv, cwd):
     return cwd
 
 
+# Open MPI's mpirun options that take a value (two for the MCA ones); any other option takes none
+MPIRUN_VALUES = {o: 1 for o in ('-np', '-n', '--np', '-c', '-N', '--npernode', '-npernode', '--npersocket', '-H',
+                                '-host', '--host', '-hostfile', '--hostfile', '-machinefile', '--machinefile',
+                                '-x', '--map-by', '-map-by', '--bind-to', '-bind-to', '--rank-by', '-rank-by',
+                                '-wdir', '--wdir', '-wd', '--prefix', '--output-filename', '-output-filename',
+                                '--timeout', '--cpu-set', '--cpus-per-proc', '--app', '-tune', '--tune')}
+MPIRUN_VALUES.update({o: 2 for o in ('-mca', '--mca', '-gmca', '--gmca')})
+
+
 def mpirun_program(argv, shims):
     """index of the OpenFOAM program an mpirun command line launches, or None (brae, or anything else)"""
-    for i, w in enumerate(argv[1:], 1):
+    i = 1
+    while i < len(argv):
+        w = argv[i]
         if w.startswith('-'):
+            i += 1 + (0 if '=' in w else MPIRUN_VALUES.get(w, 0))
             continue
-        if is_foam_program(w, shims):
-            return i
-        return None
+        return i if is_foam_program(w, shims) else None
     return None
 
 
@@ -417,13 +443,7 @@ class Store:
         self.root = root
         self.v = os.path.join(root, FORMAT)
         man = os.environ.get('BRAE_OF_REFS_MANIFEST')
-        self.manifest = None
-        if man:
-            self.manifest = set()
-            for line in open(man):
-                line = line.strip()
-                if line:
-                    self.manifest.add(line.split()[0])
+        self.manifest = read_manifest(man) if man else None
 
     def blob_path(self, h):
         return os.path.join(self.root, 'blobs', h[:2], h + '.z')
@@ -459,7 +479,10 @@ class Store:
         for n in names:
             p = os.path.join(d, n, 'pathset.json')
             if os.path.exists(p):
-                out.append((n, json.load(open(p))))
+                raw = open(p, 'rb').read()
+                if sha(raw) != n:
+                    raise Corrupt('pathset %s/%s does not hash to its name' % (prekey[:12], n[:12]))
+                out.append((n, json.loads(raw)))
         return out
 
     def entry(self, prekey, psid, digest):
@@ -468,10 +491,15 @@ class Store:
             return None, None
         raw = open(p, 'rb').read()
         eid = sha(raw)
-        if self.manifest is not None and eid not in self.manifest:
-            raise Corrupt('record %s/%s/%s (%s) is not in the trusted manifest' % (prekey[:12], psid[:12],
-                                                                                    digest[:12], eid[:12]))
-        return json.loads(raw), eid
+        rel = os.path.relpath(p, self.root)
+        if self.manifest is not None and self.manifest.get(rel) != eid:
+            raise Corrupt('record %s (%s) is not in the trusted manifest at that place%s' % (
+                rel, eid[:12], '' if rel not in self.manifest else '; it lists %s' % self.manifest[rel][:12]))
+        entry = json.loads(raw)
+        where = entry.get('at')
+        if where is not None and where != [prekey, psid, digest]:
+            raise Corrupt('record %s says it belongs at %s' % (rel, '/'.join(x[:12] for x in where)))
+        return entry, eid
 
     def publish(self, prekey, psid, pathset, digest, entry):
         d = self.prekey_dir(prekey)
@@ -496,6 +524,18 @@ class Store:
 
 class Corrupt(Exception):
     pass
+
+
+def read_manifest(path):
+    """{record path in the store: its SHA-256}, from lines '<sha256> <path>'"""
+    out = {}
+    for line in open(path):
+        parts = line.split()
+        if len(parts) == 2 and re.fullmatch(r'[0-9a-f]{64}', parts[0]):
+            out[parts[1]] = parts[0]
+        elif parts:
+            raise Corrupt('manifest %s: bad line %r' % (path, line[:80]))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------ keys
@@ -661,6 +701,7 @@ def run_traced(cmd, same, places, skip):
     shutil.rmtree(tdir, ignore_errors=True)
     # writes outside the case make the run unrecordable (its effect could not be replayed)
     outside = sorted(w for w in writes if not places.in_anchor(w) and not w.startswith(EPHEMERAL_WRITES)
+                     and not cuda_cache(w)
                      and not is_session(w) and not w.startswith(tempfile.gettempdir() + '/ofrefs-trace-'))
     if outside:
         return rc, 0, {'unrecordable': 'writes outside the case: ' + ', '.join(outside[:3])}, secs, child
@@ -713,7 +754,29 @@ def on_signal(sig, frame):
 
 
 def replay(store, places, entry, skip):
-    """put a record's effect in place and write its output: its exit status"""
+    """put a record's effect in place and write its output: its exit status. Every blob is read and checked
+    before the case changes, so a corrupt record leaves the case as it was."""
+    staged = []
+    try:
+        for r, (h, mode) in sorted(entry['changed'].items()):
+            if h.startswith('link:'):
+                continue
+            p = os.path.join(places.anchor, r)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            tmp = p + '.ofrefs-tmp'
+            data = store.get_blob(h)
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.chmod(tmp, mode or 0o644)
+            staged.append((tmp, p))
+        outputs = [(fd, store.get_blob(h)) for fd, h in entry['output']]
+    except BaseException:
+        for tmp, _ in staged:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
     for d in entry['gone_dirs']:
         shutil.rmtree(os.path.join(places.anchor, d), ignore_errors=True)
     for r in entry['removed']:
@@ -724,21 +787,16 @@ def replay(store, places, entry, skip):
     for d in entry['new_dirs']:
         os.makedirs(os.path.join(places.anchor, d), exist_ok=True)
     for r, (h, mode) in sorted(entry['changed'].items()):
-        p = os.path.join(places.anchor, r)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
         if h.startswith('link:'):
+            p = os.path.join(places.anchor, r)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
             if os.path.lexists(p):
                 os.unlink(p)
             os.symlink(h[5:], p)
-            continue
-        data = store.get_blob(h)
-        tmp = p + '.ofrefs-tmp'
-        with open(tmp, 'wb') as f:
-            f.write(data)
-        os.chmod(tmp, mode or 0o644)
+    for tmp, p in staged:
         os.replace(tmp, p)
-    for fd, h in entry['output']:
-        _write_all(fd, store.get_blob(h))
+    for fd, data in outputs:
+        _write_all(fd, data)
     return entry['status']
 
 
@@ -787,7 +845,15 @@ def main_shim(argv):
     if not root:
         say('BRAE_OF_REFS=%s needs BRAE_OF_REFS_STORE' % mode)
         return 2
-    store = Store(root)
+    if mode in ('replay', 'strict') and not os.environ.get('BRAE_OF_REFS_MANIFEST'):
+        say('BRAE_OF_REFS=%s needs BRAE_OF_REFS_MANIFEST: only published references are replayed' % mode)
+        return 2
+    try:
+        store = Store(root)
+    except (OSError, Corrupt) as e:
+        say('CORRUPT manifest: %s' % e)
+        log_event(result='corrupt', app=name, why=str(e))
+        return EXIT_CORRUPT
     prekey = sha(canon({'format': FORMAT, 'platform': platform_tag(), 'argv': [places.text(w) for w in cmd],
                         'cwd': os.path.relpath(cwd, anchor), 'env': env_key(places), 'stdin': sk,
                         'same_stream': same}))
@@ -885,7 +951,8 @@ def main_shim(argv):
             store.put_blob(data)
     for (fd, parts), (_, hh) in zip(child.chunks, output):
         store.put_blob(b''.join(parts))
-    entry = {'format': FORMAT, 'app': name, 'argv': [places.text(w) for w in cmd], 'status': rc,
+    entry = {'format': FORMAT, 'at': [prekey, psid, digest], 'app': name, 'argv': [places.text(w) for w in cmd],
+             'status': rc,
              'secs': round(secs, 3), 'changed': changed, 'removed': rec['removed'], 'new_dirs': rec['new_dirs'],
              'gone_dirs': rec['gone_dirs'], 'output': output, 'inputs': len(pathset['files']),
              'recorded': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
@@ -947,26 +1014,151 @@ def cmd_manifest(root):
     return 0
 
 
+def record_problems(store, p):
+    """what is wrong with the record at path p of the store: a list of reasons, empty when it is sound"""
+    rel = os.path.relpath(p, store.root)
+    parts = rel.split(os.sep)                    # ofrefs-1/<pk2>/<prekey>/<psid>/<digest>/entry.json
+    if len(parts) != 6 or parts[0] != FORMAT or parts[1] != parts[2][:2]:
+        return ['not at a record path']
+    prekey, psid, digest = parts[2:5]
+    out = []
+    raw = open(p, 'rb').read()
+    if store.manifest is not None and store.manifest.get(rel) != sha(raw):
+        out.append('not in the manifest at this place')
+    try:
+        e = json.loads(raw)
+    except ValueError:
+        return out + ['not JSON']
+    if e.get('at') not in (None, [prekey, psid, digest]):
+        out.append('says it belongs elsewhere')
+    ps = os.path.join(store.root, *parts[:4], 'pathset.json')
+    if not os.path.exists(ps) or sha(open(ps, 'rb').read()) != psid:
+        out.append('pathset missing or not hashing to its name')
+    for h in record_blobs(e):
+        try:
+            store.get_blob(h)
+        except (OSError, zlib.error, Corrupt) as ex:
+            out.append('blob %s: %s' % (h[:12], ex))
+    return out
+
+
+def record_blobs(e):
+    return [v[0] for v in e['changed'].values() if not v[0].startswith('link:')] + [h for _, h in e['output']]
+
+
 def cmd_check(root):
     store = Store(root)
     bad = 0
     n = 0
     for p in sorted(iter_entries(root)):
         n += 1
-        raw = open(p, 'rb').read()
-        if store.manifest is not None and sha(raw) not in store.manifest:
-            print('NOT IN MANIFEST %s' % os.path.relpath(p, root))
+        for why in record_problems(store, p):
+            print('%s: %s' % (os.path.relpath(p, root), why))
             bad += 1
-            continue
-        e = json.loads(raw)
-        for h in [v[0] for v in e['changed'].values() if not v[0].startswith('link:')] + [h for _, h in e['output']]:
-            try:
-                store.get_blob(h)
-            except (OSError, zlib.error, Corrupt) as ex:
-                print('BAD BLOB %s in %s: %s' % (h[:12], os.path.relpath(p, root), ex))
+    if store.manifest is not None:
+        for rel in sorted(store.manifest):
+            if not os.path.exists(os.path.join(root, rel)):
+                print('%s: listed in the manifest, missing from the store' % rel)
                 bad += 1
     print('%d records, %d problems' % (n, bad))
     return 1 if bad else 0
+
+
+def _copy_new(src, dst):
+    """copy a file into the store unless it is there; never replace what is there"""
+    if os.path.exists(dst):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = '%s.%d.tmp' % (dst, os.getpid())
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o444)
+    os.replace(tmp, dst)
+    return True
+
+
+def cmd_publish(staging, root, manifest):
+    """Every sound record of a trusted run's store goes into the published store and its manifest. A record whose
+    place the manifest already holds keeps the published one (OpenFOAM's banner makes two recordings of one run
+    differ in their stdout); an unsound one is refused and named. The manifest is replaced atomically."""
+    src = Store(staging)
+    src.manifest = None
+    listed = read_manifest(manifest) if os.path.exists(manifest) else {}
+    added, kept, refused = 0, 0, 0
+    for p in sorted(iter_entries(staging)):
+        rel = os.path.relpath(p, staging)
+        why = record_problems(src, p)
+        if why:
+            print('REFUSED %s: %s' % (rel, '; '.join(why)))
+            refused += 1
+            continue
+        if rel in listed:
+            kept += 1
+            continue
+        e = json.loads(open(p, 'rb').read())
+        for h in record_blobs(e):
+            _copy_new(src.blob_path(h), os.path.join(root, os.path.relpath(src.blob_path(h), staging)))
+        ps = os.path.join(os.path.dirname(os.path.dirname(p)), 'pathset.json')
+        _copy_new(ps, os.path.join(root, os.path.relpath(ps, staging)))
+        dst = os.path.join(root, rel)
+        if os.path.exists(dst) and sha(open(dst, 'rb').read()) != sha(open(p, 'rb').read()):
+            print('REFUSED %s: the store holds a different record there, not in the manifest' % rel)
+            refused += 1
+            continue
+        _copy_new(p, dst)
+        listed[rel] = sha(open(p, 'rb').read())
+        added += 1
+    text = ''.join('%s %s\n' % (listed[r], r) for r in sorted(listed))
+    tmp = '%s.%d.tmp' % (manifest, os.getpid())
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.chmod(tmp, 0o444)
+    os.replace(tmp, manifest)
+    print('%d added, %d already published, %d refused; manifest %s %d records sha256 %s' % (
+        added, kept, refused, manifest, len(listed), sha(text)))
+    return 1 if refused else 0
+
+
+def cmd_index(manifest, logs):
+    """{test: [record path]} from the events of runs (BRAE_OF_REFS_LOG), for the records the manifest lists"""
+    by_id = {}
+    for rel, eid in read_manifest(manifest).items():
+        by_id.setdefault(eid, rel)
+    out = {}
+    for path in logs:
+        for line in open(path):
+            e = json.loads(line)
+            rel = by_id.get(e.get('entry'))
+            if rel and e.get('result') in ('hit', 'recorded', 'recorded_twice') and e.get('test'):
+                out.setdefault(e['test'], set()).add(rel)
+    json.dump({t: sorted(v) for t, v in sorted(out.items())}, sys.stdout, indent=0)
+    print()
+    return 0
+
+
+def cmd_pack(root, manifest, index, tests):
+    """a tar on stdout of the listed tests' records (entry, pathset, blobs), each checked against the manifest
+    first: what a machine needs for those tests and nothing else"""
+    import tarfile
+    store = Store(root)
+    store.manifest = read_manifest(manifest)
+    idx = json.load(open(index))
+    names = set()
+    for t in tests:
+        for rel in idx.get(t, []):
+            p = os.path.join(root, rel)
+            why = record_problems(store, p) if os.path.exists(p) else ['missing']
+            if why:
+                say('pack: %s: %s' % (rel, '; '.join(why)))
+                return EXIT_CORRUPT
+            parts = rel.split('/')
+            names.add(rel)
+            names.add('/'.join(parts[:4] + ['pathset.json']))
+            for h in record_blobs(json.loads(open(p, 'rb').read())):
+                names.add(os.path.relpath(store.blob_path(h), root))
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as tar:
+        for n in sorted(names):
+            tar.add(os.path.join(root, n), arcname=n, recursive=False)
+    return 0
 
 
 def main(argv):
@@ -980,6 +1172,12 @@ def main(argv):
         return cmd_manifest(argv[2])
     if len(argv) >= 3 and argv[1] == 'check':
         return cmd_check(argv[2])
+    if len(argv) == 5 and argv[1] == 'publish':
+        return cmd_publish(argv[2], argv[3], argv[4])
+    if len(argv) >= 4 and argv[1] == 'index':
+        return cmd_index(argv[2], argv[3:])
+    if len(argv) >= 6 and argv[1] == 'pack':
+        return cmd_pack(argv[2], argv[3], argv[4], argv[5:])
     print(__doc__)
     return 2
 

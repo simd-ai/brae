@@ -52,6 +52,13 @@ add_test(NAME manifest_rhocentralfoam_curated
                  --check-curated ${PROJECT_SOURCE_DIR}/manifest/rhoCentralFoam.yaml)
 set_tests_properties(manifest_rhocentralfoam_curated PROPERTIES ENVIRONMENT "OFSCAN_ROOT=/nonexistent")
 
+# tools/of_refs: a recorded OpenFOAM run is replayed only from a trusted manifest, and a corrupt, moved, swapped or
+# stale record fails or reruns, never replays. A stand-in program, no OpenFOAM or GPU; recording needs strace, so a
+# machine without it fails here rather than skipping.
+add_test(NAME of_refs_integrity
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_refs/test_ofrefs.py --require-tools)
+set_tests_properties(of_refs_integrity PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # tools/of_manifest.py takes its OpenFOAM tree from FOAM_ROOT, else WM_PROJECT_DIR, else the default install; a tree
 # that does not hold the curated paths must still stop the check (exit 2, PROVENANCE ERROR), not skip or pass.
 add_test(NAME manifest_root_missing_refused
