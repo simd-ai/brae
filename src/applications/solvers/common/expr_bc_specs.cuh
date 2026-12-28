@@ -176,7 +176,7 @@ inline std::vector<ExprBCSpec> parseExprBCs(const std::string& fieldPath)
                 // debug: getOrDefault (patchExprFieldBase.C:132), a bool read through Switch
                 if (k == "debug" && !FoamDict::switchWordsByHand())
                 {
-                    (void)FoamDict::switchWord(e.second, k);
+                    (void)FoamDict::switchText(e.second, k);
                 }
                 continue;
             }
@@ -217,7 +217,7 @@ inline std::vector<ExprBCSpec> parseExprBCs(const std::string& fieldPath)
             {
                 // getOrDefault<bool> (patchExprFieldBase.C:133), read through Switch (bool.C:53-57)
                 if (FoamDict::switchWordsByHand() ? (e.second != "false" && e.second != "off" && e.second != "no")
-                                                  : FoamDict::switchWord(e.second, k))
+                                                  : FoamDict::switchText(e.second, k))
                 {
                     throw std::runtime_error("brae: " + where + ": evalOnConstruct " + e.second + " (patchExprFieldBase.C:"
                                              "128, exprFixedValueFvPatchField.C:141-145): brae does not evaluate the "

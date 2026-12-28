@@ -47,6 +47,14 @@ inline bool ofSwitchToken(
 {
     return FoamDict::switchWord(v, key);
 }
+// ...the token just read off `ts`, which stops OpenFOAM if it was a quoted string (Switch.C:227-246)
+inline bool ofSwitchToken(
+    const TokenStream& ts,
+    const std::string& v,
+    const char*        key)
+{
+    return FoamDict::switchAt(v, key, ts.position() > 0 && ts.quotedAt(ts.position() - 1));
+}
 
 template <typename T> inline T readFoamValue(TokenStream& ts);
 template <> inline scalar readFoamValue<scalar>(TokenStream& ts) { return ts.nextScalar(); }
@@ -871,7 +879,7 @@ inline void readSwirlFanEntry(
     }
     else if (key == "useRealRadius")
     {
-        p.swirlUseRealRadius = ofSwitchToken(ts.next(), "useRealRadius");
+        p.swirlUseRealRadius = ofSwitchToken(ts, ts.next(), "useRealRadius");
         ts.expect(";");
     }
     else if (key == "rpm")
@@ -2115,20 +2123,20 @@ inline void readPatchEntry(
         else if (key == "initABL")
         {
             const std::string v = ts.next();
-            p.ablInit = ofSwitchToken(v, "initABL");
+            p.ablInit = ofSwitchToken(ts, v, "initABL");
             ts.expect(";");
         }
         else if (key == "boundNut")   // atmNutkWallFunction: clamp nut>=0 (true/false)
         {
             const std::string v = ts.next();
-            p.atmBoundNut = ofSwitchToken(v, "boundNut");
+            p.atmBoundNut = ofSwitchToken(ts, v, "boundNut");
             p.hasAtmBoundNut = true;
             ts.expect(";");
         }
         else if (key == "lowReCorrection")   // epsilonWallFunction: resolved-sublayer branch
         {
             const std::string v = ts.next();
-            p.epsLowRe = ofSwitchToken(v, "lowReCorrection");
+            p.epsLowRe = ofSwitchToken(ts, v, "lowReCorrection");
             ts.expect(";");
         }
         else if (key == "flowDir" || key == "zDir")
@@ -2375,7 +2383,7 @@ inline void readPatchEntry(
             // MappedFile.C:47 getOrDefault false; read with the values files' averages (readTimeVaryingMapped) and applied
             // by TimeVaryingMappedPatchField (MappedFile.C:697-740)
             const std::string v = ts.next();
-            p.mapSetAverage = ofSwitchToken(v, "setAverage");
+            p.mapSetAverage = ofSwitchToken(ts, v, "setAverage");
             ts.expect(";");
         }
         else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")
@@ -3073,7 +3081,7 @@ inline void readPatchEntry(
         else if (key == "uniformJump")
         {
             const std::string w = ts.next();
-            p.uniformJump = ofSwitchToken(w, "uniformJump");
+            p.uniformJump = ofSwitchToken(ts, w, "uniformJump");
             ts.expect(";");
         }
         else if (key == "jump")
@@ -3247,7 +3255,7 @@ inline void readPatchEntry(
         else if (key == "nonDimensional")   // fan's older spelling of `mode nonDimensional`
         {
             const std::string w = ts.next();
-            p.fanNonDimensional = ofSwitchToken(w, "nonDimensional");
+            p.fanNonDimensional = ofSwitchToken(ts, w, "nonDimensional");
             ts.expect(";");
         }
         else if (key == "relax" || key == "minJump")   // fixedJump's own two
@@ -3332,13 +3340,13 @@ inline void readPatchEntry(
         }
         else if (key == "volumetric" && p.type == "matchedFlowRateOutletVelocity")
         {
-            p.matchedVolumetric = ofSwitchToken(ts.next(), "volumetric");
+            p.matchedVolumetric = ofSwitchToken(ts, ts.next(), "volumetric");
             ts.expect(";");
         }
         else if (key == "extrapolateProfile")
         {
             const std::string w = ts.next();
-            p.extrapolateProfile = ofSwitchToken(w, "extrapolateProfile");
+            p.extrapolateProfile = ofSwitchToken(ts, w, "extrapolateProfile");
             ts.expect(";");
         }
         else if (key == "phi")    // the flux a flux-conditional condition looks up, by NAME
@@ -3710,7 +3718,7 @@ inline void readPatchEntry(
             const std::string v = ts.next();
             p.useImplicit = FoamDict::switchWordsByHand()
                 ? (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1")
-                : ofSwitchToken(v, "useImplicit");
+                : ofSwitchToken(ts, v, "useImplicit");
             ts.expect(";");
         }
         else if (key == "inletDirection")   // the pressure-directed inlets, mandatory there
@@ -3771,7 +3779,7 @@ inline void readPatchEntry(
         else if (key == "fixTangentialInflow" && p.type == "fixedNormalInletOutletVelocity")
         {
             p.fniovTangentialToken = ts.next();
-            p.fniovTangential = ofSwitchToken(p.fniovTangentialToken, "fixTangentialInflow");
+            p.fniovTangential = ofSwitchToken(ts, p.fniovTangentialToken, "fixTangentialInflow");
             p.hasFniovTangential = true;
             ts.expect(";");
         }
@@ -3849,7 +3857,7 @@ inline void readPatchEntry(
         }
         else if (key == "writeValue" && (p.type == "partialSlip" || p.type == "fixedNormalSlip"))
         {
-            p.slipWriteValue = ofSwitchToken(ts.next(), "writeValue");
+            p.slipWriteValue = ofSwitchToken(ts, ts.next(), "writeValue");
             ts.expect(";");
         }
         else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional

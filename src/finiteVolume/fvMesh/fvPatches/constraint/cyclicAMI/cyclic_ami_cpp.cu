@@ -81,7 +81,7 @@ void checkBoundaryEntry(
         {
             // a bool read through Switch (faceAreaWeightAMI.C:599, bool.C:53-57)
             if (FoamDict::switchWordsByHand() ? (value == "false" || value == "no" || value == "off" || value == "0")
-                                              : !FoamDict::switchWord(value, key))
+                                              : !FoamDict::switchText(value, key))
             {
                 refuse("OpenFOAM then leaves a face its advancing front covered in part as it is "
                        "(faceAreaWeightAMI.C:687); this walk searches such a face again, as the default does.");
@@ -116,7 +116,7 @@ void checkBoundaryEntry(
         {
             // a bool read through Switch (AMIInterpolation.C:562, bool.C:53-57)
             if (FoamDict::switchWordsByHand() ? (value != "true" && value != "yes" && value != "on" && value != "1")
-                                              : !FoamDict::switchWord(value, key))
+                                              : !FoamDict::switchText(value, key))
             {
                 refuse("requireMatch false normalises the weights by the face area instead of by their sum "
                        "(AMIInterpolation::normaliseWeights); only the conformal form is ported.");

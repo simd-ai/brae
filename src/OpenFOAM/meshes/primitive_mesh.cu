@@ -25,18 +25,27 @@ static void readCyclicAlias(PatchInfo& pi)
 }
 
 // The AMI keys of a patch entry, as the file gives them (key, its value; `surface` with its dictionary's `type`)
-using AmiKeys = std::vector<std::pair<std::string, std::string>>;
+// and whether the value was a quoted string, which no Switch reads (Switch.C:227-246)
+struct AmiKey
+{
+    std::string first;
+    std::string second;
+    bool quoted = false;
+    AmiKey(std::string k, std::string v, bool q = false) : first(std::move(k)), second(std::move(v)), quoted(q) {}
+};
+using AmiKeys = std::vector<AmiKey>;
 
 // A bool entry as OpenFOAM reads one, through Switch (bool.C:53-57; the boundary file carries 0 and 1, as
 // AMIInterpolation::write gives them)
 static bool amiSwitch(
     const PatchInfo& pi,
     const std::string& key,
-    const std::string& word)
+    const std::string& word,
+    bool quoted)
 {
     if (!FoamDict::switchWordsByHand())
     {
-        return FoamDict::switchWord(word, key);
+        return FoamDict::switchAt(word, key, quoted);
     }
     if (word == "true" || word == "yes" || word == "on" || word == "y" || word == "t" || word == "1")
     {
@@ -80,7 +89,7 @@ static void refuseUnhonouredAmiKeys(
 {
     static const bool skipped = std::getenv("BRAE_CONTROL_AMI_KEYS_SKIPPED") != nullptr;
     if (skipped) return;
-    const auto refuse = [&](const std::pair<std::string, std::string>& kv, const std::string& why)
+    const auto refuse = [&](const AmiKey& kv, const std::string& why)
     {
         throw std::runtime_error("brae: AMI patch '" + pi.name + "' (" + pi.type + ") sets `" + kv.first + " "
                                  + kv.second + "`: " + why + " Not ported: refused rather than run on brae's AMI, "
@@ -88,8 +97,8 @@ static void refuseUnhonouredAmiKeys(
     };
     // flipNormals is reverseTarget's default, and reverseTarget is read over it (cyclicAMIPolyPatch.C:675,
     // AMIInterpolation.C:563): the target is reversed when the one that decides says so
-    const std::pair<std::string, std::string>* flipNormals = nullptr;
-    const std::pair<std::string, std::string>* reverseTarget = nullptr;
+    const AmiKey* flipNormals = nullptr;
+    const AmiKey* reverseTarget = nullptr;
     for (const auto& kv : keys)
     {
         const std::string& key = kv.first;
@@ -111,7 +120,7 @@ static void refuseUnhonouredAmiKeys(
             // carried into brae's port of the walk with the rows left overlap/|Sf|, brae was 1.2e-02 (simpleFoam) and
             // 2.1e-04 (rhoCentralFoam) off OpenFOAM with the key on tests/bc_rows/rows_ami.py's shifted cut (Arrhenius
             // 6898114), so it stays refused
-            if (pi.type == "cyclicAMI" && !amiSwitch(pi, key, v))
+            if (pi.type == "cyclicAMI" && !amiSwitch(pi, key, v, kv.quoted))
             {
                 refuse(kv, "a cyclicAMI then divides each face's weights by the face's area, not by their sum "
                            "(AMIInterpolation::normaliseWeights, AMIInterpolation.C:178-206), so a face covered in "
@@ -169,7 +178,7 @@ static void refuseUnhonouredAmiKeys(
             // carried (PatchInfo::amiRestartUncovered) where brae's weights are OpenFOAM's own walk (ami_interface.cuh, an
             // untransformed or translational cyclicAMI): false leaves a face the front covered under 95% as it is
             // (faceAreaWeightAMI.C:687)
-            if (!amiSwitch(pi, key, v) && (pi.type != "cyclicAMI" || pi.transform == "rotational"))
+            if (!amiSwitch(pi, key, v, kv.quoted) && (pi.type != "cyclicAMI" || pi.transform == "rotational"))
             {
                 refuse(kv, "OpenFOAM then leaves a face its advancing front covered in part as it is "
                            "(faceAreaWeightAMI.C:687); this pair's weights are not built by brae's port of that walk.");
@@ -195,15 +204,15 @@ static void refuseUnhonouredAmiKeys(
             // dynamicMotionSolverFvMeshAMI.C:202; setAMIFaces only when the mesh is topoChanging,
             // cyclicAMIPolyPatch.C:577). On a static mesh none is made and the AMI is the patch's own (srcFaceIDs_ empty,
             // cyclicAMIPolyPatch.C:401-411): OpenFOAM with it against without, 0 on every solver (Arrhenius 6892223)
-            if (amiSwitch(pi, key, v) && !staticMesh)
+            if (amiSwitch(pi, key, v, kv.quoted) && !staticMesh)
             {
                 refuse(kv, "on a moving mesh the pair's faces are made by a topology change of the mesh "
                            "(cyclicAMIPolyPatchTopologyChange.C, dynamicMotionSolverFvMeshAMI), which brae does not make.");
             }
         }
     }
-    const std::pair<std::string, std::string>* decides = reverseTarget ? reverseTarget : flipNormals;
-    if (decides && amiSwitch(pi, decides->first, decides->second))
+    const AmiKey* decides = reverseTarget ? reverseTarget : flipNormals;
+    if (decides && amiSwitch(pi, decides->first, decides->second, decides->quoted))
     {
         // OpenFOAM itself does not run it on a pair whose sides face each other, as a cyclicAMI's do: with it, every
         // solver's run failed or went to a non-finite field on tests/bc_rows/rows_ami.py's shifted cut (Arrhenius 6892223)
@@ -830,13 +839,14 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                       || key == "triMode" || key == "areaNormalisationMode" || key == "restartUncoveredSourceFace")
                      && (pi.type == "mappedPatch" || pi.type == "mappedWall") && ts.peek() != "{")
             {
+                const bool quoted = ts.quotedAt(ts.position());
                 const std::string v = ts.next();
                 ts.expect(";");
                 auto isTrue = [&](const std::string& w)
                 {
                     if (!FoamDict::switchWordsByHand())
                     {
-                        return FoamDict::switchWord(w, key);
+                        return FoamDict::switchAt(w, key, quoted && w == v);
                     }
                     if (w == "true" || w == "yes" || w == "on" || w == "y" || w == "t" || w == "1")
                     {
@@ -912,13 +922,14 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                       || key == "rotationAngle" || key == "createAMIFaces")
                      && ts.peek() != "{")
             {
+                const bool quoted = ts.quotedAt(ts.position());
                 std::string v = ts.next();
                 while (ts.peek() != ";")
                 {
                     v += " " + ts.next();
                 }
                 ts.expect(";");
-                amiKeys.emplace_back(key, v);
+                amiKeys.emplace_back(key, v, quoted);
             }
             else if (key == "surface" && ts.peek() == "{")
             {
@@ -1002,7 +1013,7 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                 }
                 if (kv.first == "restartUncoveredSourceFace")
                 {
-                    pi.amiRestartUncovered = amiSwitch(pi, kv.first, kv.second);
+                    pi.amiRestartUncovered = amiSwitch(pi, kv.first, kv.second, kv.quoted);
                 }
             }
             refuseUnhonouredAmiKeys(pi, amiKeys, staticMeshCase(dir));

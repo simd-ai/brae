@@ -605,17 +605,56 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
+        return switchToken(v->front(), name, leafQuoted(v));
+    }
+    // whether `v`, a leaf of this dictionary, was a quoted string, its quotes stripped by the tokenizer
+    bool leafQuoted(const std::vector<std::string>* v) const
+    {
         for (const auto& l : leaves)
         {
-            if (&l.second == v && quotedValues.count(l.first) && !switchStringsRead())
+            if (&l.second == v)
             {
-                throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + v->front()
-                                         + "\" where a switch is read: OpenFOAM stops, \"Wrong token - expected "
-                                         "bool/switch, found ...: string \"" + v->front() + "\"\" (Switch.C:74-77, "
-                                         ":227-246)");
+                return quotedValues.count(l.first) > 0;
             }
         }
-        return switchWord(v->front(), name);
+        return false;
+    }
+    // ...and the leaf written last under the literal key `key`
+    bool keyQuoted(const std::string& key) const
+    {
+        return quotedValues.count(key) > 0;
+    }
+    // a switch's token as Switch reads it: a string token stops OpenFOAM (Switch.C:227-246)
+    static bool switchToken(const std::string& w, const std::string& name, bool quoted)
+    {
+        if (quoted && !switchStringsRead())
+        {
+            throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + w + "\" where a "
+                                     "switch is read: OpenFOAM stops, \"Wrong token - expected bool/switch, found ...: "
+                                     "string \"" + w + "\"\" (Switch.C:74-77, :227-246)");
+        }
+        return switchWord(w, name);
+    }
+    // ...for a reader that takes the token off its stream or the file's text, its quotes kept (switchText)
+    // CONTROL BRAE_CONTROL_SWITCH_SITES_QUOTED_READ=1: these readers take a quoted word as a switch, as before
+    static bool switchAt(const std::string& w, const std::string& name, bool quoted)
+    {
+        static const bool unread = [] {
+            const bool c = std::getenv("BRAE_CONTROL_SWITCH_SITES_QUOTED_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SWITCH_SITES_QUOTED_READ INJECTED: the patch, mesh and motion readers "
+                            "take a quoted word as a switch; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return switchToken(w, name, quoted && !unread);
+    }
+    static bool switchText(const std::string& v, const std::string& name)
+    {
+        const bool quoted = v.size() >= 2 && v.front() == '"' && v.back() == '"';
+        return switchAt(quoted ? v.substr(1, v.size() - 2) : v, name, quoted);
     }
     // CONTROL BRAE_CONTROL_SWITCH_STRINGS_READ=1: a quoted word, a `+` before a label and a label past 32 bits read as
     // a switch, as before
