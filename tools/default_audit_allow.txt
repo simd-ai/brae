@@ -657,3 +657,17 @@ FvPatch ap ppMin  # same
 # buildDeviceWallData leaves the wall velocity a snapshot (refreshUw false); a caller whose walls take a later value asks
 # for the re-gather itself (simpleFoamV2.cu, an MRF zone on a wall)
 DeviceWallData w refreshUw  # buildDeviceWallData's own local: its callers set it
+
+# dictEntries::Entry, the resolver's entry (foam_dict.cuh): each site sets the fields its kind of entry has
+dictEntries::Entry e dict  # a `$` substitution kept as written: find and merge skip it and write() writes its value alone
+dictEntries::Entry e isDict  # same
+dictEntries::Entry e key  # same
+dictEntries::Entry e keyText  # same
+dictEntries::Entry e pattern  # same
+dictEntries::Entry e slashKey  # same
+dictEntries::Entry e opaque  # the keyword site: the `$` substitution returns before it
+dictEntries::Entry d opaque  # a scoped keyword's missing level: an empty block under a literal word (dictionarySearch.C:562)
+dictEntries::Entry d pattern  # same
+dictEntries::Entry d slashKey  # same
+dictEntries::Entry d value  # same
+dictEntries::Entry leaf *  # solution_relaxation.cuh's `Entry leaf` is relaxation::Entry {key, block}, matched here by field name
