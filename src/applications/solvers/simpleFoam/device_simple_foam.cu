@@ -7041,7 +7041,7 @@ SimplecSnGrad simplecSnGrad(
         // velocity stayed exact and only the interface-adjacent columns moved).
         if (hasCyclic_) deviceCopy(cycIfCoeffMom_, cyc_.ifCoeff);
         if (hasAMI_)    deviceCopy(amiIfCoeffMom_, ami_.ifCoeff);
-        if (fvoMomSp_.size()) deviceAxpy(-1.0, fvoMomSp_, mDiag);   // fvOptions implicit momentum Sp: diag -= Sp*V (== fvm::Sp)
+        if (fvoMomSp_.size()) deviceAxpy(-1.0, fvoMomSp_, mDiag);   // Sp*V/VDash where positive (fvm::SuSp, fvmSup.C:268)
         // explicitPorositySource (DarcyForchheimer): isotropic resistance into the diagonal (mDiag += V*tr(Cd)); the
         // anisotropic remainder is added to relaxSrc per component below. Uses the LAMINAR nu (OF mu/rho, not nuEff).
         if (por_.active) deviceFvoPorosityDiag(por_, ctl_.nu, dm.V, Uk_[0], Uk_[1], Uk_[2], mDiag);
