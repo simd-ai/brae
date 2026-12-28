@@ -611,7 +611,8 @@ struct FoamDict
             {
                 throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + v->front()
                                          + "\" where a switch is read: OpenFOAM stops, \"Wrong token - expected "
-                                         "bool/switch, found string \"" + v->front() + "\"\" (Switch.C:74-77, :227-246)");
+                                         "bool/switch, found ...: string \"" + v->front() + "\"\" (Switch.C:74-77, "
+                                         ":227-246)");
             }
         }
         return switchWord(v->front(), name);
@@ -650,7 +651,7 @@ struct FoamDict
         if (!w.empty() && w[0] == '+' && !switchStringsRead())
         {
             throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: OpenFOAM reads `+` as "
-                                     "punctuation and stops, \"Wrong token - expected bool/switch, found punctuation "
+                                     "punctuation and stops, \"Wrong token - expected bool/switch, found ...: punctuation "
                                      "'+'\" (ISstream.C:586-593, Switch.C:74-77)");
         }
         const std::size_t s0 = (!w.empty() && (w[0] == '-' || (w[0] == '+' && switchStringsRead()))) ? 1 : 0;
@@ -664,7 +665,8 @@ struct FoamDict
             {
                 throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: a number past a 32-bit "
                                          "label, which OpenFOAM reads as a scalar and Switch stops on, \"Wrong token - "
-                                         "expected bool/switch, found scalar\" (ISstream.C:765-780, Switch.C:74-77)");
+                                         "expected bool/switch, found ...: double " + w + "\" (ISstream.C:765-780, "
+                                         "Switch.C:74-77)");
             }
             static const bool unknown = [] {
                 const bool c = std::getenv("BRAE_CONTROL_SWITCH_LABEL_UNKNOWN") != nullptr;
