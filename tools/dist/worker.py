@@ -158,6 +158,8 @@ def run_batch(a, slot_dir, bid, spec):
                                  '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=dict(os.environ, BRAE_TEST_NAME=n)).returncode
         st, secs, raw = junit_case(junit, n)
+        if st != 'missing' and (rc == 0) != (st in ('passed', 'skipped')):
+            st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
         res[n] = {'status': st, 'secs': secs, 'ctest_rc': rc, 'wall': round(time.time() - t0, 3),
                   'started': round(t0, 3), 'junit_status': raw}
     return res
