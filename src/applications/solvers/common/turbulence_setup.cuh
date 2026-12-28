@@ -922,6 +922,9 @@ inline void readTurbulenceModel(
                         throw std::runtime_error("brae: " + model + " with `useSigma true` is not ported (the sigma invariant "
                                                  "in S2 and GbyNu0, kOmegaSSTDDES.C:57-86); refusing rather than running "
                                                  "without it");
+                    if (std::getenv("BRAE_CONTROL_DES_GBYNU_LIMITED") != nullptr)
+                        std::printf("CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED INJECTED: %s takes kOmegaSSTBase's GbyNu "
+                                    "limit; deliberately wrong\n", model.c_str());
                     KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
                     const KOmegaSSTCoeffs def;
                     if (!sstIddes)
@@ -952,13 +955,15 @@ inline void readTurbulenceModel(
                     {
                         // kOmegaSSTIDDES: CDESkom, CDESkeps, kappa (kOmegaSSTDES.C:202-228), Cdt1, Cdt2, Cl, Ct, fe (kOmegaSSTIDDES.C:160-204)
                         // CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from <model>Coeffs alone, the old length scale
+                        // and kOmegaSSTBase's GbyNu limit
                         if (delta != "IDDESDelta")   // kOmegaSSTIDDES.C:43-47
                             throw std::runtime_error("brae: kOmegaSSTIDDES with `delta " + delta + "`: The delta function must be "
                                                      "set to a IDDESDelta -based model, as OpenFOAM stops (kOmegaSSTIDDES.C:43-47)");
                         if (sstIddesOldCoeffs())
                         {
                             std::printf("CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS INJECTED: kOmegaSSTIDDES reads CDES1/CDES2 "
-                                        "and runs the length scale before the omega solve; deliberately wrong\n");
+                                        "and runs the length scale before the omega solve and the limited GbyNu; "
+                                        "deliberately wrong\n");
                             c.CDESkom = c.CDES1;
                             c.CDESkeps = c.CDES2;
                             if (dc)

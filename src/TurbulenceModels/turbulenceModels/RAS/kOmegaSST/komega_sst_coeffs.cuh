@@ -86,7 +86,8 @@ struct KOmegaSSTCoeffs
     bool   iddesFe = true;
 };
 
-// CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: kOmegaSSTIDDES's old reads and length scale (the reader and the closure)
+// CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: kOmegaSSTIDDES's old reads and length scale (the reader and the closure),
+// and kOmegaSSTBase's GbyNu limit with them
 inline bool sstIddesOldCoeffs()
 {
     static const bool on = std::getenv("BRAE_CONTROL_SST_IDDES_OLD_COEFFS") != nullptr;

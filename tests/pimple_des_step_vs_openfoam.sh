@@ -16,7 +16,7 @@
 # all round but the inlet and the outlet; nu 1e-4, U 10 at the inlet. Each model starts from OpenFOAM's own steady RANS
 # (simpleFoam, 50 iterations: kOmegaSST for the kOmegaSST family, SpalartAllmaras for the SpalartAllmaras family), then
 # pimpleFoam, backward, 2 x 2, 5 steps of 1e-4, written every step at 17 digits, every solve tight (p 1e-14, the rest 1e-13,
-# relTol 0). delta cubeRootVol.
+# relTol 0). delta cubeRootVol, deltaCoeff 1; IDDESDelta for SDI and SIK.
 #   SDD kOmegaSSTDDES   SDE kOmegaSSTDES   ADD SpalartAllmarasDDES   ADE SpalartAllmarasDES   SDI kOmegaSSTIDDES (IDDESDelta)
 # PREMISE, asserted from OpenFOAM's own runs: each DES model's fields differ from its RAS model's (the limiter acts), and each
 # DDES from its DES (the shielding acts).
@@ -36,7 +36,8 @@
 #   BRAE_CONTROL_DES_F2_SHIELDING=1        SDD: max(lRAS/(CDES delta) (1 - F2), 1) from the omega before its solve
 #   BRAE_CONTROL_DES_AS_DDES=1             SDE and ADE: plain DES with DDES's delay function
 #   BRAE_CONTROL_SST_DES_OLD_COEFFS=1      SDK: CDES1/CDES2 at 0.78/0.61, the dictionary's kappa on the walls
-#   BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1    SDI and SIK: CDES1/CDES2, Cdt1/Cl/Ct only, the length scale before the omega solve
+#   BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1    SDI and SIK: CDES1/CDES2, Cdt1/Cl/Ct only, the length scale before the omega solve,
+#                                          kOmegaSSTBase's GbyNu limit
 #   BRAE_CONTROL_NUT_BOUNDARY_ONE_USE=1    ARA: the wall nut evaluated again at the second outer corrector
 #   BRAE_CONTROL_BACKWARD_FIRST_NO_DDTCORR=1  SRP: no fvc::ddtCorr on backward's first step
 # PREMISE for SRP: OpenFOAM from the start with the phi file differs from OpenFOAM without it (SRA) at step 1.
@@ -48,6 +49,8 @@
 #   against SDD 8.4e-03. 42 s.
 #   SRP (job 5861987): develop 5b2b4144 1.17 (p internal at step 1; phi 4.4e-02), after 2.2e-13 (phi 1.9e-15); the other arms'
 #   numbers unchanged to the digit. Control 1.17, premise 5.7e-01 (p at step 1).
+#   SDI, SIK: develop 881041ee 5.1e-04, 5.8e-03 (k internal at step 5), after (18f740c4) 3.6e-13, 2.9e-13 (p; phi 2.4e-15).
+#   Control 5.1e-04, 5.8e-03; premises IDDES against DDES 2.0e-02, SIK against SDI 6.1e-03.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

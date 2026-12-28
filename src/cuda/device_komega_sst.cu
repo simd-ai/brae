@@ -370,12 +370,8 @@ void kOmegaSSTDESdTildaKernel(
     FDES[c] = lRAS / dTilda;
 }
 
-// kOmegaSST-IDDES DES factor (Gritskevich/Garbaruk/Schuetze/Menter 2012): the improved (WMLES) length scale replaces the
-// k-dissipation scale. lRAS = sqrt(k)/(betaStar*omega); lLES = CDES*Delta, CDES = F1*CDES1 + (1-F1)*CDES2, Delta =
-// min(max(Cw*y, Cw*hmax), hmax) (hwn omitted). Blending: rd_t/rd_l from nut/nu, fdt/fl/ft/fB/fe as in SA-IDDES (the SST
-// rd denominator sqrt(0.5(S^2+Omega^2)) equals |gradU|). lIDDES = fdTilde*(1+fe)*lRAS + (1-fdTilde)*lLES, and the k
-// destruction beta*k*omega is scaled by FDES = lRAS/lIDDES (== k^(3/2)/lIDDES). NOT clamped to 1: the fe elevated-stress
-// branch makes lIDDES > lRAS -> FDES < 1 (less destruction), which is the intended IDDES behaviour.
+// BRAE_CONTROL_SST_IDDES_OLD_COEFFS's IDDES factor, the one brae ran before: CDES1/CDES2, Cdt2 3 and fe always on, from
+// the omega before its solve. Production runs kOmegaSSTIDDESdTildaKernel below.
 __global__
 void kOmegaSSTIDDESfactorKernel(
     int nC, const scalar* __restrict__ k, const scalar* __restrict__ om, const scalar* __restrict__ F1,
@@ -1259,8 +1255,7 @@ void deviceKOmegaSSTDESdTildaFactor(
     cudaCheck(cudaGetLastError(), "kOmegaSSTDESdTilda");
 }
 
-// kOmegaSST-IDDES factor FDES = lRAS/lIDDES (Gritskevich et al. 2012). Needs gradU (|gradU| for rd), the SST nut, the
-// wall distance y and the maxDeltaxyz hmax; F1 blends CDES. (Unit-test/DES hook.)
+// BRAE_CONTROL_SST_IDDES_OLD_COEFFS's factor (kOmegaSSTIDDESfactorKernel above)
 void deviceKOmegaSSTIDDESfactor(int nC, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega,
     const DeviceBuffer<scalar>& F1, const DeviceBuffer<scalar>& gradU, const DeviceBuffer<scalar>& nut,
     const DeviceBuffer<scalar>& y, const DeviceBuffer<scalar>& hmax, const DeviceBuffer<scalar>& hwn, scalar nu,
@@ -1660,13 +1655,14 @@ void deviceKOmegaSSTCorrect(
     deviceF1(k, omega, y, CD, nu, co, F1, gammaIntEff != nullptr, nuCell);   // LM: F1=max(F1,F3) near-wall override
     DeviceBuffer<scalar> F2;
     deviceF2(k, omega, y, nu, co, F2, nuCell);
-    // kOmegaSST-DDES: the DES factor FDES>=1 (from the RANS length scale sqrt(k)/(betaStar*omega) vs C_DES*cubeRootVol,
-    // shielded by 1-F2) multiplies the k destruction below. des==false -> FDES stays empty -> plain kOmegaSST(-RANS).
+    // FDES = lRAS/dTilda scales the k destruction below; it stays empty without DES (plain kOmegaSST)
     DeviceBuffer<scalar> FDES;
     // kOmegaSSTDES and kOmegaSSTDDES take OpenFOAM's dTilda after the omega solve (below, before the k equation). CONTROL
     // BRAE_CONTROL_DES_F2_SHIELDING=1: the factor this closure computed before, max(lRAS/(CDES delta) (1 - F2), 1) from the
     // omega before its solve -- a shielding OpenFOAM's kOmegaSSTDDES does not have; see tests/pimple_des_step_vs_openfoam.sh
     static const bool desF2Shielding = std::getenv("BRAE_CONTROL_DES_F2_SHIELDING") != nullptr;
+    if (des && iddes && !(hmax && hwn))
+        throw std::runtime_error("brae: kOmegaSSTIDDES's closure was handed no hmax or hwn; refusing to run the DES length scale");
     const bool iddesHere = des && iddes && hmax && hwn;
     const bool iddesOld = iddesHere && sstIddesOldCoeffs();
     if (des)

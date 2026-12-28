@@ -25,8 +25,8 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
                   OpenFOAM stops (SpalartAllmarasIDDES.C:43-47, from its constructor at :211); brae stops with its message
 
 CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
-from the omega before its solve. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the limit under the DES family too. rows.py
-reads TYPES here (unit_types).
+from the omega before its solve; it restores kOmegaSSTBase's GbyNu limit too. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the
+limit under the DES family too. rows.py reads TYPES here (unit_types).
 """
 import fixtures
 import rows
