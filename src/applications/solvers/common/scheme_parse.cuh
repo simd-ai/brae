@@ -478,6 +478,13 @@ inline std::set<std::string> schemeCaseFields(const std::string& caseDir)
     std::set<std::string> f = {"U", "p", "p_rgh", "k", "omega", "epsilon", "nuTilda", "nut", "nuEff", "mut", "muEff",
                                "alphat", "alphaEff", "rho", "psi", "he", "h", "e", "K", "Ekp", "HbyA", "sigma", "DkEff",
                                "DomegaEff", "DepsilonEff", "DnuTildaEff"};
+    // CONTROL BRAE_CONTROL_SCHEME_FIELDS_OLD_U_PSI_UNNAMED=1: U's old times, which ddtCorr interpolates (ddtScheme.C:
+    // 322-332, backwardDdtScheme.C:767), and thermo:psi (rhoThermo.C:65), which the transonic pEqn.H does, left out
+    if (!schemeControlOn("BRAE_CONTROL_SCHEME_FIELDS_OLD_U_PSI_UNNAMED",
+                         "U_0, U_0_0 and thermo:psi are no field of the case"))
+    {
+        f.insert({"U_0", "U_0_0", "thermo:psi"});
+    }
     for (const char* d : {"/0", "/0.orig"})
     {
         std::error_code ec;

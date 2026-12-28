@@ -258,7 +258,10 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             uncorrected`, wrong: the inner default. lapNuEff `laplacian(nuEff,U) { a 1; }`, gradP `grad(p) { a 1; }` and
                             fluxHbyA `flux(HbyA) { a 1; }`, looked up, where OpenFOAM stops with "Attempt to return stream
                             of primitives from a dictionary entry" (dictionaryEntry.C:70-79): brae stops with it.
-                            pimpleFoam ddt `ddt(T) { a 1; default backward; }` before `default Euler`, wrong: backward
+                            pimpleFoam ddt `ddt(T) { a 1; default backward; }` before `default Euler`, wrong: backward;
+                            dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332).
+                            rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under `transonic yes` (pEqn.H:
+                            14-19). Both stop OpenFOAM: brae stops with its message
   fvSchemes-defaultDictionary  a block's `default { a 1; }`, which OpenFOAM looks up and stops on as it reads fvSchemes
                             (schemesLookupDetail.C:100-122, schemesLookup.C:74-96): interFoam d2dt2Schemes and divSchemes
                             (written after setFields, which reads fvSchemes), rhoCentralFoam d2dt2Schemes and
@@ -328,7 +331,9 @@ BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 also turns repeatedPath red; BRA
 refuses every sub-dictionary in those blocks, and unusedDictionary's run arms are refused; BRAE_CONTROL_SCHEME_INNER_
 STATEMENTS_FILED=1 files a sub-dictionary's statements under its block, and its div arm goes red;
 BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY=1 leaves interFoam's, rhoCentralFoam's and fluxRequired's defaults unchecked,
-and defaultDictionary runs on; BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED=1 refuses inForce's values, as before.
+and defaultDictionary runs on; BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED=1 refuses inForce's values, as before;
+BRAE_CONTROL_SCHEME_FIELDS_OLD_U_PSI_UNNAMED=1 leaves U_0 and thermo:psi out of the case's fields, and unusedDictionary's
+dotInterp and psiTransonic arms run on.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -1348,18 +1353,27 @@ def b_unused_dictionary(fx, base):
     OpenFOAM looks each term's name up and ignores an entry none names (schemesLookupDetail.C:76-89). Wrong: the inner
     statement taken (skew mesh). Named for a term simpleFoam looks up, where OpenFOAM stops (dictionaryEntry.C:70-79): brae
     stops with OpenFOAM's message. pimpleFoam: ddt `ddt(T) { a 1; default backward; }` before `default Euler`. Wrong:
-    backward"""
+    backward. pimpleFoam dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332), and
+    rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under `transonic yes` (pEqn.H:14-19): brae stops with
+    OpenFOAM's message"""
     s = schemes(fx)
+    interp = '    default linear;\n'
+    if fx['app'] == 'rhoSimpleFoam':
+        a = dict_stop_arm('psiTransonic', one(s, interp, '    interpolate(thermo:psi) { a 1; }\n' + interp),
+                          'interpolate(thermo:psi), the transonic phid\'s, is a dictionary')
+        a['system']['fvSolution'] = one(solution(fx), 'transonic no;', 'transonic yes;')
+        return [a]
     if fx['app'] == 'pimpleFoam':
         ddt = 'ddtSchemes { default Euler; }'
         return [system_arm('ddt', 'U', {'fvSchemes': one(s, ddt, 'ddtSchemes { ddt(T) { a 1; default backward; } '
                                                                  'default Euler; }')},
-                           {'fvSchemes': one(s, ddt, 'ddtSchemes { default backward; }')})]
+                           {'fvSchemes': one(s, ddt, 'ddtSchemes { default backward; }')}),
+                dict_stop_arm('dotInterp', one(s, interp, '    dotInterpolate(S,U_0) { a 1; }\n' + interp),
+                              'dotInterpolate(S,U_0), ddtCorr\'s, is a dictionary')]
     key, lu, up = div_u(fx)
     lap = 'laplacianSchemes { default Gauss linear corrected; }'
     grad = 'gradSchemes { default Gauss linear; }'
     sn = 'snGradSchemes { default corrected; }'
-    interp = '    default linear;\n'
     head = lambda block, inner: block.replace('{ ', '{ %s ' % inner, 1)
     arms = [system_arm('div', 'U', {'fvSchemes': one(s, '    default none;\n', '    default none;\n    div(phi,T) { type '
                                                     'upwind; %s %s; }\n' % (key, up))}, {'fvSchemes': upwind_first(fx)}),
@@ -1471,7 +1485,7 @@ TYPES = {
     'controlDict-conditionalRefused': ('any', b_control_conditional, 'simpleFoam', False),
     'controlDict-forwardRefused': ('any', b_control_forward, 'simpleFoam', False),
     'controlDict-repeatedPath': ('any', b_control_repeated_path, 'simpleFoam', False),
-    'fvSchemes-unusedDictionary': ('any', b_unused_dictionary, 'simpleFoam pimpleFoam', False),
+    'fvSchemes-unusedDictionary': ('any', b_unused_dictionary, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvSchemes-defaultDictionary': ('any', b_default_dictionary, 'simpleFoam interFoam rhoCentralFoam', False),
     'controlDict-inForce': ('any', b_control_in_force, 'simpleFoam', False),
 }
