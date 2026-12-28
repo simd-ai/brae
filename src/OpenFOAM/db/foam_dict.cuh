@@ -1737,7 +1737,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
             }
             const std::string n = v.substr(a, b - a);
             const auto once = definitions.find(n);
-            if (n.empty() || (b < v.size() && (v[b] == '.' || v[b] == '/' || v[b] == '$' || v[b] == '{'))
+            // in an #eval or #calc string a name ends at `/`, a division (stringOps.C:280-288, evalEntry.C:105)
+            const bool expr = v.rfind("#eval", d) != std::string::npos || v.rfind("#calc", d) != std::string::npos;
+            if (n.empty() || (b < v.size() && (v[b] == '.' || (v[b] == '/' && !expr) || v[b] == '$' || v[b] == '{'))
                 || once == definitions.end() || once->second != 1)
             {
                 return false;
@@ -2995,7 +2997,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 // looked up as OpenFOAM does (primitiveEntry.C:127-139, dictionarySearch.C:89-350), fvSchemes' and fvSolution's refused
                 // ...and in the plain reader a `$a/b;` keyword too, the block it names added (dictionary.C:415-444)
                 if ((scopedValues || (fv && !dictUnfollowedUnrefused())) && (!atEntry || plain) && !inBody
-                    && !(controlDict && dictControlScopedValueUnread()))
+                    && !(!plain && dictControlScopedValueUnread()))
                 {
                     std::size_t end = i + (brace ? 2 : 1);
                     if (brace)
