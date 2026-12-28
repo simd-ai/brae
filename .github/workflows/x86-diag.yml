@@ -52,6 +52,9 @@ jobs:
           # run itself is fresh (the gates' own oracle cache starts empty on every machine).
           export OFBASHRC=$PWD/tools/of_refs/bashrc OF_BASHRC=$PWD/tools/of_refs/bashrc
           export BRAE_OF_ENV_CACHE=$RUNNER_TEMP/of-env BRAE_OF_CACHE=$RUNNER_TEMP/of-oracle   # empty at the start
+          # the measurement's settings (slots, MPS), staged on the machine once it is up; defaults after 30 min
+          for i in $(seq 1 180); do [ -f "$HOME/dist-config.env" ] && break; sleep 10; done
+          [ -f "$HOME/dist-config.env" ] && . "$HOME/dist-config.env"
           if [ "$DIST_MPS" = 1 ]; then
             export CUDA_MPS_LOG_DIRECTORY=$RUNNER_TEMP/mps-log
             mkdir -p "$CUDA_MPS_LOG_DIRECTORY" && nvidia-cuda-mps-control -d
