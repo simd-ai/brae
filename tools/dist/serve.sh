@@ -24,5 +24,11 @@ if [ "${BRAE_DIST_MPS:-1}" = 1 ]; then
     nvidia-cuda-mps-control -d || fail "CUDA MPS did not start"
     trap 'echo quit | nvidia-cuda-mps-control' EXIT
 fi
+# tools/of_refs's directory, for batches the coordinator runs in a reference mode (worker.py --refs)
+refs=${BRAE_DIST_REFS:-$HOME/refs}
+mkdir -p "$refs"
+[ -d "$refs/shims" ] || bash -c 'source /usr/lib/openfoam/openfoam2412/etc/bashrc > /dev/null 2>&1
+                                python3 tools/of_refs/ofrefs.py shims "$1"' _ "$refs/shims" > /dev/null \
+    || fail "tools/of_refs shims could not be made"
 python3 tools/dist/worker.py --build build --dir "$dir" --slots "${BRAE_DIST_SLOTS:-16}" --units "$(nproc)" \
-    --name "${BRAE_DIST_NAME:-$(hostname)}"
+    --name "${BRAE_DIST_NAME:-$(hostname)}" --refs "$refs"

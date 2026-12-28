@@ -146,17 +146,42 @@ def claim(d, slot):
     return None
 
 
+REFS_MODES = ('off', 'generate', 'replay', 'strict')
+
+
+def refs_env(a, mode):
+    """The environment tools/of_refs needs for a batch's mode (the coordinator names it): generate records into
+    REFS/staging; replay and strict read REFS/store through its trusted manifest; off runs OpenFOAM fresh. The gates'
+    own result cache stays off in every mode but off, so each test's OpenFOAM runs are its own or a reference."""
+    if mode in (None, 'off'):
+        return {}
+    if not a.refs:
+        raise ValueError('reference mode %s asked of a machine with no reference directory' % mode)
+    env = {'BRAE_OF_REFS': mode, 'BRAE_OF_REFS_SHIMS': os.path.join(a.refs, 'shims'),
+           'BRAE_OF_REFS_HASHES': os.path.join(a.refs, 'hashes'), 'BRAE_OF_REFS_ROOT': a.src_root,
+           'BRAE_OF_CACHE': 'off'}
+    if mode == 'generate':
+        env['BRAE_OF_REFS_STORE'] = os.path.join(a.refs, 'staging')
+    else:
+        env['BRAE_OF_REFS_STORE'] = os.path.join(a.refs, 'store')
+        env['BRAE_OF_REFS_MANIFEST'] = os.path.join(a.refs, 'manifest.txt')
+    return env
+
+
 def run_batch(a, slot_dir, bid, spec):
     out = os.path.join(a.dir, 'done', bid + '.d')
     os.makedirs(out, exist_ok=True)
+    env = dict(os.environ, **refs_env(a, spec.get('refs')))
     res = {}
     for k, n in enumerate(spec['tests']):
         junit = os.path.join(out, 't%03d.xml' % k)
         t0 = time.time()
+        if env.get('BRAE_OF_REFS'):
+            env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.refs.jsonl' % k)
         with open(os.path.join(out, 't%03d.log' % k), 'wb') as f:
             rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
                                  '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, env=dict(os.environ, BRAE_TEST_NAME=n)).returncode
+                                stdin=subprocess.DEVNULL, env=dict(env, BRAE_TEST_NAME=n)).returncode
         st, secs, raw = junit_case(junit, n)
         if st != 'missing' and (rc == 0) != (st in ('passed', 'skipped')):
             st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
@@ -178,8 +203,11 @@ def slot_loop(a, k, machine):
         bid, spec, claimed = got
         t0 = time.time()
         if not spec or not isinstance(spec.get('tests'), list) or not all(
-                isinstance(n, str) and NAME.fullmatch(n) for n in spec['tests']):
+                isinstance(n, str) and NAME.fullmatch(n) for n in spec['tests']) \
+                or spec.get('refs', 'off') not in REFS_MODES:
             doc = {'id': bid, 'worker': a.name, 'error': 'not a batch'}
+        elif spec.get('refs', 'off') != 'off' and not a.refs:
+            doc = {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
         else:
             held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
             t1 = time.time()
@@ -204,12 +232,15 @@ def main():
     ap.add_argument('--units', type=int, default=os.cpu_count())
     ap.add_argument('--name', default=socket.gethostname())
     ap.add_argument('--src')
+    ap.add_argument('--refs', help='tools/of_refs directory (shims, hashes, staging, store, manifest.txt) for batches '
+                                   'that name a reference mode')
     a = ap.parse_args()
     a.build = os.path.realpath(a.build)
+    a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
     for sub in ('queue', 'claimed', 'done', 'slots'):
         os.makedirs(os.path.join(a.dir, sub), exist_ok=True)
     ident = identity(a.build, a.src or os.path.dirname(a.build))
-    ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time())
+    ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs))
     tmp = os.path.join(a.dir, '.identity.json')
     with open(tmp, 'w') as f:
         json.dump(ident, f)

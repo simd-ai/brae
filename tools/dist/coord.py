@@ -116,16 +116,15 @@ class Coordinator:
         self.elsewhere = set(open(a.judged_elsewhere).read().split()) if a.judged_elsewhere else set()
         self.elsewhere |= {n for n, t in self.tests.items() if set(t.labels) & set(a.judged_label or [])}
         self.machines = []
+        self.batches = {}
+        self.next_batch = 0
         for spec in a.worker or []:
             name, rest = spec.split('=', 1)
             d, kind = rest.rsplit(':', 1)
-            os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
-            self.machines.append(Machine(name, d, kind))
+            self.add_machine(name, d, kind)
         # --pool ROOT:KIND: every directory under ROOT is a machine of that kind, whenever it appears
         self.pools = [tuple(p.rsplit(':', 1)) for p in a.pool or []]
         self.kinds = sorted({m.kind for m in self.machines} | {k for _, k in self.pools})
-        self.batches = {}
-        self.next_batch = 0
         self.events = []
         self.t0 = a.t0 or now()
         self.unexpected = []
@@ -264,6 +263,8 @@ class Coordinator:
         self.batches[bid] = b
         m.inflight[bid] = b
         spec = {k: b[k] for k in ('id', 'tests', 'units', 'exclusive', 'locks')}
+        if self.a.refs:
+            spec['refs'] = self.a.refs
         write_json(os.path.join(m.dir, 'queue', bid + '.json'), spec)
         self.log('queued', batch=bid, machine=m.name, n=len(batch), est=b['est'])
         return b
@@ -399,15 +400,28 @@ class Coordinator:
                 bad.append(t)
         return bad
 
+    def add_machine(self, name, d, kind):
+        os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
+        m = Machine(name, d, kind)
+        # a machine kept from an earlier run (--keep-machines): its results are not this run's, and no batch id of
+        # this run repeats one of them
+        old = {os.path.basename(p).split('.')[0] for sub in ('queue', 'claimed', 'done')
+               for p in glob.glob(os.path.join(d, sub, 'b[0-9]*.json'))}
+        m.seen |= old
+        ids = [int(x[1:]) for x in old if x[1:].isdigit()]
+        if ids:
+            self.next_batch = max(self.next_batch, max(ids) + 1)
+        self.machines.append(m)
+        return m
+
     def join(self):
         known = {m.dir for m in self.machines}
         for root, kind in self.pools:
             for n in sorted(os.listdir(root)) if os.path.isdir(root) else []:
                 d = os.path.join(root, n)
                 if os.path.isdir(d) and d not in known and NAME.fullmatch(n):
-                    os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
-                    self.machines.append(Machine(n, d, kind))
-                    self.log('joined', machine=n, kind=kind)
+                    m = self.add_machine(n, d, kind)
+                    self.log('joined', machine=n, kind=kind, earlier_batches=len(m.seen))
 
     def run(self):
         deadline = self.t0 + self.a.deadline if self.a.deadline else None
@@ -432,8 +446,9 @@ class Coordinator:
                         self.final(t, 'failed', None, why='the run ran out of time')
                 break
             time.sleep(self.a.poll)
-        for m in self.machines:
-            open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
+        if not self.a.keep_machines:
+            for m in self.machines:
+                open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
         return self.report()
 
     def report(self):
@@ -565,6 +580,10 @@ def main():
                     '(the known-red gates: tools/known_red_check.py --log); their ctest verdict does not decide the run')
     ap.add_argument('--judged-label', action='append', help='the tests with this label are judged elsewhere too')
     ap.add_argument('--poll', type=float, default=1.0)
+    ap.add_argument('--refs', choices=('off', 'generate', 'replay', 'strict'),
+                    help='tools/of_refs mode every batch runs in (worker.py --refs); default: the worker\'s own')
+    ap.add_argument('--keep-machines', action='store_true',
+                    help='leave the machines serving at the end (no STOP): a next run on the same pool follows')
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')
     a = ap.parse_args()
     return Coordinator(a).run()
