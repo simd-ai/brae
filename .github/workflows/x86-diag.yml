@@ -1,0 +1,63 @@
+# Distributed-suite measurement: each job builds brae on a rented x86-64 H100 and serves test batches
+# (tools/dist/worker.py) until the coordinator stops it. Runs only on ci-pilot/* branches and runners labelled
+# brae-pilot. Not a gate: nothing is waived or loosened, and every test runs as ctest runs it.
+name: x86-diag
+
+on:
+  push:
+    branches: ['ci-pilot/**']
+
+permissions:
+  contents: read
+
+jobs:
+  x86-diag:
+    name: x86-diag
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3]
+    runs-on: [self-hosted, brae-pilot, X64]
+    timeout-minutes: 240
+    env:
+      OMPI_MCA_hwloc_base_binding_policy: none
+      PYTHONUNBUFFERED: '1'
+      DIST_SLOTS: '12'
+      DIST_MPS: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          { echo '### Machine'; echo '```'
+            uname -m; nproc; free -g | head -2
+            nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv,noheader
+            g++ --version | head -1; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Toolchain and GPU
+        run: echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native
+
+      - name: Build
+        run: |
+          s=$(date +%s)
+          cmake --build build -j "$(nproc)"
+          echo "### Build: $(( $(date +%s) - s )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Serve test batches until the coordinator stops
+        run: |
+          # OpenFOAM's environment is sourced once per machine and kept (tools/of_refs/bashrc); every OpenFOAM
+          # run itself is fresh (the gates' own oracle cache starts empty on every machine).
+          export OFBASHRC=$PWD/tools/of_refs/bashrc OF_BASHRC=$PWD/tools/of_refs/bashrc
+          export BRAE_OF_ENV_CACHE=$RUNNER_TEMP/of-env BRAE_OF_CACHE=$RUNNER_TEMP/of-oracle   # empty at the start
+          if [ "$DIST_MPS" = 1 ]; then
+            export CUDA_MPS_LOG_DIRECTORY=$RUNNER_TEMP/mps-log
+            mkdir -p "$CUDA_MPS_LOG_DIRECTORY" && nvidia-cuda-mps-control -d
+          fi
+          python3 tools/dist/worker.py --build build --dir "$HOME/dist" --slots "$DIST_SLOTS" --units "$(nproc)" \
+              --name "x86-${{ matrix.worker }}-$(hostname)"
+          rc=$?
+          [ "$DIST_MPS" = 1 ] && echo quit | nvidia-cuda-mps-control
+          exit $rc
