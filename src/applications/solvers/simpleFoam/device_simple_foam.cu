@@ -7299,6 +7299,13 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         detail::devicePool().phase("mom:sources");
+        // MRF.DDt(U) is one explicit field of U as the assembly finds it (UEqn.H:8), while this loop solves each
+        // component before it assembles the next: the zones' Coriolis reads U from before the first solve
+        DeviceBuffer<scalar> mrfU[3];
+        if (!mrfZones_.empty())
+        {
+            for (int k = 0; k < 3; ++k) deviceCopy(mrfU[k], Uk_[k]);
+        }
         for (int kk = 0; kk < 3; ++kk)   // (#5 OpenMP-parallel momentum was tried + benchmarked -> 136x SLOWER, reverted)
         {
             DeviceBuffer<scalar> dIC,dBC,lIC,lBC;
@@ -7358,7 +7365,7 @@ SimplecSnGrad simplecSnGrad(
                 stageDump("stage_mom_srcx_t" + std::to_string(timeIndex_), relaxSrc[kk]);
             }
             if (mrf_.active) deviceMrfCoriolis(mrf_, dm.V, Uk_[0], Uk_[1], Uk_[2], kk, relaxSrc[kk]);   // MRF Coriolis: -V*(Omega x U)_kk on zone cells
-            if (!mrfZones_.empty()) deviceMrfCoriolisZone(mrfZones_, dm.V, Uk_[0], Uk_[1], Uk_[2], kk, relaxSrc[kk]);   // + MRF.DDt(U), UEqn.H:8
+            if (!mrfZones_.empty()) deviceMrfCoriolisZone(mrfZones_, dm.V, mrfU[0], mrfU[1], mrfU[2], kk, relaxSrc[kk]);   // + MRF.DDt(U), UEqn.H:8
             // Explicit momentum corrections (linearUpwind deferred + non-orth laplacian) go into relaxSrc so they
             // feed BOTH the predictor solve AND H()/HbyA, OF's UEqn.H() includes them. Adding them only to the
             // predictor source leaves the corrector inconsistent and the U residual plateaus (does NOT reach 1e-6).
