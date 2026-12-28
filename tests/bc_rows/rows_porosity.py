@@ -1,10 +1,10 @@
-"""explicitPorositySource on the default steady drivers, on the channel's upstream half (cellZone half), against OpenFOAM
+"""explicitPorositySource on the default drivers, on the channel's upstream half (cellZone half), against OpenFOAM
 v2412. rows.py reads TYPES here.
 
-  fvOptions-porosity  DarcyForchheimer (simpleFoam) and fixedCoeff, each on its own: Darcy, isotropic and anisotropic
-                  Forchheimer, fixedCoeff's alpha, beta and rhoRef, and an anisotropic alpha and beta with negative
-                  components in a rotated coordinateSystem (angledDuctExplicitFixedCoeff's form). OpenFOAM takes the
-                  explicit part from U as the equation was assembled (DarcyForchheimerTemplates.C:52-57); the device
+  fvOptions-porosity  DarcyForchheimer (simpleFoam, pimpleFoam) and fixedCoeff, each on its own: Darcy, isotropic and
+                  anisotropic Forchheimer, fixedCoeff's alpha, beta and rhoRef, and an anisotropic alpha and beta with
+                  negative components in a rotated coordinateSystem (angledDuctExplicitFixedCoeff's form). OpenFOAM takes
+                  the explicit part from U as the equation was assembled (DarcyForchheimerTemplates.C:52-57); the device
                   solver read each component after the previous one was solved. Wrong: the source dropped
   fvOptions-porosityDarcyForchheimer  (rhoSimpleFoam) Darcy and Forchheimer, whose Cd OpenFOAM builds from the per-cell
                   laminar mu and density (DarcyForchheimer.C:195-209); the default driver's kernel took the kinematic
@@ -64,6 +64,6 @@ def b_darcy_forchheimer_rho(fx, base):
 
 
 TYPES = {
-    'fvOptions-porosity': ('any', b_porosity, 'simpleFoam rhoSimpleFoam', False),
+    'fvOptions-porosity': ('any', b_porosity, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-porosityDarcyForchheimer': ('any', b_darcy_forchheimer_rho, 'rhoSimpleFoam', False),
 }
