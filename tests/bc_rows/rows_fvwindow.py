@@ -7,13 +7,24 @@ the equations (deltaT 1 here: iteration k at t = k). brae's steady drivers appli
                             on from iteration 10) and ending mid-run (timeStart 0 duration 8, off from iteration 9).
                             Wrong: the source at every iteration. A window over the whole run (timeStart 0 duration
                             100). Wrong: no source
+  fvOptions-diskWindow      actuationDiskSource (Froude, diskDir (1 0 0)) on the cell set `disk`, its window starting
+                            and ending mid-run as above. Wrong: the disk at every iteration. Also run under
+                            BRAE_SIMPLEFOAM_V2, whose loop switches the disk by its window
+  fvOptions-mvfWindow       meanVelocityForce on every cell, Ubar 1.5 times the inlet's, its window starting and ending
+                            mid-run as above; an inactive option is neither corrected nor constrained
+                            (fvOptionListTemplates.C:371-389), so its gradient holds and its Properties file is not
+                            written (meanVelocityForce.C:55, :186). Wrong: the force at every iteration
 
 The control: BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1 applies every source at every iteration, as before (the
-two mid-run arms go red).
+mid-run arms go red).
 rows.py reads TYPES here (unit_types).
 """
+import fixtures
 import rows
+import rows_dictorder
 import rows_fvsource
+
+MID = (('startsMid', 'timeStart 10; duration 100;'), ('endsMid', 'timeStart 0; duration 8;'))
 
 
 def b_steady_window(fx, base):
@@ -35,6 +46,40 @@ def b_steady_window(fx, base):
     return arms
 
 
+def windowed(at):
+    """the two mid-run arms of a source `at(window)`. Wrong: the source at every iteration"""
+    arms = []
+    for name, window in MID:
+        a = rows.arm(name, 'U', None, [], [])
+        a['system'] = at(window)
+        a['wrong_system'] = at('')
+        arms.append(a)
+    return arms
+
+
+def b_disk_window(fx, base):
+    """an actuation disk on for part of a steady run, by its time window. Wrong: on throughout"""
+    L, H, D = fixtures.L, fixtures.H, fixtures.D
+    disk = ('turbine { type actuationDiskSource; variant Froude; selectionMode cellSet; cellSet disk; %s diskArea %r; '
+            'diskDir (1 0 0); Cp 0.386; Ct 0.58; monitorMethod points; monitorCoeffs { points ((%r %r %r)); } }')
+    at = lambda window: rows_fvsource.options(disk % (window, H * D, L / 4 + 0.01, H / 2 + 0.01, D / 2))
+    return windowed(at), {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictorder.disk_topo_set()}}
+
+
+def b_mvf_window(fx, base):
+    """meanVelocityForce on for part of a steady run, by its time window. Wrong: on throughout"""
+    ubar = 1.5 * rows.u_speed(fx)
+    force = 'drive { type meanVelocityForce; selectionMode all; %s fields (U); Ubar (%r 0 0); }'
+    return windowed(lambda window: rows_fvsource.options(force % (window, ubar)))
+
+
 TYPES = {
     'fvOptions-steadyWindow': ('any', b_steady_window, 'simpleFoam rhoSimpleFoam', False),
+    'fvOptions-diskWindow': ('any', b_disk_window, 'simpleFoam', False),
+    'fvOptions-mvfWindow': ('any', b_mvf_window, 'simpleFoam', False),
+}
+
+UNDER = {
+    'simpleFoam/fvOptions-diskWindow': ('BRAE_SIMPLEFOAM_V2', 'simpleFoamV2 switches its actuation disks by their '
+                                        'time windows in its own loop'),
 }

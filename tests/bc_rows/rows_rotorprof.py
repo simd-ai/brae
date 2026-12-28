@@ -17,9 +17,15 @@ the channel's one-cell depth.
                             dictionary", rotorDiskSource.C:543-549, :342-344, :489): OpenFOAM stops on each, and brae
                             stops with its message
 
+  fvOptions-rotorDiskForms  forms OpenFOAM runs and brae does not, refused by name: trimModel targetCoeffTrim, a
+                            cyclic pitch (theta1c), a series profile, a profile table read from a file, fields without
+                            U, a flapping blade (flapCoeffs beta0) and geometryMode auto
+  fvOptions-rotorDiskRho    the rotor on rhoSimpleFoam, whose driver does not apply its force where OpenFOAM's
+                            compressible addSup does (rotorDiskSource.C:505-532): refused by name
+
 The controls: BRAE_CONTROL_ROTORDISK_FIRST_PROFILE=1 runs every section on the first profile, as before (the profiles
 row goes red); BRAE_CONTROL_ROTORDISK_DEFAULTS=1 defaults the required entries and drops an empty blade or profile
-without a word, as before (the required row goes red).
+without a word, as before (the required row goes red; rotorDiskRho runs without the rotor).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -47,11 +53,12 @@ def entries(blade=None, profiles=None):
             ('profiles', profiles or '{ %s }' % PROFILES)]
 
 
-def rotor(blade=None, profiles=None, without=None):
+def rotor(blade=None, profiles=None, without=None, edit=None):
     body = []
     for k, v in entries(blade, profiles):
         if k == without:
             continue
+        v = (edit or {}).get(k, v)
         body.append('    %s %s%s' % (k, v, '' if v.endswith('}') else ';'))
     return rows_dictorder.options('rotor\n{\n%s\n}' % '\n'.join(body))
 
@@ -97,7 +104,42 @@ def b_required(fx, base):
     return symmetric(arms, base), extra()
 
 
+def refusal(name, refused, **kw):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = rotor(**kw)
+    a['refused'] = refused
+    return a
+
+
+def b_forms(fx, base):
+    """rotorDisk forms OpenFOAM runs and brae does not apply: refused by name"""
+    series = ('{ profileA { type lookup; data ((-90 0 -0.5) (90 0 0.5)); } '
+              'profileB { type series; CdCoeffs (0); ClCoeffs (0.1); } }')
+    tabled = '{ profileA { type lookup; data ((-90 0 -0.5) (90 0 0.5)); } profileB { type lookup; file "profileB"; } }'
+    arms = [refusal('targetCoeffTrim', r'trimModel targetCoeffTrim: brae runs fixedTrim only',
+                    edit={'trimModel': 'targetCoeffTrim; targetCoeffTrimCoeffs { target { thrustCoeff 0.0005; '
+                                       'pitchAxisMomentCoeff 0; rollAxisMomentCoeff 0; } }'}),
+            refusal('cyclicPitch', r'fixedTrim theta1c and theta1s, a cyclic pitch',
+                    edit={'fixedTrimCoeffs': '{ theta0 5; theta1c 1; theta1s 0; }'}),
+            refusal('seriesProfile', r'profile profileB: a series profile', profiles=series),
+            refusal('profileFile', r'profile profileB reads its table from a file', profiles=tabled),
+            refusal('fieldsWithoutU', r'fields does not name U', edit={'fields': '(k)'}),
+            refusal('flapping', r'flapCoeffs beta0 is not 0, a coning or flapping blade',
+                    edit={'flapCoeffs': '{ beta0 2; beta1c 0; beta2s 0; }'}),
+            refusal('geometryAuto', r'geometryMode auto: brae takes the origin, axis and refDirection as specified',
+                    edit={'geometryMode': 'auto'})]
+    return symmetric(arms, base), extra()
+
+
+def b_rho(fx, base):
+    """the rotor on rhoSimpleFoam: refused by name"""
+    arm = refusal('rotorOnRho', r"fvOptions rotorDisk on rhoSimpleFoam: this driver does not apply the rotor's force")
+    return symmetric([arm], base), extra()
+
+
 TYPES = {
     'fvOptions-rotorDiskProfiles': ('any', b_profiles, 'simpleFoam', False),
     'fvOptions-rotorDiskRequired': ('any', b_required, 'simpleFoam', False),
+    'fvOptions-rotorDiskForms': ('any', b_forms, 'simpleFoam', False),
+    'fvOptions-rotorDiskRho': ('any', b_rho, 'rhoSimpleFoam', False),
 }
