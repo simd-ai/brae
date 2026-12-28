@@ -18,6 +18,13 @@ on record here. rows.py reads TYPES and UNDER here.
   fvOptions-temperatureSelection  limitTemperature and fixedTemperatureConstraint with no selectionMode or on a zone the
                   mesh does not have: OpenFOAM stops; brae limited every cell or dropped the constraint. brae stops with
                   its message
+  fvOptions-timeWindow  a source with `timeStart 5; duration 5;` in a 20-step run, which OpenFOAM applies inside the
+                  window only, steady iterations included (cellSetOption.C:385, cellSetOptionI.H:43-52); the steady drivers
+                  applied it at every step. Refused by name (pimpleFoam refused it already). A timeStart with no duration:
+                  OpenFOAM stops (cellSetOption.C:438-440); brae stops with its message
+  fvOptions-rotorProfiles  rotorDisk blade sections naming two profiles, which OpenFOAM maps each to its own
+                  (profileModelList.C:79-111); brae ran every section on the first. Refused by name. A section naming a
+                  profile the list does not have: OpenFOAM stops; brae stops with its message
   fvSchemes-select, fvSolution-select  a top-level `select alt;`: OpenFOAM reads the `alt` sub-dictionary in place of
                   the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name
   fvSchemes-v2Entries  (simpleFoam, also under BRAE_SIMPLEFOAM_V2) an unused `laplacian(DT,T) { ... }` sub-dictionary,
@@ -136,6 +143,41 @@ def b_temperature_selection(fx, base):
     return arms, dict(ZONES)
 
 
+def b_time_window(fx, base):
+    """a source acting for t in [5, 10] of a 20-step run (refused by name; brae applied it at every step), and timeStart
+    with no duration (OpenFOAM stops)"""
+    u = rows.u_speed(fx)
+    src = 'momentum { type vectorSemiImplicitSource; selectionMode all; volumeMode specific; %s sources { U ((%r 0 0) 0); } }'
+    rate = 0.5 * u * u / L
+    always = options(src % ('', rate))
+    return [refused_arm('window', 'U', options(src % ('timeStart 5; duration 5;', rate)), always,
+                        r"only for t in \[5\.000000, 10\.000000\]"),
+            stop_arm('noDuration', 'U', options(src % ('timeStart 5;', rate)),
+                     r"Entry 'duration' not found in dictionary", 'a timeStart with no duration')]
+
+
+def b_rotor_profiles(fx, base):
+    """a rotorDisk whose blade sections name two profiles (refused by name; brae ran both on the first) and one its
+    profiles do not have (OpenFOAM stops)"""
+    u = rows.u_speed(fx)
+    rpm = 30.0 * (2 * u / (H / 2)) / 3.141592653589793
+    lift = '((-90 0.21 1.45) (-10 0.07 0.8) (0 0.02 0) (10 0.07 0.8) (90 0.21 1.45))'
+    lift2 = '((-90 0.42 2.9) (-10 0.14 1.6) (0 0.04 0) (10 0.14 1.6) (90 0.42 2.9))'
+    disk = ('disk { type rotorDisk; selectionMode cellZone; cellZone half; fields (U); nBlades 3; tipEffect 0.96; '
+            'inletFlowType local; inletVelocity (%r 0 0); geometryMode specified; origin (%r %r %r); axis (1 0 0); '
+            'refDirection (0 1 0); rpm %r; trimModel fixedTrim; rhoRef 1; rhoInf 1; '
+            'fixedTrimCoeffs { theta0 5; theta1c 0; theta1s 0; } flapCoeffs { beta0 0; beta1c 0; beta2s 0; } '
+            'blade { data ((profile1 (0.05 -6 0.02)) (%s (%r -6 0.02))); } profiles { profile1 { type lookup; data %s; } %s } }')
+    at = (u, L / 4, H / 2, D / 2, rpm)
+    two = options(disk % (at + ('profile2', H / 2, lift, 'profile2 { type lookup; data %s; }' % lift2)))
+    first = options(disk % (at + ('profile1', H / 2, lift, '')))
+    return [refused_arm('twoProfiles', 'U', two, first,
+                        r"has 2 profiles; OpenFOAM maps each blade section to the profile it names"),
+            stop_arm('profileMissing', 'U', options(disk % (at + ('profileX', H / 2, lift, ''))),
+                     r"could not be found in profile list", 'a blade section naming a profile the list does not have')], \
+        dict(ZONES)
+
+
 def body_of(text, obj):
     """a dictionary file's entries, its FoamFile header taken off"""
     return text[len(fixtures.header('dictionary', obj)):]
@@ -196,6 +238,8 @@ TYPES = {
     'fvOptions-activeSwitch': ('any', b_active_switch, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-limitSelection': ('any', b_limit_selection, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-temperatureSelection': ('any', b_temperature_selection, 'rhoSimpleFoam', False),
+    'fvOptions-timeWindow': ('any', b_time_window, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'fvOptions-rotorProfiles': ('any', b_rotor_profiles, 'simpleFoam', False),
     'fvSchemes-select': ('any', b_schemes_select, ALL, False),
     'fvSolution-select': ('any', b_solution_select, ALL, False),
     'fvSchemes-v2Entries': ('any', b_v2_entries, 'simpleFoam', False),
