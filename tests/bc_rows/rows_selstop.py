@@ -171,11 +171,16 @@ def b_rotor_profiles(fx, base):
     at = (u, L / 4, H / 2, D / 2, rpm)
     two = options(disk % (at + ('profile2', H / 2, lift, 'profile2 { type lookup; data %s; }' % lift2)))
     first = options(disk % (at + ('profile1', H / 2, lift, '')))
-    return [refused_arm('twoProfiles', 'U', two, first,
+    arms = [refused_arm('twoProfiles', 'U', two, first,
                         r"has 2 profiles; OpenFOAM maps each blade section to the profile it names"),
             stop_arm('profileMissing', 'U', options(disk % (at + ('profileX', H / 2, lift, ''))),
-                     r"could not be found in profile list", 'a blade section naming a profile the list does not have')], \
-        dict(ZONES)
+                     r"could not be found in profile list", 'a blade section naming a profile the list does not have')]
+    # frontAndBack a symmetry patch: OpenFOAM's rotorDisk indexes an empty patch's face areas, which it has none of, and
+    # crashes (rotorDiskSource.C:194-229)
+    for a in arms:
+        a['edits'] = [(f, 'frontAndBack', 'type symmetry;') for f in sorted(base)]
+        a['system']['blockMeshDict'] = fixtures.block_mesh({'frontAndBack': 'symmetry'})
+    return arms, dict(ZONES)
 
 
 def body_of(text, obj):
