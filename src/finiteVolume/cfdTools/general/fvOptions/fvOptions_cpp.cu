@@ -282,7 +282,13 @@ std::string porosityNotAsWritten(
     {
         return "no `selectionMode`, which OpenFOAM reads with no default (cellSetOption.C:362)";
     }
-    if (option.found("timeStart"))
+    if (option.found("timeStart") && !option.found("duration"))
+    {
+        return "`timeStart` without `duration`: Entry 'duration' not found in dictionary; OpenFOAM reads it with no "
+               "default (cellSetOption.C:438-440) and stops";
+    }
+    // a negative timeStart is always on (cellSetOptionI.H:43-52)
+    if (option.found("timeStart") && option.scalarOr("timeStart", -1) >= scalar(0))
     {
         return "`timeStart` and `duration`: the option acts inside that time window "
                "(cellSetOption.C:438-440), which is not ported";
@@ -367,8 +373,9 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
         o.name = entry.first;
         const FoamDict& d = entry.second;
         o.type = d.wordOr("type", "");
-        // a Switch (fvOption.C:72): read by hand, `active none;` or `n` left the option on
-        o.active = d.switchOr("active", true);
+        // a bool through Switch(token) (fvOption.C:72, bool.C:53-57): read by hand, `active none;` or `n` left the option
+        // on; an integer is on unless it is 0
+        o.active = d.boolOr("active", true, "fvOption '" + o.name + "' (" + o.type + ")");
         if (!o.active)
         {
             list.options.push_back(o);

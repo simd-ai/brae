@@ -197,10 +197,11 @@ inline std::string windowOf(const std::string& name, const std::string& type, co
     return "";
 }
 
-// fvOption.C:72 reads `active` as a bool, in every word Switch takes (Switch.C:87-137); an unknown word stops it
-inline bool isActive(const FoamDict& opt)
+// fvOption.C:72 reads `active` with getOrDefault<bool>: Switch's words or an integer, on unless it is 0 (bool.C:53-57,
+// Switch.C:223-242); anything else stops OpenFOAM, and brae stops with its words and the source's name (FoamDict::boolOr)
+inline bool isActive(const std::string& name, const std::string& type, const FoamDict& opt)
 {
-    return opt.switchOr("active", true);
+    return opt.boolOr("active", true, "source '" + name + "' (" + type + ")");
 }
 
 // cellSetOption reads selectionMode with Enum::get, no default (cellSetOption.C:362): "" when the source gives none
@@ -215,16 +216,29 @@ inline std::string noSelectionMode(const std::string& name, const std::string& t
            "no default (cellSetOption.C:362) and stops";
 }
 
+// a selectionMode none of cellSetOption's seven names (cellSetOption.C:49-59): Enum::get stops OpenFOAM there
+// (cellSetOption.C:362, Enum.C:158-172), in these words. "" for one of the seven
+inline std::string modeUnknown(const std::string& name, const std::string& type, const std::string& mode)
+{
+    for (const char* m : {"all", "geometric", "points", "movingPoints", "cellSet", "cellZone", "cellType"})
+        if (mode == m) return "";
+    return "source '" + name + "' (" + type + "): Lookup:selectionMode enumeration " + mode + " is not in enumeration: "
+           "(all geometric points movingPoints cellSet cellZone cellType); OpenFOAM stops there (cellSetOption.C:362, "
+           "Enum.C:158-172)";
+}
+
 inline std::string modeNotTaken(const std::string& name, const std::string& type, const std::string& mode,
                                 const std::string& taken)
 {
+    const std::string unknown = modeUnknown(name, type, mode);
+    if (!unknown.empty()) return unknown;
     return "source '" + name + "' (" + type + ") selects its cells by `selectionMode " + mode + "`; brae applies it on "
            + taken + " only";
 }
 
-// selectionMode cellZone as brae reads it: the one zone `cellZone` names. OpenFOAM reads a `cellZones` list first and
-// matches its names as words, patterns or groups (cellSetOption.C:115-126, :282-297), which brae does not; a name no zone
-// of the mesh has stops it with "No matching cellZones" (:288-297). The refusal, or "" with `cells` set
+// selectionMode cellZone as brae reads it: the one zone `cellZone` names, matched by its exact name. OpenFOAM reads a
+// `cellZones` list first and matches its names as words, patterns or zone groups (cellSetOption.C:115-126, :282-297),
+// and stops with "No matching cellZones" when they match none (:288-297). The refusal, or "" with `cells` set
 inline std::string zoneCells(const std::string& name, const std::string& type, const FoamDict& co, const FoamDict& opt,
                              const std::map<std::string, std::vector<label>>& zones, std::vector<label>& cells)
 {
@@ -243,8 +257,9 @@ inline std::string zoneCells(const std::string& name, const std::string& type, c
     const auto it = zones.find(zn);
     if (it == zones.end())
     {
-        return "source '" + name + "' (" + type + "): No matching cellZones: (" + zn + "), the mesh has no such zone; "
-               "OpenFOAM stops there (cellSetOption.C:288-297)";
+        return "source '" + name + "' (" + type + "): No matching cellZones: (" + zn + "): the mesh has no zone of that "
+               "name, and brae matches zone names exactly; OpenFOAM matches them as names, patterns and zone groups, and "
+               "stops when they match none (cellSetOption.C:282-297)";
     }
     cells = it->second;
     return "";
@@ -331,7 +346,7 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
     {
         const FoamDict& opt = s.second;
         const std::string type = opt.wordOr("type", "");
-        if (!fvoptions_detail::isActive(opt)) continue;
+        if (!fvoptions_detail::isActive(s.first, type, opt)) continue;
         static const char* supported[] = {
             "vectorSemiImplicitSource", "explicitPorositySource", "meanVelocityForce", "limitVelocity",
             "actuationDiskSource", "rotorDisk", "rotorDiskSource", "velocityDampingConstraint",
@@ -344,6 +359,15 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
+        {
+            const std::string sm = fvoptions_detail::selectionModeOf(co, opt);
+            const std::string unknown = sm.empty() ? "" : fvoptions_detail::modeUnknown(s.first, type, sm);
+            if (!unknown.empty())
+            {
+                pf.unsupported.push_back(unknown);
+                continue;
+            }
+        }
         if (type == "vectorSemiImplicitSource"
             && !co.subDict("injectionRateSuSp") && !opt.subDict("injectionRateSuSp")
             && !co.subDict("sources")           && !opt.subDict("sources"))
@@ -447,17 +471,7 @@ inline FvOptionsData readFvOptions(
         const bool isLimT = (type == "limitTemperature");
         const bool isFixT = (type == "fixedTemperatureConstraint");
         const bool isFixS = (type == "scalarFixedValueConstraint");
-        if (!fvoptions_detail::isActive(opt)) continue;   // inactive -> skip (OF)
-        {   // the time window, if this source sets one (a negative timeStart is always on, cellSetOptionI.H:43-52)
-            scalar ts, dur;
-            const std::string why = fvoptions_detail::windowOf(s.first, type, fvoptions_detail::coeffsOf(opt, type), ts, dur);
-            if (!why.empty())
-            {
-                fo.unsupported.push_back(why);
-                continue;
-            }
-            if (ts >= scalar(0)) fo.windows.push_back({s.first, ts, dur});
-        }
+        if (!fvoptions_detail::isActive(s.first, type, opt)) continue;   // inactive -> skip (OF)
         if (type == "radiation" && takeRadiation)
         {
             fo.radiation.push_back(s.first);
@@ -469,6 +483,25 @@ inline FvOptionsData readFvOptions(
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
+        {   // the time window, if this source sets one (a negative timeStart is always on, cellSetOptionI.H:43-52)
+            scalar ts, dur;
+            const std::string why = fvoptions_detail::windowOf(s.first, type, co, ts, dur);
+            if (!why.empty())
+            {
+                fo.unsupported.push_back(why);
+                continue;
+            }
+            if (ts >= scalar(0)) fo.windows.push_back({s.first, ts, dur});
+        }
+        {   // a selectionMode cellSetOption has no name for stops OpenFOAM in Enum::get (cellSetOption.C:362)
+            const std::string sm = fvoptions_detail::selectionModeOf(co, opt);
+            const std::string unknown = sm.empty() ? "" : fvoptions_detail::modeUnknown(s.first, type, sm);
+            if (!unknown.empty())
+            {
+                fo.unsupported.push_back(unknown);
+                continue;
+            }
+        }
         // selection cells by selectionMode: cellZone -> named zone; cellSet -> the same-named cellZone (topoSet usually
         // creates both, e.g. turbineSiting actuationDisk1/2); all -> whole domain. Fail loud if a named set/zone is absent.
         auto selZoneName = [&](const FoamDict& c, const FoamDict& o) -> std::string {
