@@ -280,6 +280,7 @@ int main(int argc, char** argv)
             else if (!a.empty() && a[0] != '-') caseDir = a;
         }
         setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+        refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
 
         // THE OF-MIRROR PATH, opt-in. `application rhoSimpleFoam` routes to this binary, whose body
         // below is the PRE-MIRROR implementation; the mirror is the re-port under this directory that
@@ -1072,7 +1073,13 @@ int main(int argc, char** argv)
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam", tStart, controlDict.scalarOr("endTime", 1000));
+        // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
+        if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
+        if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
         if (fvo.radiation.size() > 1)
         {
             throw std::runtime_error("brae: fvOptions names " + std::to_string(fvo.radiation.size()) + " radiation "
@@ -1085,7 +1092,7 @@ int main(int argc, char** argv)
                               "dropped -> wrong physics):";
             for (const auto& u : fvo.unsupported) msg += "\n  - " + u;
             msg += "\nRemove/disable them, or use a supported form. Supported on the compressible solver: "
-                   "limitTemperature, explicitPorositySource[DarcyForchheimer|fixedCoeff], "
+                   "limitTemperature, explicitPorositySource[fixedCoeff], "
                    "vectorSemiImplicitSource, limitVelocity, velocityDampingConstraint; "
                    "selectionMode all|cellZone.";
             throw std::runtime_error(msg);

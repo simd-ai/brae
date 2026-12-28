@@ -184,8 +184,32 @@ struct SolverDecision
     std::string why;
 };
 
+// A top-level `select <name>` in fvSchemes or fvSolution: OpenFOAM then reads that sub-dictionary in place of the top
+// level (schemesLookup.C:105-112, solution.C:149-158); every brae reader reads the top level. Refused, for every solver
+inline void refuseSelectedDictionaries(const std::string& caseDir)
+{
+    for (const char* f : {"fvSchemes", "fvSolution"})
+    {
+        const std::string path = caseDir + "/system/" + f;
+        if (!std::filesystem::exists(path)) continue;
+        FoamDict d;
+        try { d = readDict(path); } catch (...) { continue; }   // unreadable: the solver's own reader reports it
+        for (const auto& lv : d.leaves)
+        {
+            if (lv.first != "select") continue;
+            const std::string name = lv.second.empty() ? std::string() : lv.second.front();
+            throw std::runtime_error(
+                "system/" + std::string(f) + " has `select " + name + "`: OpenFOAM then reads " + f + " from its `" + name
+                + "` sub-dictionary in place of the top level (" + (std::string(f) == "fvSchemes"
+                ? "schemesLookup.C:105-112" : "solution.C:149-158") + "); brae reads the top level only. Refused rather "
+                "than run the top level's settings.");
+        }
+    }
+}
+
 inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& controlDict)
 {
+    refuseSelectedDictionaries(caseDir);
     SolverDecision out;
     const std::string application = controlDict.wordOr("application", "");
     const std::string ddt = readDdtSchemeWord(caseDir + "/system/fvSchemes");

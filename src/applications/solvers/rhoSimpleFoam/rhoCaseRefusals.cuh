@@ -64,8 +64,9 @@ inline CaseRefusals deriveCaseRefusals(const std::string& caseDir, const Primiti
             // declaring `limitTemperature { active false; }` had its clamp APPLIED by brae and skipped
             // by OpenFOAM -- and, the other way, an inactive unimplemented option refused a case
             // OpenFOAM runs. fvOptions::read already reads it the same way (fvOptions_cpp.cu:125-126).
-            const std::string act = o->wordOr("active", "true");
-            if (act == "false" || act == "no" || act == "off" || act == "0") continue;
+            // in every word Switch takes (Switch.C:87-137): `n`, `f` and `none` left the option on
+            // an integer too, on unless it is 0 (bool.C:53-57, Switch.C:223-242)
+            if (!o->boolOr("active", true, "fvOption '" + entry.first + "' (" + ty + ")")) continue;
             if (ty == "limitTemperature")
             {
                 // OpenFOAM reads the option's coefficients from limitTemperatureCoeffs when the option has it, else from
@@ -85,6 +86,16 @@ inline CaseRefusals deriveCaseRefusals(const std::string& caseDir, const Primiti
                           "(BRAE_RHOSIMPLEFOAM_MIRROR unset) runs it. Refusing rather than limiting between other "
                           "bounds.");
                 }
+                // a window that covers the run acts on every iteration, as this arm applies it; a negative timeStart is
+                // always on (cellSetOptionI.H:43-52)
+                if (const std::string why = fvOptions::windowNotCovering(caseDir, *o); !why.empty())
+                    throw std::runtime_error(
+                        "rhoSimpleFoam: fvOption '" + entry.first + "' (limitTemperature) " + why
+                        + ", steady iterations included.");
+                if (!o->found("selectionMode"))
+                    throw std::runtime_error(
+                        "rhoSimpleFoam: fvOption '" + entry.first + "' (limitTemperature): Entry 'selectionMode' not "
+                        "found in dictionary; OpenFOAM reads it with no default (cellSetOption.C:362) and stops.");
                 const std::string sel = o->wordOr("selectionMode", "all");
                 if (sel != "all")
                     throw std::runtime_error(

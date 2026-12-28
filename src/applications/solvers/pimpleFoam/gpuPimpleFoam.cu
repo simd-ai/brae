@@ -17,6 +17,7 @@
 // over to it whenever a case's controlDict says `application pimpleFoam` (solvers/common/solver_dispatch.cuh).
 #include "primitive_mesh.cuh"
 #include "../common/start_time.cuh"   // OF Time::setControls() startFrom, shared
+#include "../common/solver_dispatch.cuh"   // refuseSelectedDictionaries: run directly, this binary refuses what `brae` does
 #include "../common/read_surface_field.cuh"   // readSurfaceField / readPhiIfPresent (OF READ_IF_PRESENT)
 #include "moving_mesh_write_cpp.cuh"
 #include "fv_geometry.cuh"
@@ -118,6 +119,7 @@ try
         else if (a[0] != '-')                  caseDir = a;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+    refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
 
     // ---- case dictionaries ----
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
