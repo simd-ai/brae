@@ -775,6 +775,333 @@ inline bool diskDirZeroRuns()
     return on;
 }
 
+// CONTROL BRAE_CONTROL_ROTORDISK_FIRST_PROFILE=1: every blade section takes the first profile, as before
+inline bool rotorFirstProfile()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_ROTORDISK_FIRST_PROFILE") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_ROTORDISK_FIRST_PROFILE INJECTED: every blade section takes the first "
+                        "profile; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: a rotorDisk's required entries defaulted and a source with no blade data or
+// no profile dropped without a word, as before
+inline bool rotorDefaults()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_ROTORDISK_DEFAULTS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS INJECTED: a rotorDisk's required entries are defaulted; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// a List<Tuple2<word, vector>> or List<vector> as the tokens hold it: each element's word (empty for a vector list) and
+// its numbers, the elements of the outer `( )` (a size before it is the list's, ListIO.C). False when an element is not
+// that shape
+inline bool rotorTable(const std::vector<std::string>* toks, bool named, std::vector<std::string>& names,
+                       std::vector<std::vector<scalar>>& rows)
+{
+    names.clear();
+    rows.clear();
+    if (!toks)
+    {
+        return true;
+    }
+    int depth = 0;
+    const int numberDepth = named ? 3 : 2;
+    for (const std::string& t : *toks)
+    {
+        if (t == "(")
+        {
+            ++depth;
+            if (depth == 2)
+            {
+                names.emplace_back();
+                rows.emplace_back();
+            }
+            continue;
+        }
+        if (t == ")")
+        {
+            --depth;
+            continue;
+        }
+        if (depth == 0)
+        {
+            continue;   // the list's size
+        }
+        char* e = nullptr;
+        const double x = std::strtod(t.c_str(), &e);
+        const bool number = e != t.c_str() && *e == '\0';
+        if (depth == numberDepth && number && !rows.empty())
+        {
+            rows.back().push_back(x);
+        }
+        else if (named && depth == 2 && !number && !names.empty() && names.back().empty())
+        {
+            names.back() = t;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    for (std::size_t k = 0; k < rows.size(); ++k)
+    {
+        if (rows[k].size() != 3 || (named && names[k].empty()))
+        {
+            return false;
+        }
+    }
+    return depth == 0;
+}
+
+// rotorDiskSource as OpenFOAM constructs and reads it (rotorDiskSource.C:465-475, :543-583): the trim model and its
+// angles (trimModelNew.C:39, fixedTrim.C:37-39), the blade (bladeModel.C:96-135) and each profile (profileModel.C:73,
+// lookupProfile.C:96-125), then fields, rpm, nBlades, inletFlowType, tipEffect, flapCoeffs, geometryMode and its
+// origin, axis and refDirection (:261-347), each section's profile by name and the inflow's velocity (checkData,
+// :77-116, profileModelList.C:79-111), and rhoRef, which the incompressible addSup reads (:489). Every entry is read
+// from coeffs_ with no default. "" when brae runs it, else OpenFOAM's stop, or the form brae has not ported
+inline std::string readRotorDisk(const FoamDict& co, RotorDiskParams& rp)
+{
+    constexpr scalar PI = 3.14159265358979323846;
+    const auto missing = [](const std::string& k, const std::string& where)
+    {
+        return "Entry '" + k + "' not found in dictionary, where OpenFOAM stops (" + where + ")";
+    };
+    const auto vec = [](const FoamDict& d, const std::string& k, vector& v)
+    {
+        const std::vector<scalar> a = d.scalarListOr(k, {});
+        if (a.size() < 3)
+        {
+            return false;
+        }
+        v = vector{a[a.size() - 3], a[a.size() - 2], a[a.size() - 1]};
+        return true;
+    };
+    // the trim model, constructed first (rotorDiskSource.C:472)
+    const std::string trim = co.wordOr("trimModel", "");
+    if (trim.empty())
+    {
+        return missing("trimModel", "trimModelNew.C:39");
+    }
+    if (trim != "fixedTrim")
+    {
+        return trim == "targetCoeffTrim"
+             ? "trimModel targetCoeffTrim: brae runs fixedTrim only (targetCoeffTrim.C is not ported)"
+             : "Unknown trimModel type " + trim + ", where OpenFOAM stops (trimModelNew.C:45-54)";
+    }
+    {
+        const FoamDict* tc = co.subDict("fixedTrimCoeffs");
+        const FoamDict& t = tc ? *tc : co;
+        for (const char* k : {"theta0", "theta1c", "theta1s"})
+        {
+            if (!t.found(k))
+            {
+                return missing(k, "fixedTrim.C:37-39");
+            }
+        }
+        if (t.scalarOr("theta1c", 0.0) != 0.0 || t.scalarOr("theta1s", 0.0) != 0.0)
+        {
+            return "fixedTrim theta1c and theta1s, a cyclic pitch: brae runs the collective theta0 alone";
+        }
+        rp.theta0 = t.scalarOr("theta0", 0.0) * PI / 180.0;
+    }
+    // the blade: List<Tuple2<word, vector>> data, (profile (radius twist chord)) per section
+    const FoamDict* bl = co.subDict("blade");
+    if (!bl)
+    {
+        return missing("blade", "rotorDiskSource.C:473");
+    }
+    std::vector<std::string> sections;
+    std::vector<std::vector<scalar>> bd;
+    if (!bl->found("data"))
+    {
+        return missing("data", "bladeModel.C:113");
+    }
+    if (!rotorTable(bl->find("data"), true, sections, bd))
+    {
+        return "the blade's data is not a list of (profile (radius twist chord)) that brae reads";
+    }
+    if (bd.empty())
+    {
+        return "No blade data specified, where OpenFOAM stops (bladeModel.C:130-134)";
+    }
+    // the profiles: one lookup table each, by its dictionary's name (profileModelList.C:42-58)
+    const FoamDict* pf = co.subDict("profiles");
+    if (!pf)
+    {
+        return missing("profiles", "rotorDiskSource.C:474");
+    }
+    std::vector<std::string> profiles;
+    for (const auto& p : pf->subs)
+    {
+        const std::string type = p.second.wordOr("type", "");
+        if (type.empty())
+        {
+            return missing("type", "profileModel.C:73");
+        }
+        if (type != "lookup")
+        {
+            return type == "series" ? "profile " + p.first + ": a series profile, which brae does not run (seriesProfile.C "
+                                      "is not ported); brae runs lookup profiles"
+                                    : "Unknown profileModel type " + type + ", where OpenFOAM stops (profileModel.C:79-87)";
+        }
+        if (p.second.found("file"))
+        {
+            return "profile " + p.first + " reads its table from a file, which brae does not read";
+        }
+        if (!p.second.found("data"))
+        {
+            return missing("data", "lookupProfile.C:103");
+        }
+        std::vector<std::string> none;
+        std::vector<std::vector<scalar>> pd;
+        if (!rotorTable(p.second.find("data"), false, none, pd))
+        {
+            return "profile " + p.first + "'s data is not a list of (alpha Cd Cl) that brae reads";
+        }
+        if (pd.empty())
+        {
+            return "No profile data specified, where OpenFOAM stops (lookupProfile.C:120-124)";
+        }
+        rp.profStart.push_back(static_cast<int>(rp.pAlpha.size()));
+        for (const std::vector<scalar>& r : pd)
+        {
+            rp.pAlpha.push_back(r[0] * PI / 180.0);
+            rp.pCd.push_back(r[1]);
+            rp.pCl.push_back(r[2]);
+        }
+        profiles.push_back(p.first);
+    }
+    rp.profStart.push_back(static_cast<int>(rp.pAlpha.size()));
+    // read(): the invariant properties (rotorDiskSource.C:543-561)
+    if (!co.found("fields"))
+    {
+        return missing("fields", "rotorDiskSource.C:545");
+    }
+    {
+        const std::vector<std::string> fields = co.wordListOr("fields", {});
+        if (std::find(fields.begin(), fields.end(), "U") == fields.end())
+        {
+            return "fields does not name U, so OpenFOAM's rotorDisk adds no force; brae applies it to U";
+        }
+    }
+    for (const char* k : {"rpm", "nBlades", "inletFlowType", "tipEffect"})
+    {
+        if (!co.found(k))
+        {
+            return missing(k, "rotorDiskSource.C:549-555");
+        }
+    }
+    rp.omega = co.scalarOr("rpm", 0.0) * PI / 30.0;
+    rp.nBlades = co.intOr("nBlades", 0);
+    rp.tipEffect = co.scalarOr("tipEffect", 1.0);
+    const std::string inflow = co.wordOr("inletFlowType", "");
+    if (inflow != "local" && inflow != "fixed" && inflow != "surfaceNormal")
+    {
+        return "Lookup:inletFlowType enumeration " + inflow + " is not in enumeration: 3(fixed surfaceNormal local), where "
+               "OpenFOAM stops (Enum.C:164-171)";
+    }
+    {
+        const FoamDict* fl = co.subDict("flapCoeffs");
+        if (!fl)
+        {
+            return missing("flapCoeffs", "rotorDiskSource.C:557");
+        }
+        for (const char* k : {"beta0", "beta1c", "beta2s"})
+        {
+            if (!fl->found(k))
+            {
+                return missing(k, "rotorDiskSource.C:558-560");
+            }
+            if (fl->scalarOr(k, 0.0) != 0.0)
+            {
+                return "flapCoeffs " + std::string(k) + " is not 0, a coning or flapping blade: brae runs a flat disk";
+            }
+        }
+    }
+    // createCoordinateSystem (rotorDiskSource.C:261-347)
+    const std::string gm = co.wordOr("geometryMode", "");
+    if (gm.empty())
+    {
+        return missing("geometryMode", "rotorDiskSource.C:267");
+    }
+    if (gm != "specified")
+    {
+        return gm == "auto" ? "geometryMode auto: brae takes the origin, axis and refDirection as specified"
+                            : "Lookup:geometryMode enumeration " + gm + " is not in enumeration: 2(auto specified), where "
+                              "OpenFOAM stops (Enum.C:164-171)";
+    }
+    if (!vec(co, "origin", rp.origin))
+    {
+        return missing("origin", "rotorDiskSource.C:342");
+    }
+    if (!vec(co, "axis", rp.axis))
+    {
+        return missing("axis", "rotorDiskSource.C:343");
+    }
+    if (!vec(co, "refDirection", rp.refDir))
+    {
+        return missing("refDirection", "rotorDiskSource.C:344");
+    }
+    // checkData: each section's profile, found by name in the list (profileModelList.C:79-111), and the inflow
+    const bool firstOnly = rotorFirstProfile();
+    for (std::size_t k = 0; k < bd.size(); ++k)
+    {
+        const auto at = std::find(profiles.begin(), profiles.end(), sections[k]);
+        if (at == profiles.end() && !(firstOnly && !profiles.empty()))
+        {
+            std::string avail;
+            for (const std::string& n : profiles)
+            {
+                avail += (avail.empty() ? "" : " ") + n;
+            }
+            return "Profile " + sections[k] + " could not be found in profile list.  Available profiles are "
+                   + std::to_string(profiles.size()) + "(" + avail + "), where OpenFOAM stops (profileModelList.C:"
+                   "100-107)";
+        }
+        rp.bladeR.push_back(bd[k][0]);
+        rp.bladeTwist.push_back(bd[k][1] * PI / 180.0);
+        rp.bladeChord.push_back(bd[k][2]);
+        rp.bladeProfile.push_back(firstOnly ? 0 : static_cast<int>(at - profiles.begin()));
+    }
+    rp.localInflow = inflow == "local";
+    if (inflow == "fixed" && !vec(co, "inletVelocity", rp.inletVel))
+    {
+        return missing("inletVelocity", "rotorDiskSource.C:91");
+    }
+    if (inflow == "surfaceNormal")
+    {
+        // inletVelocity_ = -coordSys_.e3()*UIn (rotorDiskSource.C:96-97), e3 the axis
+        if (!co.found("inletNormalVelocity"))
+        {
+            return missing("inletNormalVelocity", "rotorDiskSource.C:96");
+        }
+        const scalar u = co.scalarOr("inletNormalVelocity", 0.0);
+        const scalar am = std::sqrt(rp.axis.x * rp.axis.x + rp.axis.y * rp.axis.y + rp.axis.z * rp.axis.z);
+        rp.inletVel = vector{-u * rp.axis.x / am, -u * rp.axis.y / am, -u * rp.axis.z / am};
+    }
+    if (!co.found("rhoRef"))
+    {
+        return missing("rhoRef", "rotorDiskSource.C:489, the incompressible addSup");
+    }
+    return std::string();
+}
+
 // A semi-implicit source's rates: coeffs_'s injectionRateSuSp block, its keys Su and Sp, else its sources block, keys
 // explicit and implicit, each found literally (SemiImplicitSource.C:541-563); `why` OpenFOAM's stop where neither is
 struct SourceRatesDict
@@ -1482,57 +1809,78 @@ inline FvOptionsData readFvOptions(
         }
         if (isRot)   // rotorDiskSource (Froude BEM, scoped)
         {
-            constexpr scalar PI = 3.14159265358979323846;
+            if (fo.rotor.active)
+            {
+                fo.unsupported.push_back("source '" + s.first + "': a 2nd rotorDisk -- brae keeps only one");
+                continue;
+            }
             RotorDiskParams& rp = fo.rotor;
-            auto v3 = [](const std::vector<scalar>& a, vector df) { return a.size()>=3 ? vector{a[a.size()-3],a[a.size()-2],a[a.size()-1]} : df; };
-            rp.nBlades  = (int)co.scalarOr("nBlades", 0);
-            rp.tipEffect = co.scalarOr("tipEffect", 1.0);
-            rp.omega    = co.scalarOr("rpm", 0.0) * PI/30.0;              // rpm -> rad/s
-            rp.origin   = v3(co.scalarListOr("origin", {}), vector{0,0,0});
-            rp.axis     = v3(co.scalarListOr("axis", {}), vector{0,1,0});
-            rp.refDir   = v3(co.scalarListOr("refDirection", {}), vector{0,0,1});
-            rp.localInflow = (co.wordOr("inletFlowType", "local") == "local");
-            rp.inletVel = v3(co.scalarListOr("inletVelocity", {}), vector{0,0,0});
+            const bool asBefore = fvoptions_detail::rotorDefaults();
+            if (!asBefore)
             {
-                const FoamDict* tc = co.subDict("fixedTrimCoeffs");
-                rp.theta0 = (tc ? tc->scalarOr("theta0", 0.0) : co.scalarOr("theta0", 0.0)) * PI/180.0;   // deg -> rad
-            }
-            // Whole-token numeric filter: scalarListOr's regex would pull the "1" out of a profile name like
-            // "profile1"; here we keep ONLY tokens that parse fully as a number (skips profile names + parens).
-            auto wholeNums = [](const std::vector<std::string>* toks)
-            {
-                std::vector<scalar> v;
-                if (!toks) return v;
-                for (const auto& s : *toks)
+                // every entry OpenFOAM requires, each blade section's own profile (fvoptions_detail::readRotorDisk)
+                RotorDiskParams read;
+                const std::string stop = fvoptions_detail::readRotorDisk(co, read);
+                if (!stop.empty())
                 {
-                    char* e = nullptr;
-                    const double x = std::strtod(s.c_str(), &e);
-                    if (e != s.c_str() && *e == '\0') v.push_back(x);
+                    fo.unsupported.push_back("source '" + s.first + "' (rotorDisk): " + stop);
+                    continue;
                 }
-                return v;
-            };
-            // blade.data: list of (profileName (radius twist chord)) -> numbers in groups of 3 (twist deg->rad)
-            if (const FoamDict* bl = co.subDict("blade"))
-            {
-                const std::vector<scalar> bd = wholeNums(bl->find("data"));
-                for (std::size_t k=0; k+2<bd.size(); k+=3)
-                {
-                    rp.bladeR.push_back(bd[k]);
-                    rp.bladeTwist.push_back(bd[k+1]*PI/180.0);
-                    rp.bladeChord.push_back(bd[k+2]);
-                }
+                rp = read;
             }
-            // profiles: the first profile sub-dict, data = list of (alpha Cd Cl) -> groups of 3 (alpha deg->rad)
-            if (const FoamDict* pf = co.subDict("profiles"))
+            else
             {
-                if (!pf->subs.empty())
+                constexpr scalar PI = 3.14159265358979323846;
+                auto v3 = [](const std::vector<scalar>& a, vector df) { return a.size()>=3 ? vector{a[a.size()-3],a[a.size()-2],a[a.size()-1]} : df; };
+                rp.nBlades  = (int)co.scalarOr("nBlades", 0);
+                rp.tipEffect = co.scalarOr("tipEffect", 1.0);
+                rp.omega    = co.scalarOr("rpm", 0.0) * PI/30.0;              // rpm -> rad/s
+                rp.origin   = v3(co.scalarListOr("origin", {}), vector{0,0,0});
+                rp.axis     = v3(co.scalarListOr("axis", {}), vector{0,1,0});
+                rp.refDir   = v3(co.scalarListOr("refDirection", {}), vector{0,0,1});
+                rp.localInflow = (co.wordOr("inletFlowType", "local") == "local");
+                rp.inletVel = v3(co.scalarListOr("inletVelocity", {}), vector{0,0,0});
                 {
-                    const std::vector<scalar> pd = wholeNums(pf->subs[0].second.find("data"));
-                    for (std::size_t k=0; k+2<pd.size(); k+=3)
+                    const FoamDict* tc = co.subDict("fixedTrimCoeffs");
+                    rp.theta0 = (tc ? tc->scalarOr("theta0", 0.0) : co.scalarOr("theta0", 0.0)) * PI/180.0;   // deg -> rad
+                }
+                // Whole-token numeric filter: scalarListOr's regex would pull the "1" out of a profile name like
+                // "profile1"; here we keep ONLY tokens that parse fully as a number (skips profile names + parens).
+                auto wholeNums = [](const std::vector<std::string>* toks)
+                {
+                    std::vector<scalar> v;
+                    if (!toks) return v;
+                    for (const auto& s : *toks)
                     {
-                        rp.pAlpha.push_back(pd[k]*PI/180.0);
-                        rp.pCd.push_back(pd[k+1]);
-                        rp.pCl.push_back(pd[k+2]);
+                        char* e = nullptr;
+                        const double x = std::strtod(s.c_str(), &e);
+                        if (e != s.c_str() && *e == '\0') v.push_back(x);
+                    }
+                    return v;
+                };
+                // blade.data: list of (profileName (radius twist chord)) -> numbers in groups of 3 (twist deg->rad)
+                if (const FoamDict* bl = co.subDict("blade"))
+                {
+                    const std::vector<scalar> bd = wholeNums(bl->find("data"));
+                    for (std::size_t k=0; k+2<bd.size(); k+=3)
+                    {
+                        rp.bladeR.push_back(bd[k]);
+                        rp.bladeTwist.push_back(bd[k+1]*PI/180.0);
+                        rp.bladeChord.push_back(bd[k+2]);
+                    }
+                }
+                // profiles: the first profile sub-dict, data = list of (alpha Cd Cl) -> groups of 3 (alpha deg->rad)
+                if (const FoamDict* pf = co.subDict("profiles"))
+                {
+                    if (!pf->subs.empty())
+                    {
+                        const std::vector<scalar> pd = wholeNums(pf->subs[0].second.find("data"));
+                        for (std::size_t k=0; k+2<pd.size(); k+=3)
+                        {
+                            rp.pAlpha.push_back(pd[k]*PI/180.0);
+                            rp.pCd.push_back(pd[k+1]);
+                            rp.pCl.push_back(pd[k+2]);
+                        }
                     }
                 }
             }
@@ -1551,8 +1899,9 @@ inline FvOptionsData readFvOptions(
                     for (label c = 0; c < nCells; ++c) rp.cells[c] = c;
                 }
             }
+            // a selection of no cells is OpenFOAM's warning, and the rotor acts on none; an empty blade or profile list is
+            // its stop, read above (CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: dropped without a word, as before)
             if (rp.cells.empty() || rp.bladeR.empty() || rp.pAlpha.empty()) continue;
-            if (rp.active) fo.unsupported.push_back("source '" + s.first + "': a 2nd rotorDisk -- brae keeps only one");
             rp.active = true;
             ++fo.count;
             continue;

@@ -11,7 +11,7 @@
 //
 //   Uc      = (e1.U, e2.U, e3.U), then Uc.x = 0 and Uc.y = r*omega - Uc.y   (blade-relative)
 //   alpha   = (theta0 + twist(r)) - atan2(-Uc.z, Uc.y),  wrapped into [-pi, pi]
-//   Cd, Cl  = profile lookup at alpha
+//   Cd, Cl  = the lookups at alpha of the profiles of the two blade sections bracketing r, weighted as the twist
 //   f       = 0.5*|Uc|^2 * chord(r) * nBlades * area / r / 2pi
 //   force   = -f*Cd * e2  +  tipFactor*f*Cl * e3,   tipFactor = 1 iff r/rMax < tipEffect
 //
@@ -21,7 +21,8 @@
 // because the rotor is a body force, not a constraint: it just thrusts the wrong way.
 //
 // SCOPE, refused rather than approximated: geometryMode `specified` only, fixedTrim only, no coning
-// (Rcone = I), one lookup profile, inletFlowType local|fixed. OpenFOAM supports more of each.
+// (Rcone = I), lookup profiles, inletFlowType local|fixed|surfaceNormal (fv_options.cuh readRotorDisk refuses the rest by
+// name). OpenFOAM supports more of each.
 #include "cf_types.cuh"
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
@@ -44,7 +45,10 @@ struct RotorDisk
     std::vector<label>  cells;
     std::vector<vector> e2;                       // azimuthal unit vector per disk cell
     std::vector<scalar> radius, area, twist, chord;
-    std::vector<scalar> pAlpha, pCd, pCl;         // profile table, alpha ascending [rad]
+    std::vector<scalar> pAlpha, pCd, pCl;         // the profile tables, each alpha ascending [rad]
+    std::vector<int>    profStart;                // where each profile's table starts, then the end
+    std::vector<int>    prof1, prof2;             // per disk cell: the bracketing sections' profiles
+    std::vector<scalar> profW;                    // ...and the second's weight
 };
 
 RotorDisk buildRotorDisk(

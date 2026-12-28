@@ -1073,6 +1073,15 @@ int main(int argc, char** argv)
         }
         // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        // rotorDisk: readFvOptions reads it, and this driver never hands it to the solver (no setRotorDisk), where
+        // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:500-522). Refused rather than
+        // run without it. CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
+        if (fvo.rotor.active && !fvoptions_detail::rotorDefaults())
+        {
+            throw std::runtime_error("brae: fvOptions rotorDisk on rhoSimpleFoam: this driver does not apply the rotor's "
+                                     "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:500-522). "
+                                     "Refused.");
+        }
         if (fvo.radiation.size() > 1)
         {
             throw std::runtime_error("brae: fvOptions names " + std::to_string(fvo.radiation.size()) + " radiation "

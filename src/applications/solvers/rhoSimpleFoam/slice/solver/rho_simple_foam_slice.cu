@@ -440,6 +440,15 @@ int main(int argc, char** argv)
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // rotorDisk: readFvOptions reads it, and this driver never hands it to the solver (no setRotorDisk), where
+        // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:500-522). Refused rather than
+        // run without it. CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
+        if (fvo.rotor.active && !fvoptions_detail::rotorDefaults())
+        {
+            throw std::runtime_error("brae: fvOptions rotorDisk on rhoSimpleFoam: this driver does not apply the rotor's "
+                                     "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:500-522). "
+                                     "Refused.");
+        }
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "

@@ -53,10 +53,11 @@ void bladeAt(
     }
 }
 
-// OF profileModel lookup::Cdl -- linear in alpha, clamped.
-scalar tableAt(scalar a, const std::vector<scalar>& A, const std::vector<scalar>& C)
+// OF profileModel lookup::Cdl -- linear in alpha, clamped; the table of n entries from `at`
+scalar tableAt(scalar a, const std::vector<scalar>& Av, const std::vector<scalar>& Cv, int at, int n)
 {
-    const int n = static_cast<int>(A.size());
+    const scalar* A = Av.data() + at;
+    const scalar* C = Cv.data() + at;
     if (n == 0) return 0;
     if (n == 1) return C[0];
     int i2 = 0;
@@ -91,6 +92,7 @@ RotorDisk buildRotorDisk(
     d.pAlpha = p.pAlpha;
     d.pCd = p.pCd;
     d.pCl = p.pCl;
+    d.profStart = rotorProfileStarts(p);
 
     const int n = static_cast<int>(p.cells.size());
     d.e2.resize(n);
@@ -98,6 +100,9 @@ RotorDisk buildRotorDisk(
     d.twist.resize(n);
     d.chord.resize(n);
     d.area.assign(n, 0.0);
+    d.prof1.resize(n);
+    d.prof2.resize(n);
+    d.profW.resize(n);
 
     std::vector<label> cellAddr(m.nCells(), -1);
     for (int i = 0; i < n; ++i) cellAddr[p.cells[i]] = i;
@@ -113,6 +118,10 @@ RotorDisk buildRotorDisk(
         const vector e1 = (r > 1e-12) ? (radv / r) : vector{1, 0, 0};
         d.e2[i] = cross(d.axis, e1);                // azimuthal
         bladeAt(r, p.bladeR, p.bladeTwist, p.bladeChord, d.twist[i], d.chord[i]);
+        int i1 = 0, i2 = 0;
+        rotorBladeWeights(r, p.bladeR, i1, i2, d.profW[i]);
+        d.prof1[i] = rotorSectionProfile(p, i1);
+        d.prof2[i] = rotorSectionProfile(p, i2);
     }
 
     // OF setFaceArea: the disk's frontal area, gathered from the internal faces on the zone boundary
@@ -160,8 +169,15 @@ void rotorForce(
         if (alphaEff >  PI) alphaEff -= TWOPI;
         if (alphaEff < -PI) alphaEff += TWOPI;
 
-        const scalar Cd = tableAt(alphaEff, rd.pAlpha, rd.pCd);
-        const scalar Cl = tableAt(alphaEff, rd.pAlpha, rd.pCl);
+        // the two sections' profiles, weighted as the twist (rotorDiskSourceTemplates.C:124-137)
+        const int a1 = rd.profStart[rd.prof1[i]], n1 = rd.profStart[rd.prof1[i] + 1] - a1;
+        const int a2 = rd.profStart[rd.prof2[i]], n2 = rd.profStart[rd.prof2[i] + 1] - a2;
+        const scalar Cd1 = tableAt(alphaEff, rd.pAlpha, rd.pCd, a1, n1);
+        const scalar Cl1 = tableAt(alphaEff, rd.pAlpha, rd.pCl, a1, n1);
+        const scalar Cd2 = tableAt(alphaEff, rd.pAlpha, rd.pCd, a2, n2);
+        const scalar Cl2 = tableAt(alphaEff, rd.pAlpha, rd.pCl, a2, n2);
+        const scalar Cd = rd.profW[i] * (Cd2 - Cd1) + Cd1;
+        const scalar Cl = rd.profW[i] * (Cl2 - Cl1) + Cl1;
         // OF neg(x): 1 where x < 0. Above tipEffect*rMax the blade produces no lift.
         const scalar tip = (r / rd.rMax - rd.tipEffect < 0) ? 1.0 : 0.0;
 
