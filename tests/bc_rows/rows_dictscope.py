@@ -22,10 +22,16 @@
                             message, written after meshing. otherBlock: `_s { e 1; } _f { _s { e 2; } } _f { $_s; e2
                             $e; } deltaT $_f/e2;`, where OpenFOAM adds the top-level _s to the re-opened _f and runs
                             deltaT 1 (foamDictionary -expand) and brae took _f/_s, deltaT 2: refused by name
+  transportProperties-includeTag  tag: `nu 2e-05; #include "<constant>/nuValue"`, constant/nuValue `nu 1e-05;`:
+                            OpenFOAM expands the leading tag to the case's constant/ (stringOps.C:67-120) and runs nu
+                            1e-05. Wrong: nu 2e-05, the include skipped. missing: `#include "nuMissing"`, which no file
+                            holds: OpenFOAM stops, "Cannot open include file" (includeEntry.C:179-183), and brae stops
+                            with that message
 
 The controls: BRAE_CONTROL_DICT_PLAIN_FLAT=1 reads the plain dictionaries' `$name` values through the flat map (the four
 scopedValue and scopedSplice rows go red); BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1 splices the block brae's map holds and
-leaves the values after it unchecked (keywordUnplaced runs on).
+leaves the values after it unchecked (keywordUnplaced runs on); BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED=1 leaves the
+tag as written and BRAE_CONTROL_DICT_INCLUDE_MISSING_SKIPPED=1 skips a missing include with a warning (includeTag).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -106,7 +112,19 @@ def b_keyword_unplaced(fx, base):
                 r'`\$e` names e, which a `\$name;` keyword before it may add to a dictionary open there')]
 
 
+def b_include_tag(fx, base):
+    """an #include of `<constant>/nuValue`: nu 1e-05 (wrong: 2e-05); an #include of a missing file: OpenFOAM stops"""
+    tag = constant_arm('tag', 'U', {'transportProperties': transport('nu 2e-05;\n#include "<constant>/nuValue"\n'),
+                                    'nuValue': 'nu 1e-05;\n'},
+                       {'transportProperties': transport('nu 2e-05;\n')})
+    missing = rows_dictfix.stop_arm('missing', 'U', r'Cannot open include file',
+                                    'a missing #include file stops OpenFOAM (includeEntry.C:179-183)')
+    missing['constant'] = {'transportProperties': transport('nu 1e-05;\n#include "nuMissing"\n')}
+    return [tag, missing]
+
+
 TYPES = {
+    'transportProperties-includeTag': ('any', b_include_tag, 'simpleFoam pimpleFoam', False),
     'transportProperties-scopedValue': ('any', b_transport_scoped, 'simpleFoam pimpleFoam', False),
     'U-scopedSplice': ('any', b_u_scoped_splice, 'simpleFoam', False),
     'thermophysicalProperties-scopedValue': ('any', b_thermo_scoped, 'rhoSimpleFoam', False),

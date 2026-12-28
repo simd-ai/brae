@@ -296,6 +296,55 @@ std::string expandEnvVars(const std::string& s)
 //   resolveEtcFile (#includeEtc): findEtcFile over the OF etc tree.
 //   #include / #includeEtc are MANDATORY, a missing file is a hard error (OF FatalIOError). Only the optional
 //   forms #sinclude / #includeIfPresent / #sincludeEtc skip a missing file silently. Bounded recursion.
+// A leading `<case>/`, `<constant>/`, `<system>/` or `<etc>/` tag of an #include path, as stringOps::inplaceExpand
+// gives it (stringOps.C:67-120): FOAM_CASE, which every driver sets before it reads a dictionary, else the nearest
+// directory above `baseDir` holding system/controlDict
+static std::string expandIncludeTag(const std::string& s, const std::string& baseDir)
+{
+    if (s.empty() || s[0] != '<')
+    {
+        return s;
+    }
+    const std::size_t e = s.find('>');
+    if (e == std::string::npos || (e + 1 < s.size() && s[e + 1] != '/'))
+    {
+        return s;
+    }
+    const std::string tag = s.substr(1, e - 1);
+    const std::string file = e + 2 <= s.size() ? s.substr(std::min(e + 2, s.size())) : std::string();
+    if (tag == "etc")
+    {
+        return resolveEtc(file);
+    }
+    if (tag != "case" && tag != "constant" && tag != "system")
+    {
+        return s;
+    }
+    std::string root;
+    if (const char* c = std::getenv("FOAM_CASE"))
+    {
+        root = c;
+    }
+    for (std::filesystem::path d = std::filesystem::absolute(baseDir); root.empty() && !d.empty();
+         d = d.parent_path())
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(d / "system" / "controlDict", ec))
+        {
+            root = d.string();
+        }
+        if (d == d.root_path())
+        {
+            break;
+        }
+    }
+    if (root.empty())
+    {
+        return s;
+    }
+    return root + (tag == "case" ? std::string() : "/" + tag) + (file.empty() ? std::string() : "/" + file);
+}
+
 std::string expandIncludes(const std::string& text, const std::string& baseDir, int depth)
 {
     if (depth > 20 || text.find('#') == std::string::npos) return text;
@@ -447,7 +496,13 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     if (e != std::string::npos)
                     {
                         spend();
-                        const std::string rel = expandEnvVars(text.substr(k + 1, e - k - 1));
+                        // CONTROL BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED=1: `<constant>/` and the other tags left
+                        // as written, as before
+                        const std::string raw = expandEnvVars(text.substr(k + 1, e - k - 1));
+                        const std::string rel = dictControl("BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED",
+                                                            "an #include path's leading <case>, <constant>, <system> "
+                                                            "or <etc> tag is left as written")
+                                              ? raw : expandIncludeTag(raw, baseDir);
                         // #sincludeEtc: #includeEtc's optional form (includeEtcEntry.C:66-80)
                         const bool isEtc    = (dir == "includeEtc" || dir == "sincludeEtc");
                         const bool optional = (dir == "sinclude" || dir == "includeIfPresent" || dir == "sincludeEtc");
@@ -460,6 +515,16 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                             std::ostringstream ss;
                             ss << f.rdbuf();
                             out += expandIncludes(stripFoamHeader(ss.str()), dirOf(path), depth + 1);
+                        }
+                        else if (!optional && !isEtc
+                                 && !dictControl("BRAE_CONTROL_DICT_INCLUDE_MISSING_SKIPPED", "a missing #include file "
+                                                 "is skipped with a warning, or a force template read in its place"))
+                        {
+                            // OpenFOAM stops on a missing mandatory include (includeEntry.C:179-183)
+                            throw std::runtime_error("brae: Cannot open include file " + path + " (#" + dir + " \""
+                                                     + text.substr(k + 1, e - k - 1) + "\"): OpenFOAM stops, \"Cannot "
+                                                     "open include file " + path + " while reading dictionary ...\" "
+                                                     "(includeEntry.C:179-183)");
                         }
                         else if (!optional)
                         {
