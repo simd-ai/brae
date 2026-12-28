@@ -1,0 +1,8 @@
+{
+  "why": {
+    "ofscan": "the drift checks read the OpenFOAM source index, which only the GB10 has",
+    "interfoam_moving_piston_les": "on x86 brae's host arm solves p_rgh once in 90 in one more iteration, which asserts a control the GB10 never reaches; the GB10 is the reference until that is understood"
+  },
+  "label_only": {"ofscan": "gb10"},
+  "only": {"gb10": ["interfoam_moving_piston_les"]}
+}

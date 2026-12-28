@@ -5,7 +5,7 @@
 
 DIR/queue/<id>.json is a batch: {"id", "tests": [names], "units": n, "exclusive": bool, "locks": [names]}. Each of N
 slots claims the oldest batch (an atomic rename into claimed/), runs its tests one after another and writes
-done/<id>.json; the k-th test's JUnit file and log are done/<id>.d/t<k>.xml and .log. A free slot takes the next batch at once. DIR/STOP
+done/<id>.json; the k-th test's JUnit file and log are done/<id>.d/t<k>.xml and .log. A free slot takes the next batch at once. DIR/queue/STOP
 ends the worker when the queue is empty; DIR/heartbeat is touched every 2 s while it runs.
 
 Each test runs as `ctest -R '^<name>$'` (escaped for CMake) with BRAE_TEST_NAME set, in the slot's copy of the build tree's
@@ -169,7 +169,7 @@ def slot_loop(a, k, machine):
     while True:
         got = claim(a.dir, k)
         if got is None:
-            if os.path.exists(os.path.join(a.dir, 'STOP')):
+            if os.path.exists(os.path.join(a.dir, 'queue', 'STOP')) or os.path.exists(os.path.join(a.dir, 'STOP')):
                 return
             time.sleep(0.5)
             continue

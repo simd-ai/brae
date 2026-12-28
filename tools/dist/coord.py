@@ -2,7 +2,7 @@
 """coord.py -- run one frozen list of ctest tests on several machines, and judge it as one ctest run.
 
     coord.py --tests SELECTED.json --out DIR --worker NAME=DIR:KIND ... [--times KIND=FILE ...]
-             [--placement tools/dist/placement.json] [--inventory INVENTORY.json] [--authoritative KIND]
+             [--placement tools/dist/placement.json] [--resources tools/dist/resources.json] [--authoritative KIND]
 
 SELECTED.json is `ctest --show-only=json-v1` with the run's own selection (for gpu-full: -LE 'known-red|diagnostic')
 from the coordinator's build: the frozen list. Nothing outside it runs and everything in it must end with exactly one
@@ -113,6 +113,8 @@ class Coordinator:
                 sys.exit('coord: a test name ctest -R cannot select exactly: %r' % t['name'])
             self.tests[t['name']] = Test(t)
         self.order = list(self.tests)
+        self.elsewhere = set(open(a.judged_elsewhere).read().split()) if a.judged_elsewhere else set()
+        self.elsewhere |= {n for n, t in self.tests.items() if set(t.labels) & set(a.judged_label or [])}
         self.machines = []
         for spec in a.worker or []:
             name, rest = spec.split('=', 1)
@@ -159,6 +161,10 @@ class Coordinator:
             if len(ns) > 1:                 # a fixed scratch path two tests write: never at once on one machine
                 for n in ns:
                     self.tests[n].locks.add('path:' + p)
+        res = json.load(open(self.a.resources)) if self.a.resources else {}
+        for n, t in self.tests.items():
+            t.units = max(t.units, int((res.get('units') or {}).get(n) or 1))
+            t.locks |= set((res.get('locks') or {}).get(n) or [])
         for t in self.tests.values():
             ks = set(self.kinds)
             for k, ns in only.items():
@@ -177,7 +183,12 @@ class Coordinator:
 
     def estimate(self):
         times = {}
-        for spec in self.a.times or []:
+        specs = list(self.a.times or [])
+        if self.a.keep_times:
+            specs += ['%s=%s' % (f[:-5], os.path.join(self.a.keep_times, f))
+                      for f in sorted(os.listdir(self.a.keep_times)) if f.endswith('.json')] \
+                if os.path.isdir(self.a.keep_times) else []
+        for spec in specs:
             k, path = spec.split('=', 1)
             times.setdefault(k, {}).update(load_times(path))
         ratio = {}
@@ -422,7 +433,7 @@ class Coordinator:
                 break
             time.sleep(self.a.poll)
         for m in self.machines:
-            open(os.path.join(m.dir, 'STOP'), 'w').close()
+            open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
         return self.report()
 
     def report(self):
@@ -443,7 +454,7 @@ class Coordinator:
                              'gpu': (m.ident or {}).get('gpu'), 'arch': (m.ident or {}).get('arch')})
         done = [b for b in self.batches.values() if 'done' in b]
         slowest = max(done, key=lambda b: b.get('wall') or 0) if done else None
-        elsewhere = set(open(a.judged_elsewhere).read().split()) if a.judged_elsewhere else set()
+        elsewhere = self.elsewhere
         ok = (not self.duplicates and not self.unexpected and not unconfirmed
               and all(r.get('status') in ('passed', 'skipped') or (n in elsewhere and r.get('machine'))
                       for n, r in tests.items()))
@@ -453,6 +464,9 @@ class Coordinator:
                'events': self.events, 't0': self.t0}
         write_json(os.path.join(a.out, 'summary.json'), doc)
         self.junit(tests)
+        self.keep_logs(tests)
+        if a.keep_times:
+            self.save_times(tests)
         lines = ['tests %d: %s' % (len(tests), ', '.join('%s %d' % kv for kv in sorted(counts.items(), key=str))),
                  'makespan %.0f s from t0; %d batches; slowest batch %s %.0f s on %s' % (
                      end, len(self.batches), slowest['id'] if slowest else '-', (slowest or {}).get('wall') or 0,
@@ -476,16 +490,41 @@ class Coordinator:
         print('\n'.join(lines))
         return 0 if ok else 1
 
+    def result_file(self, n, r, ext):
+        """the judging machine's JUnit file (xml) or output (log) of test n, or None"""
+        m = next((x for x in self.machines if x.name == r.get('machine')), None)
+        if not (m and r.get('batch')):
+            return None
+        k = self.batches[r['batch']]['tests'].index(n)
+        return os.path.join(m.dir, 'done', r['batch'] + '.d', 't%03d.%s' % (k, ext))
+
+    def save_times(self, tests):
+        """each kind's measured seconds per test, merged into --keep-times DIR/<kind>.json for the next run's order"""
+        os.makedirs(self.a.keep_times, exist_ok=True)
+        for k in {r.get('kind') for r in tests.values() if r.get('kind')}:
+            p = os.path.join(self.a.keep_times, k + '.json')
+            old = load_times(p) if os.path.exists(p) else {}
+            old.update({n: round(r['secs'], 1) for n, r in tests.items() if r.get('kind') == k and r.get('secs')})
+            write_json(p, old)
+
+    def keep_logs(self, tests):
+        """DIR/logs/<test>.log: each test's ctest output from the machine that judged it (known_red_check.py --log
+        reads the known-red gates' from there)"""
+        d = os.path.join(self.a.out, 'logs')
+        os.makedirs(d, exist_ok=True)
+        for n, r in tests.items():
+            p = self.result_file(n, r, 'log')
+            if p and os.path.exists(p):
+                shutil.copyfile(p, os.path.join(d, n + '.log'))
+
     def junit(self, tests):
         root = ET.Element('testsuite', name='brae-dist', tests=str(len(tests)))
         nf = ns = 0
         for n in self.order:
             r = tests[n]
             case = None
-            m = next((x for x in self.machines if x.name == r.get('machine')), None)
-            if m and r.get('batch'):
-                k = self.batches[r['batch']]['tests'].index(n)
-                p = os.path.join(m.dir, 'done', r['batch'] + '.d', 't%03d.xml' % k)
+            p = self.result_file(n, r, 'xml')
+            if p:
                 try:
                     for c in ET.parse(p).getroot().iter('testcase'):
                         if c.get('name') == n:
@@ -514,14 +553,17 @@ def main():
     ap.add_argument('--worker', action='append', help='NAME=DIR:KIND')
     ap.add_argument('--pool', action='append', help='ROOT:KIND: each directory that appears under ROOT is a machine')
     ap.add_argument('--times', action='append', help='KIND=FILE')
+    ap.add_argument('--keep-times', help='a directory of measured times per kind, read for the order and updated')
     ap.add_argument('--placement')
     ap.add_argument('--inventory')
+    ap.add_argument('--resources', help='tools/dist/resources.json: CPUs and scratch-path locks per test')
     ap.add_argument('--authoritative', help='the kind whose skip stands (gb10)')
     ap.add_argument('--commit', help='refuse a machine whose checkout is another commit')
     ap.add_argument('--t0', type=float, help='the epoch the run counts from (the dispatch)')
     ap.add_argument('--deadline', type=float, help='seconds from t0 after which what has not run fails')
     ap.add_argument('--judged-elsewhere', help='a file of test names whose ctest failure another checker judges '
                     '(the known-red gates: tools/known_red_check.py --log); their ctest verdict does not decide the run')
+    ap.add_argument('--judged-label', action='append', help='the tests with this label are judged elsewhere too')
     ap.add_argument('--poll', type=float, default=1.0)
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')
     a = ap.parse_args()
