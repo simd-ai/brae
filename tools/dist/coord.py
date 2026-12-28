@@ -146,6 +146,13 @@ class Coordinator:
                 p = w.get('path', '').split(' ')[0]
                 if p:
                     paths.setdefault(p, set()).add(n)
+        for n, t in self.tests.items():
+            # the CPUs a test keeps busy: its MPI ranks, and the OpenFOAM runs a gate starts at once (BRAE_GATE_JOBS)
+            row = inv.get(n, {})
+            nums = [t.units] + list((row.get('internal_parallel') or {}).get('gate_jobs_default') or [])
+            for k in ('openfoam_np', 'brae_np'):
+                nums += [int(x) for x in (row.get('mpi') or {}).get(k) or [] if str(x).isdigit()]
+            t.units = max(nums)
         for p, ns in paths.items():
             if len(ns) > 1:                 # a fixed scratch path two tests write: never at once on one machine
                 for n in ns:
