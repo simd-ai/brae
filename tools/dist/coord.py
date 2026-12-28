@@ -292,8 +292,8 @@ class Coordinator:
         spec = {k: b[k] for k in ('id', 'tests', 'units', 'exclusive', 'locks')}
         if self.a.refs:
             spec['refs'] = self.a.refs
-            if self.a.refs == 'generate' and self.a.refs_collect:
-                spec['collect'] = True
+            if self.a.refs == 'generate':
+                spec['collect'] = True      # the records go back: for --refs-collect, or for the CI scaler to publish
             parts = self.ship_refs(m, bid, batch)
             if parts:
                 spec['refs_parts'] = parts

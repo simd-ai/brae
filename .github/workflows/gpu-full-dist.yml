@@ -6,6 +6,10 @@ name: gpu-full-dist
 # scaler's relay brings its results back. Tests that must stay on the GB10 are in tools/dist/placement.json. With no
 # machine rented the GB10 runs everything. gpu-full stays the authoritative check until this one has matched it.
 #
+# OpenFOAM's runs (tools/of_refs): off runs them all fresh. generate runs them fresh and records them; the CI scaler,
+# not this job, publishes the records of a run on a protected branch into a store this job can only read. replay
+# replays those records, checked against the published manifest; a run with no record runs fresh.
+#
 # SECURITY: as gpu-full, only by hand on a trusted branch, never on a pull request; the scaler rents only for a run of
 # this workflow on a protected branch and checks the commit it is asked to build is the run's.
 on:
@@ -15,6 +19,11 @@ on:
         description: 'x86 H100 machines to rent (0 to 3)'
         type: number
         default: 3
+      refs:
+        description: "OpenFOAM's runs: off (all fresh), replay (the published records), generate (fresh, then published)"
+        type: choice
+        options: ['off', 'replay', 'generate']
+        default: 'off'
 
 permissions:
   contents: read
@@ -33,6 +42,8 @@ jobs:
       PYTHONUNBUFFERED: '1'
       BRAE_GPU_LOCK: /var/tmp/brae-gpu.lock
       BRAE_DIST_ROOT: /var/lib/brae-ci-dist
+      BRAE_DIST_REFS_MODE: ${{ inputs.refs }}
+      BRAE_REFS_ROOT: /var/lib/brae-ci-refs
     steps:
       - name: Ask for rented machines (they start while this machine builds)
         run: |
@@ -41,8 +52,9 @@ jobs:
           # a directory left from before could hold results this run never produced
           mkdir "$run" || { echo "::error::$run exists already"; exit 1; }
           mkdir "$run/pool"
-          printf '{"run_id": %s, "run_attempt": %s, "commit": "%s", "workers": %d, "t0": %s}\n' \
-              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${{ inputs.workers }}" "$(date +%s)" > "$run/request.json.tmp"
+          printf '{"run_id": %s, "run_attempt": %s, "commit": "%s", "workers": %d, "refs": "%s", "t0": %s}\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${{ inputs.workers }}" "$BRAE_DIST_REFS_MODE" \
+              "$(date +%s)" > "$run/request.json.tmp"
           mv "$run/request.json.tmp" "$run/request.json"
           echo "BRAE_DIST_RUN=$run" >> "$GITHUB_ENV"
 
@@ -94,6 +106,11 @@ jobs:
           [ -n "$args" ] || { echo "::error::no known-red gate in the frozen list"; exit 1; }
           python3 -u tools/known_red_check.py $args
 
+      - name: OpenFOAM records published (generate only)
+        # the CI scaler publishes what this run recorded while the job is in progress: it vouches for the directory
+        if: ${{ !cancelled() && inputs.refs == 'generate' }}
+        run: bash tools/dist/gb10.sh published
+
       - name: Keep the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -103,4 +120,5 @@ jobs:
             ${{ env.BRAE_DIST_RUN }}/out/report.txt
             ${{ env.BRAE_DIST_RUN }}/out/summary.json
             ${{ env.BRAE_DIST_RUN }}/out/junit.xml
+            ${{ env.BRAE_DIST_RUN }}/refs-published.json
           retention-days: 30
