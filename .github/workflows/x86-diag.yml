@@ -15,7 +15,7 @@ jobs:
   x86-diag:
     name: x86-diag
     runs-on: [self-hosted, brae-pilot, X64]
-    timeout-minutes: 100
+    timeout-minutes: 250
     env:
       OMPI_MCA_hwloc_base_binding_policy: none
       PYTHONUNBUFFERED: '1'
@@ -28,16 +28,16 @@ jobs:
           nproc
           g++ --version | head -1
           echo "CXX=$CXX CXXFLAGS=$CXXFLAGS"
-          mkdir -p "$RUNNER_TEMP/diag5"
+          mkdir -p "$RUNNER_TEMP/build7"
 
       - name: Hold the machine for the comparison (outside the job)
         run: |
-          for i in $(seq 1 540); do [ -f /tmp/diag5-done ] && exit 0; sleep 10; done
-          echo "no comparison within 90 min"
+          for i in $(seq 1 1440); do [ -f /tmp/build7-done ] && exit 0; sleep 10; done
+          echo "not released within 240 min"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
           name: x86-diag-record
-          path: ${{ runner.temp }}/diag5
+          path: ${{ runner.temp }}/build7
           if-no-files-found: warn
