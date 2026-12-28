@@ -142,19 +142,22 @@ def body_of(text, obj):
 
 
 def b_schemes_select(fx, base):
-    """fvSchemes' `select alt;`, alt holding the schemes with div(phi,U) upwind. Wrong: the top level, as brae read it"""
+    """fvSchemes' `select alt;`, alt holding the schemes with div(phi,U) (rhoCentralFoam: reconstruct(U)) upwind. Wrong:
+    the top level, as brae read it"""
     s = fixtures.schemes(fx, None)
-    alt = body_of(s, 'fvSchemes').replace('linearUpwind grad(U)', 'upwind')
+    alt = body_of(s, 'fvSchemes').replace('linearUpwind grad(U)', 'upwind').replace('vanLeerV', 'upwind')
     return [refused_arm('select', 'U', {'fvSchemes': s + 'select alt;\nalt\n{\n%s}\n' % alt}, {'fvSchemes': s},
                         r"system/fvSchemes has `select alt`: OpenFOAM then reads fvSchemes from its `alt` sub-dictionary")]
 
 
 def b_solution_select(fx, base):
-    """fvSolution's `select alt;`, alt holding the solution with every equation relaxed by 0.5. Wrong: the top level, as
-    brae read it"""
+    """fvSolution's `select alt;`, alt holding the solution with every equation relaxed by 0.5 (rhoCentralFoam, which
+    relaxes none: U and e in one sweep). Wrong: the top level, as brae read it"""
     s = fixtures.solution(fx, None)
     alt = re.sub(r'equations \{[^}]*\}', lambda m: re.sub(r'(\s)[0-9.]+;', r'\g<1>0.5;', m.group(0)),
                  body_of(s, 'fvSolution'))
+    if fx['app'] == 'rhoCentralFoam':
+        alt = alt.replace('maxIter 5000;', 'maxIter 1;')
     return [refused_arm('select', 'U', {'fvSolution': s + 'select alt;\nalt\n{\n%s}\n' % alt}, {'fvSolution': s},
                         r"system/fvSolution has `select alt`: OpenFOAM then reads fvSolution from its `alt` "
                         r"sub-dictionary")]
