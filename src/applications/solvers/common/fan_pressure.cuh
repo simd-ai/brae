@@ -205,7 +205,9 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
             bool nonDimensional = false;
             try
             {
-                nonDimensional = ofSwitchToken(b->wordOr("nonDimensional", "false"), "nonDimensional");
+                const std::vector<std::string>* nd = b->find("nonDimensional");
+                nonDimensional = FoamDict::switchAt(b->wordOr("nonDimensional", "false"), "nonDimensional",
+                                                    nd && b->leafQuoted(nd));
             }
             catch (const std::exception& x)
             {
