@@ -868,6 +868,7 @@ inline FvOptionsData readFvOptions(
             if (disk.diskCells.empty()) continue;
             // monitor cells: POINTS -> findCell(upstreamPoint) (closest cell centre); cellSet/cellZone -> named zone.
             const std::string mm = co.wordOr("monitorMethod", "points");
+            bool pointNoCentres = false;   // a point given, and no cell centres to find its cell in (brae check)
             if (mm == "points")
             {
                 std::vector<scalar> up = co.scalarListOr("upstreamPoint", {});
@@ -876,6 +877,7 @@ inline FvOptionsData readFvOptions(
                     const FoamDict* mc = co.subDict("monitorCoeffs");
                     if (mc) up = mc->scalarListOr("points", {});
                 }
+                pointNoCentres = up.size() >= 3 && cellCentres.empty();
                 if (up.size() >= 3 && !cellCentres.empty())
                 {
                     const vector p{up[up.size()-3], up[up.size()-2], up[up.size()-1]};
@@ -895,7 +897,8 @@ inline FvOptionsData readFvOptions(
                 const auto it = zones.find(co.wordOr("cellSet", co.wordOr("cellZone", "")));
                 if (it != zones.end()) disk.monitorCells = it->second;
             }
-            if (disk.monitorCells.empty())
+            // with no centres to search (brae check) a given point is no refusal: the run always finds its nearest cell
+            if (disk.monitorCells.empty() && !pointNoCentres)
             {
                 fo.unsupported.push_back("source '" + s.first + "' (actuationDiskSource): brae found no monitor cell for "
                                          "monitorMethod " + mm + " (an upstreamPoint, or the named set or zone)");
