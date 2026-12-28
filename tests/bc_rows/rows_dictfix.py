@@ -19,7 +19,9 @@
                             stops with that message
   fvSchemes-select, fvSolution-select  `select alt;` at the top level, alt holding the file's entries and one more:
                             OpenFOAM reads alt in place of the top level (schemesLookup.C:105-112, solution.C:149-158).
-                            Refused by name, written after meshing
+                            Refused by name, written after meshing. selectAlt (rows_selstop): alt holding other
+                            settings (fvSchemes: div(phi,U) upwind; fvSolution: the equations relaxed by 0.5), written
+                            before meshing, refused by name
 
 The controls: BRAE_CONTROL_DICT_PATTERN_ORDER_COPIED=1 tries a replaced pattern at its place in every dictionary
 (replacedPattern goes red); BRAE_CONTROL_DICT_PATH_VALUE_RAW=1 substitutes a path value as written (pathValueScope);
@@ -31,6 +33,7 @@ rows.py reads TYPES here (unit_types).
 import fixtures
 import rows
 import rows_dictdup
+import rows_selstop
 
 
 def one(text, old, new):
@@ -110,14 +113,26 @@ def selected(text):
 SELECT = r"the top level's `select` names `alt`"
 
 
+def also_alt(arms, theirs):
+    """`arms` and rows_selstop's arm for the same `select`, its alt holding other settings, as `selectAlt`"""
+    for a in theirs:
+        a['name'] = 'selectAlt'
+    return arms + theirs
+
+
 def b_schemes_select(fx, base):
-    """fvSchemes' `select alt;` (schemesLookup.C:105-112): refused by name"""
-    return [rows_dictdup.late_refusal_arm('select', {'fvSchemes': selected(rows_dictdup.schemes(fx))}, SELECT)]
+    """fvSchemes' `select alt;` (schemesLookup.C:105-112): refused by name; and with alt's div(phi,U) upwind, refused
+    by name (rows_selstop)"""
+    return also_alt([rows_dictdup.late_refusal_arm('select', {'fvSchemes': selected(rows_dictdup.schemes(fx))}, SELECT)],
+                    rows_selstop.b_schemes_select(fx, base))
 
 
 def b_solution_select(fx, base):
-    """fvSolution's `select alt;` (solution.C:149-158): refused by name"""
-    return [rows_dictdup.late_refusal_arm('select', {'fvSolution': selected(fixtures.solution(fx, None))}, SELECT)]
+    """fvSolution's `select alt;` (solution.C:149-158): refused by name; and with alt's equations relaxed by 0.5,
+    refused by name (rows_selstop)"""
+    return also_alt([rows_dictdup.late_refusal_arm('select', {'fvSolution': selected(fixtures.solution(fx, None))},
+                                                   SELECT)],
+                    rows_selstop.b_solution_select(fx, base))
 
 
 ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'

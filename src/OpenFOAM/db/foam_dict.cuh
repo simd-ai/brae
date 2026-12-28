@@ -748,6 +748,19 @@ struct FoamDict
         }();
         return written || patterns ? switchOr(name, def) : def;
     }
+    // a bool entry as getOrDefault<bool> reads it, through Switch(token) (bool.C:53-57, Switch.C:223-242, :357-375): the
+    // same reading as switchOr's, whose words, labels and stops it takes; `who` names the owner in OpenFOAM's stop
+    bool boolOr(const std::string& name, bool def, const std::string& who) const
+    {
+        try
+        {
+            return switchOr(name, def);
+        }
+        catch (const std::runtime_error& e)
+        {
+            throw std::runtime_error(who + ": " + e.what());
+        }
+    }
     // An entry's tokens without the head OpenFOAM's List reader takes before the values: the compound tag
     // `List<T>` (ListIO.C:186-195) and the size label of `N ( ... )` (ListIO.C:196-203), which is a size and not a
     // value. A uniform list `N{v}` arrives as `N ( v ... v )` (TokenStream::uniformListAt), so without this the
@@ -6080,10 +6093,15 @@ inline void refuseSelectedDictionary(const std::string& text, const std::string&
         {
             const std::string what = i + 1 < t.size() && t[i + 1].text == "{" ? std::string("a block")
                                    : i + 1 < t.size() ? "`" + t[i + 1].text + "`" : std::string("nothing");
+            // the file's own name, as the solvers' start-up check names it (refuseSelectedDictionaries)
+            const std::string file = name.substr(name.find_last_of('/') == std::string::npos ? 0
+                                                                                              : name.find_last_of('/') + 1);
+            const std::string named = i + 1 < t.size() && t[i + 1].text != "{" ? t[i + 1].text : std::string();
             throw std::runtime_error("brae: " + name + ": the top level's `select` names " + what + ". OpenFOAM "
                                      "looks `select` up and reads the dictionary it names in place of the top level "
                                      "(schemesLookup.C:105-112, solution.C:149-158), and stops on anything else; brae "
-                                     "reads the top level. Refused.");
+                                     "reads the top level. Refused: system/" + file + " has `select " + named + "`: "
+                                     "OpenFOAM then reads " + file + " from its `" + named + "` sub-dictionary.");
         }
     }
 }

@@ -439,16 +439,16 @@ int main(int argc, char** argv)
             std::ifstream fa(caseDir + "/system/fvOptions"), fb(caseDir + "/constant/fvOptions");
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
-        // rotorDisk: readFvOptions reads it, and this driver never hands it to the solver (no setRotorDisk), where
-        // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:505-532). Refused rather than
-        // run without it. CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
-        if (fvo.rotor.active && !fvoptions_detail::rotorDefaults())
-        {
-            throw std::runtime_error("brae: fvOptions rotorDisk on rhoSimpleFoam: this driver does not apply the rotor's "
-                                     "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:505-532). "
-                                     "Refused.");
-        }
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // a developer executable no row gates: every window not covering the run, and the forms only the default drivers
+        // are gated on, refused with the rest
+        for (const std::string& w : fvOptionsNotGated(fvo, "rhoSimpleFoamSlice", true, tStart, controlDict.scalarOr("endTime", 1000)))
+            fvo.unsupported.push_back(w);
+        // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
+        if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
+        if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
         // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
         std::string fvoWindowState;
         if (!fvo.unsupported.empty())
@@ -457,7 +457,7 @@ int main(int argc, char** argv)
                               "dropped -> wrong physics):";
             for (const auto& u : fvo.unsupported) msg += "\n  - " + u;
             msg += "\nRemove/disable them, or use a supported form. Supported on the compressible solver: "
-                   "limitTemperature, explicitPorositySource[DarcyForchheimer|fixedCoeff], "
+                   "limitTemperature, explicitPorositySource[fixedCoeff], "
                    "vectorSemiImplicitSource, limitVelocity, velocityDampingConstraint; "
                    "selectionMode all|cellZone.";
             throw std::runtime_error(msg);

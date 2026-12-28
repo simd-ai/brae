@@ -218,8 +218,43 @@ inline void setExecutableFromControlDict(const std::string& path)
     }
 }
 
+// A top-level `select <name>` in fvSchemes or fvSolution: OpenFOAM then reads that sub-dictionary in place of the top
+// level (schemesLookup.C:105-112, solution.C:149-158); every brae reader reads the top level. Refused, for every solver.
+// CONTROL BRAE_CONTROL_SELECT_UNREAD=1 (refuseSelectedDictionary's): the top level read, as before
+inline void refuseSelectedDictionaries(const std::string& caseDir)
+{
+    if (dictControl("BRAE_CONTROL_SELECT_UNREAD", "fvSchemes' and fvSolution's `select` is not read"))
+    {
+        return;
+    }
+    for (const char* f : {"fvSchemes", "fvSolution"})
+    {
+        const std::string path = caseDir + "/system/" + f;
+        if (!std::filesystem::exists(path)) continue;
+        FoamDict d;
+        try { d = readDict(path); }
+        catch (const std::exception& e)
+        {
+            // the reader's own refusal of the top level's `select` (refuseSelectedDictionary) is this one, said now
+            if (std::string(e.what()).find("the top level's `select` names") != std::string::npos) throw;
+            continue;   // unreadable: the solver's own reader reports it
+        }
+        for (const auto& lv : d.leaves)
+        {
+            if (lv.first != "select") continue;
+            const std::string name = lv.second.empty() ? std::string() : lv.second.front();
+            throw std::runtime_error(
+                "system/" + std::string(f) + " has `select " + name + "`: OpenFOAM then reads " + f + " from its `" + name
+                + "` sub-dictionary in place of the top level (" + (std::string(f) == "fvSchemes"
+                ? "schemesLookup.C:105-112" : "solution.C:149-158") + "); brae reads the top level only. Refused rather "
+                "than run the top level's settings.");
+        }
+    }
+}
+
 inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& controlDict)
 {
+    refuseSelectedDictionaries(caseDir);
     SolverDecision out;
     const std::string application = controlDict.wordOr("application", "");
     setExecutableEnvironment(application);

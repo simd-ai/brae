@@ -70,6 +70,7 @@ struct FvOptionsData
     scalar              porAlphaT[9] = {0,0,0,0,0,0,0,0,0};
     scalar              porBetaT[9]  = {0,0,0,0,0,0,0,0,0};
     scalar              porRhoRef = 1.0;
+    std::string         porName;                    // its source's name
     // meanVelocityForce: a uniform body force adjusted each iter to drive the mean velocity to Ubar (channel flow).
     bool                mvfActive = false;
     vector              mvfUbar{0,0,0};
@@ -129,6 +130,7 @@ struct FvOptionsData
     bool                       adActive = false;
     std::vector<ActuationDisk> adDisks;
     RotorDiskParams     rotor;                      // rotorDiskSource (BEM); geometry built later from the mesh
+    std::string         rotorName;                  // its source's name
     int  count = 0;                      // number of options read (0 => no file / empty => all hooks no-op)
     // OF fv::cellSetOption's TIME WINDOW: a source is active only while
     //     timeStart <= t <= timeStart + duration
@@ -137,7 +139,7 @@ struct FvOptionsData
     // and the steady drivers switch each windowed source on and off by it (fvOptionsWindowOff); the transient
     // driver refuses a window that does not cover its run. fv::radiation is an fv::option, which reads no window
     // (fvOption.C:59-80), and is never listed. Recorded per source so the driver can decide.
-    struct TimeWindow { std::string name; scalar start = -1; scalar duration = 0; };
+    struct TimeWindow { std::string name; scalar start = -1; scalar duration = 0; std::string type; };
     std::vector<TimeWindow> windows;   // only sources that actually SET timeStart
     // Sources whose NAME brae recognizes but that it CANNOT apply here (unsupported selectionMode cellSet, a
     // parsed-but-unapplied scalarSemiImplicitSource, or an unknown type). Recorded instead of silently dropped;
@@ -148,6 +150,13 @@ struct FvOptionsData
     // takeRadiation): rhoSimpleFoam's driver runs the model of constant/radiationProperties on its energy. Every other
     // caller leaves them in `unsupported`, as before. They do not count in `count`: the model is not one of these sources
     std::vector<std::string> radiation;
+    // forms this reader runs as OpenFOAM does that only some drivers are gated on against OpenFOAM, each with the refusal
+    // a driver gated on none of them gives (fvOptionsNotGated): `semi`, a semi-implicit source's Function1 entry, cellSet,
+    // cellZones list or zone pattern (fvOptions-semiSelection, -function1Dicts, -cellZonesMatch: simpleFoam, pimpleFoam);
+    // `porosityPattern`, a porosity's zone matched as a pattern or group (fvOptions-typeZones: simpleFoam); `rotorProfiles`,
+    // a rotorDisk with more than one profile (fvOptions-rotorDiskProfiles: simpleFoam)
+    struct GatedForm { std::string form; std::string why; };
+    std::vector<GatedForm> gatedForms;
     bool empty() const { return count == 0; }
 };
 
@@ -710,7 +719,7 @@ inline Selection cellSetOptionCells(
     }
     else
     {
-        r.why = "selectionMode " + mode + ": brae selects cells by all, cellZone and cellSet";
+        r.why = "selects its cells by `selectionMode " + mode + "`; brae selects cells by all, cellZone and cellSet";
         return r;
     }
     if (r.why.empty() && r.cells.empty())
@@ -1233,6 +1242,105 @@ inline bool steadyWindowIgnored()
     return on;
 }
 
+// a selectionMode none of cellSetOption's seven names (cellSetOption.C:49-59): Enum::get stops OpenFOAM there
+// (cellSetOption.C:362, Enum.C:158-172), in these words. "" for one of the seven
+inline std::string modeUnknown(const std::string& name, const std::string& type, const std::string& mode)
+{
+    for (const char* m : {"all", "geometric", "points", "movingPoints", "cellSet", "cellZone", "cellType"})
+        if (mode == m) return "";
+    return "source '" + name + "' (" + type + "): Lookup:selectionMode enumeration " + mode + " is not in enumeration: "
+           "(all geometric points movingPoints cellSet cellZone cellType); OpenFOAM stops there (cellSetOption.C:362, "
+           "Enum.C:158-172)";
+}
+
+inline std::string modeNotTaken(const std::string& name, const std::string& type, const std::string& mode,
+                                const std::string& taken)
+{
+    const std::string unknown = modeUnknown(name, type, mode);
+    if (!unknown.empty()) return unknown;
+    return "source '" + name + "' (" + type + ") selects its cells by `selectionMode " + mode + "`; brae applies it on "
+           + taken + " only";
+}
+
+inline std::string zonesListed(const std::string& name, const std::string& type)
+{
+    return "source '" + name + "' (" + type + ") names its zones in a `cellZones` list, which OpenFOAM reads before "
+           "`cellZone` and matches as patterns and groups (cellSetOption.C:115-126, :282-297); brae reads one `cellZone`";
+}
+
+inline std::string zoneNotExact(const std::string& name, const std::string& type, const std::string& zone)
+{
+    return "source '" + name + "' (" + type + "): No matching cellZones: (" + zone + "): the mesh has no zone of that "
+           "name, and brae matches zone names exactly; OpenFOAM matches them as names, patterns and zone groups, and "
+           "stops when they match none (cellSetOption.C:282-297)";
+}
+
+// the selection of a source other than the semi-implicit ones, which cellSetOptionCells resolves as cellSetOption does,
+// held to what this type is gated on against OpenFOAM: one `cellZone` by its exact name (`patterns`: as a pattern or
+// group too), `all` and a `cellSet` where this type takes them. The refusal, or "" (a missing or unknown selectionMode is
+// selectionModeStop's). CONTROL BRAE_CONTROL_FVOPTIONS_SELECTION_PER_TYPE=1 restores the selection as before
+inline std::string selectionNotGated(const std::string& name, const std::string& type, const FoamDict& co,
+                                     const FoamDict& od, const std::map<std::string, std::vector<label>>& zones,
+                                     bool all, bool cellSet, bool patterns)
+{
+    if (selectionPerType())
+    {
+        return std::string();
+    }
+    const std::string sm = co.wordOr("selectionMode", od.wordOr("selectionMode", ""));
+    if (sm == "cellZone")
+    {
+        if (!co.wordListOr("cellZones", od.wordListOr("cellZones", {})).empty())
+        {
+            return zonesListed(name, type);
+        }
+        const std::string zn = co.wordOr("cellZone", od.wordOr("cellZone", ""));
+        if (!patterns && !zn.empty() && zones.find(zn) == zones.end())
+        {
+            return zoneNotExact(name, type, zn);
+        }
+        return std::string();
+    }
+    if ((sm == "all" && !all) || (sm == "cellSet" && !cellSet))
+    {
+        const std::string taken = std::string(all ? "`all` and " : "") + "a `cellZone`" + (cellSet ? " and a `cellSet`" : "");
+        return modeNotTaken(name, type, sm, taken);
+    }
+    return std::string();
+}
+
+// what of a semi-implicit source only simpleFoam's and pimpleFoam's rows gate (FvOptionsData::gatedForms): its U entry as
+// a dictionary of Function1s (SemiImplicitSource.C:91-166), its cells a cellSet, a cellZones list or a zone matched as a
+// pattern or group (cellSetOption.C:109-126, :269-300). The refusal, or ""
+inline std::string semiNotGated(const std::string& name, const std::string& type, const FoamDict& co, const FoamDict& od,
+                                const FoamDict* inj, const std::map<std::string, std::vector<label>>& zones)
+{
+    static const std::string where = " on this driver (the simpleFoam and pimpleFoam drivers take it as OpenFOAM does)";
+    if (inj && inj->subDict("U"))
+    {
+        return "source '" + name + "' (" + type + ") writes its entry for U as a dictionary (explicit and implicit "
+               "Function1s, SemiImplicitSource.C:91-166); brae reads the `U (Su Sp)` tuple form only" + where;
+    }
+    const std::string sm = co.wordOr("selectionMode", od.wordOr("selectionMode", ""));
+    if (sm == "cellSet")
+    {
+        return modeNotTaken(name, type, sm, "`all` and a `cellZone`") + where;
+    }
+    if (sm == "cellZone")
+    {
+        if (!co.wordListOr("cellZones", od.wordListOr("cellZones", {})).empty())
+        {
+            return zonesListed(name, type) + where;
+        }
+        const std::string zn = co.wordOr("cellZone", od.wordOr("cellZone", ""));
+        if (zones.find(zn) == zones.end())
+        {
+            return zoneNotExact(name, type, zn) + where;
+        }
+    }
+    return std::string();
+}
+
 } // namespace fvoptions_detail
 
 // cellSetOption::inTimeLimits (cellSetOptionI.H:43-52), which isActive asks each time a source is requested
@@ -1305,6 +1413,15 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
+        {   // a selectionMode cellSetOption has no name for stops OpenFOAM in Enum::get (cellSetOption.C:362)
+            const std::string sm = co.wordOr("selectionMode", "");
+            const std::string unknown = sm.empty() ? "" : fvoptions_detail::modeUnknown(s.first, type, sm);
+            if (!unknown.empty())
+            {
+                pf.unsupported.push_back(unknown);
+                continue;
+            }
+        }
         if (type == "vectorSemiImplicitSource")
         {
             const fvoptions_detail::SourceRatesDict r = fvoptions_detail::sourceRatesDict(co, opt);
@@ -1316,13 +1433,101 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             }
         }
         const FoamDict& wd = fvoptions_detail::windowDict(opt, type);
+        // timeStart with no duration stops OpenFOAM (cellSetOption.C:438-440), before any window is held to the run
+        if (type != "radiation" && wd.found("timeStart") && !wd.found("duration")
+            && !fvoptions_detail::requiredKeysDefaulted())
+        {
+            pf.unsupported.push_back("source '" + s.first + "' (" + type + ") gives timeStart without duration: Entry "
+                                     "'duration' not found in dictionary; OpenFOAM reads it with no default "
+                                     "(cellSetOption.C:438-440) and stops");
+            continue;
+        }
         const scalar ts = wd.scalarOr("timeStart", -1e300);
         if (type != "radiation" && ts > -1e299 && ts >= scalar(0))
-            pf.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
+            pf.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0), type});
     }
     return pf;
 }
 
+
+// a windowed source acts only inside its window, steady iterations included (cellSetOptionI.H:43-52). A steady driver switches
+// the source types in `run` by their windows (fvOptionsWindowOff); a window of any other type not covering [startTime,
+// endTime] is refused, pimpleFoam's rule (gpuPimpleFoam.cu:197)
+inline std::vector<std::string> steadyWindowsNotCovering(const FvOptionsData& fo, scalar startTime, scalar endTime,
+                                                         const std::set<std::string>& run = {})
+{
+    std::vector<std::string> out;
+    for (const auto& w : fo.windows)
+        if (!run.count(w.type) && (w.start > startTime || w.start + w.duration < endTime))
+            out.push_back("source '" + w.name + "' acts only for t in [" + std::to_string(w.start) + ", "
+                          + std::to_string(w.start + w.duration) + "] (timeStart, duration; cellSetOptionI.H:43-52), the "
+                          "steady iterations included, which does not cover this run [" + std::to_string(startTime) + ", "
+                          + std::to_string(endTime) + "]; this driver applies it on every iteration");
+    return out;
+}
+
+inline void refuseSteadyTimeWindows(const FvOptionsData& fo, const std::string& solver, scalar startTime, scalar endTime,
+                                    const std::set<std::string>& run = {})
+{
+    const std::vector<std::string> why = steadyWindowsNotCovering(fo, startTime, endTime, run);
+    if (why.empty()) return;
+    std::string msg = "brae: " + solver + ": fvOptions this steady driver cannot apply:";
+    for (const auto& w : why) msg += "\n  - " + w;
+    throw std::runtime_error(msg);
+}
+
+// a rotorDisk read on a driver that hands none to its solver (setRotorDisk is gpuSimpleFoam's and gpuPimpleFoam's);
+// OpenFOAM adds it to UEqn, rho-weighted on a compressible solver (rotorDiskSource::addSup, rotorDiskSource.C:505-532). The
+// refusal, or "". CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
+inline std::string rotorDiskNotApplied(const FvOptionsData& fo, const std::string& driver)
+{
+    if (!fo.rotor.active || fvoptions_detail::rotorDefaults()) return "";
+    return "source '" + fo.rotorName + "' (rotorDisk): " + driver + " does not apply a rotorDisk (only the simpleFoam and "
+           "pimpleFoam drivers hand one to their solver). fvOptions rotorDisk on " + driver + ": this driver does not "
+           "apply the rotor's force, which OpenFOAM adds to the momentum equation (rotorDiskSource.C:505-532)";
+}
+
+// the steady drivers' source types switched by their time windows, each gated against OpenFOAM on that driver
+// (fvOptions-steadyWindow, -diskWindow, -mvfWindow)
+inline std::set<std::string> fvOptionsWindowsRun(const std::string& driver)
+{
+    if (driver == "simpleFoam") return {"vectorSemiImplicitSource", "actuationDiskSource", "meanVelocityForce"};
+    if (driver == "simpleFoamV2") return {"actuationDiskSource"};
+    if (driver == "rhoSimpleFoam") return {"vectorSemiImplicitSource"};
+    return {};
+}
+
+// what a driver refuses of the forms readFvOptions read for it: those its rows have not gated against OpenFOAM
+// (FvOptionsData::gatedForms), and on a steady driver the time windows of the types it does not switch
+// (fvOptionsWindowsRun). `driver`: simpleFoam, simpleFoamV2, pimpleFoam, rhoSimpleFoam, or a developer executable's name
+inline std::vector<std::string> fvOptionsNotGated(const FvOptionsData& fo, const std::string& driver, bool steady,
+                                                  scalar startTime, scalar endTime)
+{
+    std::vector<std::string> out;
+    for (const FvOptionsData::GatedForm& g : fo.gatedForms)
+    {
+        const bool gated = g.form == "semi" ? (driver == "simpleFoam" || driver == "pimpleFoam")
+                         : g.form == "porosityPattern" || g.form == "rotorProfiles" ? driver == "simpleFoam" : false;
+        if (!gated) out.push_back(g.why);
+    }
+    if (steady)
+    {
+        for (const std::string& w : steadyWindowsNotCovering(fo, startTime, endTime, fvOptionsWindowsRun(driver)))
+            out.push_back(w);
+    }
+    return out;
+}
+
+// a DarcyForchheimer porosity on a driver whose momentum equation is in force units: OpenFOAM builds
+// Cd = mu*D + (rho*|U|)*F from the per-cell laminar mu and density (DarcyForchheimer.C:195-209,
+// DarcyForchheimerTemplates.C:52-53), and the device kernel takes the kinematic nu and rho 1. The refusal, or ""
+inline std::string darcyForchheimerNotApplied(const FvOptionsData& fo, const std::string& driver)
+{
+    if (!fo.porActive || fo.porFixed) return "";
+    return "source '" + fo.porName + "' (explicitPorositySource, DarcyForchheimer): OpenFOAM builds Cd = mu*D + rho*|U|*F "
+           "from the per-cell laminar viscosity and density (DarcyForchheimerTemplates.C:52-53); " + driver + "'s device "
+           "kernel takes the kinematic viscosity and density 1. BRAE_RHOSIMPLEFOAM_MIRROR=1 applies it as OpenFOAM does";
+}
 
 inline FvOptionsData readFvOptions(
     const std::string& caseDir,
@@ -1394,7 +1599,7 @@ inline FvOptionsData readFvOptions(
             }
             const scalar ts = wd.scalarOr("timeStart", -1e300);
             if (type != "radiation" && ts > -1e299 && ts >= scalar(0))
-                fo.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
+                fo.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0), type});
         }
         if (off && off->count(s.first) && type != "radiation")
         {
@@ -1528,6 +1733,13 @@ inline FvOptionsData readFvOptions(
         }
         if (isFixS)   // scalarFixedValueConstraint
         {
+            // the selection this type is gated on against OpenFOAM (selectionNotGated)
+            if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, true, false, false);
+                !gate.empty())
+            {
+                fo.unsupported.push_back(gate);
+                continue;
+            }
             const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
                                                                                        polyMeshDir, written);
             if (!sel.why.empty())
@@ -1594,6 +1806,13 @@ inline FvOptionsData readFvOptions(
                 fo.unsupported.push_back("fixedTemperatureConstraint '" + s.first + "': needs a positive `temperature`");
                 continue;
             }
+            // the selection this type is gated on against OpenFOAM (selectionNotGated)
+            if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, true, false, false);
+                !gate.empty())
+            {
+                fo.unsupported.push_back(gate);
+                continue;
+            }
             const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
                                                                                        polyMeshDir, written);
             if (!sel.why.empty())
@@ -1634,6 +1853,13 @@ inline FvOptionsData readFvOptions(
                 fo.unsupported.push_back("limitTemperature '" + s.first + "': needs max > min");
                 continue;
             }
+            // the selection this type is gated on against OpenFOAM (selectionNotGated)
+            if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, true, false, false);
+                !gate.empty())
+            {
+                fo.unsupported.push_back(gate);
+                continue;
+            }
             const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
                                                                                        polyMeshDir, written);
             if (!sel.why.empty())
@@ -1668,6 +1894,13 @@ inline FvOptionsData readFvOptions(
             {
                 fo.unsupported.push_back("source '" + s.first + "' (limitVelocity): max " + std::to_string(fo.limUMax)
                                          + ", which OpenFOAM applies as a limit of every speed to it; brae runs max > 0");
+                continue;
+            }
+            // the selection this type is gated on against OpenFOAM (selectionNotGated)
+            if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, true, false, false);
+                !gate.empty())
+            {
+                fo.unsupported.push_back(gate);
                 continue;
             }
             const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
@@ -1783,6 +2016,13 @@ inline FvOptionsData readFvOptions(
             disk.a = 1.0 - Cp/Ct;                                        // induction (sink cancels: OF scales
                                                                          // BOTH Cp and Ct by sink_)
             {
+                // the selection this type is gated on against OpenFOAM (selectionNotGated)
+                if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, false, true, false);
+                    !gate.empty())
+                {
+                    fo.unsupported.push_back(gate);
+                    continue;
+                }
                 const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
                                                                                            polyMeshDir, written);
                 if (!sel.why.empty())
@@ -1811,6 +2051,7 @@ inline FvOptionsData readFvOptions(
             }
             // monitor cells: POINTS -> findCell(upstreamPoint) (closest cell centre); cellSet/cellZone -> named zone.
             const std::string mm = co.wordOr("monitorMethod", "points");
+            bool pointNoCentres = false;   // a point given, and no cell centres to find its cell in (brae check)
             if (mm == "points")
             {
                 std::vector<scalar> up = co.scalarListOr("upstreamPoint", {});
@@ -1819,6 +2060,7 @@ inline FvOptionsData readFvOptions(
                     const FoamDict* mc = co.subDict("monitorCoeffs");
                     if (mc) up = mc->scalarListOr("points", {});
                 }
+                pointNoCentres = up.size() >= 3 && cellCentres.empty();
                 if (up.size() >= 3 && !cellCentres.empty())
                 {
                     const vector p{up[up.size()-3], up[up.size()-2], up[up.size()-1]};
@@ -1855,7 +2097,13 @@ inline FvOptionsData readFvOptions(
                 }
                 disk.monitorCells = it->second;
             }
-            if (disk.monitorCells.empty()) continue;
+            // with no centres to search (brae check) a given point is no refusal: the run always finds its nearest cell
+            if (disk.monitorCells.empty() && !pointNoCentres)
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (actuationDiskSource): brae found no monitor cell for "
+                                         "monitorMethod " + mm + " (an upstreamPoint, or the named set or zone)");
+                continue;
+            }
             fo.adDisks.push_back(std::move(disk));   // every turbine, not just the first
             fo.adActive = true;
             ++fo.count;
@@ -1881,6 +2129,14 @@ inline FvOptionsData readFvOptions(
                     continue;
                 }
                 rp = read;
+                const std::size_t nProfiles = read.profStart.empty() ? 1 : read.profStart.size() - 1;
+                if (nProfiles > 1)
+                {
+                    fo.gatedForms.push_back({"rotorProfiles", "source '" + s.first + "' (" + type + ") has "
+                                             + std::to_string(nProfiles) + " profiles; OpenFOAM maps each blade section "
+                                             "to the profile it names (profileModelList.C:72-114), which brae applies on "
+                                             "the default simpleFoam driver only"});
+                }
             }
             else
             {
@@ -1939,6 +2195,13 @@ inline FvOptionsData readFvOptions(
                 }
             }
             {
+                // the selection this type is gated on against OpenFOAM (selectionNotGated)
+                if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, false, true, false);
+                    !gate.empty())
+                {
+                    fo.unsupported.push_back(gate);
+                    continue;
+                }
                 const fvoptions_detail::Selection sel = fvoptions_detail::cellSetOptionCells(co, opt, zones, sets,
                                                                                            polyMeshDir, written);
                 if (!sel.why.empty())
@@ -1957,12 +2220,28 @@ inline FvOptionsData readFvOptions(
             // its stop, read above (CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: dropped without a word, as before)
             if (rp.cells.empty() || rp.bladeR.empty() || rp.pAlpha.empty()) continue;
             rp.active = true;
+            if (fo.rotorName.empty()) fo.rotorName = s.first;
             ++fo.count;
             continue;
         }
 
         if (isPor)   // explicitPorositySource (DarcyForchheimer)
         {
+            // the selection this type is gated on against OpenFOAM (selectionNotGated): `all` or one `cellZone`, which the
+            // porosity's zone then matches as a pattern or group (porosityModel.C:94-120), on simpleFoam's rows alone
+            if (const std::string gate = fvoptions_detail::selectionNotGated(s.first, type, co, od, zones, true, false, true);
+                !gate.empty())
+            {
+                fo.unsupported.push_back(gate);
+                continue;
+            }
+            {
+                const std::string zn = co.wordOr("cellZone", od.wordOr("cellZone", ""));
+                if (!zn.empty() && zones.find(zn) == zones.end() && !fvoptions_detail::selectionPerType())
+                {
+                    fo.gatedForms.push_back({"porosityPattern", fvoptions_detail::zoneNotExact(s.first, type, zn)});
+                }
+            }
             const std::string pm = co.wordOr("type", "");
             if (pm != "DarcyForchheimer" && pm != "fixedCoeff")   // powerLaw would silently apply ZERO resistance
             {
@@ -2041,6 +2320,7 @@ inline FvOptionsData readFvOptions(
                 if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
                 fo.porActive = true;
                 fo.porFixed  = true;
+                fo.porName   = s.first;
                 ++fo.count;
                 continue;
             }
@@ -2056,6 +2336,7 @@ inline FvOptionsData readFvOptions(
             fo.porCells = porCells;
             if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
             fo.porActive = true;
+            fo.porName   = s.first;
             ++fo.count;
             continue;
         }
@@ -2134,6 +2415,13 @@ inline FvOptionsData readFvOptions(
                 cells[c] = c;
         }
         }
+        // what of this source only simpleFoam's and pimpleFoam's rows gate against OpenFOAM (fvOptionsNotGated)
+        if (isVec)
+        {
+            const std::string g = fvoptions_detail::semiNotGated(s.first, type, co, od,
+                                                                 fvoptions_detail::sourceRatesDict(co, opt).d, zones);
+            if (!g.empty()) fo.gatedForms.push_back({"semi", g});
+        }
         if (cells.empty()) continue;
 
         // volumeMode has no default, a word of coeffs_ found literally (SemiImplicitSource.C:534, Enum.C:156-175)
@@ -2200,6 +2488,13 @@ inline FvOptionsData readFvOptions(
             else
             {
                 const std::vector<scalar> n = fvoptions_detail::suSpNumbers(*inj, "U");
+                // the tuple `U ((Sx Sy Sz) Sp)` is four numbers; another count is a form brae does not read
+                if (!n.empty() && n.size() != 4)
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (" + type + ") gives " + std::to_string(n.size())
+                                             + " numbers for U; brae reads the `U ((Sx Sy Sz) Sp)` tuple form only");
+                    continue;
+                }
                 Su = vector{n.size() > 0 ? n[0] : 0.0, n.size() > 1 ? n[1] : 0.0, n.size() > 2 ? n[2] : 0.0};
                 Sp = n.size() > 3 ? n[3] : 0.0;
             }

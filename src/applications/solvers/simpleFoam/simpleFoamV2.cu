@@ -547,6 +547,83 @@ void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::s
 } // namespace
 
 
+namespace {   // reopened
+
+// What this driver's text reads of fvSchemes cannot tell apart: a sub-dictionary in a block schemesLookup populates
+// (schemesLookupDetail.C:92-122), which OpenFOAM stops on where a term looks it up ("Attempt to return stream of primitives
+// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89), and a named laplacianSchemes
+// entry, which a laplacian looks up ahead of `default` (:76-89) and this driver never does. The blockers, by name
+std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
+{
+    std::vector<std::string> out;
+    std::string text;
+    try { text = readFvSchemesText(caseDir); } catch (...) { return out; }
+    static const std::set<std::string> populated = {"ddtSchemes", "d2dt2Schemes", "interpolationSchemes", "divSchemes",
+                                                    "gradSchemes", "lnGradSchemes", "snGradSchemes", "laplacianSchemes",
+                                                    "fluxRequired"};
+    auto trimmed = [](const std::string& b)
+    {
+        std::size_t a = 0, e = b.size();
+        while (a < e && std::isspace(static_cast<unsigned char>(b[a]))) ++a;
+        while (e > a && std::isspace(static_cast<unsigned char>(b[e - 1]))) --e;
+        return b.substr(a, e - a);
+    };
+    std::vector<std::string> stack;
+    std::string buf;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/')
+        {
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*')
+        {
+            const std::size_t e = text.find("*/", i + 2);
+            i = (e == std::string::npos) ? text.size() : e + 1;
+            continue;
+        }
+        if (c == '{')
+        {
+            const std::string key = trimmed(buf);
+            if (stack.size() == 1 && populated.count(stack.front()))
+            {
+                out.push_back("fvSchemes " + stack.front() + " `" + key + " { ... }` is a sub-dictionary. OpenFOAM stops "
+                              "on one a term looks up (Attempt to return stream of primitives from a dictionary entry, "
+                              "dictionaryEntry.C:70-79) and ignores one no term names (schemesLookupDetail.C:76-89); this "
+                              "driver reads fvSchemes as text and tells neither. Refused.");
+            }
+            stack.push_back(key);
+            buf.clear();
+        }
+        else if (c == '}')
+        {
+            if (!stack.empty()) stack.pop_back();
+            buf.clear();
+        }
+        else if (c == ';')
+        {
+            const std::string st = trimmed(buf);
+            const std::string key = st.substr(0, st.find_first_of(" \t\r\n"));
+            if (stack.size() == 1 && stack.front() == "laplacianSchemes" && !key.empty() && key != "default")
+            {
+                out.push_back("laplacianSchemes names `" + key + "`, which a laplacian looks up ahead of `default` "
+                              "(schemesLookupDetail.C:76-89); this driver runs every laplacian on `default`. Refused "
+                              "rather than run a named scheme under another's.");
+            }
+            buf.clear();
+        }
+        else
+        {
+            buf += c;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
 {
     EnvelopeReport r;
@@ -612,7 +689,22 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         if (meshOk)
         {
             const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, mo);
-            const std::string bad = ol.firstUnsupported();
+            // a constraint is read as an implemented option and then taken below for a porosity with no resistance
+            for (const cpu::fvOptions::Option& o : ol.options)
+            {
+                if (o.active && o.unsupported.empty() && o.constraint != cpu::fvOptions::Option::Constraint::none)
+                    r.blockers.push_back("fvOptions declares `" + o.name + "` (" + o.type + "), a constraint the rebuilt "
+                                         "path does not apply (fvOptions.constrain is not ported). Refused rather than "
+                                         "run without it.");
+                // the porosity upload below takes DarcyForchheimer's d and f only
+                if (o.active && o.unsupported.empty() && o.fixedCoeff)
+                    r.blockers.push_back("fvOptions declares `" + o.name + "` (explicitPorositySource, fixedCoeff): "
+                                         "OpenFOAM adds Cd = rho*(alpha + beta*|U|) to UEqn (fixedCoeff.C:68-72); the "
+                                         "rebuilt path applies DarcyForchheimer only. Refused rather than run without "
+                                         "it; the default simpleFoam driver applies it.");
+            }
+            // the disks are this path's: built from readFvOptions and the mesh, below
+            const std::string bad = ol.firstUnsupported({"rotorDisk", "rotorDiskSource", "actuationDiskSource"});
             if (!bad.empty())
                 r.blockers.push_back("fvOptions declares `" + bad + "`, which the rebuilt path does not "
                                      "implement. Ported: explicitPorositySource/DarcyForchheimer, "
@@ -653,6 +745,7 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         // pitzDaily: the existing solver's Ux residual fell 1 -> 0.022 over 20 iterations while the
         // rebuilt path plateaued at ~0.5. The term vanishes at convergence, so a converged comparison
         // cannot see it -- which is precisely why the guard has to.
+        for (const std::string& b : v2SchemeEntriesRefused(caseDir)) r.blockers.push_back(b);
         const LaplacianScheme lap = laplacianScheme(caseDir);
         if (!lap.mixed.empty())
             r.blockers.push_back("laplacianSchemes: " + lap.mixed + ". This driver runs every laplacian with one "
@@ -2675,10 +2768,13 @@ int runSimpleFoamV2(const std::string& caseDir)
                 std::ifstream b(caseDir + "/constant/polyMesh/cellZones.gz");
                 if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
             }
-            const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C(), false, off);
+            FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C(), false, off);
             if (!off)
             {
                 fvoWindows = fvo.windows;
+                // the fvOptions forms this driver is not gated on against OpenFOAM, and the time windows it does not switch
+                for (const std::string& w : fvOptionsNotGated(fvo, "simpleFoamV2", true, startTimeVal, endTimeVal))
+                    fvo.unsupported.push_back(w);
             }
             // A source brae recognises by name but cannot apply here would otherwise run as if it were not
             // in the case at all -- a turbine site with no turbines converges perfectly well.

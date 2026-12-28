@@ -17,6 +17,7 @@
 // over to it whenever a case's controlDict says `application pimpleFoam` (solvers/common/solver_dispatch.cuh).
 #include "primitive_mesh.cuh"
 #include "../common/start_time.cuh"   // OF Time::setControls() startFrom, shared
+#include "../common/solver_dispatch.cuh"   // refuseSelectedDictionaries: run directly, this binary refuses what `brae` does
 #include "../common/read_surface_field.cuh"   // readSurfaceField / readPhiIfPresent (OF READ_IF_PRESENT)
 #include "moving_mesh_write_cpp.cuh"
 #include "fv_geometry.cuh"
@@ -118,6 +119,7 @@ try
         else if (a[0] != '-')                  caseDir = a;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+    refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
 
     // ---- case dictionaries ----
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
@@ -956,6 +958,9 @@ try
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // the fvOptions forms this driver is not gated on against OpenFOAM (its windows are refused below)
+        for (const std::string& w : fvOptionsNotGated(fvo, "pimpleFoam", false, startTime, endTime))
+            fvo.unsupported.push_back(w);
         // meanVelocityForce's constructor reads its gradient from the start's uniform/<name>Properties when the file exists
         // (meanVelocityForce.C:104-117), and correct() writes it there at every write time (:49-73, 186). brae read none and
         // started from 0: on LES/periodicHill/transient, restarted from steadyState's 1500 (gradient 65.5961), the first

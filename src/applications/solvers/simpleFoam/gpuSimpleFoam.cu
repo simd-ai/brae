@@ -1032,6 +1032,10 @@ int main(int argc, char** argv)
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // the fvOptions forms this driver is not gated on against OpenFOAM, and the time windows it does not switch
+        for (const std::string& w : fvOptionsNotGated(fvo, "simpleFoam", true, startTimeValue,
+                                                      controlDict.scalarOr("endTime", 1000)))
+            fvo.unsupported.push_back(w);
         // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
         std::string fvoWindowState;
         // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
