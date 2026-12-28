@@ -19,6 +19,7 @@ batch holds one of its `locks` (ctest's RESOURCE_LOCK, and a fixed scratch path 
 import argparse
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -160,6 +161,7 @@ def claim(d, slot):
     return None
 
 
+PART_BYTES = 16 << 20       # as the coordinator's: the relay holds a whole file in memory
 REFS_MODES = ('off', 'generate', 'replay', 'strict')
 
 
@@ -233,6 +235,29 @@ def run_batch(a, slot_dir, bid, spec):
     return res
 
 
+def send_records(a, bid, n_tests):
+    """In generate mode: what the batch's runs recorded in REFS/staging, packed (tools/of_refs pack_staging) into
+    done/<batch>.d/refs.a<k>.tar parts, which go back with the batch's logs. Returns (parts, records), or an error."""
+    sys.path.insert(0, os.path.join(a.src_root, 'tools', 'of_refs'))
+    import ofrefs
+    out = os.path.join(a.dir, 'done', bid + '.d')
+    logs = [os.path.join(out, 't%03d.refs.jsonl' % k) for k in range(n_tests)]
+    buf = io.BytesIO()
+    try:
+        rc, n = ofrefs.pack_staging(os.path.join(a.refs, 'staging'), logs, buf)
+    except Exception as e:      # noqa: BLE001 - reported with the batch, its verdicts stand
+        return 'pack failed: %s' % e
+    if rc != 0:
+        return 'pack failed: exit %s' % rc
+    data, k = buf.getvalue(), 0
+    for k0 in range(0, len(data) if n else 0, PART_BYTES):
+        with open(os.path.join(out, '.refs.tmp'), 'wb') as f:
+            f.write(data[k0:k0 + PART_BYTES])
+        os.rename(os.path.join(out, '.refs.tmp'), os.path.join(out, 'refs.a%03d.tar' % k))
+        k += 1
+    return k, n
+
+
 def slot_loop(a, k, machine):
     slot_dir = os.path.join(a.dir, 'slots', str(k))
     mirror_testfiles(a.build, slot_dir)
@@ -262,6 +287,12 @@ def slot_loop(a, k, machine):
                 machine.release(held)
             doc = {'id': bid, 'worker': a.name, 'slot': k, 'tests': tests, 'claimed': round(t0, 3),
                    'waited': round(t1 - t0, 3), 'wall': round(time.time() - t1, 3)}
+            if spec.get('refs') == 'generate' and spec.get('collect'):
+                got = send_records(a, bid, len(spec['tests']))
+                if isinstance(got, tuple):
+                    doc['refs_parts'], doc['refs_records'] = got
+                else:
+                    doc['refs_error'] = got
         tmp = os.path.join(a.dir, 'done', '.%s.json' % bid)
         with open(tmp, 'w') as f:
             json.dump(doc, f)

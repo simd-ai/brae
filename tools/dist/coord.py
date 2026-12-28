@@ -32,12 +32,15 @@ import os
 import re
 import shutil
 import statistics
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'of_refs'))
 import ofrefs  # noqa: E402
+
+OFREFS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'of_refs', 'ofrefs.py')
 
 DEFAULT_S = 60.0
 SOLO_S = 30.0               # a test this long is a batch of its own
@@ -125,7 +128,7 @@ class Coordinator:
         self.batches = {}
         self.next_batch = 0
         # --refs-store/--refs-manifest/--refs-index KIND=...: the trusted records shipped to that kind's machines
-        self.refs, self.refs_failed, self.refs_bytes, self.batch_rels = {}, [], 0, {}
+        self.refs, self.refs_failed, self.refs_bytes, self.batch_rels, self.refs_collected = {}, [], 0, {}, 0
         for opt in ('refs_store', 'refs_manifest', 'refs_index'):
             for spec in getattr(a, opt) or []:
                 kind, path = spec.split('=', 1)
@@ -289,6 +292,8 @@ class Coordinator:
         spec = {k: b[k] for k in ('id', 'tests', 'units', 'exclusive', 'locks')}
         if self.a.refs:
             spec['refs'] = self.a.refs
+            if self.a.refs == 'generate' and self.a.refs_collect:
+                spec['collect'] = True
             parts = self.ship_refs(m, bid, batch)
             if parts:
                 spec['refs_parts'] = parts
@@ -385,6 +390,8 @@ class Coordinator:
         for n, r in doc['tests'].items():
             if n not in b['tests']:
                 self.unexpected.append({'machine': m.name, 'batch': bid, 'test': n})
+        if self.a.refs_collect and self.a.refs == 'generate':
+            self.collect_refs(m, bid, doc)
         for n in b['tests']:
             t = self.tests[n]
             r = doc['tests'].get(n) or {'status': 'missing'}
@@ -461,6 +468,43 @@ class Coordinator:
         self.refs_bytes += len(data)
         self.log('refs_shipped', batch=bid, machine=m.name, records=len(rels), bytes=len(data), parts=n)
         return n
+
+    def collect_refs(self, m, bid, doc):
+        """A generate batch's records, sent back as done/<batch>.d/refs.a<k>.tar parts: joined and unpacked into
+        REFS_COLLECT/<kind> (tools/of_refs unpack: every path, line and record checked). They are not published: that
+        is ofrefs.py publish into the trusted store, a separate step. A batch whose records do not come or do not
+        check keeps its verdicts and is named in the summary."""
+        why = doc.get('refs_error')
+        n = doc.get('refs_parts')
+        if why is None and not isinstance(n, int):
+            why = 'the worker sent no records (no collect support?)'
+        if why is None and n:
+            d = os.path.join(m.dir, 'done', bid + '.d')
+            parts = [os.path.join(d, 'refs.a%03d.tar' % k) for k in range(n)]
+            dst = os.path.join(self.a.refs_collect, m.kind)
+            os.makedirs(dst, exist_ok=True)
+            if not all(os.path.exists(p) for p in parts):
+                why = 'parts missing'
+            else:
+                tar = os.path.join(dst, '.%s-%s.tar' % (m.name, bid))
+                with open(tar, 'wb') as out:
+                    for p in parts:
+                        with open(p, 'rb') as f:
+                            shutil.copyfileobj(f, out)
+                rc = subprocess.run([sys.executable, OFREFS, 'unpack', os.path.join(dst, 'store'),
+                                     os.path.join(dst, 'collected.txt'), tar], capture_output=True, text=True)
+                os.unlink(tar)
+                if rc.returncode != 0:
+                    why = 'unpack: ' + (rc.stderr.strip().splitlines() or ['exit %d' % rc.returncode])[-1]
+                else:
+                    self.refs_collected += doc.get('refs_records') or 0
+                    self.refs_bytes += sum(os.path.getsize(p) for p in parts)
+                    for p in parts:
+                        os.unlink(p)
+        if why:
+            self.refs_failed.append({'batch': bid, 'machine': m.name, 'tests': list(doc.get('tests') or []),
+                                     'why': why})
+            self.log('refs_collect_failed', batch=bid, machine=m.name, why=why)
 
     def add_machine(self, name, d, kind):
         os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
@@ -539,7 +583,8 @@ class Coordinator:
                'duplicates': self.duplicates, 'unexpected': self.unexpected, 'late': self.late,
                'unconfirmed_skips': unconfirmed, 'machines': machines, 'batches': self.batches, 'tests': tests,
                'events': self.events, 't0': self.t0,
-               'refs': {'mode': a.refs or 'off', 'shipped_bytes': self.refs_bytes, 'pack_failed': self.refs_failed}}
+               'refs': {'mode': a.refs or 'off', 'bytes': self.refs_bytes, 'collected': self.refs_collected,
+                        'failed': self.refs_failed}}
         write_json(os.path.join(a.out, 'summary.json'), doc)
         self.junit(tests)
         self.keep_logs(tests)
@@ -649,6 +694,8 @@ def main():
                                                           'that kind\'s machines are sent, batch by batch')
     ap.add_argument('--refs-manifest', action='append', help='KIND=FILE: its trusted manifest')
     ap.add_argument('--refs-index', action='append', help='KIND=FILE: ofrefs.py index output, the records per test')
+    ap.add_argument('--refs-collect', help='with --refs generate: DIR where the records the machines made are '
+                                           'gathered, per kind (DIR/<kind>/store), for ofrefs.py publish')
     ap.add_argument('--keep-machines', action='store_true',
                     help='leave the machines serving at the end (no STOP): a next run on the same pool follows')
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')

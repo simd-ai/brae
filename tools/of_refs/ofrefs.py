@@ -40,6 +40,7 @@ untrusted reference is never replayed and never skipped silently. generate reads
     ofrefs.py pack <store> <manifest> <index> <test>...   a tar on stdout of exactly those tests' records and blobs,
                                                           with their manifest lines (manifest.part)
     ofrefs.py pack-rels <store> <manifest>           the same for the record paths read from stdin
+    ofrefs.py pack-staging <staging> <log>...         a tar on stdout of what those runs recorded in a staging store
     ofrefs.py unpack <store> <manifest> <tar>         a pack into a machine's store: its paths and lines checked, its
                                                       records checked as replay would; exit 4 on anything wrong
 """
@@ -963,7 +964,7 @@ def main_shim(argv):
              'recorded': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     eid = store.publish(prekey, psid, pathset, digest, entry)
     log_event(result='recorded' if eid else 'recorded_twice', app=name, entry=eid, secs=round(secs, 3),
-              bytes=total)
+              bytes=total, at=[prekey, psid, digest])
     return rc
 
 
@@ -1149,10 +1150,10 @@ def cmd_pack(root, manifest, index, tests):
 
 def pack_records(root, manifest, rels, out=None):
     """a tar of these records with their pathsets and blobs, and manifest.part: the manifest's lines for them, so the
-    machine that unpacks it (cmd_unpack) checks them as replay would"""
+    machine that unpacks it (cmd_unpack) checks them as replay would. manifest: a path, or {record path: sha256}"""
     import tarfile
     store = Store(root)
-    store.manifest = read_manifest(manifest)
+    store.manifest = manifest if isinstance(manifest, dict) else read_manifest(manifest)
     names, lines = set(), []
     for rel in rels:
         p = os.path.join(root, rel)
@@ -1178,6 +1179,37 @@ def pack_records(root, manifest, rels, out=None):
 
 PACK_MEMBER = re.compile(r'manifest\.part|blobs/[0-9a-f]{2}/[0-9a-f]{64}\.z|' + re.escape(FORMAT)
                          + r'/[0-9a-f]{2}/[0-9a-f]{64}/[0-9a-f]{64}/(pathset\.json|[0-9a-f]{64}/entry\.json)')
+
+
+def recorded_rels(logs):
+    """the record paths that runs logged as recorded by them (BRAE_OF_REFS_LOG events with 'at')"""
+    out = set()
+    for path in logs:
+        try:
+            lines = open(path).read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            at = e.get('at')
+            if e.get('result') == 'recorded' and isinstance(at, list) and len(at) == 3 \
+                    and all(isinstance(x, str) and re.fullmatch(r'[0-9a-f]{64}', x) for x in at):
+                out.add('/'.join([FORMAT, at[0][:2]] + at + ['entry.json']))
+    return sorted(out)
+
+
+def pack_staging(staging, logs, out):
+    """pack_records for what these runs recorded in a staging store, which has no manifest: its lines are the records'
+    own hashes, so the pack is checked whole on arrival; whether a record may be published is decided there, by
+    cmd_publish into the trusted store. Returns (rc, number of records)."""
+    rels = [r for r in recorded_rels(logs) if os.path.exists(os.path.join(staging, r))]
+    if not rels:
+        return 0, 0
+    man = {r: sha(open(os.path.join(staging, r), 'rb').read()) for r in rels}
+    return pack_records(staging, man, rels, out=out), len(rels)
 
 
 def cmd_unpack(root, manifest, src):
@@ -1252,6 +1284,8 @@ def main(argv):
         return cmd_publish(argv[2], argv[3], argv[4])
     if len(argv) >= 4 and argv[1] == 'index':
         return cmd_index(argv[2], argv[3:])
+    if len(argv) >= 4 and argv[1] == 'pack-staging':
+        return pack_staging(argv[2], argv[3:], sys.stdout.buffer)[0]
     if len(argv) == 4 and argv[1] == 'pack-rels':
         return pack_records(argv[2], argv[3], sys.stdin.read().split())
     if len(argv) == 5 and argv[1] == 'unpack':

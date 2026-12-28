@@ -375,6 +375,54 @@ class Refs(unittest.TestCase):
         self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
         self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
 
+    def test_records_a_generate_batch_made_come_back_and_publish(self):
+        """tools/dist the other way: a machine's generate batch packs what it recorded beside its logs, the coordinator
+        unpacks it into a collection store, publish puts it in a trusted store, and a strict run elsewhere replays it.
+        A changed part is refused and the batch named; its verdicts stand."""
+        import argparse
+        import types
+        sys.path.insert(0, os.path.join(HERE, '..', 'dist'))
+        import coord
+        import worker
+        mdir, refs = os.path.join(self.tmp, 'gm'), os.path.join(self.tmp, 'grefs')
+        out = os.path.join(mdir, 'done', 'b00007.d')
+        os.makedirs(out)
+        case = self.e.case('fresh', '5')
+        rc, _, err = self.e.run(case, 'generate', os.path.join(refs, 'staging'), test='row_fresh',
+                                log=os.path.join(out, 't000.refs.jsonl'))
+        self.assertEqual(rc, 0, err)
+        fresh = solution(case)
+        w = argparse.Namespace(dir=mdir, refs=refs, src_root=os.path.join(HERE, '..', '..'))
+        parts, n = worker.send_records(w, 'b00007', 1)
+        self.assertEqual((n, parts >= 1), (1, True))
+        coll = os.path.join(self.tmp, 'collect')
+        c = types.SimpleNamespace(a=argparse.Namespace(refs_collect=coll), refs_failed=[], refs_bytes=0,
+                                  refs_collected=0, log=lambda *x, **k: None)
+        m = coord.Machine('x86-a', mdir, 'x86')
+        coord.Coordinator.collect_refs(c, m, 'b00007', {'refs_parts': parts, 'refs_records': n, 'tests': {}})
+        self.assertEqual((c.refs_failed, c.refs_collected), ([], 1))
+        trusted, tman = os.path.join(self.tmp, 'trusted'), os.path.join(self.tmp, 'trusted.txt')
+        rc, out_ = self.e.tool('publish', os.path.join(coll, 'x86', 'store'), trusted, tman)
+        self.assertEqual(rc, 0, out_)
+        self.assertIn('1 added', out_)
+        shutil.rmtree(os.path.join(case, '5'), ignore_errors=True)
+        rc, _, err = self.e.run(case, 'strict', trusted, tman)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(case), fresh)
+        # a part changed on the way: refused and named
+        os.makedirs(os.path.join(mdir, 'done', 'b00008.d'))
+        shutil.copy(os.path.join(out, 't000.refs.jsonl'), os.path.join(mdir, 'done', 'b00008.d', 't000.refs.jsonl'))
+        parts, n = worker.send_records(w, 'b00008', 1)
+        p0 = os.path.join(mdir, 'done', 'b00008.d', 'refs.a000.tar')
+        data = bytearray(open(p0, 'rb').read())
+        data[len(data) // 2] ^= 0xff
+        open(p0, 'wb').write(bytes(data))
+        coord.Coordinator.collect_refs(c, m, 'b00008', {'refs_parts': parts, 'refs_records': n, 'tests': {'t': {}}})
+        self.assertEqual([f['batch'] for f in c.refs_failed], ['b00008'])
+        # a worker that sent nothing while asked to collect is named too
+        coord.Coordinator.collect_refs(c, m, 'b00009', {'tests': {}})
+        self.assertEqual([f['batch'] for f in c.refs_failed], ['b00008', 'b00009'])
+
     @unittest.skipUnless(shutil.which('mpirun'), 'needs Open MPI')
     def test_mpirun_run_is_recorded_and_replayed(self):
         case = self.e.case('par', '4')
