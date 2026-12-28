@@ -26,8 +26,8 @@ volumeMode to specific, found the blocks and U through patterns and beside the C
                                  stop with its message
   fvOptions-cellZonesMatch       cellZones a wordRes, cellZone a wordRe (cellSetOption.C:115-126, :284-311): a name that
                                  matches no zone beside one that does, a pattern in cellZones and in cellZone (wrong: no
-                                 source); a single word where the list is read, and names matching no zone: OpenFOAM
-                                 stops, and brae must stop with its message
+                                 source); a bare `half.*`, a name; a single word where the list is read, and names
+                                 matching no zone: OpenFOAM stops, and brae must stop with its message
 
 The controls: BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES=1 reads injectionRateSuSp's dictionaries with explicit/implicit
 (stops); BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT=1 defaults volumeMode to specific (runs);
@@ -199,12 +199,14 @@ def b_selection_mode(fx, base):
 def b_cell_zones_match(fx, base):
     """cellZones a wordRes, read when present and not empty, else cellZone, a wordRe; the zones any name matches taken
     (cellSetOption.C:115-126, :284-311, ZoneMesh.C:530-640): `(halfZone noSuchZone)`, `("half.*")` and `cellZone
-    "half.*"` select halfZone (wrong: no source). `cellZones halfZone;`, a word where the list is read, and `(nothing
-    "no.*")`, matching no zone: OpenFOAM stops"""
+    "half.*"` select halfZone (wrong: no source). `(half.*)`, a bare word and so a name, `cellZones halfZone;`, a word
+    where the list is read, and `(nothing "no.*")`, matching no zone: OpenFOAM stops"""
     at = lambda sel: semi_at(fx, 'selectionMode cellZone; ' + sel)
     return [arm_of('nameMissing', at('cellZones (halfZone noSuchZone);'), NONE),
             arm_of('pattern', at('cellZones ("half.*");'), NONE),
             arm_of('zonePattern', at('cellZone "half.*";'), NONE),
+            arm_of('bareDots', at('cellZones (half.*);'),
+                   stop=(r'No matching cellZones', 'a bare word is a name, not a pattern (wordRe.H)')),
             arm_of('word', at('cellZones halfZone;'),
                    stop=(r"incorrect first token, expected <int> or '\(', found", 'cellZones is a list (ListIO.C)')),
             arm_of('noneMatch', at('cellZones (nothing "no.*");'),

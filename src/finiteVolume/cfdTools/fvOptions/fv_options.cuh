@@ -19,12 +19,14 @@
 #include "rotor_disk.cuh"
 #include "time_dict_writer.cuh"   // writeDictFile: meanVelocityForce's uniform/<name>Properties
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -369,14 +371,69 @@ inline bool cellZoneGroupsWritten(const std::string& polyMeshDir)
     return false;
 }
 
+// the words of a dictionary file as written, quoted and bare: brae's tokens carry no quotes (the tokenizer strips them),
+// and a wordRe is a pattern when quoted, a literal name when bare (wordRe.H)
+struct WrittenForms
+{
+    std::set<std::string> quoted;
+    std::set<std::string> bare;
+};
+
+inline WrittenForms writtenForms(const std::string& path)
+{
+    WrittenForms w;
+    std::ifstream in(path, std::ios::binary);
+    const std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    for (std::size_t i = 0; i < t.size(); )
+    {
+        const char c = t[i];
+        if (c == '/' && i + 1 < t.size() && t[i + 1] == '/')
+        {
+            while (i < t.size() && t[i] != '\n') ++i;
+        }
+        else if (c == '/' && i + 1 < t.size() && t[i + 1] == '*')
+        {
+            const std::size_t e = t.find("*/", i + 2);
+            i = e == std::string::npos ? t.size() : e + 2;
+        }
+        else if (c == '"')
+        {
+            std::string q;
+            for (++i; i < t.size() && t[i] != '"' && t[i] != '\n'; ++i)
+            {
+                if (t[i] == '\\' && i + 1 < t.size()) ++i;
+                q += t[i];
+            }
+            ++i;
+            w.quoted.insert(q);
+        }
+        else if (std::isspace(static_cast<unsigned char>(c)) || c == ';' || c == '(' || c == ')' || c == '{' || c == '}')
+        {
+            ++i;
+        }
+        else
+        {
+            std::string b;
+            while (i < t.size() && !std::isspace(static_cast<unsigned char>(t[i])) && t[i] != ';' && t[i] != '"'
+                   && t[i] != '(' && t[i] != ')' && t[i] != '{' && t[i] != '}')
+            {
+                b += t[i++];
+            }
+            w.bare.insert(b);
+        }
+    }
+    return w;
+}
+
 // cellSetOption's cellZone selection (cellSetOption.C:115-126, :278-311): `cellZones`, a wordRes, when present and not
 // empty, else `cellZone`, a wordRe. A quoted name is a pattern; the zones any name matches are taken, a name matching
 // none is passed over, and none matching stops OpenFOAM ("No matching cellZones"). Fills `cells` (sorted) or says why
-// not in `why`: OpenFOAM's stop, or what brae cannot tell (a group)
+// not in `why`: OpenFOAM's stop, or what brae cannot tell (a group; a name read both ways that `written` cannot place)
 inline void selectCellZones(
     const FoamDict& co,
     const std::map<std::string, std::vector<label>>& zones,
     const std::string& polyMeshDir,
+    const WrittenForms& written,
     std::vector<label>& cells,
     std::string& why)
 {
@@ -416,7 +473,33 @@ inline void selectCellZones(
     std::string passed;
     for (const std::string& n : names)
     {
-        const bool pattern = n.size() > 1 && n.front() == '"' && n.back() == '"';
+        // a name with a regular expression's characters selects other zones as a pattern than as a literal only if
+        // some zone matches it and is not named it; then how it was written decides, or brae refuses
+        bool pattern = false;
+        if (n.find_first_of(".*+?|()[]{}^$\\") != std::string::npos)
+        {
+            bool differs = false;
+            try
+            {
+                const std::regex re = compileFoamRegex(n);
+                for (const auto& z : zones)
+                {
+                    differs = differs || (z.first != n && std::regex_match(z.first, re));
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+            const bool q = written.quoted.count(n) > 0;
+            const bool b = written.bare.count(n) > 0;
+            if (differs && q == b)
+            {
+                why = "cellZones name `" + n + "`: OpenFOAM matches it as a pattern if quoted and as a name if bare "
+                      "(wordRe.H), and brae cannot tell from fvOptions how it was written";
+                return;
+            }
+            pattern = differs && q;
+        }
         if (groups && (pattern || zones.find(n) == zones.end()))
         {
             why = "cellZones " + n + ": the mesh's cellZones name groups (inGroups), which OpenFOAM matches as well "
@@ -426,7 +509,7 @@ inline void selectCellZones(
         bool hit = false;
         if (pattern)
         {
-            const std::regex re = compileFoamRegex(n.substr(1, n.size() - 2));
+            const std::regex re = compileFoamRegex(n);
             for (const auto& z : zones)
             {
                 if (std::regex_match(z.first, re))
@@ -677,6 +760,7 @@ inline FvOptionsData readFvOptions(
         }
     }
     const FoamDict d = readDict(path);
+    const fvoptions_detail::WrittenForms written = fvoptions_detail::writtenForms(path);
 
     auto ensure = [&](std::vector<scalar>& v) { if (v.empty()) v.assign(nCells, 0.0); };
 
@@ -1362,7 +1446,7 @@ inline FvOptionsData readFvOptions(
         if (selMode == "cellZone" && !fvoptions_detail::cellSetSkipped() && !fvoptions_detail::cellZonesExact())
         {
             std::string why;
-            fvoptions_detail::selectCellZones(co, zones, polyMeshDir, cells, why);
+            fvoptions_detail::selectCellZones(co, zones, polyMeshDir, written, cells, why);
             if (!why.empty())
             {
                 fo.unsupported.push_back("source '" + s.first + "' (" + type + "): " + why);
