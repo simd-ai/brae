@@ -97,8 +97,8 @@ inline Entry entryFor(
     Eligible eligible)
 {
     const bool blocks = !blockUnread();
-    Entry leaf;
-    Entry block;
+    relaxation::Entry leaf;
+    relaxation::Entry block;
     for (const auto& l : d.leaves)
     {
         if (l.first == name && eligible(l.first))

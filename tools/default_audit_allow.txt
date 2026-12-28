@@ -670,4 +670,3 @@ dictEntries::Entry d opaque  # a scoped keyword's missing level: an empty block 
 dictEntries::Entry d pattern  # same
 dictEntries::Entry d slashKey  # same
 dictEntries::Entry d value  # same
-dictEntries::Entry leaf *  # solution_relaxation.cuh's `Entry leaf` is relaxation::Entry {key, block}, matched here by field name
