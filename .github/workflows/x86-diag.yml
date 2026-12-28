@@ -28,16 +28,16 @@ jobs:
           nproc
           g++ --version | head -1
           echo "CXX=$CXX CXXFLAGS=$CXXFLAGS"
-          mkdir -p "$RUNNER_TEMP/diag4"
+          mkdir -p "$RUNNER_TEMP/diag5"
 
       - name: Hold the machine for the comparison (outside the job)
         run: |
-          for i in $(seq 1 540); do [ -f /tmp/diag4-done ] && exit 0; sleep 10; done
+          for i in $(seq 1 540); do [ -f /tmp/diag5-done ] && exit 0; sleep 10; done
           echo "no comparison within 90 min"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
           name: x86-diag-record
-          path: ${{ runner.temp }}/diag4
+          path: ${{ runner.temp }}/diag5
           if-no-files-found: warn
