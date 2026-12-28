@@ -280,6 +280,7 @@ int main(int argc, char** argv)
             else if (!a.empty() && a[0] != '-') caseDir = a;
         }
         setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+        refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
 
         // THE OF-MIRROR PATH, opt-in. `application rhoSimpleFoam` routes to this binary, whose body
         // below is the PRE-MIRROR implementation; the mirror is the re-port under this directory that

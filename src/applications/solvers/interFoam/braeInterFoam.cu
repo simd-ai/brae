@@ -197,6 +197,7 @@
 #include "start_time.cuh"
 #include "time_instances.cuh"
 #include "foam_dict.cuh"
+#include "../common/solver_dispatch.cuh"   // refuseSelectedDictionaries: run directly, this binary refuses what `brae` does
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -255,6 +256,7 @@ int main(int argc, char** argv)
         using namespace brae;
         using namespace brae::cpu::interFoam;
 
+        refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
         if (!unknownOption.empty())
         {
             throw std::runtime_error(

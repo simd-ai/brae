@@ -13,6 +13,7 @@
 #include "rhoCentralFoam.cuh"
 
 #include "start_time.cuh"   // setCaseEnvironment
+#include "../common/solver_dispatch.cuh"   // refuseSelectedDictionaries: run directly, this binary refuses what `brae` does
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,7 @@ int main(int argc, char** argv)
             else throw std::runtime_error("unknown option `" + a + "`");
         }
         brae::setCaseEnvironment(caseDir);
+        brae::refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
         // The solver is labelled experimental (ARCHITECTURE.md sec. 6). On stderr, so the log keeps OpenFOAM's layout.
         std::fprintf(stderr, "brae rhoCentralFoam: EXPERIMENTAL, single GPU. What is validated against OpenFOAM v2412 "
                              "and what is refused by name: src/applications/solvers/rhoCentralFoam/ARCHITECTURE.md "
