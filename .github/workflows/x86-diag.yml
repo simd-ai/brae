@@ -12,11 +12,11 @@ permissions:
 
 jobs:
   x86-diag:
-    name: x86-diag
+    name: x86-diag-${{ matrix.worker }}
     strategy:
       fail-fast: false
       matrix:
-        worker: [1, 2, 3]
+        worker: [1, 2]   # two beside production while the GB10 holds a long gate
     runs-on: [self-hosted, brae-pilot, X64]
     timeout-minutes: 240
     env:
