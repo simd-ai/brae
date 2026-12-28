@@ -585,7 +585,7 @@ inline void refuseUncarriedSSTSwitches(
     if (!kc) return;
     // with no such sub-dictionary OpenFOAM reads the switches from the model's dictionary itself (RASModel.C:72)
     const std::string where = parent->subDict(coeffsName) ? coeffsName : "the model's dictionary (no " + coeffsName + ")";
-    if (kc->switchOr("F3", false))
+    if (kc->literalSwitchOr("F3", false))
     {
         throw std::runtime_error("brae: " + model + ": " + where + " sets `F3 " + kc->wordOr("F3", "true")
                                  + "`. OpenFOAM then multiplies F23 by F3 (kOmegaSSTBase.C:103-113), which reaches nut "
@@ -700,8 +700,11 @@ inline void readTurbulenceModel(
                 static const bool lesSwitchIgnored = std::getenv("BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED") != nullptr;
                 if (!lesSwitchIgnored)
                 {
+                    // getOrDefault<Switch>("turbulence", true) (LESModel.C:70)
                     const std::string sw = les->wordOr("turbulence", "true");
-                    ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                    ctl.turbulenceOn = FoamDict::switchWordsByHand()
+                        ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                        : les->switchOr("turbulence", true);
                     if (!ctl.turbulenceOn)
                     {
                         noticeApplied("turbulenceProperties LES/turbulence",
@@ -807,22 +810,23 @@ inline void readTurbulenceModel(
                     // fwStar is SpalartAllmarasDES's (SpalartAllmarasDES.C:220-228) and feeds psi, which every
                     // model of the family multiplies its LES length by
                     ctl.saCoeffs.fwStar = sc->scalarOr("fwStar", ctl.saCoeffs.fwStar);
-                    // ...and three switches of the family brae runs at their defaults alone
-                    if (!sc->switchOr("lowReCorrection", true))
+                    // ...and three switches of the family brae runs at their defaults alone, each looked up literally
+                    // (SpalartAllmarasDES.C:195-217, Switch.C:174-182)
+                    if (!sc->literalSwitchOr("lowReCorrection", true))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `lowReCorrection false` is not ported: psi is then the Zero "
                             "field OpenFOAM constructs (SpalartAllmarasDES.C:49-63), and brae's psi is the "
                             "low-Re correction. Refusing rather than running the correction under it.");
                     }
-                    if (sc->switchOr("useSigma", false))
+                    if (sc->literalSwitchOr("useSigma", false))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `useSigma true` is not ported: Stilda is then built from "
                             "the sigma velocity-gradient invariant (SpalartAllmarasDES.C:95-120). Refusing "
                             "rather than running the vorticity form under it.");
                     }
-                    if (sc->switchOr("ft2", false))
+                    if (sc->literalSwitchOr("ft2", false))
                     {
                         throw std::runtime_error(
                             "brae: " + model + " with `ft2 true` is not ported: the ft2 laminar-suppression "
@@ -885,7 +889,8 @@ inline void readTurbulenceModel(
                         ctl.saCoeffs.Cdt2 = sc->scalarOr("Cdt2", ctl.saCoeffs.Cdt2);
                         ctl.saCoeffs.Cl = sc->scalarOr("Cl", ctl.saCoeffs.Cl);
                         ctl.saCoeffs.Ct = sc->scalarOr("Ct", ctl.saCoeffs.Ct);
-                        ctl.saCoeffs.fe = sc->switchOr("fe", ctl.saCoeffs.fe);
+                        // a literal lookup (SpalartAllmarasIDDES.C:203-207)
+                        ctl.saCoeffs.fe = sc->literalSwitchOr("fe", ctl.saCoeffs.fe);
                         // Cw and hmax are IDDESDelta's (readIddesDelta)
                         ctl.saCoeffs.Cw = readIddesDelta(*les, dc, ctl.saCoeffs.Cw, ctl);
                     }
@@ -918,7 +923,8 @@ inline void readTurbulenceModel(
                     // useSigma rebuilds S2 and GbyNu0 from the sigma invariant and moves DDES's Cd1 to 22 (kOmegaSSTDES.C:193-200,
                     // kOmegaSSTDDES.C:57-86, 163-176): not carried, so refused rather than run without it
                     const FoamDict* sdc = les->optionalSubDict(model + "Coeffs");
-                    if (sdc->switchOr("useSigma", false))
+                    // a literal lookup (kOmegaSSTDES.C:195-199)
+                    if (sdc->literalSwitchOr("useSigma", false))
                         throw std::runtime_error("brae: " + model + " with `useSigma true` is not ported (the sigma invariant "
                                                  "in S2 and GbyNu0, kOmegaSSTDDES.C:57-86); refusing rather than running "
                                                  "without it");
@@ -981,7 +987,8 @@ inline void readTurbulenceModel(
                             c.Cdt2 = sdc->scalarOr("Cdt2", def.Cdt2);
                             c.Cl = sdc->scalarOr("Cl", def.Cl);
                             c.Ct = sdc->scalarOr("Ct", def.Ct);
-                            c.iddesFe = sdc->switchOr("fe", def.iddesFe);
+                            // a literal lookup (kOmegaSSTIDDES.C:196-203, Switch.C:174-182)
+                            c.iddesFe = sdc->literalSwitchOr("fe", def.iddesFe);
                         }
                         // Cw and hmax are IDDESDelta's (readIddesDelta)
                         c.Cw = readIddesDelta(*les, dc, c.Cw, ctl);
@@ -1012,7 +1019,9 @@ inline void readTurbulenceModel(
             if (ras)
             {
                 const std::string sw = ras->wordOr("turbulence", "true");
-                ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                ctl.turbulenceOn = FoamDict::switchWordsByHand()
+                    ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                    : ras->switchOr("turbulence", true);
                 // Read BEFORE the turbulence-off early exit below: OpenFOAM constructs kMin_ and bounds
                 // in the model constructor whether or not `turbulence` is on (RASModel.C:73 runs
                 // regardless of :70), so a frozen case still carries the case's floors.
@@ -1052,8 +1061,10 @@ inline void readTurbulenceModel(
                     c.Cw3      = sc->scalarOr("Cw3",      c.Cw3);
                     c.Cv1      = sc->scalarOr("Cv1",      c.Cv1);
                     c.Cs       = sc->scalarOr("Cs",       c.Cs);
+                    // Switch::getOrAddToDict (SpalartAllmarasBase.C:288-295)
                     const std::string ft2 = sc->wordOr("ft2", "false");
-                    if (ft2 == "true" || ft2 == "yes" || ft2 == "on" || ft2 == "1")
+                    if (FoamDict::switchWordsByHand() ? (ft2 == "true" || ft2 == "yes" || ft2 == "on" || ft2 == "1")
+                                                      : sc->literalSwitchOr("ft2", false))
                         throw std::runtime_error("brae: SpalartAllmarasCoeffs ft2 is on; the ft2 laminar-suppression "
                                                  "term (ck, Ct3, Ct4 in SpalartAllmarasBase.C) is not implemented. "
                                                  "Refusing rather than running the model without it.");

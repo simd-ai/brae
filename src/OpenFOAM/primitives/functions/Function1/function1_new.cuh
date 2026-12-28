@@ -76,6 +76,38 @@ inline const FoamDict* literalSub(
     return hit;
 }
 
+// the entry `key` of d, literally: of a value and a block of that name, the one written last (dictionary.C:641-670), or
+// the block where brae does not know the order (`ordered` false)
+struct LiteralEntry
+{
+    const std::vector<std::string>* leaf = nullptr;
+    const FoamDict* sub = nullptr;
+    bool ordered = true;
+};
+
+inline LiteralEntry literalEntry(
+    const FoamDict& d,
+    const std::string& key)
+{
+    LiteralEntry e;
+    e.sub = literalSub(d, key);
+    e.leaf = literalLeaf(d, key);
+    if (e.sub && e.leaf)
+    {
+        const FoamDict::Answer a = d.answer(key, false);
+        e.ordered = a.ordered;
+        if (!a.ordered || a.block)
+        {
+            e.leaf = nullptr;
+        }
+        else
+        {
+            e.sub = nullptr;
+        }
+    }
+    return e;
+}
+
 inline bool isNumberToken(const std::string& t)
 {
     if (t.empty())
@@ -829,7 +861,14 @@ std::shared_ptr<const Function1Of<Type>> function1New(
 {
     using namespace function1Detail;
     std::string modelType;
-    const FoamDict* coeffs = literalSub(dict, entryName);
+    const LiteralEntry entry = literalEntry(dict, entryName);
+    if (!entry.ordered && !FoamDict::orderUnread())
+    {
+        throw std::runtime_error("brae: " + ctx.who + "`" + entryName + "` is written both as a value and as a block, of "
+                                 "which OpenFOAM keeps the one written last (dictionary.C:641-670), and brae does not "
+                                 "know which that is here. Refused.");
+    }
+    const FoamDict* coeffs = entry.sub;
     if (coeffs)
     {
         const std::vector<std::string>* t = literalLeaf(*coeffs, "type");
@@ -840,7 +879,7 @@ std::shared_ptr<const Function1Of<Type>> function1New(
         }
         modelType = t->front();
     }
-    else if (const std::vector<std::string>* v = literalLeaf(dict, entryName))
+    else if (const std::vector<std::string>* v = entry.leaf)
     {
         if (!v->empty() && isWordToken(v->front()))
         {

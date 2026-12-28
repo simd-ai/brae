@@ -326,7 +326,11 @@ RhoSimpleFields createFields(
     f.thermo = readThermoCoeffs(caseDir, fvSolution, thermoDict, turbDict);
     // runTime.deltaTValue() scales the continuity errors; steady SIMPLE cases carry deltaT 1 but the
     // value is the CASE's, not an assumption.
-    try { f.deltaT = readDict(caseDir + "/system/controlDict").scalarOr("deltaT", 1.0); } catch (...) {}
+    // A harness case without a controlDict keeps 1; an error in the case's own controlDict reaches the user
+    if (fileExists(caseDir + "/system/controlDict"))
+    {
+        f.deltaT = readDict(caseDir + "/system/controlDict").scalarOr("deltaT", 1.0);
+    }
 
     // `properties liquid` RUNS on this arm as of stage H3.4, and what made that safe was removing the
     // gas formulae from the path rather than adding a liquid branch beside them. Every property now goes
@@ -773,7 +777,9 @@ RhoSimpleFields createFields(
             // laminar dropped rho*nut from every face; on the rhoBoxF oracle the frozen nut is
             // Cmu*k^2/eps = 0.001265625 against mu/rho ~ 1.5e-5 -- eighty times the molecular value.
             f.turbulent = true;
-            f.turbulenceFrozen = ras && ras->wordOr("turbulence", "on") == "off";
+            // getOrDefault<Switch>("turbulence", true) (RASModel.C:70)
+            f.turbulenceFrozen = ras && (FoamDict::switchWordsByHand() ? ras->wordOr("turbulence", "on") == "off"
+                                                                       : !ras->switchOr("turbulence", true));
             f.rasModel  = turbulenceModelWord(ras, "RASModel");
             // ALL SIX, as OpenFOAM reads them (kEpsilon.C:199-204 readIfPresent on Cmu, C1, C2, C3,
             // sigmak, sigmaEps). Only Cmu was read here, so a case naming any of the other five got the

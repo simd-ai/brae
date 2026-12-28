@@ -563,19 +563,10 @@ void refuseUnportedCaseInputs(
 
 NonOrthScheme readNonOrthScheme(
     const std::string& fvSchemesText,
-    const std::string& block)
+    const std::string& block,
+    const std::string& alphaName)
 {
-    const std::string blk = fvSchemesBlock(fvSchemesText, block);
-    const std::size_t q = blk.find("default");
-    if (blk.empty() || q == std::string::npos)
-        throw std::runtime_error(
-            "brae interFoam: fvSchemes `" + block + "` has no `default`. interFoam takes every "
-            "laplacian and snGrad through it; OpenFOAM stops on a case without one.");
-    const std::size_t e = blk.find(';', q);
-    NonOrthScheme s;
-    s.raw = blk.substr(q + 7, e == std::string::npos ? std::string::npos : e - q - 7);
-    const std::size_t b = s.raw.find_first_not_of(" \t\n\r");
-    s.raw = (b == std::string::npos) ? std::string() : s.raw.substr(b);
+    const auto stmts = fvSchemesStatementsOf(fvSchemesBlock(fvSchemesText, block));
     // one entry's words, single-spaced: what two entries are compared by
     const auto words = [](const std::string& text)
     {
@@ -587,6 +578,43 @@ NonOrthScheme readNonOrthScheme(
         }
         return out;
     };
+    // the terms the loops take through this block (fvmLaplacian.C:252, :285; interfaceProperties.C, alphaEqn.H), each
+    // resolved as OpenFOAM resolves it: its entry, else `default` unless that is `none` (schemesLookupDetail.C:76-89)
+    const bool lap = (block == "laplacianSchemes");
+    const std::vector<std::string> taken = lap
+        ? std::vector<std::string>{"laplacian((rho*nuEff),U)", "laplacian(rAUf,p_rgh)", "laplacian(rAUf,pcorr)"}
+        : std::vector<std::string>{"snGrad(" + alphaName + ")", "snGrad(rho)"};
+    std::vector<std::string> own = taken;
+    if (lap)
+    {
+        own.insert(own.end(), {"laplacian(DkEff,k)", "laplacian(DepsilonEff,epsilon)", "laplacian(DomegaEff,omega)"});
+    }
+    NonOrthScheme s;
+    {
+        const FvSchemeEntry d = fvSchemeEntryNamed(stmts, "default");
+        const bool none = d.found && (d.value == "none" || d.value.rfind("none ", 0) == 0);
+        if (d.found && !none)
+        {
+            s.raw = d.value;
+        }
+        else
+        {
+            // `default none`: every term the loops take names its own entry, and they take one scheme
+            for (const std::string& t : taken)
+            {
+                const FvSchemeEntry e = fvSchemeEntryNamed(stmts, t);
+                if (!e.found)
+                    throw std::runtime_error(
+                        "brae interFoam: fvSchemes `" + block + "` has no `" + t + "` entry and its default is `none` "
+                        "or absent. OpenFOAM stops on a case without one.");
+                if (!s.raw.empty() && words(e.value) != words(s.raw))
+                    throw std::runtime_error(
+                        "brae interFoam: fvSchemes `" + block + "` resolves `" + t + "` to `" + words(e.value)
+                        + "` and another term to `" + words(s.raw) + "`. The loops take one scheme for every one.");
+                s.raw = e.value;
+            }
+        }
+    }
     // THE DIFFUSIVITY'S INTERPOLATION, the word after `Gauss` in a laplacian entry
     // (laplacianScheme.H:121-141): both loops interpolate rho*nuEff, rAU and the closure's diffusivities
     // linearly and never looked at it, so `Gauss harmonic corrected` ran linear.
@@ -610,22 +638,12 @@ NonOrthScheme readNonOrthScheme(
     // default changes nothing and runs; so does one for a field the loops do not have (RAS/
     // electrostaticDeposition names its function object's electricPotential:V).
     {
-        // fvSchemesBlock hands the block from its opening brace on
-        std::size_t at = (!blk.empty() && blk[0] == '{') ? 1 : 0;
-        while (at < blk.size())
+        for (const auto& st : stmts)
         {
-            const std::size_t semi = blk.find(';', at);
-            if (semi == std::string::npos)
-            {
-                break;
-            }
-            std::istringstream in(blk.substr(at, semi - at));
-            at = semi + 1;
-            std::string key;
-            in >> key;
-            std::string rest;
-            std::getline(in, rest, '\0');
-            if (key.empty() || key == "default" || words(rest) == words(s.raw))
+            const std::string& rest = st.second;
+            const bool quoted = fvSchemeKeyQuoted(st.first);
+            const std::string key = quoted ? st.first.substr(1, st.first.size() - 2) : st.first;
+            if (key == "default" || words(rest) == words(s.raw))
             {
                 continue;
             }
@@ -634,12 +652,24 @@ NonOrthScheme readNonOrthScheme(
             const std::size_t open = key.find_last_of("(,", close == std::string::npos ? close : close - 1);
             const std::string field = (close == std::string::npos || open == std::string::npos)
                                     ? key : key.substr(open + 1, close - open - 1);
-            static const char* const own[] = {"p_rgh", "pcorr", "U", "k", "epsilon", "omega", "rho",
-                                              "cellDisplacement"};
+            static const char* const ownFields[] = {"p_rgh", "pcorr", "U", "k", "epsilon", "omega", "rho",
+                                                    "cellDisplacement"};
             bool ours = field.compare(0, 6, "alpha.") == 0;
-            for (const char* name : own)
+            for (const char* name : ownFields)
             {
                 ours = ours || field == name;
+            }
+            // a pattern is one of the loops' terms where it answers one (dictionarySearch.C:280-300)
+            for (const std::string& t : own)
+            {
+                if (!quoted || ours) break;
+                try
+                {
+                    ours = std::regex_match(t, compileFoamRegex(key)) && fvSchemeEntryNamed(stmts, t).keyword == st.first;
+                }
+                catch (...)
+                {
+                }
             }
             if (ours)
             {
@@ -1182,23 +1212,24 @@ InterFields buildInterFields(const std::string&          caseDir,
         std::string div = fvSchemesBlock(all, "divSchemes");
         if (div.empty())
             throw std::runtime_error("brae interFoam: fvSchemes has no divSchemes block.");
+        // each name as OpenFOAM finds it (fvSchemeEntryNamed: the keyword's text, quoted or not, then the patterns)
+        const auto divStmts = fvSchemesStatementsOf(div);
         auto entry = [&](const std::string& key, const std::string& dflt)
         {
-            const std::size_t k = div.find(key);
-            if (k == std::string::npos) return dflt;
-            const std::size_t e = div.find(';', k);
-            std::string st = div.substr(k + key.size(),
-                                        e == std::string::npos ? std::string::npos : e - k - key.size());
-            // trim
-            std::size_t b = st.find_first_not_of(" \t\n\r");
-            std::size_t f2 = st.find_last_not_of(" \t\n\r");
-            return (b == std::string::npos) ? dflt : st.substr(b, f2 - b + 1);
+            const FvSchemeEntry e = fvSchemeEntryNamed(divStmts, key);
+            return e.found ? e.value : dflt;
         };
-        const std::string uEntry = entry("div(rhoPhi,U)", "");
+        // UEqn.H:5 fvm::div(rhoPhi, U) takes the named entry, else the default (schemesLookupDetail.C:76-89)
+        std::string uEntry = entry("div(rhoPhi,U)", "");
+        if (uEntry.empty() && !schemeDivDefaultUntaken())
+        {
+            const std::string d = entry("default", "");
+            uEntry = (d == "none") ? std::string() : d;
+        }
         if (uEntry.empty())
             throw std::runtime_error(
-                "brae interFoam: fvSchemes names no `div(rhoPhi,U)`. interFoam's momentum convection "
-                "has no default to fall back to -- every shipped tutorial names one.");
+                "brae interFoam: fvSchemes names no `div(rhoPhi,U)` and its divSchemes `default` is `none` or "
+                "absent. OpenFOAM stops there too (schemesLookupDetail.C:76-89).");
         f.divRhoPhiU   = parseMomentumDiv(uEntry, f.divRhoPhiUCoeff);
         // THE TWO alpha FLUX SCHEMES, each by its own name, else the block's `default`, else nothing:
         // alphaEqn.H:2-3 hands the names to fvc::flux, which asks mesh.divScheme(name), and
@@ -1218,7 +1249,7 @@ InterFields buildInterFields(const std::string&          caseDir,
                 throw std::runtime_error(
                     "brae interFoam: fvSchemes' divSchemes names no `" + key + "` and has no default to take "
                     "its place. alphaEqn.H asks for that name and OpenFOAM stops without it "
-                    "(schemesLookupDetail.C:76-89); a key written as a pattern is not resolved here.");
+                    "(schemesLookupDetail.C:76-89).");
             }
             return dflt;
         };
@@ -1227,24 +1258,33 @@ InterFields buildInterFields(const std::string&          caseDir,
         // THE EXPLICIT HALF OF THE VISCOUS STRESS, fvc::div((rho*nuEff)*dev2(T(grad(U))))
         // (linearViscousStress.C:130), is a divergence OpenFOAM looks a scheme up for -- the entry every
         // tutorial writes as `div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;` -- then the block's default,
-        // then it stops. Both loops form it Gauss linear and never read the entry. Found here by what the
-        // key holds, `dev2(T(grad(U)))`, since the factor in front of it is the model's.
+        // then it stops. Both loops form it Gauss linear and never read the entry.
         {
-            const std::string stressKey = "dev2(T(grad(U)))";
             std::string scheme;
-            const std::size_t k = div.find(stressKey);
-            if (k != std::string::npos)
+            // CONTROL BRAE_CONTROL_SCHEME_INTER_STRESS_TEXT=1: the entry found by a text search for its key's tail, so a
+            // pattern is not, and the block's default is taken in its place
+            if (schemeControlOn("BRAE_CONTROL_SCHEME_INTER_STRESS_TEXT",
+                                "interFoam's viscous stress entry is found by a text search for dev2(T(grad(U)))"))
             {
-                const std::size_t keyEnd = div.find_first_of(" \t\n\r", k);
-                const std::size_t e = div.find(';', k);
-                if (keyEnd != std::string::npos && e != std::string::npos && keyEnd < e)
+                const std::size_t k = div.find("dev2(T(grad(U)))");
+                if (k != std::string::npos)
                 {
-                    scheme = div.substr(keyEnd, e - keyEnd);
+                    const std::size_t keyEnd = div.find_first_of(" \t\n\r", k);
+                    const std::size_t e = div.find(';', k);
+                    if (keyEnd != std::string::npos && e != std::string::npos && keyEnd < e)
+                    {
+                        scheme = div.substr(keyEnd, e - keyEnd);
+                    }
+                }
+                else
+                {
+                    scheme = entry("default", "");
                 }
             }
             else
             {
-                scheme = entry("default", "");
+                // the term's name (linearViscousStress.C:130 under the mixture's geometricOneField alpha), resolved
+                scheme = fvSchemeLookup(divStmts, "div(((rho*nuEff)*dev2(T(grad(U)))))").value;
             }
             std::vector<std::string> tok;
             {
@@ -1379,8 +1419,8 @@ InterFields buildInterFields(const std::string&          caseDir,
         // momentum scheme is not Euler. Gated on tests/interfoam_cn_vs_openfoam.sh, profiles
         // `cnAlphaEuler` and `eulerAlphaCN`, both arms.
 
-        f.laplacianScheme = readNonOrthScheme(all, "laplacianSchemes");
-        f.snGradScheme = readNonOrthScheme(all, "snGradSchemes");
+        f.laplacianScheme = readNonOrthScheme(all, "laplacianSchemes", f.alphaName);
+        f.snGradScheme = readNonOrthScheme(all, "snGradSchemes", f.alphaName);
         refuseUnportedGradSchemes(all);
         refuseUnportedInterpolationSchemes(all);
         // each gradient by the name its call site asks for (fvc::grad(vf) -> `grad(<vf.name()>)`)

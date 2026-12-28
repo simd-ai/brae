@@ -96,6 +96,15 @@ bool fileExists(const std::string& p)
 // conservative. The rebuilt UEqn does not implement it.
 bool divUBounded(const std::string& caseDir);
 
+// The value a block's entry for `key` resolves to (fvSchemeEntryNamed: the keyword's text, quoted or not, then the
+// patterns), else the block's `default`, `none` kept; empty when neither is written.
+std::string blockEntryResolved(const std::string& blockText, const std::string& key)
+{
+    const auto stmts = fvSchemesStatementsOf(blockText);
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default").value;
+}
+
 // The div(phi,U) ENTRY, as OpenFOAM's schemesLookup resolves it: the explicit entry when the dictionary
 // has one, else `default` (schemesLookupDetail.C:76-88). Shared by the scheme lookup and the gradient
 // lookup below so the two cannot drift apart -- the gradient lookup used to search the WHOLE divSchemes
@@ -104,18 +113,9 @@ bool divUBounded(const std::string& caseDir);
 // grad(U)` was measured reporting grad(k)'s coefficient for div(phi,U).
 std::string divUEntry(const std::string& text)
 {
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return "";
-    const std::size_t open = text.find('{', blk);
-    const std::size_t close = text.find('}', open == std::string::npos ? blk : open);
-    if (open == std::string::npos) return "";
-    const std::string blkText = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    if (std::regex_search(blkText, mm, re)) return mm[1].str();
-    static const std::regex rd(R"(default\s+([^;]*);)");
-    if (std::regex_search(blkText, mm, rd)) return mm[1].str();
-    return "";
+    const std::string blkText = fvSchemesBlock(text, "divSchemes");
+    if (blkText.empty()) return "";
+    return blockEntryResolved(blkText, "div(phi,U)");
 }
 
 
@@ -157,23 +157,10 @@ TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
     TurbDivScheme out;
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return out; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return out;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return out;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return out;
 
-    std::string esc;
-    for (char c : key)
-    {
-        if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-        esc += c;
-    }
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, std::regex(esc + R"(\s*([^;]*);)"))) entry = mm[1].str();
-    else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
+    const std::string entry = blockEntryResolved(b, key);
     if (entry.empty()) return out;
 
     out.found = true;
@@ -271,27 +258,10 @@ std::string linearUpwindGradUnsupported(const std::string& caseDir, scalar* limi
 std::string gradSchemeUnsupported(const std::string& text, const std::string& gradName, scalar* limitK)
 {
     if (limitK) *limitK = 0.0;
-    const std::size_t gblk = text.find("gradSchemes");
-    if (gblk == std::string::npos) return "";          // no block -> OpenFOAM's default is Gauss linear
-    const std::size_t open = text.find('{', gblk);
-    if (open == std::string::npos) return "";
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "gradSchemes");
+    if (b.empty()) return "";          // no block -> OpenFOAM's default is Gauss linear
 
-    std::string entry;
-    {
-        // The name contains parentheses (`grad(U)`), so every regex metacharacter in it is escaped rather
-        // than pasted in raw -- `grad(U)` as a pattern would match the bare word `gradU`.
-        std::string esc;
-        for (char c : gradName)
-        {
-            if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-            esc += c;
-        }
-        std::smatch mm;
-        if (std::regex_search(b, mm, std::regex(esc + R"(\s+([^;]*);)"))) entry = mm[1].str();
-        else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
-    }
+    const std::string entry = blockEntryResolved(b, gradName);
     if (entry.empty()) return "";
 
     // 3. accept `Gauss linear` and `cellLimited Gauss linear <k>`; anything else is named and refused.
@@ -348,21 +318,9 @@ scalar divUSchemeCoeff(const std::string& caseDir, scalar def)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return def; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return def;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return def;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return def;
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     static const std::regex num(R"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)");
     std::smatch nm;
     if (std::regex_search(entry, nm, num)) return std::atof(nm[0].str().c_str());
@@ -373,21 +331,9 @@ bool divUBounded(const std::string& caseDir)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return false; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return false;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return false;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return false;
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     return entry.find("bounded") != std::string::npos;
 }
 
@@ -420,12 +366,8 @@ LaplacianScheme laplacianScheme(const std::string& caseDir)
     LaplacianScheme r;
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
-    const std::size_t blk = text.find("laplacianSchemes");
-    if (blk == std::string::npos) return r;                 // absent -> OpenFOAM default is `corrected`
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return r;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "laplacianSchemes");
+    if (b.empty()) return r;                 // absent -> OpenFOAM default is `corrected`
 
     if (b.find("limited") != std::string::npos)
     {
@@ -548,6 +490,19 @@ void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::s
 EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
 {
     EnvelopeReport r;
+
+    // fvSchemes' refusals and stops (resolveDictEntries) are raised here: the scheme helpers below fall back on any
+    // exception. CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1: not read here, as before
+    if (std::getenv("BRAE_CONTROL_V2_FVSCHEMES_UNREAD"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD INJECTED: fvSchemes' refusals fall to the scheme helpers' "
+                    "fallbacks; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    else
+    {
+        (void)readFvSchemesText(caseDir);
+    }
 
     const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
     const FoamDict turbProps  = readDict(caseDir + "/constant/turbulenceProperties");
@@ -1014,11 +969,18 @@ int runSimpleFoamV2(const std::string& caseDir)
     scalar relaxU = 1.0, relaxP = 1.0;
     if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
     {
-        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it.
-        if (const FoamDict* eq = rf->subDict("equations"))
-            relaxU = eq->scalarOr("U", eq->scalarOr("default", relaxU));
-        if (const FoamDict* fl = rf->subDict("fields"))
-            relaxP = fl->scalarOr("p", fl->scalarOr("default", relaxP));
+        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it; a factor
+        // may be a value or a Function1 block (solution_relaxation.cuh)
+        const FoamDict* eq = rf->subDict("equations");
+        const FoamDict* fl = rf->subDict("fields");
+        if (!relaxation::factorFor(eq, "U", relaxU))
+        {
+            relaxation::factorFor(eq, "default", relaxU, false);
+        }
+        if (!relaxation::factorFor(fl, "p", relaxP))
+        {
+            relaxation::factorFor(fl, "default", relaxP, false);
+        }
     }
     // SAID, not assumed. The other drivers print their relaxation and this one printed nothing, so the
     // 0.3 it was applying to a case that names no field factor was invisible in the log.
@@ -1913,8 +1875,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
             if (const FoamDict* eq = rf->subDict("equations"))
             {
-                relaxK   = eq->scalarOr("k", relaxK);
-                relaxEps = eq->scalarOr(secondField, relaxEps);   // `omega` under kOmegaSST
+                relaxation::factorFor(eq, "k", relaxK);
+                relaxation::factorFor(eq, secondField, relaxEps);   // `omega` under kOmegaSST
             }
         // The factors above against the lookup OpenFOAM's fvMatrix::relax() makes (fvMatrix.C:1250-1263 with
         // solution.C:379-418): the field's name, by regex, in equations{} (or in a flat relaxationFactors with neither
@@ -1935,11 +1897,11 @@ int runSimpleFoamV2(const std::string& caseDir)
             }
             for (const auto& sl : slots)
             {
-                const std::string key = !src ? std::string()
-                                             : (src->find(sl.first) ? sl.first
-                                                                    : (src->find("default") ? std::string("default")
-                                                                                            : std::string()));
-                const scalar of = key.empty() ? scalar(0) : src->scalarOr(key, 0);
+                scalar of = 0;
+                const std::string key = relaxation::factorFor(src, sl.first, of)
+                                            ? sl.first
+                                            : (relaxation::factorFor(src, "default", of, false) ? std::string("default")
+                                                                                                 : std::string());
                 if (!key.empty() && of > 0 && of == sl.second)
                 {
                     continue;
@@ -2443,7 +2405,8 @@ int runSimpleFoamV2(const std::string& caseDir)
             // and the two copies of the policy had already drifted apart in three ways. One function,
             // two callers.
             {
-                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE);
+                // SIMPLE never asks for <field>Final (fvMatrix.C:1250-1263); BRAE_CONTROL_RELAX_FINAL_SIMPLE=1 does
+                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE, false);
                 diluKE = ch.dilu;
                 polyDegKE = ch.polyDeg;
             }

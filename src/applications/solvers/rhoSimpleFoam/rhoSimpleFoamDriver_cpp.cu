@@ -30,6 +30,16 @@ namespace brae {
 namespace cpu {
 namespace rhoSimple {
 
+namespace {
+// SIMPLE's consistent and transonic: bools read through Switch (solutionControl.C:50-51, bool.C:53-57)
+bool simpleSwitch(const FoamDict* simpleDict, const char* key)
+{
+    if (!simpleDict) return false;
+    if (FoamDict::switchWordsByHand()) return simpleDict->wordOr(key, "no") == "yes";
+    return simpleDict->switchOr(key, false);
+}
+} // namespace
+
 StepInput buildStepInput(
     const std::string&     caseDir,
     const RhoSimpleFields& f,
@@ -61,8 +71,8 @@ StepInput buildStepInput(
     in.nutWallKind         = &f.nutWallKind;
     if (!refusals.hasFvOptions && !refusals.opts.empty()) in.fvOpts = &refusals.opts;
 
-    in.consistent = simpleDict && simpleDict->wordOr("consistent", "no") == "yes";
-    in.transonic  = simpleDict && simpleDict->wordOr("transonic",  "no") == "yes";
+    in.consistent = simpleSwitch(simpleDict, "consistent");
+    in.transonic  = simpleSwitch(simpleDict, "transonic");
     // getOrDefault<label>(..., 0) -- solutionControl.C:47. The step used to solve the pressure equation
     // exactly once whatever the case named here, which on a corrected non-orthogonal case is a different
     // trajectory than OpenFOAM's (tests/rho_nonorth_corrector_vs_openfoam.sh).
@@ -308,16 +318,15 @@ StepInput buildStepInput(
     {
         RelaxEntry e;
         if (d == nullptr) return e;
-        if (d->found(name))
+        // values and Function1 blocks alike (solution_relaxation.cuh)
+        if (relaxation::factorFor(d, name, e.factor))
         {
             e.named  = true;
-            e.factor = d->scalarOr(name, 1.0);
         }
-        else if (d->found("default"))
+        else if (relaxation::factorFor(d, "default", e.factor, false))
         {
             e.named      = true;
             e.viaDefault = true;
-            e.factor     = d->scalarOr("default", 1.0);
         }
         return e;
     };
@@ -632,8 +641,8 @@ int runMirror(const std::string& caseDir)
                                                   : f.rasModel.c_str())
                             : "laminar");
     std::printf("  energy '%s', consistent %s, transonic %s\n", f.heName.c_str(),
-                simpleDict && simpleDict->wordOr("consistent", "no") == "yes" ? "yes" : "no",
-                simpleDict && simpleDict->wordOr("transonic", "no") == "yes" ? "yes" : "no");
+                simpleSwitch(simpleDict, "consistent") ? "yes" : "no",
+                simpleSwitch(simpleDict, "transonic") ? "yes" : "no");
 
     CaseRefusals refusals;
     StepInput in = buildStepInput(caseDir, f, fvSolution, m, refusals);

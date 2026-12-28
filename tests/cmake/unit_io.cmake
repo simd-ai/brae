@@ -84,6 +84,13 @@ target_link_libraries(test_dict_uniform_list PRIVATE brae_core)
 target_compile_definitions(test_dict_uniform_list PRIVATE DICT_UNIFORM_LIST_DATA="${PROJECT_SOURCE_DIR}/tests/data/dict_uniform_list")
 add_test(NAME dict_uniform_list COMMAND test_dict_uniform_list)
 
+# Repeated keywords, #inputMode and #include in fvSchemes and fvSolution against OpenFOAM's foamDictionary -expand, through
+# the resolver and every reader of the two files; its control re-runs it under BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1.
+add_executable(test_dict_entries ${PROJECT_SOURCE_DIR}/tests/test_dict_entries.cu)
+target_include_directories(test_dict_entries PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_dict_entries PRIVATE brae_core)
+add_test(NAME dict_entries COMMAND test_dict_entries)
+
 add_executable(test_dict_scoped_macro ${PROJECT_SOURCE_DIR}/tests/test_dict_scoped_macro.cu)
 target_include_directories(test_dict_scoped_macro PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(test_dict_scoped_macro PRIVATE brae_core)

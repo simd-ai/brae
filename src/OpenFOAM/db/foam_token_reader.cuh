@@ -59,6 +59,8 @@ std::string foamFormat(const std::string& path);
 std::string foamClass(const std::string& path);
 // `//` and `/* */` comments removed, as OpenFOAM's lexer drops them
 std::string stripFoamComments(const std::string& s);
+// `text`, the dictionary file `path`'s, with its #include, #includeEtc and #sinclude expanded where they stand
+std::string expandDictIncludes(const std::string& text, const std::string& path);
 
 // Binary polyMesh list readers (used when foamFormat(path) == "binary"). The boundary file
 // is always an ASCII dictionary, so it uses TokenStream regardless of format.
@@ -101,6 +103,9 @@ public:
     // the `(` of such a list: for a writer that echoes a dictionary's text, which would otherwise echo the
     // written-out form where OpenFOAM's file holds `N{v}`.
     bool               uniformListAt() const;
+    // the cursor, and the token at `i` before it
+    std::size_t        position() const { return pos_; }
+    const std::string& tokenAt(std::size_t i) const { return toks_[i]; }
 
 private:
     std::vector<std::string> toks_;

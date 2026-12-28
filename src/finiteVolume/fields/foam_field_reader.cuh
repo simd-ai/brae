@@ -16,9 +16,11 @@
 #include "function1_new.cuh"   // every other Function1 form, read from the patch dictionary (resolveFunction1Forms)
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
+#include "foam_dict.cuh"   // dictControl, compileFoamRegex
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
 #include "case_order.cuh"   // BRAE_RENUMBER: a field's values into the run's cell order as they are read
 #include <algorithm>
+#include <regex>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -1500,6 +1502,38 @@ inline void setP0Table(PatchFieldData<T>& p, std::vector<std::pair<scalar, scala
     }
 }
 
+// CONTROL BRAE_CONTROL_P0_COEFFS_ALWAYS=1: p0Coeffs' table is p0 whatever p0's own form, as before
+inline bool p0CoeffsAlways()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_P0_COEFFS_ALWAYS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_P0_COEFFS_ALWAYS INJECTED: p0Coeffs' table is read whatever p0's form; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_P0_EARLIER_KEPT=1: a p0 written again keeps what the earlier p0 left, as before
+inline bool p0EarlierKept()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_P0_EARLIER_KEPT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_P0_EARLIER_KEPT INJECTED: a p0 written twice keeps the earlier one's form "
+                        "beside the later; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 // A table Function1's list of (x y) pairs, `N ( ... )` or `( ... )` (ListIO.C), up to and including its ')'.
 template <typename T>
 inline void readFanCurveValues(TokenStream& ts, PatchFieldData<T>& p)
@@ -1804,13 +1838,13 @@ inline std::string function1TypeWord(
     const FoamDict& e,
     const std::string& key)
 {
-    const FoamDict* sd = function1Detail::literalSub(e, key);
-    if (sd)
+    const function1Detail::LiteralEntry entry = function1Detail::literalEntry(e, key);
+    if (const FoamDict* sd = entry.sub)
     {
         const std::vector<std::string>* t = function1Detail::literalLeaf(*sd, "type");
         return (t && !t->empty()) ? t->front() : std::string();
     }
-    const std::vector<std::string>* v = function1Detail::literalLeaf(e, key);
+    const std::vector<std::string>* v = entry.leaf;
     if (v && !v->empty() && function1Detail::isWordToken(v->front()))
     {
         return v->front();
@@ -1953,6 +1987,14 @@ inline void readPatchEntry(
     PatchFieldData<T>& p)
 {
     ts.expect("{");
+    // what the last p0 entry set: its unevaluated form's mark, and whether it read a table inline
+    std::string p0Mark;
+    bool p0Inline = false;
+    // beside p0Coeffs, a p0 led by a word is built from p0Coeffs alone, a number is a constant (Function1New.C:76-128)
+    std::vector<std::pair<scalar, scalar>> p0CoeffsPts;
+    bool p0CoeffsHave = false;
+    bool p0TableWord = false;
+    bool p0ConstWord = false;
     while (ts.peek() != "}")
     {
         const std::string key = ts.next();
@@ -2423,6 +2465,27 @@ inline void readPatchEntry(
         }
         else if (key == "p0")   // totalPressure reference p0 (reuse the inletValue slot)
         {
+            // one p0, the one written last (dictionary.C:641-670): what an earlier p0 left goes
+            if (p.hasP0 && !p0EarlierKept())
+            {
+                if (!p0Mark.empty() && p.unsupportedFunction1 == p0Mark)
+                {
+                    p.unsupportedFunction1.clear();
+                }
+                if (p0Inline)
+                {
+                    p.p0Function1 = Function1();
+                    p.hasP0Function1 = false;
+                }
+                if (p.totalRefKey == "p0")
+                {
+                    p.totalRefKey.clear();
+                }
+            }
+            p0Mark.clear();
+            p0Inline = false;
+            p0TableWord = false;
+            p0ConstWord = false;
             p.hasP0 = true;
             // p0 is a Function1 on uniformTotalPressure: it may be `table (...)`,
             // `polynomial`, `csvFile`, an expression -- not just a field value.
@@ -2433,12 +2496,14 @@ inline void readPatchEntry(
             const std::string m = ts.peek();
             if (m == "uniform" || m == "nonuniform")
             {
+                p0ConstWord = m == "uniform";
                 readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
                 p.hasInletValue = true;
                 p.totalRefKey = "p0";
             }
             else if (m == "constant")
             {
+                p0ConstWord = true;
                 ts.next();
                 p.inletUniformValue = readFoamValue<T>(ts);
                 p.inletUniform = true;
@@ -2464,7 +2529,11 @@ inline void readPatchEntry(
                     // tokeniser error (queue item 20). Provisionally unsupported until the
                     // p0Coeffs entry below is parsed, so a `table;` with no coefficients is
                     // still refused by name rather than run at zero.
-                    if (!p.hasP0Function1) p.unsupportedFunction1 = "table (no p0Coeffs entry)";
+                    p0TableWord = true;
+                    if (!p.hasP0Function1 || !p0CoeffsAlways())
+                    {
+                        p.unsupportedFunction1 = p0Mark = "table (no p0Coeffs entry)";
+                    }
                 }
                 else
                 {
@@ -2480,11 +2549,21 @@ inline void readPatchEntry(
                     }
                     ts.expect(")");
                     setP0Table(p, std::move(pts));
+                    p0Inline = true;
+                    p0TableWord = true;
                 }
+            }
+            else if (m == "{")
+            {
+                // a dictionary-form Function1, skipped whole (no ';' follows its '}'); resolveFunction1Forms reads it
+                p.unsupportedFunction1 = p0Mark = "p0 (a dictionary Function1)";
+                skipToSemicolon(ts, 0);
+                if (ts.peek() == ";") ts.next();
+                continue;
             }
             else
             {
-                p.unsupportedFunction1 = m;
+                p.unsupportedFunction1 = p0Mark = m;
                 ts.next();
                 skipToSemicolon(ts, 0);
             }
@@ -2538,10 +2617,15 @@ inline void readPatchEntry(
             {
                 p.unsupportedFunction1 = bad;
             }
-            else if (haveValues)
+            else if (haveValues && p0CoeffsAlways())
             {
                 if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
                 setP0Table(p, std::move(pts));
+            }
+            else if (haveValues)
+            {
+                p0CoeffsPts = std::move(pts);
+                p0CoeffsHave = true;
             }
         }
         // THE GENERIC FAMILY's own keys (U14; PatchFieldData::genericType), read once the entry's type is
@@ -3875,6 +3959,18 @@ inline void readPatchEntry(
         }
     }
     ts.expect("}");
+    if (p.type == "uniformTotalPressure" && (p0ConstWord || (p0Inline && !p0CoeffsHave))
+        && p.tableCoeffsSeen.count("p0") && !p0CoeffsAlways())
+    {
+        throw std::runtime_error("brae: " + path + ": patch " + p.name + ": p0 `" + (p0ConstWord ? "constant" : "table")
+                                 + "` beside a p0Coeffs dictionary, which OpenFOAM builds p0 from (Function1New.C:118-128, "
+                                 "Constant.C:51-76, Table.C:44-82); not ported, refused");
+    }
+    if (p0CoeffsHave && p0TableWord)
+    {
+        if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
+        setP0Table(p, std::move(p0CoeffsPts));
+    }
     applyTableKeys(p, path);
     resolveFunction1Forms(p, path);
     if (p.type == "timeVaryingMappedFixedValue")
@@ -3985,17 +4081,147 @@ inline void readPatchEntry(
     finishGenericEntry(p);
 }
 
+// A field file's repeats and directives, which OpenFOAM resolves as it reads: refused by name where they would differ.
+// CONTROL BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1: read as they stand, as before
+struct FieldEntryChecks
+{
+    std::string path;
+    std::string mode;                                           // a directive under which a repeat reads otherwise
+    std::vector<std::string> repeats;                           // keywords written more than once
+    std::map<std::string, std::pair<std::size_t, std::size_t>> patches;   // each patch entry's tokens, first written
+
+    static bool unrefused()
+    {
+        return dictControl("BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED", "a field file's repeats and directives are read "
+                                                                   "as they stand");
+    }
+    void refuse(const std::string& what) const
+    {
+        if (!unrefused())
+        {
+            throw std::runtime_error("brae: " + path + ": " + what + ", which OpenFOAM resolves as it reads the file "
+                                     "(entryIO.C:301-380, removeEntry.C:54-87, inputMode.C:139-185) and brae's field "
+                                     "reader does not. Refused.");
+        }
+    }
+    // a top-level directive the reader met: #remove's words read, a mode recorded
+    void directive(const std::string& t, TokenStream& ts)
+    {
+        if (t == "#remove")
+        {
+            std::vector<std::string> names;
+            if (ts.peek() == "(")
+            {
+                ts.next();
+                while (!ts.eof() && ts.peek() != ")")
+                {
+                    names.push_back(ts.next());
+                }
+                ts.expect(")");
+            }
+            else
+            {
+                names.push_back(ts.next());
+            }
+            for (const std::string& n : names)
+            {
+                const bool quoted = n.size() >= 2 && n.front() == '"' && n.back() == '"';
+                for (const char* k : {"dimensions", "internalField", "boundaryField"})
+                {
+                    bool hit = !quoted && n == k;
+                    if (quoted)
+                    {
+                        try
+                        {
+                            hit = std::regex_match(std::string(k), compileFoamRegex(n.substr(1, n.size() - 2)));
+                        }
+                        catch (...)
+                        {
+                            hit = true;
+                        }
+                    }
+                    if (hit)
+                    {
+                        refuse("`#remove " + n + "` takes away `" + k + "`");
+                    }
+                }
+            }
+        }
+        else if (t == "#inputMode")
+        {
+            const std::string m = ts.next();
+            if (m != "merge" && m != "default")
+            {
+                mode = t + " " + m;
+            }
+        }
+        else if (t == "#default" || t == "#overwrite" || t == "#warn" || t == "#error")
+        {
+            mode = t;
+        }
+    }
+    // a patch entry read, its tokens from `from` to the cursor
+    void patch(const std::string& name, const TokenStream& ts, std::size_t from)
+    {
+        const std::size_t to = ts.position();
+        for (std::size_t i = from; i < to; ++i)
+        {
+            const std::string& w = ts.tokenAt(i);
+            if (w.size() > 1 && w[0] == '#')
+            {
+                refuse("`" + w + "` in boundaryField/" + name);
+            }
+        }
+        const auto it = patches.find(name);
+        if (it == patches.end())
+        {
+            patches.emplace(name, std::make_pair(from, to));
+            return;
+        }
+        const auto [a, b] = it->second;
+        bool same = b - a == to - from;
+        for (std::size_t k = 0; same && k < to - from; ++k)
+        {
+            same = ts.tokenAt(a + k) == ts.tokenAt(from + k);
+        }
+        if (!same)
+        {
+            refuse("boundaryField/" + name + " written twice, which OpenFOAM merges (dictionary.C:806-848) where brae "
+                   "takes the first");
+        }
+        repeats.push_back("boundaryField/" + name);
+    }
+    void finish() const
+    {
+        if (!mode.empty() && !repeats.empty())
+        {
+            refuse("`" + mode + "` and `" + repeats.front() + "` written twice");
+        }
+    }
+};
+
 template <typename T>
 inline FieldData<T> readField(const std::string& path)
 {
     TokenStream ts(path, /*expandVars=*/true);   // expand in-file $macros (e.g. Uinlet (0 1 0); ... $Uinlet)
     FieldData<T> fd;
+    FieldEntryChecks checks{path, {}, {}, {}};
+    bool internalRead = false;
 
     while (!ts.eof())
     {
         const std::string t = ts.next();
-        if (t == "internalField")
+        if (t.size() > 1 && t[0] == '#')
         {
+            checks.directive(t, ts);
+        }
+        else if (t == "internalField")
+        {
+            if (internalRead)
+            {
+                checks.repeats.push_back(t);
+            }
+            internalRead = true;
             readUniformOrList(ts, fd.internalUniform, fd.internalUniformValue, fd.internalField);
             ts.expect(";");
         }
@@ -4005,6 +4231,10 @@ inline FieldData<T> readField(const std::string& path)
             while (ts.peek() != "}")
             {
                 const std::string pname = ts.next();
+                if (pname.size() > 1 && pname[0] == '#')
+                {
+                    checks.refuse("`" + pname + "` in boundaryField");
+                }
                 if (ts.peek() != "{")
                 {
                     // Non-sub-dict entry at the boundaryField level: a leftover variable definition spliced from an
@@ -4018,13 +4248,16 @@ inline FieldData<T> readField(const std::string& path)
                 PatchFieldData<T> p;
                 p.name = pname;
                 p.sourcePath = path;
+                const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);
+                checks.patch(pname, ts, from);
                 fd.boundary.push_back(std::move(p));
             }
             ts.expect("}");
         }
         // dimensions and other top-level entries are skipped token-by-token.
     }
+    checks.finish();
     // BRAE_RENUMBER: a vol field's cells into the run's order. A surface field's internal faces are taken there by
     // readSurfaceField, which knows whether the field is a flux; a point field's points keep their numbers. Any other
     // list the run cannot place is refused rather than read in the files' order onto a renumbered mesh.

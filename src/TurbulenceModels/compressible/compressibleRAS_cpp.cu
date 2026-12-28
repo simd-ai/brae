@@ -9,6 +9,7 @@
 #include "near_wall_dist.cuh"
 #include "nut_wall_function.cuh"   // NutWall, the kind the kOmegaSST device kernel dispatches on
 #include "scheme_parse.cuh"
+#include "solution_relaxation.cuh"
 #include "turbulence_setup.cuh"   // readUPlusTable
 
 #include <cmath>
@@ -135,59 +136,9 @@ std::vector<scalar> flat(GeometricField<scalar>& f, const std::vector<FvPatch>& 
 
 std::string ofSchemeStatement(const std::string& caseDir, const std::string& block, const std::string& key)
 {
-    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), block);
-    if (!body.empty() && body[0] == '{') body.erase(0, 1);
-    std::string lit, pat, def;
-    bool haveLit = false, havePat = false, haveDef = false;
-    std::size_t a = 0;
-    while (a < body.size())
-    {
-        const std::size_t e = body.find(';', a);
-        const std::string st = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        a = (e == std::string::npos) ? body.size() : e + 1;
-        std::string norm;   // the statement's words, single-spaced
-        for (char ch : st)
-        {
-            const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
-            if (ws) { if (!norm.empty() && norm.back() != ' ') norm += ' '; }
-            else norm += ch;
-        }
-        while (!norm.empty() && norm.front() == ' ') norm.erase(0, 1);
-        while (!norm.empty() && norm.back() == ' ') norm.pop_back();
-        const std::size_t k = norm.find(' ');
-        if (k == std::string::npos) continue;
-        const std::string kw = norm.substr(0, k);
-        const std::string val = norm.substr(k + 1);
-        if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
-        {
-            bool matches = false;
-            try
-            {
-                matches = std::regex_match(key, compileFoamRegex(kw.substr(1, kw.size() - 2)));
-            }
-            catch (...)
-            {
-            }
-            if (matches)
-            {
-                pat = val;   // the LAST matching pattern wins
-                havePat = true;
-            }
-        }
-        else if (kw == key)
-        {
-            lit = val;
-            haveLit = true;
-        }
-        else if (kw == "default")
-        {
-            def = val;
-            haveDef = true;
-        }
-    }
-    if (haveLit) return lit;
-    if (havePat) return pat;
-    return haveDef ? def : std::string();
+    const auto stmts = fvSchemesStatements(caseDir, block.c_str());
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default").value;
 }
 
 Case readCase(const std::string& caseDir, const std::string& startDir, const PrimitiveMesh& m, const FvGeometry& g,
@@ -407,32 +358,14 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         // `equations` sub-dictionary, or -- when neither `fields` nor `equations` is there -- the block itself (the
         // backward-compatible flat form); a factor for the name (literal, else the last matching pattern), else
         // `default`, else no relaxation at all. Never read here: both equations ran unrelaxed whatever the case said.
-        const FoamDict* rf = fv.subDict("relaxationFactors");
-        const FoamDict* eq = rf ? rf->subDict("equations") : nullptr;
-        const FoamDict* fl = rf ? rf->subDict("fields") : nullptr;
-        const FoamDict* eqns = (eq || fl) ? eq : rf;
+        // values and Function1 blocks alike, through the one lookup (equationRelaxation, solution_relaxation.cuh)
         auto factor = [&](const char* name, bool& on, scalar& value) {
-            if (!eqns) return;
-            const std::vector<std::string>* v = eqns->find(name);
-            const char* which = name;
-            if (!v)
+            const RelaxFactor r = equationRelaxation(fv, name);
+            if (r.on)
             {
-                v = eqns->find("default");
-                which = "default";
+                on = true;
+                value = r.factor;
             }
-            if (!v) return;
-            // a Function1 of time (solution.C:385-392); `constant <v>` and a plain number are the constant ones
-            const bool plain = v->size() == 1;
-            const bool constant = v->size() == 2 && (*v)[0] == "constant";
-            char* end = nullptr;
-            const std::string& num = plain ? (*v)[0] : (constant ? (*v)[1] : std::string());
-            const double x = num.empty() ? 0.0 : std::strtod(num.c_str(), &end);
-            if (num.empty() || !end || *end != '\0')
-                refuse(std::string("fvSolution relaxationFactors gives `") + which + "` (the factor for " + name
-                       + ") a value that is not a constant; OpenFOAM evaluates it as a Function1 of time "
-                       "(solution.C:385-392), and only a constant factor is ported here.");
-            on = true;
-            value = static_cast<scalar>(x);
         };
         factor("k", c.relaxK, c.relaxKFactor);
         factor("omega", c.relaxOmega, c.relaxOmegaFactor);

@@ -295,12 +295,23 @@ std::string expandEnvVars(const std::string& s)
 //   resolveFile: expand $vars/env; if the (expanded) name is absolute use it as-is, else <includingDir>/name.
 //   resolveEtcFile (#includeEtc): findEtcFile over the OF etc tree.
 //   #include / #includeEtc are MANDATORY, a missing file is a hard error (OF FatalIOError). Only the optional
-//   forms #sinclude / #includeIfPresent skip a missing file silently. Bounded recursion.
+//   forms #sinclude / #includeIfPresent / #sincludeEtc skip a missing file silently. Bounded recursion.
 std::string expandIncludes(const std::string& text, const std::string& baseDir, int depth)
 {
     if (depth > 20 || text.find('#') == std::string::npos) return text;
     std::string out;
     out.reserve(text.size());
+    // the one-entry mode words in a row with only space and comments after them, where in `out`, and their lengths: an
+    // #include after them runs under the file's mode, each word spent on the next (entryIO.C:193-212, inputMode.C:140-187)
+    std::vector<std::pair<std::size_t, std::size_t>> oneEntries;
+    const auto spend = [&]()
+    {
+        for (const auto& w : oneEntries)
+        {
+            out.replace(w.first, w.second, w.second, ' ');
+        }
+        oneEntries.clear();
+    };
     std::size_t i = 0;
     while (i < text.size())
     {
@@ -337,11 +348,13 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             const std::size_t end = (close == std::string::npos) ? text.size() : close + 2;
             out += text.substr(i, end - i);
             i = end;
+            oneEntries.clear();
             continue;
         }
         // ...and neither is one inside a string, nor is a "//" there a comment (`"http://..."`)
         if (text[i] == '"')
         {
+            oneEntries.clear();
             out += text[i++];
             while (i < text.size() && text[i] != '"' && text[i] != '\n')
             {
@@ -362,6 +375,19 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             std::size_t j = i + 1;
             while (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j]))) ++j;
             const std::string dir = text.substr(i + 1, j - i - 1);
+            if ((dir == "default" || dir == "merge" || dir == "overwrite" || dir == "warn" || dir == "error")
+                && !dictOneEntryDirective())
+            {
+                oneEntries.emplace_back(out.size(), j - i);
+                out.append(text, i, j - i);
+                i = j;
+                continue;
+            }
+            if (dir != "includeFunc" && dir != "include" && dir != "sinclude" && dir != "includeIfPresent"
+                && dir != "includeEtc" && dir != "sincludeEtc")
+            {
+                oneEntries.clear();
+            }
             // brae does not evaluate #calc/#eval/#codeStream: the raw expression string flows into stod/stoi and is
             // silently mis-parsed (e.g. endTime #calc "1000*2" -> 1000). Fail loud rather than run a wrong control value.
             // #eval / #calc are handled in a LATER pass (expandEvalDirectives), after $macro
@@ -389,6 +415,7 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 const std::string name = text.substr(k, e - k);
                 std::size_t adv = e;
                 while (adv < text.size() && text[adv] != '\n') ++adv;   // consume the rest of the line
+                spend();
                 if (!name.empty())
                 {
                     if (isSteadyForceFO(name))
@@ -409,7 +436,8 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 i = adv;
                 continue;
             }
-            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc")
+            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc"
+                || dir == "sincludeEtc")
             {
                 std::size_t k = j;
                 while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) ++k;
@@ -418,9 +446,11 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     const std::size_t e = text.find('"', k + 1);
                     if (e != std::string::npos)
                     {
+                        spend();
                         const std::string rel = expandEnvVars(text.substr(k + 1, e - k - 1));
-                        const bool isEtc    = (dir == "includeEtc");
-                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent");
+                        // #sincludeEtc: #includeEtc's optional form (includeEtcEntry.C:66-80)
+                        const bool isEtc    = (dir == "includeEtc" || dir == "sincludeEtc");
+                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent" || dir == "sincludeEtc");
                         std::string path = isEtc ? resolveEtc(rel)
                                          : (!rel.empty() && rel[0] == '/') ? rel        // absolute (fName.isAbsolute())
                                          : (baseDir + "/" + rel);                       // relative -> dir/fName
@@ -463,7 +493,20 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 }
             }
         }
+        // the keyword after a one-entry word is read past any `;` (entryIO.C:40-54)
+        if (!std::isspace(static_cast<unsigned char>(text[i]))
+            && (text[i] != ';' || dictControl("BRAE_CONTROL_DICT_INCLUDE_SEMICOLON_SPENDS",
+                                              "a `;` between a one-entry mode and an #include spends the mode")))
+        {
+            oneEntries.clear();
+        }
         out += text[i++];
+    }
+    // one left at the end of an included text reads nothing there (entryIO.C:162-170), the including file's next entry
+    // read under the file's mode
+    if (depth > 0)
+    {
+        spend();
     }
     return out;
 }
@@ -474,11 +517,19 @@ std::string stripComments(const std::string& s)
     std::string out;
     out.reserve(s.size());
     enum { CODE, LINE, BLOCK } st = CODE;
+    // a `//` in a string is no comment (ISstream.C:909-990)
+    const bool stringsStripped = s.find('"') == std::string::npos || dictCommentInString();
     for (std::size_t i = 0; i < s.size(); ++i)
     {
         const char c = s[i];
         const char d = (i + 1 < s.size()) ? s[i + 1] : '\0';
-        if (st == CODE)
+        if (st == CODE && c == '"' && !stringsStripped)
+        {
+            const std::size_t e = quotedStringEnd(s, i);
+            out.append(s, i, e - i);
+            i = e - 1;
+        }
+        else if (st == CODE)
         {
             if (c == '/' && d == '/') { st = LINE;  ++i; }
             else if (c == '/' && d == '*') { st = BLOCK; ++i; }
@@ -843,6 +894,11 @@ std::string stripFoamComments(const std::string& s)
     return stripComments(s);
 }
 
+std::string expandDictIncludes(const std::string& text, const std::string& path)
+{
+    return expandIncludes(text, dirOf(path), 0);
+}
+
 // #eval{...} / #calc "..." -- OF src/OpenFOAM/expressions. Run AFTER $macro expansion, because the
 // bodies reference macros. An expression that cannot be evaluated exactly THROWS from evalExpression;
 // it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value.
@@ -920,12 +976,20 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // Verbatim blocks first -- see captureVerbatim -- and once more after the includes, for a block that
     // arrives inside an included fragment.
     std::string txt = captureVerbatim(readWhole(path), verbatim_);
+    const bool fv = isFvDictionaryFile(path);
+    const bool control = !fv && expandVars && isControlDictFile(path);
+    const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    if (control) txt = controlInlineExpressions(txt);
+    if (control) refuseControlDictForms(txt, path);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
-    if (expandVars) txt = expandDictVariables(txt);
+    if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string(), control);
+    // one entry per keyword, as OpenFOAM's dictionary holds them
+    if (fv) txt = resolveDictEntries(txt, path, included);
+    if (control) txt = resolveControlDictEntries(txt, path, included);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
     std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);

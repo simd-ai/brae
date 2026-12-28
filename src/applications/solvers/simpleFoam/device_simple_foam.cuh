@@ -1032,7 +1032,7 @@ public:
         {
             return {};
         }
-        const std::vector<scalar> rho = registeredRhoBoundary();
+        const std::vector<scalar> rho = alphatRhoBndHeld_.size() ? alphatRhoBndHeld_.host() : registeredRhoBoundary();
         const std::vector<scalar> nut = nutBndAll_.host();
         const std::vector<scalar> prt = prtBnd_.host();
         if (rho.size() != nut.size())
@@ -1532,6 +1532,9 @@ private:
     DeviceBuffer<scalar> rhoNutBndHeld_;
     bool rhoNutBndHeldValid_ = false;
     bool holdRhoNutBnd() const;
+    // `turbulence off` on a compressible model: alphat held at validate()'s, its patches from this rho_b
+    bool alphatFrozen() const;
+    DeviceBuffer<scalar> alphatRhoBndHeld_;
     label nC_, nIf_;
     DeviceMesh dm_;
     DeviceVectorBoundary dbU_;

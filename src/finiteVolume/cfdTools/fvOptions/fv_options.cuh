@@ -7,14 +7,14 @@
 // + fvOptions(k|epsilon)) exactly like UEqn.H / kEpsilon.C; emptiness is handled here, not at the call sites.
 //
 // Implemented sources (the generic, dict-groundable ones):
-//   vectorSemiImplicitSource / scalarSemiImplicitSource, explicit Su [+ implicit Sp] on a cell selection,
-//   volumeMode {specific|absolute} (OF: SuValue = Su/VDash, SpValue = Sp/VDash, VDash = absolute? V_selection : 1;
-//   eqn += Su*V[cell] + fvm::SuSp(Sp,psi)). selectionMode {all|cellZone}.
+//   vectorSemiImplicitSource: Su and Sp over VDash (the selection's volume if volumeMode absolute, else 1), Sp as
+//   fvm::SuSp takes it (SemiImplicitSource.C:367-495, fvmSup.C:268-270); scalarSemiImplicitSource is refused.
 //
 // The per-cell explicit/implicit contributions are precomputed on the host (steady -> constant) and the solver
 // adds them with deviceAxpy; no new device kernel is needed.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "function1_new.cuh"
 #include "cell_selection.cuh"   // OF cellSetOption: all|cellZone|cellSet resolved in ONE place
 #include "rotor_disk.cuh"
 #include "time_dict_writer.cuh"   // writeDictFile: meanVelocityForce's uniform/<name>Properties
@@ -149,10 +149,47 @@ struct FvOptionsData
 
 namespace fvoptions_detail {
 
-// Pull the (Su, Sp) numbers from an injectionRateSuSp field entry: vector form "U ((sx sy sz) sp)" -> [sx,sy,sz,sp];
-// scalar form "k (su sp)" -> [su,sp]. FoamDict::scalarListOr already extracts all numeric tokens in order.
+// CONTROL BRAE_CONTROL_FVOPTIONS_SOURCES_PATTERNS=1: injectionRateSuSp, sources and a field's rates answered by a
+// pattern keyword, and found beside a <type>Coeffs dictionary, as before
+inline bool sourcesByPattern()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_SOURCES_PATTERNS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_SOURCES_PATTERNS INJECTED: a semi-implicit source's rates are "
+                        "found through patterns and beside its Coeffs; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_FUNCTION1_UNREAD=1: a source's rates and a disk's direction read as values, as before
+inline bool function1Unread()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_FUNCTION1_UNREAD") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_FUNCTION1_UNREAD INJECTED: fvOptions rates and diskDir are read "
+                        "as values; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// A field's tuple, `U ((sx sy sz) sp)` -> [sx,sy,sz,sp]. Its keyword is the field's name, so only a literal one answers
+// (SemiImplicitSource.C:86-88)
 inline std::vector<scalar> suSpNumbers(const FoamDict& inj, const std::string& field)
 {
+    if (!sourcesByPattern() && !function1Unread() && !function1Detail::literalEntry(inj, field).leaf)
+    {
+        return {};
+    }
     return inj.scalarListOr(field, {});
 }
 
@@ -172,11 +209,175 @@ inline bool spImplicit()
     return on;
 }
 
+// CONTROL BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES=1: injectionRateSuSp's dictionary form read with explicit/implicit, as
+// before
+inline bool suSpAsSources()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES INJECTED: injectionRateSuSp's dictionaries are "
+                        "read with explicit/implicit; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT=1: volumeMode defaults to specific and any other word reads as it,
+// as before
+inline bool volumeModeDefaulted()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT INJECTED: volumeMode defaults to specific; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED=1: a semi-implicit source selected by a cellSet, by cellZones, or by a
+// selection not resolved, is skipped, as before
+inline bool cellSetSkipped()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED INJECTED: a semi-implicit source on a cellSet is "
+                        "skipped; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1: a zero diskDir runs as (1 0 0), as before
+inline bool diskDirZeroRuns()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS INJECTED: a zero diskDir runs as (1 0 0); "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// A semi-implicit source's rates: coeffs_'s injectionRateSuSp block, its keys Su and Sp, else its sources block, keys
+// explicit and implicit, each found literally (SemiImplicitSource.C:541-563); `why` OpenFOAM's stop where neither is
+struct SourceRatesDict
+{
+    const FoamDict* d = nullptr;
+    const char* keyExplicit = "explicit";
+    const char* keyImplicit = "implicit";
+    std::string why;
+};
+
+inline SourceRatesDict sourceRatesDict(
+    const FoamDict& co,
+    const FoamDict& opt)
+{
+    SourceRatesDict r;
+    if (sourcesByPattern())
+    {
+        r.d = co.subDict("injectionRateSuSp");
+        r.d = r.d ? r.d : opt.subDict("injectionRateSuSp");
+        const bool suSp = r.d != nullptr;
+        r.d = r.d ? r.d : co.subDict("sources");
+        r.d = r.d ? r.d : opt.subDict("sources");
+        if (suSp && !suSpAsSources())
+        {
+            r.keyExplicit = "Su";
+            r.keyImplicit = "Sp";
+        }
+    }
+    else if ((r.d = function1Detail::literalEntry(co, "injectionRateSuSp").sub) != nullptr)
+    {
+        r.keyExplicit = suSpAsSources() ? "explicit" : "Su";
+        r.keyImplicit = suSpAsSources() ? "implicit" : "Sp";
+    }
+    else
+    {
+        const function1Detail::LiteralEntry e = function1Detail::literalEntry(co, "sources");
+        r.d = e.sub;
+        if (!r.d)
+        {
+            // dictionary::subDict and primitiveEntry::dict (dictionary.C:455-460, primitiveEntry.C:292-297)
+            r.why = e.leaf ? "Attempt to return primitive entry sources as a sub-dictionary"
+                           : "Entry 'sources' not found in dictionary";
+        }
+    }
+    if (!r.d && r.why.empty())
+    {
+        r.why = "Entry 'sources' not found in dictionary";
+    }
+    return r;
+}
+
+// A field's dictionary form `U { explicit ..; implicit ..; }` (`{ Su ..; Sp ..; }` in injectionRateSuSp), each a
+// Function1 of time (SemiImplicitSource.C:91-166): sets Su and Sp when constant in time, else says why brae does not
+inline std::string sourceRates(
+    const FoamDict& f,
+    const std::string& who,
+    const std::string& field,
+    const std::string& caseDir,
+    const char* keyExplicit,
+    const char* keyImplicit,
+    vector& Su,
+    scalar& Sp)
+{
+    for (const char* k : {keyExplicit, keyImplicit})
+    {
+        const FoamDict* b = function1Detail::literalEntry(f, k).sub;
+        const std::vector<std::string>* t = b ? function1Detail::literalLeaf(*b, "type") : nullptr;
+        if (t && !t->empty() && t->front() == "exprField")
+        {
+            return std::string("`") + k + "` is an exprField, which brae does not evaluate";
+        }
+    }
+    const Function1Context ctx{who, caseDir};
+    const auto su = function1New<vector>(keyExplicit, f, ctx, false);
+    const auto sp = function1New<scalar>(keyImplicit, f, ctx, false);
+    if (!su && !sp)
+    {
+        throw std::runtime_error("brae: " + who + "Require at least one of " + keyExplicit + "/" + keyImplicit
+                                 + " entries for field: " + field + " (SemiImplicitSource.C:197-203, OpenFOAM stops)");
+    }
+    if ((su && !su->constantInX()) || (sp && !sp->constantInX()))
+    {
+        return "a rate that is a Function1 of time, which OpenFOAM evaluates at each step and brae applies once";
+    }
+    Su = su ? su->value(0) : vector{0, 0, 0};
+    Sp = sp ? sp->value(0) : scalar(0);
+    return std::string();
+}
+
 // Resolve an option's coeffs dict: OF accepts the option dict itself OR a nested "<type>Coeffs" sub-dict.
 inline const FoamDict& coeffsOf(const FoamDict& opt, const std::string& type)
 {
     if (const FoamDict* c = opt.subDict(type + "Coeffs")) return *c;
     return opt;
+}
+
+// fvOption.C:72, a bool read through Switch (bool.C:53-57)
+inline bool optionActive(const FoamDict& opt)
+{
+    const std::string act = opt.wordOr("active", "yes");
+    return FoamDict::switchWordsByHand() ? (act == "yes" || act == "true" || act == "on" || act == "1")
+                                         : opt.switchOr("active", true);
 }
 
 } // namespace fvoptions_detail
@@ -212,8 +413,7 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
     {
         const FoamDict& opt = s.second;
         const std::string type = opt.wordOr("type", "");
-        const std::string act  = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;
+        if (!fvoptions_detail::optionActive(opt)) continue;
         static const char* supported[] = {
             "vectorSemiImplicitSource", "explicitPorositySource", "meanVelocityForce", "limitVelocity",
             "actuationDiskSource", "rotorDisk", "rotorDiskSource", "velocityDampingConstraint",
@@ -226,12 +426,16 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
-        if (type == "vectorSemiImplicitSource"
-            && !co.subDict("injectionRateSuSp") && !opt.subDict("injectionRateSuSp")
-            && !co.subDict("sources")           && !opt.subDict("sources"))
-            pf.unsupported.push_back(
-                "source '" + s.first + "' (" + type + ") has neither a `sources` nor an "
-                "`injectionRateSuSp` sub-dictionary, so brae found nothing to apply");
+        if (type == "vectorSemiImplicitSource")
+        {
+            const fvoptions_detail::SourceRatesDict r = fvoptions_detail::sourceRatesDict(co, opt);
+            if (!r.d)
+            {
+                pf.unsupported.push_back("source '" + s.first + "' (" + type + ") has neither a `sources` nor an "
+                                         "`injectionRateSuSp` sub-dictionary: OpenFOAM stops, \"" + r.why
+                                         + "\" (SemiImplicitSource.C:556-563)");
+            }
+        }
         const scalar ts = opt.scalarOr("timeStart", -1e300);
         if (ts > -1e299 && ts >= scalar(0))
             pf.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
@@ -291,8 +495,7 @@ inline FvOptionsData readFvOptions(
         const bool isLimT = (type == "limitTemperature");
         const bool isFixT = (type == "fixedTemperatureConstraint");
         const bool isFixS = (type == "scalarFixedValueConstraint");
-        const std::string act = opt.wordOr("active", "yes");
-        if (!(act == "yes" || act == "true" || act == "on" || act == "1")) continue;   // inactive -> skip (OF)
+        if (!fvoptions_detail::optionActive(opt)) continue;   // inactive -> skip (OF)
         {   // the time window, if this source sets one (-1e300 sentinel = the key is absent)
             const scalar ts = opt.scalarOr("timeStart", -1e300);
             if (ts > -1e299 && ts >= scalar(0))
@@ -620,29 +823,46 @@ inline FvOptionsData readFvOptions(
                 continue;
             }
             FvOptionsData::ActuationDisk disk;
-            const std::vector<scalar> dd = co.scalarListOr("diskDir", {});
-            if (dd.size() >= 3)
+            // diskDir a Function1 of time, Cp and Ct Function1s of mag(Uref), each evaluated at every use
+            // (actuationDiskSource.C:213-215): read in every form, applied when constant, refused otherwise
+            const Function1Context f1{"source '" + s.first + "' (actuationDiskSource): ", caseDir};
+            if (fvoptions_detail::function1Unread())
             {
-                vector d{dd[dd.size()-3], dd[dd.size()-2], dd[dd.size()-1]};
+                (void)co.scalarListOr("diskDir", {});
+            }
+            const auto dirF = function1New<vector>("diskDir", co, f1, true);
+            bool curved = !dirF->constantInX();
+            vector dirGiven{1, 0, 0};
+            if (curved)
+            {
+                fo.unsupported.push_back("source '" + s.first + "' has actuationDiskSource diskDir as a non-constant "
+                                         "Function1 ('" + std::string(dirF->typeName()) + "'); brae evaluates only a "
+                                         "constant");
+            }
+            else
+            {
+                const vector d = dirF->value(0);
                 const scalar m = std::sqrt(d.x*d.x+d.y*d.y+d.z*d.z);
+                dirGiven = d;
                 if (m > 0) disk.diskDir = vector{d.x/m, d.y/m, d.z/m};
             }
             disk.area = co.scalarOr("diskArea", 0.0);
-            // OF builds Cp and Ct as Function1<scalar> of mag(Uref) and evaluates them EVERY iteration, so
-            // a table is a thrust curve, not a decoration. brae reads the constant form only; taking the
-            // first knot of a table would run a plausible-looking turbine at the wrong operating point.
-            bool curved = false;
+            scalar Cp = 0;
+            scalar Ct = 0;
             for (const char* key : {"Cp", "Ct"})
             {
-                const std::string w = co.wordOr(key, "");
-                if (w.empty() || isFoamScalarToken(w) || w == "constant" || w == "uniform") continue;
+                const auto f = function1New<scalar>(key, co, f1, true);
+                if (f->constantInX())
+                {
+                    (std::string(key) == "Cp" ? Cp : Ct) = f->value(0);
+                    continue;
+                }
                 curved = true;
                 fo.unsupported.push_back(
                     "source '" + s.first + "' has actuationDiskSource " + key + " as a non-constant "
-                    "Function1 ('" + w + "'); brae evaluates only `constant`/`uniform`");
+                    "Function1 ('" + std::string(f->typeName()) + "'); brae evaluates only a constant");
             }
             if (curved) continue;
-            const scalar Cp = co.scalarOr("Cp", 0.0), Ct = co.scalarOr("Ct", 0.0);
             if (disk.area <= 0 || Ct <= 0 || Cp <= 0)
             {
                 fo.unsupported.push_back(
@@ -657,6 +877,17 @@ inline FvOptionsData readFvOptions(
                 if (it != zones.end()) disk.diskCells = it->second;
             }
             if (disk.diskCells.empty()) continue;
+            // a direction below SMALL stops OpenFOAM where the force is first computed (actuationDiskSource.C:235-250)
+            const scalar dirMag = std::sqrt(dirGiven.x*dirGiven.x + dirGiven.y*dirGiven.y + dirGiven.z*dirGiven.z);
+            if (dirMag < 1e-15 && !fvoptions_detail::diskDirZeroRuns())
+            {
+                char dirText[160];
+                std::snprintf(dirText, sizeof dirText, "(%g %g %g)", static_cast<double>(dirGiven.x),
+                              static_cast<double>(dirGiven.y), static_cast<double>(dirGiven.z));
+                throw std::runtime_error("brae: source '" + s.first + "' (actuationDiskSource): Actuator disk "
+                                         "surface-normal vector is zero: " + std::string(dirText) + ", where OpenFOAM "
+                                         "stops (actuationDiskSource.C:235-250)");
+            }
             // monitor cells: POINTS -> findCell(upstreamPoint) (closest cell centre); cellSet/cellZone -> named zone.
             const std::string mm = co.wordOr("monitorMethod", "points");
             if (mm == "points")
@@ -841,14 +1072,37 @@ inline FvOptionsData readFvOptions(
             continue;
         }
 
-        // selection: all cells, or a named cellZone.
+        // selection: all cells, a cellZone, or a cellSet adopted under its name above (cellSetOption.C:109-126, :269-300)
         const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
         std::vector<label> cells;
-        if (selMode == "cellZone")
+        bool selected = selMode == "all";
+        const std::vector<std::string> zoneList = selMode == "cellZone" && !fvoptions_detail::cellSetSkipped()
+                                                ? co.wordListOr("cellZones", {}) : std::vector<std::string>();
+        if (!zoneList.empty())
         {
-            const std::string zn = co.wordOr("cellZone", opt.wordOr("cellZone", ""));
+            // cellZones before cellZone, the union of the zones (cellSetOption.C:115-126, :278-300)
+            std::set<label> all;
+            selected = true;
+            for (const std::string& zn : zoneList)
+            {
+                const auto it = zones.find(zn);
+                selected = selected && it != zones.end();
+                if (it != zones.end()) all.insert(it->second.begin(), it->second.end());
+            }
+            if (selected) cells.assign(all.begin(), all.end());
+        }
+        else if (selMode == "cellZone" || (selMode == "cellSet" && !fvoptions_detail::cellSetSkipped()))
+        {
+            const std::string zn = co.wordOr(selMode, opt.wordOr(selMode, ""));
             const auto it = zones.find(zn);
-            if (it != zones.end()) cells = it->second;
+            selected = it != zones.end();
+            if (selected) cells = it->second;
+        }
+        if (!selected && !fvoptions_detail::cellSetSkipped())
+        {
+            fo.unsupported.push_back("source '" + s.first + "' (" + type + ") selects its cells by `selectionMode "
+                                     + selMode + "`, a selection brae does not resolve here");
+            continue;
         }
         if (cells.empty() && selMode == "all")
         {
@@ -858,7 +1112,30 @@ inline FvOptionsData readFvOptions(
         }
         if (cells.empty()) continue;
 
-        const bool absolute = co.wordOr("volumeMode", opt.wordOr("volumeMode", "specific")) == "absolute";
+        // volumeMode has no default, a word of coeffs_ found literally (SemiImplicitSource.C:534, Enum.C:156-175)
+        std::string volumeMode = co.wordOr("volumeMode", opt.wordOr("volumeMode", "specific"));
+        if (isVec && !fvoptions_detail::volumeModeDefaulted())
+        {
+            const function1Detail::LiteralEntry vm = function1Detail::literalEntry(co, "volumeMode");
+            const std::string who = "brae: source '" + s.first + "' (" + type + "): ";
+            if (vm.sub)
+            {
+                throw std::runtime_error(who + "Attempt to return stream of primitives from a dictionary entry "
+                                         "volumeMode, where OpenFOAM stops (dictionaryEntry.C:70-79)");
+            }
+            if (!vm.leaf || vm.leaf->empty())
+            {
+                throw std::runtime_error(who + "Entry 'volumeMode' not found in dictionary, where OpenFOAM stops "
+                                         "(SemiImplicitSource.C:534, dictionaryTemplates.C:325-330)");
+            }
+            volumeMode = vm.leaf->front();
+            if (volumeMode != "absolute" && volumeMode != "specific")
+            {
+                throw std::runtime_error(who + "Lookup:volumeMode enumeration " + volumeMode + " is not in "
+                                         "enumeration: 2(absolute specific), where OpenFOAM stops (Enum.C:164-171)");
+            }
+        }
+        const bool absolute = volumeMode == "absolute";
         scalar Vsel = 0;
         for (label c : cells)
             Vsel += V[c];
@@ -870,24 +1147,39 @@ inline FvOptionsData readFvOptions(
         // `sources { U ((5 0 0) 0); }`) fell through the `continue` below and the source vanished with the
         // driver printing "No finite volume options present". A silently dropped body force is exactly what
         // the transient refusal existed to prevent, so the miss must be LOUD, not a skip.
-        const FoamDict* inj = co.subDict("injectionRateSuSp");
-        if (!inj) inj = opt.subDict("injectionRateSuSp");
-        if (!inj) inj = co.subDict("sources");
-        if (!inj) inj = opt.subDict("sources");
+        const fvoptions_detail::SourceRatesDict rates = fvoptions_detail::sourceRatesDict(co, opt);
+        const FoamDict* inj = rates.d;
         if (!inj)
         {
-            fo.unsupported.push_back(
-                "source '" + s.first + "' (" + type + ") has neither a `sources` nor an "
-                "`injectionRateSuSp` sub-dictionary, so brae found nothing to apply");
+            fo.unsupported.push_back("source '" + s.first + "' (" + type + ") has neither a `sources` nor an "
+                                     "`injectionRateSuSp` sub-dictionary: OpenFOAM stops, \"" + rates.why
+                                     + "\" (SemiImplicitSource.C:556-563)");
             continue;
         }
 
-        ++fo.count;
         if (isVec)   // momentum: field "U"
         {
-            const std::vector<scalar> n = fvoptions_detail::suSpNumbers(*inj, "U");
-            const vector Su{ n.size() > 0 ? n[0] : 0.0, n.size() > 1 ? n[1] : 0.0, n.size() > 2 ? n[2] : 0.0 };
-            const scalar Sp = n.size() > 3 ? n[3] : 0.0;
+            vector Su{0, 0, 0};
+            scalar Sp = 0;
+            const FoamDict::Answer u = inj->answer("U", false);
+            if (u.found && u.block && u.ordered && !fvoptions_detail::function1Unread())
+            {
+                const std::string why = fvoptions_detail::sourceRates(*inj->subDict("U"), "source '" + s.first + "' U: ",
+                                                                      "U", caseDir, rates.keyExplicit,
+                                                                      rates.keyImplicit, Su, Sp);
+                if (!why.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (" + type + ") U: " + why);
+                    continue;
+                }
+            }
+            else
+            {
+                const std::vector<scalar> n = fvoptions_detail::suSpNumbers(*inj, "U");
+                Su = vector{n.size() > 0 ? n[0] : 0.0, n.size() > 1 ? n[1] : 0.0, n.size() > 2 ? n[2] : 0.0};
+                Sp = n.size() > 3 ? n[3] : 0.0;
+            }
+            ++fo.count;
             fo.hasMomentum = true;
             for (int comp = 0; comp < 3; ++comp)
                 ensure(fo.momSu[comp]);
@@ -909,6 +1201,7 @@ inline FvOptionsData readFvOptions(
         }
         else   // scalarSemiImplicitSource: brae PARSES it but never applies it (fvOptionsAddSupScalar has no callers),
         {      // so the source would be silently ignored. Record it; the single-GPU driver refuses to run.
+            ++fo.count;
             fo.unsupported.push_back("source '" + s.first + "' is a scalarSemiImplicitSource (parsed but not applied)");
         }
     }
