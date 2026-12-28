@@ -43,12 +43,16 @@
 #include <vector>
 
 namespace brae {
+
+template <typename T> struct PatchFieldData;
+
 namespace cpu {
 namespace MRF {
 
 // One MRFProperties entry, before it is resolved against a mesh.
 struct ZoneSpec
 {
+    std::string              name;       // the MRFProperties entry
     std::string              cellZone;
     bool                     active = true;
     vector                   origin{0, 0, 0};
@@ -60,6 +64,7 @@ struct ZoneSpec
 // The same entry resolved against a mesh: Omega, the zone cells, and the three face lists.
 struct Zone
 {
+    std::string cellZone;
     bool   active = true;
     vector Omega{0, 0, 0};
     vector origin{0, 0, 0};
@@ -100,11 +105,22 @@ void correctBoundaryVelocity(
     const std::vector<FvPatch>& patches);
 
 // The first included patch whose U condition (uTypes, per patch) does not hold the frame velocity from one UEqn to
-// the next, described for a refusal; empty when every included face is on a fixedValue or noSlip patch.
+// the next, described for a refusal; empty when every included face is on a fixedValue, noSlip or movingWallVelocity.
 std::string unheldFrameVelocity(
     const std::vector<Zone>&        zones,
     const std::vector<FvPatch>&     patches,
     const std::vector<std::string>& uTypes);
+
+// simpleFoam's MRF set-up, its default driver's and `brae check`'s: the zones read, one carried
+std::vector<ZoneSpec> readSimpleFoamZones(const std::string& constantDir);
+
+// ...then each built on its cellZone, refused on a coupled patch's faces or a U condition (the start time's U
+// entries) that does not hold the frame velocity
+std::vector<Zone> setUpSimpleFoamZones(
+    const std::string&                         caseDir,
+    const PrimitiveMesh&                       m,
+    const std::vector<FvPatch>&                patches,
+    const std::vector<PatchFieldData<vector>>& U);
 
 // MRFZoneList::DDt, as UEqn.H adds it: source -= V*(Omega x U) on the zone cells.
 void addCoriolis(

@@ -68,11 +68,13 @@ def faces_arms(start):
 
 
 def b_faces(fx, base):
-    """k4-k7 run against OpenFOAM; refused: an outlet zeroGradient in the zone (k1, k2), which OpenFOAM runs with
-    U_b = Omega x r forced before each UEqn, and a zone owning a cyclic pair's faces"""
+    """k4-k7, and k6 on movingWallVelocity walls, which keep the forced value on a static mesh (.C:140-144), against
+    OpenFOAM; refused: an outlet zeroGradient in the zone (k1, k2), read before it evaluates, and cyclic pair faces"""
     pair = rows.constraint(base, 'top', 'cyclic') + rows.constraint(base, 'bottom', 'cyclic')
     pair_types = {'top': 'cyclic; neighbourPatch bottom', 'bottom': 'cyclic; neighbourPatch top'}
+    moving = [('U', w, 'type movingWallVelocity; value uniform (0 0 0);') for w in ('top', 'bottom')]
     arms = faces_arms(False) + [
+        zone_arm('k6_movingWall', ((0.5, -1), (1.5, 1)), mrf_properties(), mrf_properties(['top', 'bottom']), moving),
         refused_arm('k1_rv', WHOLE, mrf_properties(['inlet']), UNHELD % ('outlet', 'zeroGradient')),
         refused_arm('k2_nrNone', WHOLE, mrf_properties(), UNHELD % ('outlet', 'zeroGradient')),
         refused_arm('pair_inZone', WHOLE, mrf_properties(['inlet', 'outlet']),
