@@ -19173,6 +19173,40 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    void DeviceSimpleSolver::resetFvOptions(const FvOptionsData& fo)
+    {
+        const bool mvfWasOn = mvfActive_;
+        const scalar gradP0 = mvfGradP0_;
+        const scalar dGradP = mvfDGradP_;
+        hasFvoMom_ = false;
+        for (int c = 0; c < 3; ++c)
+        {
+            fvoMomSu_[c].resize(0);
+        }
+        fvoMomSp_.resize(0);
+        fvoMomSpLagged_.resize(0);
+        fvoScaSu_.clear();
+        fvoScaSp_.clear();
+        por_.active = false;
+        mvfActive_ = false;
+        fixScaK_ = false;
+        fixScaE_ = false;
+        fixTActive_ = false;
+        limTActive_ = false;
+        limUActive_ = false;
+        vdcActive_ = false;
+        adActive_ = false;
+        adDisks_.clear();
+        rotor_ = DeviceRotorDisk();
+        fvoCount_ = 0;
+        setFvOptions(fo);
+        if (mvfWasOn && mvfActive_)
+        {
+            mvfGradP0_ = gradP0;
+            mvfDGradP_ = dGradP;
+        }
+    }
+
     void DeviceSimpleSolver::setFvOptions(const FvOptionsData& fo)
     {
         hasFvoMom_ = fo.hasMomentum;

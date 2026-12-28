@@ -417,6 +417,8 @@ int main(int argc, char** argv)
                                      "force, which OpenFOAM's compressible rotorDisk adds (rotorDiskSource.C:500-522). "
                                      "Refused.");
         }
+        // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+        std::string fvoWindowState;
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "
@@ -719,6 +721,27 @@ int main(int argc, char** argv)
         scalar cumulativeCont = 0;   // OF's "cumulative =" in the continuity-error line
         for (int iter = 1; iter <= nSteps; ++iter)
         {
+            // a time window's source on or off at this iteration's time (cellSetOption::isActive, cellSetOption.C:385,
+            // cellSetOptionI.H:43-52), as gpuRhoSimpleFoam.cu switches them. CONTROL
+            // BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at every iteration, as before
+            if (!fvo.windows.empty() && !fvoptions_detail::steadyWindowIgnored())
+            {
+                std::string state;
+                const scalar tIter = static_cast<scalar>(tStart) + static_cast<scalar>(iter) * wc.deltaT();
+                const std::set<std::string> off = fvOptionsWindowOff(fvo.windows, tIter, state);
+                if (fvoWindowState.empty())
+                {
+                    fvoWindowState.assign(fvo.windows.size(), '1');
+                }
+                if (state != fvoWindowState)
+                {
+                    const FvOptionsData now = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), false, &off);
+                    solver.resetFvOptions(now);
+                    std::printf("  fvOptions at time %g: %d source(s) on, %zu held off by their time window\n",
+                                static_cast<double>(tIter), now.count, off.size());
+                    fvoWindowState = state;
+                }
+            }
             clearTurbulenceReport();
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.

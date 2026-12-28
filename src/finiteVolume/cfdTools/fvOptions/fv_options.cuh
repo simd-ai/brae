@@ -133,9 +133,10 @@ struct FvOptionsData
     // OF fv::cellSetOption's TIME WINDOW: a source is active only while
     //     timeStart <= t <= timeStart + duration
     // and unconditionally when `timeStart` is absent (OF's default timeStart_ = -1, see
-    // cellSetOption::inTimeLimits). The STEADY solver has no time and ignores these; a TRANSIENT driver
-    // cannot, because applying a windowed source outside its window is wrong physics that still
-    // converges. Recorded per source so the driver can decide.
+    // cellSetOption::inTimeLimits). A steady run has a time too, its iteration's (simpleControl::loop's runTime++),
+    // and the steady drivers switch each windowed source on and off by it (fvOptionsWindowOff); the transient
+    // driver refuses a window that does not cover its run. fv::radiation is an fv::option, which reads no window
+    // (fvOption.C:59-80), and is never listed. Recorded per source so the driver can decide.
     struct TimeWindow { std::string name; scalar start = -1; scalar duration = 0; };
     std::vector<TimeWindow> windows;   // only sources that actually SET timeStart
     // Sources whose NAME brae recognizes but that it CANNOT apply here (unsupported selectionMode cellSet, a
@@ -1215,7 +1216,50 @@ inline const FoamDict& windowDict(const FoamDict& opt, const std::string& type)
     return outerKeys() ? opt : coeffsOf(opt, type);
 }
 
+// CONTROL BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: the steady drivers apply every source at every iteration, its
+// time window ignored, as before
+inline bool steadyWindowIgnored()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED INJECTED: a steady run applies every fvOptions "
+                        "source at every iteration; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 } // namespace fvoptions_detail
+
+// cellSetOption::inTimeLimits (cellSetOptionI.H:43-52), which isActive asks each time a source is requested
+// (cellSetOption.C:385): no window (timeStart < 0), or timeStart <= t <= timeStart + duration on the time's value
+inline bool fvOptionsInTimeLimits(const FvOptionsData::TimeWindow& w, scalar t)
+{
+    return w.start < 0 || (t >= w.start && t <= w.start + w.duration);
+}
+
+// the sources their windows hold off at time t, by name, and `state`, '1' or '0' per window in fo.windows' order: a steady
+// driver rebuilds its sources (readFvOptions' `off`) where the state changes from the iteration before
+inline std::set<std::string> fvOptionsWindowOff(const std::vector<FvOptionsData::TimeWindow>& windows, scalar t,
+                                                std::string& state)
+{
+    std::set<std::string> off;
+    state.clear();
+    for (const FvOptionsData::TimeWindow& w : windows)
+    {
+        const bool on = fvOptionsInTimeLimits(w, t);
+        state += on ? '1' : '0';
+        if (!on)
+        {
+            off.insert(w.name);
+        }
+    }
+    return off;
+}
 
 // Read fvOptions for a case. `zones` = cellZone name -> cells (readCellZones). `V` = cell volumes. Absent file -> empty.
 // Dict-only PRE-FLIGHT: the source types, their time windows, and whether a semi-implicit source has any
@@ -1273,7 +1317,7 @@ inline FvOptionsPreflight preflightFvOptions(const std::string& caseDir)
         }
         const FoamDict& wd = fvoptions_detail::windowDict(opt, type);
         const scalar ts = wd.scalarOr("timeStart", -1e300);
-        if (ts > -1e299 && ts >= scalar(0))
+        if (type != "radiation" && ts > -1e299 && ts >= scalar(0))
             pf.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
     }
     return pf;
@@ -1286,8 +1330,11 @@ inline FvOptionsData readFvOptions(
     const std::vector<scalar>& V,
     label nCells,
     const std::vector<vector>& cellCentres = {},
-    bool takeRadiation = false)
+    bool takeRadiation = false,
+    const std::set<std::string>* off = nullptr)
 {
+    // `off`: the sources a time window holds off at the driver's time (fvOptionsWindowOff), read as absent; their
+    // windows are still listed. The driver read every source at its start, and refused what it cannot apply then
     FvOptionsData fo;
     // Local copy: a cellSet resolved below is adopted into this map under its own name, so every
     // source branch can look it up exactly as it looks up a cellZone -- one lookup path, both modes.
@@ -1346,8 +1393,12 @@ inline FvOptionsData readFvOptions(
                 continue;
             }
             const scalar ts = wd.scalarOr("timeStart", -1e300);
-            if (ts > -1e299 && ts >= scalar(0))
+            if (type != "radiation" && ts > -1e299 && ts >= scalar(0))
                 fo.windows.push_back({s.first, ts, wd.scalarOr("duration", 0.0)});
+        }
+        if (off && off->count(s.first) && type != "radiation")
+        {
+            continue;
         }
         if (type == "radiation" && takeRadiation)
         {

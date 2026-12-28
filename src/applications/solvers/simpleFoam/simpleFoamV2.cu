@@ -2627,76 +2627,90 @@ int runSimpleFoamV2(const std::string& caseDir)
     // ROTATED coordinate system has to be refused rather than silently flattened -- dropping the
     // off-diagonals of a rotated D would apply the resistance along the wrong axes.
     DevicePorosity porosity;
-    {
-        const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, m);
-        for (const auto& o : ol.options)
-        {
-            if (!o.active || !o.unsupported.empty()) continue;
-            if (o.rotorDisk || o.actuationDisk) continue;   // built below, from readFvOptions + the mesh
-            const scalar offD = std::fabs(o.D.xy) + std::fabs(o.D.xz) + std::fabs(o.D.yz)
-                              + std::fabs(o.D.yx) + std::fabs(o.D.zx) + std::fabs(o.D.zy);
-            const scalar offF = std::fabs(o.F.xy) + std::fabs(o.F.xz) + std::fabs(o.F.yz)
-                              + std::fabs(o.F.yx) + std::fabs(o.F.zx) + std::fabs(o.F.zy);
-            const scalar sc = std::fabs(o.D.xx) + std::fabs(o.D.yy) + std::fabs(o.D.zz) + 1.0;
-            if (offD + offF > 1e-10*sc)
-                throw std::runtime_error(
-                    "fvOptions `" + o.name + "`: the DarcyForchheimer coordinateSystem is rotated, so D "
-                    "and F have off-diagonal entries. The device porosity kernel takes diagonal "
-                    "coefficients only; refusing rather than dropping them.");
-            porosity.active = true;
-            porosity.cells.copyFrom(o.cells);
-            porosity.d = vector{o.D.xx, o.D.yy, o.D.zz};
-            // F already carries the 0.5 (calcTransformModelData); the kernel applies it again, so the
-            // RAW f is what it wants back.
-            porosity.f = vector{2.0*o.F.xx, 2.0*o.F.yy, 2.0*o.F.zz};
-            std::printf("  fvOptions `%s`: explicitPorositySource/DarcyForchheimer on %d cells, "
-                        "d=(%.4g %.4g %.4g)\n", o.name.c_str(), (int)o.cells.size(),
-                        porosity.d.x, porosity.d.y, porosity.d.z);
-        }
-    }
-    in.porosity  = porosity.active ? &porosity : nullptr;
-
     // rotorDiskSource. The parameters come from readFvOptions (the same reader the shipped solver uses)
     // and the per-cell geometry from the mesh. The force itself is the blade-element calculation gated
     // against OpenFOAM's own reported drag/lift/AOA in tests/rotordisk_vs_openfoam.sh.
     DeviceRotorDisk     rotor;
     DeviceActuationDisk actuationDisk;
+    // the sources' time windows (fvOptionsWindowOff): the loop reads the sources again without those a window holds off
+    std::vector<FvOptionsData::TimeWindow> fvoWindows;
+    // the porous zone, the rotor and the actuation disks, as the set-up reads them (`off` null) or without the sources a
+    // time window holds off where one opens or closes (cellSetOption::isActive, cellSetOption.C:385)
+    const auto readSources = [&](const std::set<std::string>* off)
     {
-        std::map<std::string, std::vector<label>> rzones;
+        porosity = DevicePorosity();
+        rotor = DeviceRotorDisk();
+        actuationDisk = DeviceActuationDisk();
         {
-            std::ifstream a(caseDir + "/constant/polyMesh/cellZones");
-            std::ifstream b(caseDir + "/constant/polyMesh/cellZones.gz");
-            if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
-        }
-        const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C());
-        // A source brae recognises by name but cannot apply here would otherwise run as if it were not
-        // in the case at all -- a turbine site with no turbines converges perfectly well.
-        if (!fvo.unsupported.empty())
-        {
-            std::string msg = "brae: fvOptions this driver cannot apply:";
-            for (const std::string& u : fvo.unsupported) msg += "\n  - " + u;
-            throw std::runtime_error(msg);
-        }
-        if (fvo.rotor.active)
-        {
-            rotor = buildDeviceRotorDisk(fvo.rotor, g.C(), g.Sf(), m.owner(), m.neighbour(),
-                                         m.nInternalFaces());
-            std::printf("  fvOptions rotorDisk: %d cells, rMax %.4g, omega %.4g rad/s, %d blades\n",
-                        rotor.n, rotor.rMax, rotor.omega, (int)rotor.nBlades);
-        }
-        if (fvo.adActive)
-        {
-            actuationDisk = buildDeviceActuationDisk(fvo, dm.V, nC);
-            for (std::size_t di = 0; di < actuationDisk.disks.size(); ++di)
+            const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, m);
+            for (const auto& o : ol.options)
             {
-                const auto& d = actuationDisk.disks[di];
-                std::printf("  fvOptions actuationDisk %zu: area %.4g, a %.6g, disk volume %.6g, "
-                            "%d monitor cell(s)\n", di + 1, d.area, d.a, d.vtot, (int)d.nmon);
+                if (!o.active || !o.unsupported.empty() || (off && off->count(o.name))) continue;
+                if (o.rotorDisk || o.actuationDisk) continue;   // built below, from readFvOptions + the mesh
+                const scalar offD = std::fabs(o.D.xy) + std::fabs(o.D.xz) + std::fabs(o.D.yz)
+                                  + std::fabs(o.D.yx) + std::fabs(o.D.zx) + std::fabs(o.D.zy);
+                const scalar offF = std::fabs(o.F.xy) + std::fabs(o.F.xz) + std::fabs(o.F.yz)
+                                  + std::fabs(o.F.yx) + std::fabs(o.F.zx) + std::fabs(o.F.zy);
+                const scalar sc = std::fabs(o.D.xx) + std::fabs(o.D.yy) + std::fabs(o.D.zz) + 1.0;
+                if (offD + offF > 1e-10*sc)
+                    throw std::runtime_error(
+                        "fvOptions `" + o.name + "`: the DarcyForchheimer coordinateSystem is rotated, so D "
+                        "and F have off-diagonal entries. The device porosity kernel takes diagonal "
+                        "coefficients only; refusing rather than dropping them.");
+                porosity.active = true;
+                porosity.cells.copyFrom(o.cells);
+                porosity.d = vector{o.D.xx, o.D.yy, o.D.zz};
+                // F already carries the 0.5 (calcTransformModelData); the kernel applies it again, so the
+                // RAW f is what it wants back.
+                porosity.f = vector{2.0*o.F.xx, 2.0*o.F.yy, 2.0*o.F.zz};
+                std::printf("  fvOptions `%s`: explicitPorositySource/DarcyForchheimer on %d cells, "
+                            "d=(%.4g %.4g %.4g)\n", o.name.c_str(), (int)o.cells.size(),
+                            porosity.d.x, porosity.d.y, porosity.d.z);
             }
         }
-    }
-    in.rotor         = rotor.active ? &rotor : nullptr;
-    in.actuationDisk = actuationDisk.active ? &actuationDisk : nullptr;
+        {
+            std::map<std::string, std::vector<label>> rzones;
+            {
+                std::ifstream a(caseDir + "/constant/polyMesh/cellZones");
+                std::ifstream b(caseDir + "/constant/polyMesh/cellZones.gz");
+                if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
+            }
+            const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C(), false, off);
+            if (!off)
+            {
+                fvoWindows = fvo.windows;
+            }
+            // A source brae recognises by name but cannot apply here would otherwise run as if it were not
+            // in the case at all -- a turbine site with no turbines converges perfectly well.
+            if (!fvo.unsupported.empty())
+            {
+                std::string msg = "brae: fvOptions this driver cannot apply:";
+                for (const std::string& u : fvo.unsupported) msg += "\n  - " + u;
+                throw std::runtime_error(msg);
+            }
+            if (fvo.rotor.active)
+            {
+                rotor = buildDeviceRotorDisk(fvo.rotor, g.C(), g.Sf(), m.owner(), m.neighbour(),
+                                             m.nInternalFaces());
+                std::printf("  fvOptions rotorDisk: %d cells, rMax %.4g, omega %.4g rad/s, %d blades\n",
+                            rotor.n, rotor.rMax, rotor.omega, (int)rotor.nBlades);
+            }
+            if (fvo.adActive)
+            {
+                actuationDisk = buildDeviceActuationDisk(fvo, dm.V, nC);
+                for (std::size_t di = 0; di < actuationDisk.disks.size(); ++di)
+                {
+                    const auto& d = actuationDisk.disks[di];
+                    std::printf("  fvOptions actuationDisk %zu: area %.4g, a %.6g, disk volume %.6g, "
+                                "%d monitor cell(s)\n", di + 1, d.area, d.a, d.vtot, (int)d.nmon);
+                }
+            }
+        }
+        in.porosity      = porosity.active ? &porosity : nullptr;
+        in.rotor         = rotor.active ? &rotor : nullptr;
+        in.actuationDisk = actuationDisk.active ? &actuationDisk : nullptr;
+    };
+    readSources(nullptr);
 
     in.nuLaminar = nu;
     // The gradSchemes `grad(U)` entry, a SEPARATE lookup from linearUpwind's named gradient above. It is
@@ -2935,6 +2949,8 @@ int runSimpleFoamV2(const std::string& caseDir)
     std::map<std::string, scalar> residuals;
     label iter = 0;
     scalar timeValue = startTimeVal;
+    // the windows' state the sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+    std::string fvoWindowState;
     // BRAE_MEMORY_PROBE: the memory the run holds at fixed iterations (solvers/common/memory_probe.cuh)
     MemoryProbe memProbe;
     memProbe.startUp();
@@ -2942,6 +2958,25 @@ int runSimpleFoamV2(const std::string& caseDir)
     {
         ++iter;
         timeValue += deltaT;   // Time::operator++ ACCUMULATES the value, it does not multiply (Time.C:1067)
+        // each fvOptions source with a time window on or off at this time, as cellSetOption::isActive asks inTimeLimits
+        // whenever a source is requested (cellSetOption.C:385, cellSetOptionI.H:43-52). CONTROL
+        // BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at every iteration, as before
+        if (!fvoWindows.empty() && !fvoptions_detail::steadyWindowIgnored())
+        {
+            std::string state;
+            const std::set<std::string> off = fvOptionsWindowOff(fvoWindows, timeValue, state);
+            if (fvoWindowState.empty())
+            {
+                fvoWindowState.assign(fvoWindows.size(), '1');
+            }
+            if (state != fvoWindowState)
+            {
+                readSources(&off);
+                std::printf("  fvOptions at time %g: %zu source(s) held off by their time window\n",
+                            static_cast<double>(timeValue), off.size());
+                fvoWindowState = state;
+            }
+        }
         // MRF.correctBoundaryVelocity(U), UEqn.H:3: the included faces take Omega x (Cf - origin), forced
         // (MRFZone.C:524), before the boundary updates below and the UEqn read U's patches
         const int nMrfU = static_cast<int>(dMrfUFaces.size());

@@ -1073,6 +1073,8 @@ int main(int argc, char** argv)
         }
         // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
         const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+        std::string fvoWindowState;
         // rotorDisk: readFvOptions reads it, and this driver never hands it to the solver (no setRotorDisk), where
         // OpenFOAM's compressible addSup applies its rho-weighted force (rotorDiskSource.C:500-522). Refused rather than
         // run without it. CONTROL BRAE_CONTROL_ROTORDISK_DEFAULTS=1: run without it, as before
@@ -2318,6 +2320,28 @@ int main(int argc, char** argv)
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
+            // ...and by which each fvOptions source with a time window is on or off: cellSetOption::isActive asks
+            // inTimeLimits of the time's value each time a source is requested (cellSetOption.C:385, cellSetOptionI.H:
+            // 43-52), steady or not. The set-up applied every source; where a window opens or closes the sources are read
+            // again without the ones it holds off. CONTROL BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at
+            // every iteration, as before
+            if (!fvo.windows.empty() && !fvoptions_detail::steadyWindowIgnored())
+            {
+                std::string state;
+                const std::set<std::string> off = fvOptionsWindowOff(fvo.windows, time.timeValue(), state);
+                if (fvoWindowState.empty())
+                {
+                    fvoWindowState.assign(fvo.windows.size(), '1');
+                }
+                if (state != fvoWindowState)
+                {
+                    const FvOptionsData now = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true, &off);
+                    solver.resetFvOptions(now);
+                    std::printf("  fvOptions at time %g: %d source(s) on, %zu held off by their time window\n",
+                                static_cast<double>(time.timeValue()), now.count, off.size());
+                    fvoWindowState = state;
+                }
+            }
             // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
             solver.setRadiationTimeIndex(startIndex + static_cast<long>(iter));
             const DeviceSimpleResidual r = [&]()

@@ -646,6 +646,10 @@ public:
     // device. Call once after construction. The momentum source feeds relaxSrc (so it reaches BOTH the predictor and
     // H()/HbyA, like the body force / OF UEqn.H fvOptions(U)); the implicit Sp lowers the momentum diagonal.
     void setFvOptions(const FvOptionsData& fo);
+    // the sources switched where a time window opens or closes (cellSetOption::isActive, cellSetOption.C:385): every
+    // source cleared, then `fo`'s set, meanVelocityForce's gradient kept where it was on and is on still; the driver
+    // sets the rotor after it, as after setFvOptions
+    void resetFvOptions(const FvOptionsData& fo);
     // rotorDiskSource (BEM): the device rotor is built from the mesh in gpuSimpleFoam and handed over here.
     void setRotorDisk(DeviceRotorDisk r) { rotor_ = std::move(r); }
     // fvOptions scalar source for a transported scalar field (k/epsilon/...): src += Su, diag -= Sp.  No-op when absent.
