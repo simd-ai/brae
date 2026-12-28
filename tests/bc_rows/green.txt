@@ -52,7 +52,7 @@ interFoam/constantAlphaContactAngle-useImplicit	job 6893220 on ba50bd17: gate 9.
 interFoam/copiedFixedValue	job 6800861 on f2183bd5: gate 8.803e-10 (nut internal)
 interFoam/cyclic	job 6737824 on b3bbe180: gate 1.953e-10 (U internal)
 interFoam/cyclicACMI	job 6737824 on b3bbe180: gate 8.627e-10 (U outlet)
-interFoam/cyclicAMI	job 6737824 on b3bbe180: gate 7.378e-10 (U outlet)
+interFoam/cyclicAMI	job 7479139 on fb9e1b77: gate 2.666e-10 (U top)
 interFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: 15 refusal arms, brae stops and names each key
 interFoam/cyclicPeriodicAMI	job 6800861 on f2183bd5: gate 1.555e-10 (U ami_a)
 interFoam/cyclicSlip	job 6737824 on b3bbe180: gate 1.953e-10 (U internal)

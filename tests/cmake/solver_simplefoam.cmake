@@ -708,8 +708,9 @@ set_tests_properties(tutorial_backwardfacingstep2d PROPERTIES SKIP_RETURN_CODE 7
 add_test(NAME tutorial_turbulentflatplate_komegasst
          COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
                  turbulentFlatPlate:kOmegaSST:2200 U=2e-04,p=3e-02,k=1e-03,omega=5e-04,nut=2e-02)
-# its kEpsilon twin's limit: 2,174 s and 1,984 s of the 2,400 it had in two full suites (2026-10-08)
-set_tests_properties(tutorial_turbulentflatplate_komegasst PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
+# OpenFOAM's 5000 iterations took up to 0.81 s each on the GB10 (4030 s): each code may take 1.5 x that, the test both
+set_tests_properties(tutorial_turbulentflatplate_komegasst PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 12900
+                     ENVIRONMENT "TUTORIAL_RUN_LIMIT=6300")
 
 add_test(NAME tutorial_bump2d_spalartallmaras
          COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
@@ -731,7 +732,9 @@ set_tests_properties(tutorial_bump2d_kepsilonphitf_refused PROPERTIES SKIP_RETUR
 add_test(NAME tutorial_turbulentflatplate_kepsilon
          COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
                  turbulentFlatPlate:kEpsilon:2200 U=2e-04,p=2e-03,k=3e-03,epsilon=2e-02,nut=2e-03)
-set_tests_properties(tutorial_turbulentflatplate_kepsilon PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
+# limits as its kOmegaSST twin's
+set_tests_properties(tutorial_turbulentflatplate_kepsilon PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 12900
+                     ENVIRONMENT "TUTORIAL_RUN_LIMIT=6300")
 
 # The two tutorials that had never been compared to OpenFOAM at all.
 #
@@ -764,7 +767,9 @@ set_tests_properties(tutorial_pitzdailyexptinlet PROPERTIES SKIP_RETURN_CODE 77 
 add_test(NAME tutorial_squarebend
          COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
                  squareBend U=5e-03,p=5e-03,k=1.2e-02,epsilon=3e-02,nut=5e-03 1e-04 8000)
-set_tests_properties(tutorial_squarebend PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
+# OpenFOAM's 8000 iterations took up to 0.33 s each on the GB10 (2626 s): each code may take 1.5 x that, the test both
+set_tests_properties(tutorial_squarebend PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 8700
+                     ENVIRONMENT "TUTORIAL_RUN_LIMIT=4200")
 
 # bump2D:kOmegaSST. U, p, k and omega agree to 5.3e-04, 5.2e-04, 9.4e-03 and 1.1e-05; nut alone sits at
 # 1.1e-01, and that is the case's own residualControl of 1e-05 rather than the closure -- drive both codes
