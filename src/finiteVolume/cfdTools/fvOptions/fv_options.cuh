@@ -721,12 +721,11 @@ inline FvOptionsData readFvOptions(
             continue;
         }
         const FoamDict& co = fvoptions_detail::coeffsOf(opt, type);
-        // selection cells by selectionMode: cellZone -> named zone; cellSet -> the same-named cellZone (topoSet usually
-        // creates both, e.g. turbineSiting actuationDisk1/2); all -> whole domain. Fail loud if a named set/zone is absent.
+        // the name a selection reads: the zone of cellZone, the set of cellSet (read from its file below); none for all
         auto selZoneName = [&](const FoamDict& c, const FoamDict& o) -> std::string {
             const std::string sm = c.wordOr("selectionMode", o.wordOr("selectionMode", "all"));
             if (sm == "cellZone") return c.wordOr("cellZone", o.wordOr("cellZone", ""));
-            if (sm == "cellSet")  return c.wordOr("cellSet",  o.wordOr("cellSet",  ""));   // mapped to the same-named cellZone
+            if (sm == "cellSet")  return c.wordOr("cellSet",  o.wordOr("cellSet",  ""));
             return "";
         };
         // every source brae applies is a cellSetOption, whose constructor reads selectionMode from coeffs_ with no default
