@@ -147,7 +147,13 @@ class Machine:
 
 
 def claim(d, slot):
-    for p in sorted(glob.glob(os.path.join(d, 'queue', '*.json')), key=lambda p: (os.path.getmtime(p), p)):
+    queued = []
+    for p in glob.glob(os.path.join(d, 'queue', '*.json')):
+        try:
+            queued.append((os.path.getmtime(p), p))
+        except OSError:
+            continue                    # claimed meanwhile by another slot
+    for _, p in sorted(queued):
         bid = os.path.basename(p)[:-5]
         dst = os.path.join(d, 'claimed', '%s.%d.json' % (bid, slot))
         try:
@@ -269,35 +275,43 @@ def slot_loop(a, k, machine):
             time.sleep(0.5)
             continue
         bid, spec, claimed = got
-        t0 = time.time()
-        if not spec or not isinstance(spec.get('tests'), list) or not all(
-                isinstance(n, str) and NAME.fullmatch(n) for n in spec['tests']) \
-                or spec.get('refs', 'off') not in REFS_MODES:
-            doc = {'id': bid, 'worker': a.name, 'error': 'not a batch'}
-        elif spec.get('refs', 'off') != 'off' and not a.refs:
-            doc = {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
-        elif spec.get('refs_parts') and not take_refs(a, bid, int(spec['refs_parts'])):
-            doc = {'id': bid, 'worker': a.name, 'error': 'its OpenFOAM records did not come or did not check'}
-        else:
-            held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
-            t1 = time.time()
-            try:
-                tests = run_batch(a, slot_dir, bid, spec)
-            finally:
-                machine.release(held)
-            doc = {'id': bid, 'worker': a.name, 'slot': k, 'tests': tests, 'claimed': round(t0, 3),
-                   'waited': round(t1 - t0, 3), 'wall': round(time.time() - t1, 3)}
-            if spec.get('refs') == 'generate' and spec.get('collect'):
-                got = send_records(a, bid, len(spec['tests']))
-                if isinstance(got, tuple):
-                    doc['refs_parts'], doc['refs_records'] = got
-                else:
-                    doc['refs_error'] = got
+        try:
+            doc = serve_batch(a, k, machine, slot_dir, bid, spec)
+        except Exception as e:      # noqa: BLE001 - the batch is reported, so the coordinator runs it again
+            doc = {'id': bid, 'worker': a.name, 'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
         tmp = os.path.join(a.dir, 'done', '.%s.json' % bid)
         with open(tmp, 'w') as f:
             json.dump(doc, f)
         os.rename(tmp, os.path.join(a.dir, 'done', bid + '.json'))
         os.unlink(claimed)
+
+
+def serve_batch(a, k, machine, slot_dir, bid, spec):
+    """the result document of one claimed batch"""
+    t0 = time.time()
+    if not spec or not isinstance(spec.get('tests'), list) or not all(
+            isinstance(n, str) and NAME.fullmatch(n) for n in spec['tests']) \
+            or spec.get('refs', 'off') not in REFS_MODES:
+        return {'id': bid, 'worker': a.name, 'error': 'not a batch'}
+    if spec.get('refs', 'off') != 'off' and not a.refs:
+        return {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
+    if spec.get('refs_parts') and not take_refs(a, bid, int(spec['refs_parts'])):
+        return {'id': bid, 'worker': a.name, 'error': 'its OpenFOAM records did not come or did not check'}
+    held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
+    t1 = time.time()
+    try:
+        tests = run_batch(a, slot_dir, bid, spec)
+    finally:
+        machine.release(held)
+    doc = {'id': bid, 'worker': a.name, 'slot': k, 'tests': tests, 'claimed': round(t0, 3),
+           'waited': round(t1 - t0, 3), 'wall': round(time.time() - t1, 3)}
+    if spec.get('refs') == 'generate' and spec.get('collect'):
+        got = send_records(a, bid, len(spec['tests']))
+        if isinstance(got, tuple):
+            doc['refs_parts'], doc['refs_records'] = got
+        else:
+            doc['refs_error'] = got
+    return doc
 
 
 def main():
