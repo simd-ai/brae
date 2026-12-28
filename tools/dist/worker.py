@@ -182,6 +182,35 @@ def refs_env(a, mode):
     return env
 
 
+UNPACK = threading.Lock()
+
+
+def take_refs(a, bid, n, wait=900):
+    """The batch's records, sent by the coordinator as queue/<batch>.a<k>.tar parts: joined and unpacked into REFS/store
+    and REFS/manifest.txt (tools/of_refs unpack checks every path, line and record), one batch at a time."""
+    parts = [os.path.join(a.dir, 'queue', '%s.a%03d.tar' % (bid, k)) for k in range(n)]
+    t0 = time.time()
+    while not all(os.path.exists(p) for p in parts):
+        if time.time() - t0 > wait:
+            return False
+        time.sleep(0.5)
+    logs = os.path.join(a.dir, 'done', bid + '.d')       # the unpack's report comes back with the batch's logs
+    os.makedirs(logs, exist_ok=True)
+    tar = os.path.join(a.refs, '.%s.tar' % bid)
+    with open(tar, 'wb') as out:
+        for p in parts:
+            with open(p, 'rb') as f:
+                shutil.copyfileobj(f, out)
+    with UNPACK:
+        rc = subprocess.run([sys.executable, os.path.join(a.src_root, 'tools', 'of_refs', 'ofrefs.py'), 'unpack',
+                             os.path.join(a.refs, 'store'), os.path.join(a.refs, 'manifest.txt'), tar],
+                            stdout=subprocess.DEVNULL, stderr=open(os.path.join(logs, 'refs-unpack.log'), 'w'),
+                            stdin=subprocess.DEVNULL).returncode
+    for p in parts + [tar]:
+        os.unlink(p)
+    return rc == 0
+
+
 def run_batch(a, slot_dir, bid, spec):
     out = os.path.join(a.dir, 'done', bid + '.d')
     os.makedirs(out, exist_ok=True)
@@ -222,6 +251,8 @@ def slot_loop(a, k, machine):
             doc = {'id': bid, 'worker': a.name, 'error': 'not a batch'}
         elif spec.get('refs', 'off') != 'off' and not a.refs:
             doc = {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
+        elif spec.get('refs_parts') and not take_refs(a, bid, int(spec['refs_parts'])):
+            doc = {'id': bid, 'worker': a.name, 'error': 'its OpenFOAM records did not come or did not check'}
         else:
             held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
             t1 = time.time()

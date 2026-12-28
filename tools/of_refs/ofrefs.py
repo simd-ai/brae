@@ -37,10 +37,15 @@ untrusted reference is never replayed and never skipped silently. generate reads
     ofrefs.py publish <staging> <store> <manifest>   copy every sound record of a trusted run into the store and
                                                      add it to the manifest (prints the manifest's SHA-256)
     ofrefs.py index <manifest> <log>...              which records each test used: {test: [record path]}
-    ofrefs.py pack <store> <manifest> <index> <test>...   a tar on stdout of exactly those tests' records and blobs
+    ofrefs.py pack <store> <manifest> <index> <test>...   a tar on stdout of exactly those tests' records and blobs,
+                                                          with their manifest lines (manifest.part)
+    ofrefs.py pack-rels <store> <manifest>           the same for the record paths read from stdin
+    ofrefs.py unpack <store> <manifest> <tar>         a pack into a machine's store: its paths and lines checked, its
+                                                      records checked as replay would; exit 4 on anything wrong
 """
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -1138,26 +1143,97 @@ def cmd_index(manifest, logs):
 def cmd_pack(root, manifest, index, tests):
     """a tar on stdout of the listed tests' records (entry, pathset, blobs), each checked against the manifest
     first: what a machine needs for those tests and nothing else"""
+    idx = json.load(open(index))
+    return pack_records(root, manifest, sorted({rel for t in tests for rel in idx.get(t, [])}))
+
+
+def pack_records(root, manifest, rels, out=None):
+    """a tar of these records with their pathsets and blobs, and manifest.part: the manifest's lines for them, so the
+    machine that unpacks it (cmd_unpack) checks them as replay would"""
     import tarfile
     store = Store(root)
     store.manifest = read_manifest(manifest)
-    idx = json.load(open(index))
-    names = set()
-    for t in tests:
-        for rel in idx.get(t, []):
-            p = os.path.join(root, rel)
-            why = record_problems(store, p) if os.path.exists(p) else ['missing']
-            if why:
-                say('pack: %s: %s' % (rel, '; '.join(why)))
-                return EXIT_CORRUPT
-            parts = rel.split('/')
-            names.add(rel)
-            names.add('/'.join(parts[:4] + ['pathset.json']))
-            for h in record_blobs(json.loads(open(p, 'rb').read())):
-                names.add(os.path.relpath(store.blob_path(h), root))
-    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as tar:
+    names, lines = set(), []
+    for rel in rels:
+        p = os.path.join(root, rel)
+        why = record_problems(store, p) if os.path.exists(p) else ['missing']
+        if why:
+            say('pack: %s: %s' % (rel, '; '.join(why)))
+            return EXIT_CORRUPT
+        parts = rel.split('/')
+        names.add(rel)
+        names.add('/'.join(parts[:4] + ['pathset.json']))
+        for h in record_blobs(json.loads(open(p, 'rb').read())):
+            names.add(os.path.relpath(store.blob_path(h), root))
+        lines.append('%s %s\n' % (store.manifest[rel], rel))
+    part = ''.join(sorted(lines)).encode()
+    with tarfile.open(fileobj=out or sys.stdout.buffer, mode='w|') as tar:
+        info = tarfile.TarInfo('manifest.part')
+        info.size = len(part)
+        tar.addfile(info, io.BytesIO(part))
         for n in sorted(names):
             tar.add(os.path.join(root, n), arcname=n, recursive=False)
+    return 0
+
+
+PACK_MEMBER = re.compile(r'manifest\.part|blobs/[0-9a-f]{2}/[0-9a-f]{64}\.z|' + re.escape(FORMAT)
+                         + r'/[0-9a-f]{2}/[0-9a-f]{64}/[0-9a-f]{64}/(pathset\.json|[0-9a-f]{64}/entry\.json)')
+
+
+def cmd_unpack(root, manifest, src):
+    """A pack (pack_records) into this machine's store. Only the store's own kinds of path, as regular files; a file
+    already there must be the same bytes; the pack's manifest lines join the machine's manifest, and a line that names
+    another record at a place the manifest holds is refused. Then every record the pack lists is checked as replay
+    checks it. Nothing of a refused pack is listed in the manifest."""
+    import tarfile
+    lines, wrote = {}, []
+    with tarfile.open(src, mode='r|') as tar:
+        for m in tar:
+            if not m.isfile() or not PACK_MEMBER.fullmatch(m.name):
+                say('unpack: refused member %r' % m.name[:160])
+                return EXIT_CORRUPT
+            data = tar.extractfile(m).read()
+            if m.name == 'manifest.part':
+                for line in data.decode().splitlines():
+                    parts = line.split()
+                    if len(parts) != 2 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]) \
+                            or not PACK_MEMBER.fullmatch(parts[1]) or not parts[1].endswith('/entry.json'):
+                        say('unpack: bad manifest line %r' % line[:160])
+                        return EXIT_CORRUPT
+                    lines[parts[1]] = parts[0]
+                continue
+            dst = os.path.join(root, m.name)
+            if os.path.exists(dst):
+                if open(dst, 'rb').read() != data:
+                    say('unpack: %s differs from the one this machine holds' % m.name)
+                    return EXIT_CORRUPT
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            tmp = '%s.%d.tmp' % (dst, os.getpid())
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, dst)
+            wrote.append(m.name)
+    have = read_manifest(manifest) if os.path.exists(manifest) else {}
+    for rel, eid in lines.items():
+        if have.get(rel, eid) != eid:
+            say('unpack: the pack lists %s as %s, this machine\'s manifest as %s' % (rel, eid[:12], have[rel][:12]))
+            return EXIT_CORRUPT
+    store = Store(root)
+    store.manifest = dict(have, **lines)
+    for rel in sorted(lines):
+        p = os.path.join(root, rel)
+        why = record_problems(store, p) if os.path.exists(p) else ['missing from the pack']
+        if why:
+            say('unpack: %s: %s' % (rel, '; '.join(why)))
+            return EXIT_CORRUPT
+    new = {rel: eid for rel, eid in lines.items() if rel not in have}
+    if new:
+        tmp = '%s.%d.tmp' % (manifest, os.getpid())
+        with open(tmp, 'w') as f:
+            f.write(''.join('%s %s\n' % (eid, rel) for rel, eid in sorted(dict(have, **new).items())))
+        os.replace(tmp, manifest)
+    say('unpack: %d records (%d new), %d files written' % (len(lines), len(new), len(wrote)))
     return 0
 
 
@@ -1176,6 +1252,10 @@ def main(argv):
         return cmd_publish(argv[2], argv[3], argv[4])
     if len(argv) >= 4 and argv[1] == 'index':
         return cmd_index(argv[2], argv[3:])
+    if len(argv) == 4 and argv[1] == 'pack-rels':
+        return pack_records(argv[2], argv[3], sys.stdin.read().split())
+    if len(argv) == 5 and argv[1] == 'unpack':
+        return cmd_unpack(argv[2], argv[3], argv[4])
     if len(argv) >= 6 and argv[1] == 'pack':
         return cmd_pack(argv[2], argv[3], argv[4], argv[5:])
     print(__doc__)

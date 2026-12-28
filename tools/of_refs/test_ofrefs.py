@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFREFS = os.path.join(HERE, 'ofrefs.py')
@@ -249,6 +250,130 @@ class Refs(unittest.TestCase):
         self.assertEqual(solution(self.right), self.fresh[self.right])
         rc, out, err = self.e.run(self.wrong, 'strict', local, self.manifest)
         self.assertEqual(rc, ofrefs.EXIT_STRICT_MISS)
+
+    def pack_of(self, test):
+        idx = os.path.join(self.tmp, 'index.json')
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        self.assertEqual(rc, 0, out)
+        open(idx, 'w').write(out)
+        p = subprocess.run([sys.executable, OFREFS, 'pack', self.store, self.manifest, idx, test],
+                           env=self.e.base, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def unpack(self, data, local, man):
+        src = os.path.join(self.tmp, 'pack.tar')
+        open(src, 'wb').write(data)
+        p = subprocess.run([sys.executable, OFREFS, 'unpack', local, man, src], env=self.e.base,
+                           capture_output=True, text=True)
+        return p.returncode, p.stderr
+
+    def retar(self, data, change):
+        """the same pack with change(name, bytes) -> (name, bytes) applied to each member"""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(data)) as src, tarfile.open(fileobj=out, mode='w') as dst:
+            for m in src:
+                name, body = change(m.name, src.extractfile(m).read())
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                dst.addfile(info, io.BytesIO(body))
+        return out.getvalue()
+
+    def test_unpack_gives_an_empty_machine_what_one_test_needs(self):
+        local, man = os.path.join(self.tmp, 'm1'), os.path.join(self.tmp, 'm1.manifest')
+        rc, err = self.unpack(self.pack_of('row_right'), local, man)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(open(man).read().splitlines()), 1)
+        rc, out, err = self.e.run(self.right, 'strict', local, man)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        rc, out, err = self.e.run(self.wrong, 'strict', local, man)
+        self.assertEqual(rc, ofrefs.EXIT_STRICT_MISS)
+        rc, err = self.unpack(self.pack_of('row_right'), local, man)        # again: nothing changes
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(open(man).read().splitlines()), 1)
+
+    def test_unpack_refuses_a_path_outside_the_store(self):
+        local, man = os.path.join(self.tmp, 'm2'), os.path.join(self.tmp, 'm2.manifest')
+        for evil in ('../escaped', 'blobs/ab/notahash.z', '/etc/x', 'ofrefs-1/x/entry.json'):
+            bad = self.retar(self.pack_of('row_right'),
+                             lambda n, b, evil=evil: (evil, b) if n.startswith('blobs/') else (n, b))
+            rc, err = self.unpack(bad, local, man)
+            self.assertEqual(rc, ofrefs.EXIT_CORRUPT, evil)
+            self.assertIn('refused member', err)
+        self.assertFalse(os.path.exists(man))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'escaped')))
+
+    def test_unpack_refuses_a_changed_blob_and_lists_nothing(self):
+        local, man = os.path.join(self.tmp, 'm3'), os.path.join(self.tmp, 'm3.manifest')
+        def flip(n, b):
+            if n.startswith('blobs/'):
+                d = bytearray(zlib.decompress(b))
+                d[len(d) // 2] ^= 1
+                return n, zlib.compress(bytes(d))
+            return n, b
+        rc, err = self.unpack(self.retar(self.pack_of('row_right'), flip), local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertFalse(os.path.exists(man))
+
+    def test_unpack_refuses_a_line_that_contradicts_the_machine(self):
+        local, man = os.path.join(self.tmp, 'm4'), os.path.join(self.tmp, 'm4.manifest')
+        data = self.pack_of('row_right')
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            line = t.extractfile('manifest.part').read().decode().split()
+        open(man, 'w').write('%s %s\n' % ('0' * 64, line[1]))
+        rc, err = self.unpack(data, local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertEqual(open(man).read().split()[0], '0' * 64)
+
+    def test_unpack_refuses_a_record_its_manifest_part_does_not_vouch_for(self):
+        local, man = os.path.join(self.tmp, 'm5'), os.path.join(self.tmp, 'm5.manifest')
+        part = lambda n, b: (n, ('%s %s\n' % ('1' * 64, b.decode().split()[1])).encode()) if n == 'manifest.part' \
+            else (n, b)                                                                         # noqa: E731
+        rc, err = self.unpack(self.retar(self.pack_of('row_right'), part), local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertFalse(os.path.exists(man))
+
+    def test_a_batch_takes_its_records_from_the_coordinator_to_the_worker(self):
+        """tools/dist: the coordinator packs a batch's records into parts in the machine's queue, the worker joins and
+        unpacks them, and the test then replays strictly from the machine's own store; a part that was changed makes
+        the batch an error and the coordinator forgets it sent those records"""
+        import argparse
+        import types
+        sys.path.insert(0, os.path.join(HERE, '..', 'dist'))
+        import coord
+        import worker
+        idx = os.path.join(self.tmp, 'index.json')
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        open(idx, 'w').write(out)
+        mdir, refs = os.path.join(self.tmp, 'machine'), os.path.join(self.tmp, 'mrefs')
+        os.makedirs(os.path.join(mdir, 'queue'))
+        os.makedirs(os.path.join(mdir, 'done'))
+        os.makedirs(refs)
+        c = types.SimpleNamespace(a=argparse.Namespace(refs='strict'), refs_failed=[], refs_bytes=0, batch_rels={},
+                                  log=lambda *x, **k: None,
+                                  refs={'x86': {'store': self.store, 'manifest': self.manifest, 'index': json.loads(out)}})
+        m = coord.Machine('m', mdir, 'x86')
+        t = types.SimpleNamespace(name='row_right')
+        n = coord.Coordinator.ship_refs(c, m, 'b00001', [t])
+        self.assertGreaterEqual(n, 1)
+        self.assertEqual(coord.Coordinator.ship_refs(c, m, 'b00002', [t]), 0, 'sent twice')
+        w = argparse.Namespace(dir=mdir, refs=refs, src_root=os.path.join(HERE, '..', '..'))
+        self.assertTrue(worker.take_refs(w, 'b00001', n, wait=5))
+        self.assertEqual(os.listdir(os.path.join(mdir, 'queue')), [], 'parts left behind')
+        rc, out_, err = self.e.run(self.right, 'strict', os.path.join(refs, 'store'), os.path.join(refs, 'manifest.txt'))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        # a changed part: the worker refuses the batch
+        t2 = types.SimpleNamespace(name='row_wrong')
+        n2 = coord.Coordinator.ship_refs(c, m, 'b00003', [t2])
+        p0 = os.path.join(mdir, 'queue', 'b00003.a000.tar')
+        data = bytearray(open(p0, 'rb').read())
+        data[len(data) // 2] ^= 0xff
+        open(p0, 'wb').write(bytes(data))
+        self.assertFalse(worker.take_refs(w, 'b00003', n2, wait=5))
+        self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
+        self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
 
     @unittest.skipUnless(shutil.which('mpirun'), 'needs Open MPI')
     def test_mpirun_run_is_recorded_and_replayed(self):

@@ -26,6 +26,7 @@ junit.xml (one testcase per test, from the machine that judged it) and DIR/repor
 """
 import argparse
 import glob
+import io
 import json
 import os
 import re
@@ -35,12 +36,16 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'of_refs'))
+import ofrefs  # noqa: E402
+
 DEFAULT_S = 60.0
 SOLO_S = 30.0               # a test this long is a batch of its own
 BATCH_S = (30.0, 90.0)      # the batch size for shorter tests, shrinking to TAIL_S near the end
 TAIL_S = 8.0
 LOST_S = 120.0              # a machine whose heartbeat is this old has stopped
 PREFETCH = 1                # batches a machine holds beyond its slots
+PART_BYTES = 16 << 20       # a record pack is cut into parts of this size: the relay holds a whole file in memory
 NAME = re.compile(r'[^\s/\\]+')        # what tools/dist/worker.py can select exactly
 
 
@@ -98,6 +103,7 @@ class Machine:
         self.inflight = {}          # batch id -> batch
         self.busy_s = 0.0
         self.seen = set()
+        self.shipped = set()        # record paths sent to this machine
 
     def slots(self):
         return int(self.ident.get('slots') or 1) if self.ident else 0
@@ -118,6 +124,16 @@ class Coordinator:
         self.machines = []
         self.batches = {}
         self.next_batch = 0
+        # --refs-store/--refs-manifest/--refs-index KIND=...: the trusted records shipped to that kind's machines
+        self.refs, self.refs_failed, self.refs_bytes, self.batch_rels = {}, [], 0, {}
+        for opt in ('refs_store', 'refs_manifest', 'refs_index'):
+            for spec in getattr(a, opt) or []:
+                kind, path = spec.split('=', 1)
+                self.refs.setdefault(kind, {})[opt[5:]] = path
+        for kind, r in self.refs.items():
+            if set(r) != {'store', 'manifest', 'index'}:
+                raise SystemExit('kind %s: --refs-store, --refs-manifest and --refs-index go together' % kind)
+            r['index'] = json.load(open(r['index']))
         for spec in a.worker or []:
             name, rest = spec.split('=', 1)
             d, kind = rest.rsplit(':', 1)
@@ -273,6 +289,9 @@ class Coordinator:
         spec = {k: b[k] for k in ('id', 'tests', 'units', 'exclusive', 'locks')}
         if self.a.refs:
             spec['refs'] = self.a.refs
+            parts = self.ship_refs(m, bid, batch)
+            if parts:
+                spec['refs_parts'] = parts
         write_json(os.path.join(m.dir, 'queue', bid + '.json'), spec)
         self.log('queued', batch=bid, machine=m.name, n=len(batch), est=b['est'])
         return b
@@ -359,6 +378,7 @@ class Coordinator:
         m.busy_s += doc.get('wall') or 0
         if doc.get('error') or not isinstance(doc.get('tests'), dict):
             b['error'] = doc.get('error') or 'no tests in the result'
+            m.shipped -= set(self.batch_rels.get(bid, ()))     # it may not hold them: a retry sends them again
             for n in b['tests']:
                 self.retry(self.tests[n], m, bid, 'error')
             return
@@ -407,6 +427,40 @@ class Coordinator:
             if not live or (all(m.ident for m in live) and not any(t.name in m.ident['tests_set'] for m in live)):
                 bad.append(t)
         return bad
+
+    def ship_refs(self, m, bid, batch):
+        """In replay or strict mode, the records of the batch's tests this machine has not had yet, packed (a tar with
+        their manifest lines, tools/of_refs pack_records) and cut into queue/<batch>.a<k>.tar parts written before the
+        batch, so the relay sends them first. A pack that fails leaves those tests without records (replay then runs
+        OpenFOAM, strict fails them) and is named in the summary."""
+        refs = self.refs.get(m.kind)
+        if not refs or self.a.refs not in ('replay', 'strict'):
+            return 0
+        rels = sorted({r for t in batch for r in refs['index'].get(t.name, [])} - m.shipped)
+        if not rels:
+            return 0
+        buf = io.BytesIO()
+        try:
+            rc = ofrefs.pack_records(refs['store'], refs['manifest'], rels, out=buf)
+        except Exception as e:      # noqa: BLE001 - a store that cannot be read is reported, not fatal to the run
+            rc = 'error: %s' % e
+        if rc != 0:
+            self.refs_failed.append({'batch': bid, 'machine': m.name, 'tests': [t.name for t in batch], 'why': rc})
+            self.log('refs_pack_failed', batch=bid, machine=m.name, why=str(rc))
+            return 0
+        data = buf.getvalue()
+        n = 0
+        for k in range(0, len(data), PART_BYTES):
+            p = os.path.join(m.dir, 'queue', '%s.a%03d.tar' % (bid, n))
+            with open(p + '.tmp', 'wb') as f:
+                f.write(data[k:k + PART_BYTES])
+            os.rename(p + '.tmp', p)
+            n += 1
+        m.shipped |= set(rels)
+        self.batch_rels[bid] = rels
+        self.refs_bytes += len(data)
+        self.log('refs_shipped', batch=bid, machine=m.name, records=len(rels), bytes=len(data), parts=n)
+        return n
 
     def add_machine(self, name, d, kind):
         os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
@@ -484,7 +538,8 @@ class Coordinator:
         doc = {'format': 'brae-dist-summary-1', 'ok': ok, 'judged_elsewhere': sorted(elsewhere), 'makespan_s': round(end, 1), 'counts': counts,
                'duplicates': self.duplicates, 'unexpected': self.unexpected, 'late': self.late,
                'unconfirmed_skips': unconfirmed, 'machines': machines, 'batches': self.batches, 'tests': tests,
-               'events': self.events, 't0': self.t0}
+               'events': self.events, 't0': self.t0,
+               'refs': {'mode': a.refs or 'off', 'shipped_bytes': self.refs_bytes, 'pack_failed': self.refs_failed}}
         write_json(os.path.join(a.out, 'summary.json'), doc)
         self.junit(tests)
         self.keep_logs(tests)
@@ -590,6 +645,10 @@ def main():
     ap.add_argument('--poll', type=float, default=1.0)
     ap.add_argument('--refs', choices=('off', 'generate', 'replay', 'strict'),
                     help='tools/of_refs mode every batch runs in (worker.py --refs); default: the worker\'s own')
+    ap.add_argument('--refs-store', action='append', help='KIND=DIR: the published tools/of_refs store whose records '
+                                                          'that kind\'s machines are sent, batch by batch')
+    ap.add_argument('--refs-manifest', action='append', help='KIND=FILE: its trusted manifest')
+    ap.add_argument('--refs-index', action='append', help='KIND=FILE: ofrefs.py index output, the records per test')
     ap.add_argument('--keep-machines', action='store_true',
                     help='leave the machines serving at the end (no STOP): a next run on the same pool follows')
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')
