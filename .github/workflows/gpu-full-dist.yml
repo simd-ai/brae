@@ -54,21 +54,30 @@ jobs:
           nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader
 
       - name: Configure
-        run: cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native
+        # a compiler cache when the machine has one: the GB10's uncached build of all targets took 30 min
+        run: |
+          launch=()
+          command -v ccache > /dev/null && launch=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+                                                   -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache)
+          cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native "${launch[@]}"
+
+      - name: Freeze the test list and start the coordinator
+        # every registered test: gpu-full's main selection, its known-red gates and its diagnostic test. ctest's list
+        # comes from configure, so the rented machines get work while this machine builds.
+        run: |
+          umask 002
+          ctest --test-dir build --show-only=json-v1 > "$BRAE_DIST_RUN/frozen.json"
+          bash tools/dist/gb10.sh coordinate
 
       - name: Build
         run: cmake --build build -j "$(nproc)"
-
-      - name: Freeze the test list
-        # every registered test: gpu-full's main selection, its known-red gates and its diagnostic test
-        run: ctest --test-dir build --show-only=json-v1 > "$BRAE_DIST_RUN/frozen.json"
 
       - name: Test (the GB10 and the rented machines)
         # known-red and diagnostic tests run here too, but as in gpu-full their ctest result does not decide the job:
         # the next step judges the known-red gates, and the diagnostic test only reports.
         run: |
           umask 002
-          flock -E 75 -w 3600 "$BRAE_GPU_LOCK" bash tools/dist/gb10.sh \
+          flock -E 75 -w 3600 "$BRAE_GPU_LOCK" bash tools/dist/gb10.sh serve \
             || { rc=$?; [ $rc = 75 ] && echo "::error::another workflow held the GPU lock for an hour"; exit $rc; }
 
       - name: Known-red rhoCentralFoam gates (red must be exactly the registered open checks)
