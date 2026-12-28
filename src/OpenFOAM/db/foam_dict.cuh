@@ -89,6 +89,9 @@ struct FoamDict
     // written out, `N ( v ... v )` (TokenStream::uniformListAt): the same list to every reader, but not the same
     // text, so a writer that echoes a leaf's text checks here first.
     std::set<std::string> uniformLists;
+    // The leaves whose value's first token was a quoted string, its quotes stripped by the tokenizer: a string token,
+    // which no Switch reads (Switch.C:227-246)
+    std::set<std::string> quotedValues;
 
     // Every key this dict was ever ASKED for. The point is the complement: a key that is in the file but
     // never in here is an input brae read off disk and then ignored -- the single failure mode that has
@@ -253,7 +256,8 @@ struct FoamDict
         const std::string& key,
         std::vector<std::string> vals,
         bool uniform,
-        bool merging = false)
+        bool merging = false,
+        bool quoted = false)
     {
         if (uniform)
         {
@@ -262,6 +266,14 @@ struct FoamDict
         else
         {
             uniformLists.erase(key);
+        }
+        if (quoted)
+        {
+            quotedValues.insert(key);
+        }
+        else
+        {
+            quotedValues.erase(key);
         }
         pushed[key] = nextWriteMark();
         if (!merging && repeatAppended())
@@ -350,7 +362,8 @@ struct FoamDict
             if (o.second >= 0)
             {
                 auto& l = from.leaves[static_cast<std::size_t>(o.second)];
-                putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true);
+                putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true,
+                        from.quotedValues.count(l.first) > 0);
             }
             else
             {
@@ -592,7 +605,32 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
+        for (const auto& l : leaves)
+        {
+            if (&l.second == v && quotedValues.count(l.first) && !switchStringsRead())
+            {
+                throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + v->front()
+                                         + "\" where a switch is read: OpenFOAM stops, \"Wrong token - expected "
+                                         "bool/switch, found string \"" + v->front() + "\"\" (Switch.C:74-77, :227-246)");
+            }
+        }
         return switchWord(v->front(), name);
+    }
+    // CONTROL BRAE_CONTROL_SWITCH_STRINGS_READ=1: a quoted word, a `+` before a label and a label past 32 bits read as
+    // a switch, as before
+    static bool switchStringsRead()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_SWITCH_STRINGS_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SWITCH_STRINGS_READ INJECTED: a quoted word, `+1` and a label past 32 "
+                            "bits read as a switch; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
     }
     // one token as Switch reads it, for the readers that hold a word rather than a dictionary
     static bool switchWord(const std::string& w, const std::string& name)
@@ -605,11 +643,29 @@ struct FoamDict
         {
             return true;
         }
-        // a label token is bool(label) (Switch.C:233-236)
+        // a label token is bool(label) (Switch.C:233-236). OpenFOAM's tokenizer starts a number at a digit or `-` only,
+        // a `+` being punctuation (ISstream.C:586-593, :712), and reads a label that fits one, else a scalar
+        // (ISstream.C:765-780; 32 bits, OpenFOAM's default WM_LABEL_SIZE): Switch stops on punctuation and on a scalar
         // CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN=1: a label other than 0 and 1 is an unknown switch
-        const std::size_t s0 = (!w.empty() && (w[0] == '-' || w[0] == '+')) ? 1 : 0;
+        if (!w.empty() && w[0] == '+' && !switchStringsRead())
+        {
+            throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: OpenFOAM reads `+` as "
+                                     "punctuation and stops, \"Wrong token - expected bool/switch, found punctuation "
+                                     "'+'\" (ISstream.C:586-593, Switch.C:74-77)");
+        }
+        const std::size_t s0 = (!w.empty() && (w[0] == '-' || (w[0] == '+' && switchStringsRead()))) ? 1 : 0;
         if (w.size() > s0 && w.find_first_not_of("0123456789", s0) == std::string::npos)
         {
+            const std::size_t lead = w.find_first_not_of('0', s0);
+            const std::string digits = lead == std::string::npos ? std::string("0") : w.substr(lead);
+            const bool fits = digits.size() < 10
+                           || (digits.size() == 10 && digits <= (s0 && w[0] == '-' ? "2147483648" : "2147483647"));
+            if (!fits && !switchStringsRead())
+            {
+                throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`: a number past a 32-bit "
+                                         "label, which OpenFOAM reads as a scalar and Switch stops on, \"Wrong token - "
+                                         "expected bool/switch, found scalar\" (ISstream.C:765-780, Switch.C:74-77)");
+            }
             static const bool unknown = [] {
                 const bool c = std::getenv("BRAE_CONTROL_SWITCH_LABEL_UNKNOWN") != nullptr;
                 if (c) std::printf("CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN INJECTED: a label switch is unknown\n");
@@ -763,6 +819,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             std::vector<std::string> vals;
             int parens = 0;
             bool uniformList = false;
+            const bool quotedValue = !ts.eof() && ts.quotedAt(ts.position());
             while (!ts.eof())
             {
                 const std::string& t = ts.peek();
@@ -802,7 +859,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 throw std::runtime_error("brae: dictionary entry '" + key + "' opens a list `(` that is not closed");
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
-            d.putLeaf(key, std::move(vals), uniformList);
+            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue);
         }
     }
     return d;
