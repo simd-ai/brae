@@ -68,6 +68,13 @@ __global__ void nuEffBndK(int nBnd, int nHave, brae::scalar nu, const brae::scal
     const int j = blockIdx.x*blockDim.x + threadIdx.x;
     if (j < nBnd) out[j] = (j < nHave) ? nu + nutB[j] : nu;
 }
+// the MRF frame velocity onto its faces' fixed values, one component
+__global__ void mrfFrameK(int n, const brae::label* __restrict__ faces, const brae::scalar* __restrict__ v,
+                          brae::scalar* __restrict__ ref)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) ref[faces[i]] = v[i];
+}
 
 namespace brae {
 namespace gpu {
@@ -1052,13 +1059,14 @@ int runSimpleFoamV2(const std::string& caseDir)
                 static_cast<double>(deltaT), static_cast<int>(nSteps));
 
     // ---- MRF ---------------------------------------------------------------------------------
-    // HOOK 1, UEqn.H:3 -- MRF.correctBoundaryVelocity(U). It runs HERE, before the device boundary is
-    // built, because the included patch faces take the frame velocity Omega x (Cf - origin) and that
-    // value has to be in the field the DeviceVectorBoundary is built from. brae's noSlip is a fixedValue
-    // whose matrix coefficients come from its live value, exactly as OpenFOAM's does, so the assignment
-    // reaches internalCoeffs/boundaryCoeffs.
+    // The frame velocity goes on at each UEqn (UEqn.H:3), in the loop, so validate() reads U as read (simpleFoam.C:92).
+    // CONTROL BRAE_CONTROL_V2_MRF_START_ONCE=1: set once here instead, before validate() and the wall data
+    static const bool mrfStartOnce = std::getenv("BRAE_CONTROL_V2_MRF_START_ONCE") != nullptr;
     std::vector<cpu::MRF::Zone>  mrfZones;
     std::vector<DeviceMRFZone>   dMrf;
+    std::vector<label>           mrfUFaces;      // the included faces, as boundary-face indices
+    std::vector<scalar>          mrfUFrame[3];   // Omega x (Cf - origin) on them, by component
+    bool                         mrfOnWall = false;
     {
         const std::vector<cpu::MRF::ZoneSpec> specs = cpu::MRF::readMRFProperties(caseDir + "/constant");
         if (!specs.empty())
@@ -1074,8 +1082,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                         "` is not in constant/polyMesh/cellZones.");
                 mrfZones.push_back(cpu::MRF::buildZone(sp, it->second, m, fvp));
             }
-            // set here once, where OpenFOAM forces it before each UEqn (MRFZone.C:499-526, UEqn.H:3): an included face
-            // on a condition that does not hold it is refused (cpu::MRF::unheldFrameVelocity)
+            // an included face on a condition that does not hold the forced value is refused
             {
                 const FieldData<vector> UFd = readField<vector>(caseDir + "/" + startTime + "/U");
                 std::vector<std::string> uTypes(fvp.size());
@@ -1093,12 +1100,50 @@ int runSimpleFoamV2(const std::string& caseDir)
                     throw std::runtime_error("simpleFoam v2 MRF: " + unheld + ". OpenFOAM forces Omega x r there before "
                                              "each UEqn (MRFZone.C:499-526, UEqn.H:3): a condition whose updateCoeffs "
                                              "rewrites its value ends on its own, and zeroGradient, slip, symmetry or "
-                                             "inletOutlet read the forced value before the next evaluate. This path sets "
-                                             "it once, which holds on fixedValue, noSlip and movingWallVelocity (a static "
-                                             "mesh) only. Refused.");
+                                             "inletOutlet read the forced value before the next evaluate. This path holds "
+                                             "it as a fixed value, which is right on fixedValue, noSlip and "
+                                             "movingWallVelocity (a static mesh) only. Refused.");
                 }
             }
-            cpu::MRF::correctBoundaryVelocity(f.U, mrfZones, fvp);
+            if (mrfStartOnce)
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_MRF_START_ONCE INJECTED: the MRF frame velocity set once before "
+                            "validate(); this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+                cpu::MRF::correctBoundaryVelocity(f.U, mrfZones, fvp);
+            }
+            else
+            {
+                // the device boundary's face order (coupled patches skipped); a face two zones include takes the
+                // later one's, as MRFZoneList applies them in order
+                std::map<label, vector> frame;
+                for (const cpu::MRF::Zone& z : mrfZones)
+                {
+                    if (!z.active) continue;
+                    label start = 0;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                        if (pi < z.includedFaces.size())
+                        {
+                            for (label i : z.includedFaces[pi])
+                            {
+                                frame[start + i] = cross(z.Omega, fvp[pi].Cf[i] - z.origin);
+                            }
+                            // read as Uw.snGrad() at the correction (omegaWallFunctionFvPatchScalarField.C:329)
+                            if (!z.includedFaces[pi].empty() && fvp[pi].type == "wall") mrfOnWall = true;
+                        }
+                        start += fvp[pi].size;
+                    }
+                }
+                for (const auto& e : frame)
+                {
+                    mrfUFaces.push_back(e.first);
+                    mrfUFrame[0].push_back(e.second.x);
+                    mrfUFrame[1].push_back(e.second.y);
+                    mrfUFrame[2].push_back(e.second.z);
+                }
+            }
             for (const cpu::MRF::Zone& z : mrfZones)
             {
                 dMrf.push_back(buildDeviceMRFZone(z, m, g, fvp));
@@ -1119,6 +1164,15 @@ int runSimpleFoamV2(const std::string& caseDir)
     // flow angle, which writes into these (deviceUpdateMixedFreestream).
     DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
     DeviceBoundary dbP = buildDeviceBoundary(f.p, fvp, g);
+    DeviceBuffer<label>  dMrfUFaces;
+    DeviceBuffer<scalar> dMrfUFrame[3];
+    if (!mrfUFaces.empty())
+    {
+        if (mrfUFaces.back() >= static_cast<label>(dbU.comp[0].n))
+            throw std::runtime_error("brae simpleFoam v2: MRF included faces outside U's device boundary");
+        dMrfUFaces.copyFrom(mrfUFaces);
+        for (int k = 0; k < 3; ++k) dMrfUFrame[k].copyFrom(mrfUFrame[k]);
+    }
     // Does any patch actually carry a mixed BC? Only then is the per-step update worth running.
     bool hasMixedBC = false;
     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1741,6 +1795,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         std::vector<std::vector<vector>> wallU(fvp.size());
         for (std::size_t pi = 0; pi < fvp.size(); ++pi) wallU[pi] = f.U.boundary[pi]->value();
         wall = buildDeviceWallData(m, g, fvp, wallU);
+        // a wall in an MRF zone takes the frame velocity at the first UEqn, after this snapshot: re-gathered
+        if (mrfOnWall) wall.refreshUw = true;
         // the walls' own coefficients, as the default path fills them; without, the omega wall function took the model's
         // beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408). CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL=1: without
         if (std::getenv("BRAE_CONTROL_V2_WALL_COEFFS_MODEL"))
@@ -2842,6 +2898,18 @@ int runSimpleFoamV2(const std::string& caseDir)
     {
         ++iter;
         timeValue += deltaT;   // Time::operator++ ACCUMULATES the value, it does not multiply (Time.C:1067)
+        // MRF.correctBoundaryVelocity(U), UEqn.H:3: the included faces take Omega x (Cf - origin), forced
+        // (MRFZone.C:524), before the boundary updates below and the UEqn read U's patches
+        const int nMrfU = static_cast<int>(dMrfUFaces.size());
+        if (nMrfU > 0)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                mrfFrameK<<<nuEffBlocks(nMrfU), NUEFF_TPB>>>(nMrfU, dMrfUFaces.data(), dMrfUFrame[k].data(),
+                                                             dbU.comp[k].refValue.data());
+            }
+            cudaCheck(cudaGetLastError(), "MRF frame velocity");
+        }
         // inletOutlet: resolve each face to fixedValue|zeroGradient from the PREVIOUS iteration's
         // boundary flux, as OF's updateCoeffs does. The rebuilt driver did NONE of this -- the mask was
         // built once and never consulted -- so an inletOutlet outlet stayed pinned at its inletValue with
