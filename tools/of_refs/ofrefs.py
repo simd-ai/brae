@@ -66,12 +66,40 @@ def env_bool(name):
     return os.environ.get(name, '') not in ('', '0')
 
 
+def test_ident():
+    """the test this run belongs to: BRAE_TEST_NAME, else the command line of the process ctest started (the
+    ancestor just below ctest), which tools/dist maps to the test's name"""
+    name = os.environ.get('BRAE_TEST_NAME')
+    if name:
+        return name
+    pid, below = os.getpid(), None
+    for _ in range(64):
+        try:
+            stat = open('/proc/%d/stat' % pid).read()
+            comm = stat[stat.index('(') + 1:stat.rindex(')')]
+            ppid = int(stat[stat.rindex(')') + 2:].split()[1])
+        except (OSError, ValueError):
+            return ''
+        if comm == 'ctest':
+            if below is None:
+                return ''
+            try:
+                return 'cmd:' + open('/proc/%d/cmdline' % below, 'rb').read().rstrip(b'\0').replace(b'\0', b' ').decode(
+                    'utf-8', 'replace')
+            except OSError:
+                return ''
+        if ppid <= 1:
+            return ''
+        below, pid = pid, ppid
+    return ''
+
+
 def log_event(**kw):
     path = os.environ.get('BRAE_OF_REFS_LOG')
     if not path:
         return
     kw.setdefault('t', round(time.time(), 3))
-    kw.setdefault('test', os.environ.get('BRAE_TEST_NAME', ''))
+    kw.setdefault('test', test_ident())
     line = (json.dumps(kw, sort_keys=True) + '\n').encode()
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
