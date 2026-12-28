@@ -896,7 +896,7 @@ inline int checkCommand(int argc, char** argv)
     // fvOptions, through readFvOptions, the reader every solver here calls: a source it cannot apply -- an unsupported type, a
     // velocityDampingConstraint with no UMax or a selection it does not implement, a zone the mesh does not have -- is refused by
     // name, as the solver refuses it at its set-up. The reader takes cell volumes and centres for a few sources' coefficients;
-    // check has no geometry, so it hands arrays the size of the zones' cells (what a selection indexes), and their values are
+    // check has no geometry, so it hands arrays the size of the mesh's cells (zero centres, unit volumes), and their values are
     // not reported.
     if (legacyFamily && (std::filesystem::exists(caseDir + "/system/fvOptions") || std::filesystem::exists(caseDir + "/constant/fvOptions")))
     {
@@ -925,6 +925,27 @@ inline int checkCommand(int argc, char** argv)
             for (const auto& z : zones)
                 for (const label c : z.second)
                     n = std::max(n, c + 1);
+            // the mesh's cell count, so a source on every cell or on a cellSet selects the run's cells: the owner file's
+            // `nCells:` note, else the mesh read; a mesh check cannot read keeps the zones' size
+            const std::string poly = caseDir + "/constant/polyMesh";
+            if (std::filesystem::exists(poly + "/owner") || std::filesystem::exists(poly + "/owner.gz"))
+            {
+                std::ifstream f(poly + "/owner");
+                std::string head(4096, '\0');
+                f.read(&head[0], static_cast<std::streamsize>(head.size()));
+                head.resize(static_cast<std::size_t>(f.gcount()));
+                const std::size_t at = head.find("nCells:");
+                if (at != std::string::npos)
+                    n = std::max(n, static_cast<label>(std::atol(head.c_str() + at + 7)));
+                else
+                    try
+                    {
+                        PrimitiveMesh m;
+                        m.read(poly);
+                        n = std::max(n, m.nCells());
+                    }
+                    catch (const std::exception&) {}
+            }
             const std::vector<scalar> V(static_cast<std::size_t>(n), scalar(1));
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
