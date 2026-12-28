@@ -38,7 +38,9 @@ jobs:
         run: |
           umask 002
           run="$BRAE_DIST_ROOT/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$run/pool"
+          # a directory left from before could hold results this run never produced
+          mkdir "$run" || { echo "::error::$run exists already"; exit 1; }
+          mkdir "$run/pool"
           printf '{"run_id": %s, "run_attempt": %s, "commit": "%s", "workers": %d, "t0": %s}\n' \
               "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "${{ inputs.workers }}" "$(date +%s)" > "$run/request.json.tmp"
           mv "$run/request.json.tmp" "$run/request.json"
