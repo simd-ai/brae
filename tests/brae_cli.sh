@@ -25,6 +25,8 @@
 #   CONTROL `select` in fvSolution, each solver beside brae run directly: refused, as brae refuses it
 #   fvOptions: an actuationDiskSource on a cellSet, the mesh with no cellZones file, and a steady source's time window that
 #   covers the run are accepted; CONTROL a window that does not cover it is refused, as simpleFoam refuses it
+#   validation/rhoBoxDF (rhoSimpleFoam, DarcyForchheimer): refused by name on the default driver; CONTROL accepted under
+#   BRAE_RHOSIMPLEFOAM_MIRROR=1, the host mirror that applies it
 #   memory (one GPU, a GPU visible): the steady case's line is ok; CONTROL its copy with an owner header claiming 200,000,000
 #   cells (310 GiB at the measured 1,555 bytes a cell, past any GPU's memory) is refused, "does not fit on one GPU" (brief #15:
 #   check called occDrivAerStaticMesh's 65.3M cells runnable on one GH200, where its first step ran out of memory)
@@ -346,6 +348,23 @@ rc=$?
     && grep -q "^verdict: REFUSED" "$WORK/ctl-winpart.log" \
     && ok "CONTROL a steady source's time window [1, 2] refused by check (exit 2), as simpleFoam refuses it" \
     || bad "CONTROL winpart" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/ctl-winpart.log" | tr '\n' ' ')"
+
+# DarcyForchheimer on rhoSimpleFoam: OpenFOAM's Cd takes the per-cell mu and rho, which only the host mirror applies
+dfc="$WORK/arm-rhodf"
+rm -rf "$dfc"
+cp -r "$SRC/validation/rhoBoxDF" "$dfc"
+cp -r "$dfc/0.orig" "$dfc/0"
+"$BIN" check -case "$dfc" > "$WORK/arm-rhodf.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "source 'porosity' (explicitPorositySource, DarcyForchheimer): OpenFOAM builds" "$WORK/arm-rhodf.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/arm-rhodf.log" \
+    && ok "rhoSimpleFoam DarcyForchheimer refused by name on the default driver (exit 2)" \
+    || bad "rhoSimpleFoam DarcyForchheimer" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-rhodf.log" | tr '\n' ' ')"
+BRAE_RHOSIMPLEFOAM_MIRROR=1 "$BIN" check -case "$dfc" > "$WORK/ctl-rhodf.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/ctl-rhodf.log" \
+    && ok "CONTROL the same case under BRAE_RHOSIMPLEFOAM_MIRROR=1: fvOptions accepted (exit $rc)" \
+    || bad "CONTROL rhoSimpleFoam DarcyForchheimer mirror" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/ctl-rhodf.log" | tr '\n' ' ')"
 
 # `select` in fvSolution (solution.C:149-158): each solver installed beside brae refuses it when run directly
 sel="$WORK/ctl-select"
