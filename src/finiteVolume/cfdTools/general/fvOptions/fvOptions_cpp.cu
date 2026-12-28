@@ -310,6 +310,13 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
         {
             const FoamDict* cc = d.subDict(o.type + "Coeffs");
             const FoamDict& cs = cc ? *cc : d;
+            if (!cs.found("selectionMode"))
+            {
+                o.unsupported = o.type + ": Entry 'selectionMode' not found in dictionary; OpenFOAM reads it with no "
+                                "default (cellSetOption.C:362) and stops";
+                list.options.push_back(o);
+                continue;
+            }
             const CellSelection csel = resolveCellSelection(
                 polyMeshDir, cs.wordOr("selectionMode", "all"),
                 cs.wordOr("cellZone", cs.wordOr("cellSet", "")), zones);

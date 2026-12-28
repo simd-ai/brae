@@ -85,6 +85,10 @@ inline CaseRefusals deriveCaseRefusals(const std::string& caseDir, const Primiti
                           "(BRAE_RHOSIMPLEFOAM_MIRROR unset) runs it. Refusing rather than limiting between other "
                           "bounds.");
                 }
+                if (!o->found("selectionMode"))
+                    throw std::runtime_error(
+                        "rhoSimpleFoam: fvOption '" + entry.first + "' (limitTemperature): Entry 'selectionMode' not "
+                        "found in dictionary; OpenFOAM reads it with no default (cellSetOption.C:362) and stops.");
                 const std::string sel = o->wordOr("selectionMode", "all");
                 if (sel != "all")
                     throw std::runtime_error(
