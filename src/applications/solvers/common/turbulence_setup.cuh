@@ -969,6 +969,16 @@ inline void readTurbulenceModel(
                     {
                         // Cw and hmax are IDDESDelta's (readIddesDelta)
                         ctl.ksstCoeffs.Cw = readIddesDelta(*les, dc, ctl.ksstCoeffs.Cw, ctl);
+                        // fe off and Cdt2 (kOmegaSSTIDDES.C:109-130, :168-175, :195-202): the length scale here has fe and
+                        // fdt's cube only. CONTROL BRAE_CONTROL_IDDES_FE_CDT2_IGNORED=1: neither refused
+                        static const bool feCdt2Ignored = std::getenv("BRAE_CONTROL_IDDES_FE_CDT2_IGNORED") != nullptr;
+                        const bool feOff = !sdc->literalSwitchOr("fe", true);
+                        const scalar cdt2 = sdc->scalarOr("Cdt2", scalar(3));
+                        if ((feOff || cdt2 != scalar(3)) && !feCdt2Ignored)
+                            throw std::runtime_error("brae: kOmegaSSTIDDES with " + std::string(feOff ? "`fe false`"
+                                                     : "`Cdt2 " + std::to_string(cdt2) + "`") + " is not ported (the "
+                                                     "length scale carries fe and fdt's cube only, kOmegaSSTIDDES.C:84-130); "
+                                                     "refusing rather than running without it");
                     }
                     if (sstIddes)
                         std::printf("  %s (kOmegaSST-IDDES, delta=IDDESDelta [maxDeltaxyz+hwn]): CDES1=%.4g CDES2=%.4g Cdt1=%.4g Cl=%.4g Ct=%.4g Cw=%.4g betaStar=%.4g\n",

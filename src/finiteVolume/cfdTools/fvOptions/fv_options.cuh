@@ -243,6 +243,23 @@ inline bool volumeModeDefaulted()
     return on;
 }
 
+// CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED=1: a semi-implicit source selected by a cellSet, by cellZones, or by a
+// selection not resolved, is skipped, as before
+inline bool cellSetSkipped()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED INJECTED: a semi-implicit source on a cellSet is "
+                        "skipped; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 // CONTROL BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1: a zero diskDir runs as (1 0 0), as before
 inline bool diskDirZeroRuns()
 {
@@ -1055,14 +1072,37 @@ inline FvOptionsData readFvOptions(
             continue;
         }
 
-        // selection: all cells, or a named cellZone.
+        // selection: all cells, a cellZone, or a cellSet adopted under its name above (cellSetOption.C:109-126, :269-300)
         const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
         std::vector<label> cells;
-        if (selMode == "cellZone")
+        bool selected = selMode == "all";
+        const std::vector<std::string> zoneList = selMode == "cellZone" && !fvoptions_detail::cellSetSkipped()
+                                                ? co.wordListOr("cellZones", {}) : std::vector<std::string>();
+        if (!zoneList.empty())
         {
-            const std::string zn = co.wordOr("cellZone", opt.wordOr("cellZone", ""));
+            // cellZones before cellZone, the union of the zones (cellSetOption.C:115-126, :278-300)
+            std::set<label> all;
+            selected = true;
+            for (const std::string& zn : zoneList)
+            {
+                const auto it = zones.find(zn);
+                selected = selected && it != zones.end();
+                if (it != zones.end()) all.insert(it->second.begin(), it->second.end());
+            }
+            if (selected) cells.assign(all.begin(), all.end());
+        }
+        else if (selMode == "cellZone" || (selMode == "cellSet" && !fvoptions_detail::cellSetSkipped()))
+        {
+            const std::string zn = co.wordOr(selMode, opt.wordOr(selMode, ""));
             const auto it = zones.find(zn);
-            if (it != zones.end()) cells = it->second;
+            selected = it != zones.end();
+            if (selected) cells = it->second;
+        }
+        if (!selected && !fvoptions_detail::cellSetSkipped())
+        {
+            fo.unsupported.push_back("source '" + s.first + "' (" + type + ") selects its cells by `selectionMode "
+                                     + selMode + "`, a selection brae does not resolve here");
+            continue;
         }
         if (cells.empty() && selMode == "all")
         {

@@ -1502,6 +1502,22 @@ inline void setP0Table(PatchFieldData<T>& p, std::vector<std::pair<scalar, scala
     }
 }
 
+// CONTROL BRAE_CONTROL_P0_COEFFS_ALWAYS=1: p0Coeffs' table is p0 whatever p0's own form, as before
+inline bool p0CoeffsAlways()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_P0_COEFFS_ALWAYS") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_P0_COEFFS_ALWAYS INJECTED: p0Coeffs' table is read whatever p0's form; "
+                        "this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
 // CONTROL BRAE_CONTROL_P0_EARLIER_KEPT=1: a p0 written again keeps what the earlier p0 left, as before
 inline bool p0EarlierKept()
 {
@@ -1974,6 +1990,11 @@ inline void readPatchEntry(
     // what the last p0 entry set: its unevaluated form's mark, and whether it read a table inline
     std::string p0Mark;
     bool p0Inline = false;
+    // beside p0Coeffs, a p0 led by a word is built from p0Coeffs alone, a number is a constant (Function1New.C:76-128)
+    std::vector<std::pair<scalar, scalar>> p0CoeffsPts;
+    bool p0CoeffsHave = false;
+    bool p0TableWord = false;
+    bool p0ConstWord = false;
     while (ts.peek() != "}")
     {
         const std::string key = ts.next();
@@ -2463,6 +2484,8 @@ inline void readPatchEntry(
             }
             p0Mark.clear();
             p0Inline = false;
+            p0TableWord = false;
+            p0ConstWord = false;
             p.hasP0 = true;
             // p0 is a Function1 on uniformTotalPressure: it may be `table (...)`,
             // `polynomial`, `csvFile`, an expression -- not just a field value.
@@ -2473,12 +2496,14 @@ inline void readPatchEntry(
             const std::string m = ts.peek();
             if (m == "uniform" || m == "nonuniform")
             {
+                p0ConstWord = m == "uniform";
                 readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
                 p.hasInletValue = true;
                 p.totalRefKey = "p0";
             }
             else if (m == "constant")
             {
+                p0ConstWord = true;
                 ts.next();
                 p.inletUniformValue = readFoamValue<T>(ts);
                 p.inletUniform = true;
@@ -2504,7 +2529,11 @@ inline void readPatchEntry(
                     // tokeniser error (queue item 20). Provisionally unsupported until the
                     // p0Coeffs entry below is parsed, so a `table;` with no coefficients is
                     // still refused by name rather than run at zero.
-                    if (!p.hasP0Function1) p.unsupportedFunction1 = p0Mark = "table (no p0Coeffs entry)";
+                    p0TableWord = true;
+                    if (!p.hasP0Function1 || !p0CoeffsAlways())
+                    {
+                        p.unsupportedFunction1 = p0Mark = "table (no p0Coeffs entry)";
+                    }
                 }
                 else
                 {
@@ -2521,6 +2550,7 @@ inline void readPatchEntry(
                     ts.expect(")");
                     setP0Table(p, std::move(pts));
                     p0Inline = true;
+                    p0TableWord = true;
                 }
             }
             else if (m == "{")
@@ -2587,10 +2617,15 @@ inline void readPatchEntry(
             {
                 p.unsupportedFunction1 = bad;
             }
-            else if (haveValues)
+            else if (haveValues && p0CoeffsAlways())
             {
                 if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
                 setP0Table(p, std::move(pts));
+            }
+            else if (haveValues)
+            {
+                p0CoeffsPts = std::move(pts);
+                p0CoeffsHave = true;
             }
         }
         // THE GENERIC FAMILY's own keys (U14; PatchFieldData::genericType), read once the entry's type is
@@ -3924,6 +3959,18 @@ inline void readPatchEntry(
         }
     }
     ts.expect("}");
+    if (p.type == "uniformTotalPressure" && (p0ConstWord || (p0Inline && !p0CoeffsHave))
+        && p.tableCoeffsSeen.count("p0") && !p0CoeffsAlways())
+    {
+        throw std::runtime_error("brae: " + path + ": patch " + p.name + ": p0 `" + (p0ConstWord ? "constant" : "table")
+                                 + "` beside a p0Coeffs dictionary, which OpenFOAM builds p0 from (Function1New.C:118-128, "
+                                 "Constant.C:51-76, Table.C:44-82); not ported, refused");
+    }
+    if (p0CoeffsHave && p0TableWord)
+    {
+        if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
+        setP0Table(p, std::move(p0CoeffsPts));
+    }
     applyTableKeys(p, path);
     resolveFunction1Forms(p, path);
     if (p.type == "timeVaryingMappedFixedValue")

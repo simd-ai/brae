@@ -16,11 +16,13 @@ volumeMode to specific, found the blocks and U through patterns and beside the C
                                  under a pattern keyword and beside the Coeffs: OpenFOAM stops (dictionary.C:455-460)
   fvOptions-diskDirZero          actuationDiskSource's diskDir (0 0 0), as a value and as a Function1 block: OpenFOAM
                                  stops, and brae must stop with its message
+  fvOptions-semiSelection        the source's cells a cellSet, and a cellZones list. Wrong: no source
 
 The controls: BRAE_CONTROL_FVOPTIONS_SUSP_AS_SOURCES=1 reads injectionRateSuSp's dictionaries with explicit/implicit
 (stops); BRAE_CONTROL_FVOPTIONS_VOLUME_MODE_DEFAULT=1 defaults volumeMode to specific (runs);
 BRAE_CONTROL_FVOPTIONS_SOURCES_PATTERNS=1 lets patterns and the option dictionary answer (applies the source, or runs);
-BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1 runs a zero diskDir as (1 0 0).
+BRAE_CONTROL_FVOPTIONS_DISKDIR_ZERO_RUNS=1 runs a zero diskDir as (1 0 0); BRAE_CONTROL_FVOPTIONS_CELLSET_SKIPPED=1
+skips a source on a cellSet or cellZones (no source).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -111,7 +113,30 @@ def b_disk_dir_zero(fx, base):
     return arms, {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': rows_dictorder.disk_topo_set()}}
 
 
+def half_topo_set():
+    """a cell set `half` over the channel's first half, and a zone `halfZone` of it"""
+    return fixtures.header('dictionary', 'topoSetDict') + """
+actions
+(
+    { name half; type cellSet; action new; source boxToCell; box (-1e3 -1e3 -1e3) (%r 1e3 1e3); }
+    { name halfZone; type cellZoneSet; action new; source setToCellZone; set half; }
+);
+""" % (L / 2)
+
+
+def b_semi_selection(fx, base):
+    """the source's cells a cellSet, and cellZones, which cellSetOption reads before cellZone (cellSetOption.C:109-126,
+    :269-300). Wrong: no source"""
+    su, sp = rates(fx)
+    src = 'volumeMode specific; sources { U ((%r 0 0) %r); }' % (su, sp)
+    at = lambda sel: options('momentum { type vectorSemiImplicitSource; %s %s }' % (sel, src))
+    arms = [arm_of('cellSet', at('selectionMode cellSet; cellSet half;'), NONE),
+            arm_of('cellZones', at('selectionMode cellZone; cellZones (halfZone);'), NONE)]
+    return arms, {'mesh_utils': ['topoSet'], 'system': {'topoSetDict': half_topo_set()}}
+
+
 TYPES = {
+    'fvOptions-semiSelection': ('any', b_semi_selection, 'simpleFoam pimpleFoam', False),
     'fvOptions-injectionRateSuSpDict': ('any', b_susp_dict, 'simpleFoam pimpleFoam', False),
     'fvOptions-volumeMode': ('any', b_volume_mode, 'simpleFoam pimpleFoam', False),
     'fvOptions-sourcesLiteral': ('any', b_sources_literal, 'simpleFoam pimpleFoam', False),
