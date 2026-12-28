@@ -4634,6 +4634,7 @@ private:
                 return true;
             }
             e.value = v.empty() ? w : w + " " + v;
+            e.pushed = pushMark();
             node.entries.push_back(std::move(e));
             if (opaque_.empty())
             {
@@ -4977,6 +4978,7 @@ private:
                 d.key = c;
                 d.isDict = true;
                 d.dict = std::make_shared<Node>();
+                d.pushed = pushMark();
                 at.entries.push_back(std::move(d));
                 i = static_cast<long>(at.entries.size()) - 1;
             }
