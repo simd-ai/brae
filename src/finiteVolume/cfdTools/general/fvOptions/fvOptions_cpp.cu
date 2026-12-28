@@ -156,7 +156,9 @@ std::string OptionList::firstUnsupported(const std::vector<std::string>& impleme
         // checks its options one by one. Every driver that asks this function treats an implemented
         // option it does not recognise as a porosity (simpleFoamV2's device path builds one from D and
         // F, zero here), so to them a mangrove option is reported as what it is: not theirs.
-        if (o.active && o.unsupported.empty() && o.mangroves != Option::Mangroves::none)
+        // the disks likewise: addSup adds nothing for them, and only a driver that builds them from readFvOptions
+        // (simpleFoamV2) applies them
+        if (o.active && o.unsupported.empty() && (o.mangroves != Option::Mangroves::none || o.rotorDisk || o.actuationDisk))
         {
             bool ok = false;
             for (const std::string& t : implementedByCaller)

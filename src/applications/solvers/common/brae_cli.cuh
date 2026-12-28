@@ -935,6 +935,11 @@ inline int checkCommand(int argc, char** argv)
                 for (const std::string& w : steadyWindowsNotCovering(fo, start, controlDict.scalarOr("endTime", 1000)))
                     refused.push_back(w);
             }
+            if (app == "rhoSimpleFoam")   // the rhoSimpleFoam drivers' refusal of a rotorDisk they do not apply
+            {
+                const std::string why = rotorDiskNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
             if (!refused.empty())
             {
                 std::string all;

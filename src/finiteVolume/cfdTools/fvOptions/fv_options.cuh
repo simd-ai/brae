@@ -126,6 +126,7 @@ struct FvOptionsData
     bool                       adActive = false;
     std::vector<ActuationDisk> adDisks;
     RotorDiskParams     rotor;                      // rotorDiskSource (BEM); geometry built later from the mesh
+    std::string         rotorName;                  // its source's name
     int  count = 0;                      // number of options read (0 => no file / empty => all hooks no-op)
     // OF fv::cellSetOption's TIME WINDOW: a source is active only while
     //     timeStart <= t <= timeStart + duration
@@ -384,6 +385,15 @@ inline void refuseSteadyTimeWindows(const FvOptionsData& fo, const std::string& 
     std::string msg = "brae: " + solver + ": fvOptions this steady driver cannot apply:";
     for (const auto& w : why) msg += "\n  - " + w;
     throw std::runtime_error(msg);
+}
+
+// a rotorDisk read on a driver that hands none to its solver (setRotorDisk is gpuSimpleFoam's and gpuPimpleFoam's);
+// OpenFOAM adds it to UEqn (rotorDiskSource::addSup). The refusal, or ""
+inline std::string rotorDiskNotApplied(const FvOptionsData& fo, const std::string& driver)
+{
+    if (!fo.rotor.active) return "";
+    return "source '" + fo.rotorName + "' (rotorDisk): " + driver + " does not apply a rotorDisk (only the simpleFoam and "
+           "pimpleFoam drivers hand one to their solver); OpenFOAM adds its force to the momentum equation";
 }
 
 inline FvOptionsData readFvOptions(
@@ -1036,6 +1046,7 @@ inline FvOptionsData readFvOptions(
             if (rp.cells.empty()) continue;
             if (rp.active) fo.unsupported.push_back("source '" + s.first + "': a 2nd rotorDisk -- brae keeps only one");
             rp.active = true;
+            if (fo.rotorName.empty()) fo.rotorName = s.first;
             ++fo.count;
             continue;
         }

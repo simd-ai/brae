@@ -666,7 +666,8 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                          "path does not apply (fvOptions.constrain is not ported). Refused rather than "
                                          "run without it.");
             }
-            const std::string bad = ol.firstUnsupported();
+            // the disks are this path's: built from readFvOptions and the mesh, below
+            const std::string bad = ol.firstUnsupported({"rotorDisk", "rotorDiskSource", "actuationDiskSource"});
             if (!bad.empty())
                 r.blockers.push_back("fvOptions declares `" + bad + "`, which the rebuilt path does not "
                                      "implement. Ported: explicitPorositySource/DarcyForchheimer, "
