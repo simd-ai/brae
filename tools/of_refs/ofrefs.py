@@ -60,6 +60,10 @@ IGNORED_PREFIXES = ('/proc/', '/sys/', '/dev/', '/run/', '/var/run/', '/tmp/ompi
 # writes outside the case a run may make without changing what it computes: MPI's shared memory and session files
 EPHEMERAL_WRITES = ('/dev/', '/proc/', '/tmp/ompi', '/tmp/openmpi', '/tmp/pmix', '/run/user/')
 MAX_ENTRY_BYTES = 4 * 2**30
+# a reference is kept only when fetching it is no slower than running OpenFOAM again: its bytes at most the run's
+# seconds times this rate (BRAE_OF_REFS_RATE, bytes per second), or under KEEP_BYTES whatever the run took
+KEEP_RATE = 50e6
+KEEP_BYTES = 4 * 2**20
 
 
 def env_bool(name):
@@ -855,6 +859,10 @@ def main_shim(argv):
         changed[r] = (hh, mode_)
     if total > MAX_ENTRY_BYTES:
         log_event(result='unrecordable', app=name, why='%d bytes of output' % total)
+        return rc
+    rate = float(os.environ.get('BRAE_OF_REFS_RATE') or KEEP_RATE)
+    if mode == 'generate' and total > KEEP_BYTES and total > secs * rate:
+        log_event(result='not_kept', app=name, secs=round(secs, 3), bytes=total)
         return rc
     output = [(fd, sha(b''.join(parts))) for fd, parts in child.chunks]
     if mode == 'verify':
