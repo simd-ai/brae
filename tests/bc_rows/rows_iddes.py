@@ -22,7 +22,8 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
 
   turbulenceProperties-SpalartAllmarasIDDESDelta
       deltaCubeRootVol, deltaMaxDeltaxyz  SpalartAllmarasIDDES under `delta cubeRootVol` and `delta maxDeltaxyz`, on which
-                  OpenFOAM stops (SpalartAllmarasIDDES.C:43-47, from its constructor at :211); brae stops with its message
+                  OpenFOAM stops (SpalartAllmarasIDDES.C:43-47, from its constructor at :211); brae stops with its message.
+                  nuTilda, Spalding walls and nuTilda's scheme and solver, so that brae without the refusal runs the case
 
 CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
 from the omega before its solve; it restores kOmegaSSTBase's GbyNu limit too. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the
@@ -128,7 +129,13 @@ def b_sa_iddes_delta(fx, base):
         s['stop'] = (r'The delta function must be set to a IDDESDelta -based model',
                      'SpalartAllmarasIDDES under delta %s' % delta)
         arms.append(s)
-    return arms, {'fields': {'nuTilda': nu_tilda()}}
+    # an SA case brae ran before the refusal: Spalding walls, nuTilda's scheme and solver
+    nut = dict(base['nut'], patches=dict(base['nut']['patches']))
+    for w in rows.walls(fx):
+        nut['patches'][w] = 'type nutUSpaldingWallFunction; value uniform 0;'
+    system = {'fvSchemes': fixtures.schemes(fx, None).replace('div(phi,omega)', 'div(phi,nuTilda)'),
+              'fvSolution': fixtures.solution(fx, None).replace('(U|k|omega|epsilon)', '(U|k|omega|epsilon|nuTilda)')}
+    return arms, {'fields': {'nuTilda': nu_tilda(), 'nut': nut}, 'system': system}
 
 
 TYPES = {
