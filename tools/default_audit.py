@@ -71,6 +71,9 @@ def parse_structs(text):
     return out
 
 
+CHAR_LIT = re.compile(r"'(?:\\.[^'\n]*|[^\\'\n])'")
+
+
 def enclosing_scope(s, start):
     """The text from `start` to the close of the block the declaration sits in: what a hand-built
     struct can still be assigned in. A fixed window missed assignments 6000 characters down a long
@@ -95,6 +98,12 @@ def enclosing_scope(s, start):
                 j += 2 if s[j] == '\\' else 1
             i = j + 1
             continue
+        # a character literal: '{' and '"' in parseNamedGradScheme took its body to the end of the file
+        if c == "'":
+            ch = CHAR_LIT.match(s, i)
+            if ch:
+                i = ch.end()
+                continue
         if c == '{':
             depth += 1
         elif c == '}':
@@ -105,6 +114,12 @@ def enclosing_scope(s, start):
     return s[start:]
 
 
+# A builder's signature may start with `inline`, `static` or `constexpr`, and its parameter list may hold a `{}` default
+# and comments (read through blank_comments). buildDeviceWallData has all three.
+SIG_QUAL = r'(?:(?:inline|static|constexpr)\s+)*'
+SIG_PARAMS = r'[^;{}]*(?:\{\s*\}[^;{}]*)*'
+
+
 def returning_builders(name, text):
     """{function name: fields it assigns} for every function RETURNING a Name -- the `var = buildX(...)`
     shape, which is the one the of-defaults skill asks for and which this audit used to be blind to.
@@ -112,9 +127,10 @@ def returning_builders(name, text):
     A site that takes its whole struct from a builder and then overrides three fields was reported as
     omitting everything the builder filled (24 fields at rhoSimpleFoamDriver.cu:1012, all of them
     `buildTurbulenceHookOptions`'s), so the audit penalised exactly the shape it exists to encourage."""
-    sig_re = re.compile(r'\b%s\s+(\w+)\s*\(([^;{}]*)\)\s*(?:const\s*)?\{' % re.escape(name))
+    sig_re = re.compile(r'\b%s\s+(\w+)\s*\((%s)\)\s*(?:const\s*)?\{' % (re.escape(name), SIG_PARAMS))
     out = {}
     for s in text.values():
+        s = blank_comments(s)
         for m in sig_re.finditer(s):
             fname = m.group(1)
             if fname in ('if', 'for', 'while', 'switch', 'return'):
@@ -193,14 +209,18 @@ def in_builder(s, pos, name):
     the colouring, the preconditioner, the sweep count), and comparing it against its own callers
     reports every one of those as an omission. It is the one site that cannot be omitting anything:
     whatever it does not set is what its callers set."""
-    head = s.rfind('\n%s ' % name, 0, pos)
-    if head == -1:
+    before = blank_comments(s[:pos + 1])
+    heads = [h.start() for h in re.finditer(r'\n%s%s\s' % (SIG_QUAL, re.escape(name)), before)]
+    if not heads:
         return False
+    head = heads[-1]
     # a function signature `Name f(...)` whose body contains this position
-    m = re.match(r'\n%s\s+\w+\s*\([^;{}]*\)\s*(?:const\s*)?\{' % re.escape(name), s[head:])
+    m = re.match(r'\n%s%s\s+\w+\s*\(%s\)\s*(?:const\s*)?\{' % (SIG_QUAL, re.escape(name), SIG_PARAMS), before[head:])
     if not m:
         return False
-    return head + m.end() <= pos
+    # ...up to the body's closing brace: a site further down the file is not the builder's own
+    body = head + m.end()
+    return body <= pos < body + len(enclosing_scope(s, body))
 
 
 def hand_built_sites(name, text, fillers, builders=None):

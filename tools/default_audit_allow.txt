@@ -72,7 +72,6 @@ KOmegaSSTInput sstIn kLowReMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads
 KOmegaSSTInput sstIn kLowReCo  # same site, same refusal
 KOmegaSSTInput sstIn kLowReY  # same site, same refusal
 KOmegaSSTInput sstIn f1KSnGradStored  # rhoTurbulenceHook.cu: rhoSimpleFoam's mesh is static (rhoSimpleFoam.C:58, createMesh.H), so no topology change re-seeds k's patches mid-run; interFoam's builder sets it after one
-NutWallLawCase law blendN  # turbulence_setup.cuh: this site builds the law for nutURough, atmNut and atmNutU only; blendN is nutUBlendedWallFunction's, set where that law is built (nut_wall_function.cuh:544)
 KOmegaSSTInput sin alphatPrtFace
 KOmegaSSTInput sin alphatWallMask
 KOmegaSSTInput sin Prt
@@ -429,19 +428,6 @@ SolveControls sv colouring
 SolveControls sv gsColour
 SolveControls sv polyDeg
 
-# ---- DeviceWallData (device_kepsilon.cuh:178), the wall functions' geometry ---------------------------------
-# One builder, buildDeviceWallData, fills the geometry (nWF, nWC, invNw and its form, nBndFaces) and leaves each
-# wall's blender and lowReCorrection empty for its callers to fill (fillWallBlend). The audit does not take that
-# function for a builder (its signature starts `inline` and has a `= {}` default), so its own local and
-# simpleFoamV2.cu's `wall = buildDeviceWallData(...)` each read as omitting what the other sets.
-DeviceWallData wall nWF              # simpleFoamV2.cu: the struct comes whole from buildDeviceWallData, which sets it
-DeviceWallData wall nWC              # same
-DeviceWallData wall nBndFaces        # same
-DeviceWallData wall invNwByWallCell  # same
-DeviceWallData w wfBlend             # buildDeviceWallData's own local: its callers fill it (fillWallBlend)
-DeviceWallData w wfBlendN            # same
-DeviceWallData w wfLowRe             # same
-
 # ---- the tail: five records that are not case controls ----------------------------------------------
 # Tok (patchExprFunction1.cu:54) is the expression lexer's TOKEN variant, like Val above: a number
 # token carries `num`, a name/operator token carries `text`, and each site fills its own shape.
@@ -630,21 +616,11 @@ DeviceForceFields fl rhoV  # same
 DeviceForceFields fl rhoB  # simpleFoam is incompressible: null takes rhoV on every face, forces::rho(patchi) = rhoInf (forces.C)
 DeviceForceFields fl correctGrad  # inter_driver_device.cu, the sixDoF load: true is OpenFOAM's, devRhoReff from fvc::grad(U) with gaussGrad's boundary correction; false is only the forces gate's control BRAE_CONTROL_FORCES_GRAD_CELL
 
-# mapped::meshAmiKeys (mapped_patch_sampling.cuh): the AMI keys a mesh patch's dictionary gives, where the condition
-# carries no sampling of its own. Its three callers (inter_mapped_cpp.cuh, rhoCentralMappedBCs.cu, device_simple_foam.cu)
-# read ms.requireMatch and ms.amiOther alone, handed to amiStencil; the sample mode, region, patch and offsets come from
-# the mesh patch itself (PatchInfo), which amiStencil and nearestFaceStencil take whole
-MappedSampling ms mode  # never read from this site's struct (see above)
-MappedSampling ms region  # same
-MappedSampling ms patch  # same
-MappedSampling ms offsetMode  # same
-MappedSampling ms offset  # same
-MappedSampling ms hasOffset  # same
-MappedSampling ms offsets  # same
-MappedSampling ms hasOffsets  # same
-MappedSampling ms distance  # same
-MappedSampling ms hasDistance  # same
-MappedSampling ms other  # same
+# PCG with the GAMG preconditioner (gamg_solver_cpp.cu) calls refuseCoupledPatches before it builds its fine level, so no
+# coupled patch reaches the solve and the empty interface arrays are the case's
+LduLevel A ifOwn  # refuseCoupledPatches above this site
+LduLevel A ifNbr  # same
+LduLevel A ifCoeff  # same
 
 # brae check's MRF step builds the patches' addressing alone: cpu::MRF::setUpSimpleFoamZones classifies the zone's
 # faces from it and reads no patch geometry
@@ -654,6 +630,3 @@ FvPatch ap magSf  # same
 FvPatch ap deltaCoeffs  # same
 FvPatch ap ppMin  # same
 
-# buildDeviceWallData leaves the wall velocity a snapshot (refreshUw false); a caller whose walls take a later value asks
-# for the re-gather itself (simpleFoamV2.cu, an MRF zone on a wall)
-DeviceWallData w refreshUw  # buildDeviceWallData's own local: its callers set it
