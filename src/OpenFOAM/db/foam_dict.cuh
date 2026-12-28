@@ -357,7 +357,11 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
-        const std::string& w = v->front();
+        return switchWord(v->front(), name);
+    }
+    // one token as Switch reads it, for the readers that hold a word rather than a dictionary
+    static bool switchWord(const std::string& w, const std::string& name)
+    {
         if (w == "false" || w == "no" || w == "off" || w == "none" || w == "0" || w == "f" || w == "n")
         {
             return false;
@@ -368,7 +372,7 @@ struct FoamDict
         }
         // a label token is bool(label) (Switch.C:233-236)
         // CONTROL BRAE_CONTROL_SWITCH_LABEL_UNKNOWN=1: a label other than 0 and 1 is an unknown switch
-        const std::size_t s0 = (w[0] == '-' || w[0] == '+') ? 1 : 0;
+        const std::size_t s0 = (!w.empty() && (w[0] == '-' || w[0] == '+')) ? 1 : 0;
         if (w.size() > s0 && w.find_first_not_of("0123456789", s0) == std::string::npos)
         {
             static const bool unknown = [] {
@@ -378,7 +382,19 @@ struct FoamDict
             }();
             if (!unknown) return w.find_first_not_of("0", s0) != std::string::npos;
         }
-        throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`");
+        throw std::runtime_error(unknownSwitch(w, name));
+    }
+    // OpenFOAM's message for a word Switch cannot read (Switch.C:71, :357-370)
+    static std::string unknownSwitch(const std::string& w, const std::string& name)
+    {
+        return "Unknown switch " + w + " for entry `" + name + "`: OpenFOAM stops on it, \"Expected true/false, "
+               "on/off... found " + w + "\"";
+    }
+    // OpenFOAM's tokenizer reads a token that starts with a digit, `-` or `.` as a number or punctuation, never as a
+    // word (ISstream.C:705-790)
+    static bool notWordToken(const std::string& w)
+    {
+        return !w.empty() && ((w[0] >= '0' && w[0] <= '9') || w[0] == '-' || w[0] == '.');
     }
     // Switch::getOrAddToDict looks its key up literally (Switch.C:174-182): a pattern keyword does not answer
     bool literalSwitchOr(const std::string& name, bool def) const

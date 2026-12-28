@@ -27,13 +27,17 @@ static void readCyclicAlias(PatchInfo& pi)
 // The AMI keys of a patch entry, as the file gives them (key, its value; `surface` with its dictionary's `type`)
 using AmiKeys = std::vector<std::pair<std::string, std::string>>;
 
-// A bool entry as OpenFOAM reads one (Switch's names; the boundary file carries 0 and 1, as AMIInterpolation::write gives
-// them)
+// A bool entry as OpenFOAM reads one, through Switch (bool.C:53-57; the boundary file carries 0 and 1, as
+// AMIInterpolation::write gives them)
 static bool amiSwitch(
     const PatchInfo& pi,
     const std::string& key,
     const std::string& word)
 {
+    if (!FoamDict::switchWordsByHand())
+    {
+        return FoamDict::switchWord(word, key);
+    }
     if (word == "true" || word == "yes" || word == "on" || word == "y" || word == "t" || word == "1")
     {
         return true;
@@ -830,6 +834,10 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                 ts.expect(";");
                 auto isTrue = [&](const std::string& w)
                 {
+                    if (!FoamDict::switchWordsByHand())
+                    {
+                        return FoamDict::switchWord(w, key);
+                    }
                     if (w == "true" || w == "yes" || w == "on" || w == "y" || w == "t" || w == "1")
                     {
                         return true;

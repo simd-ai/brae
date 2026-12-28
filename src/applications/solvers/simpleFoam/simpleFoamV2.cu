@@ -407,8 +407,10 @@ LaplacianScheme laplacianScheme(const std::string& caseDir)
 
 namespace {   // reopened
 
+// a Switch (bool.C:53-57)
 bool switchOn(const FoamDict& d, const std::string& key, bool def)
 {
+    if (!FoamDict::switchWordsByHand()) return d.switchOr(key, def);
     const auto* v = d.find(key);
     if (!v || v->empty()) return def;
     const std::string& s = v->back();
@@ -1480,7 +1482,9 @@ int runSimpleFoamV2(const std::string& caseDir)
         // the turbulence anyway, so the notice asserted the opposite of what ran.
         {
             const std::string sw = rasDict ? rasDict->wordOr("turbulence", "true") : "true";
-            turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+            // getOrDefault<Switch>("turbulence", true) (RASModel.C:70)
+            turbulenceOn = FoamDict::switchWordsByHand() ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                                                         : (!rasDict || rasDict->switchOr("turbulence", true));
             if (!turbulenceOn)
                 std::printf("  RAS turbulence %s: the model is FROZEN -- correct() is not run, so k, "
                             "epsilon|omega|nuTilda keep their initial values and momentum uses the nut "

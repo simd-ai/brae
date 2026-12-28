@@ -7,9 +7,10 @@ namespace cpu {
 
 namespace {
 
-// OpenFOAM reads these as `Switch`, which accepts on/off, yes/no, true/false and 1/0.
+// OpenFOAM reads these as `Switch` (solutionControl.C:50-51, bool.C:53-57)
 bool switchOr(const FoamDict& d, const std::string& key, bool def)
 {
+    if (!FoamDict::switchWordsByHand()) return d.switchOr(key, def);
     const auto* v = d.find(key);
     if (!v || v->empty()) return def;
     const std::string& s = v->back();
