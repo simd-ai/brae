@@ -88,6 +88,7 @@ class Test:
         self.locks = set(props.get('RESOURCE_LOCK') or [])
         self.units = int(props.get('PROCESSORS') or 1)
         self.exclusive = bool(props.get('RUN_SERIAL'))
+        self.depends = list(props.get('DEPENDS') or [])
         self.kinds = None           # the kinds that may judge it (placement)
         self.est = {}
         self.state = 'pending'      # pending, running, done
@@ -121,6 +122,11 @@ class Coordinator:
             if not NAME.fullmatch(t['name']):
                 sys.exit('coord: a test name ctest -R cannot select exactly: %r' % t['name'])
             self.tests[t['name']] = Test(t)
+        # DEPENDS on a build target is ignored by ctest too; on another test it orders them on one machine, which
+        # batches spread over machines cannot keep
+        deps = sorted('%s -> %s' % (n, d) for n, t in self.tests.items() for d in t.depends if d in self.tests)
+        if deps:
+            sys.exit('coord: tests that depend on other tests cannot be distributed: ' + ', '.join(deps))
         self.order = list(self.tests)
         self.elsewhere = set(open(a.judged_elsewhere).read().split()) if a.judged_elsewhere else set()
         self.elsewhere |= {n for n, t in self.tests.items() if set(t.labels) & set(a.judged_label or [])}
