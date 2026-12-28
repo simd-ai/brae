@@ -97,11 +97,6 @@ inline Entry entryFor(
     Eligible eligible)
 {
     const bool blocks = !blockUnread();
-    const auto mark = [](const std::map<std::string, long>& m, const std::string& k)
-    {
-        const auto it = m.find(k);
-        return it == m.end() ? 0L : it->second;
-    };
     Entry leaf;
     Entry block;
     for (const auto& l : d.leaves)
@@ -133,19 +128,15 @@ inline Entry entryFor(
             return false;
         }
     };
-    // the last listed of each kind, as FoamDict::find and subDict take it, is the newest unless a merge moved one
-    bool listedNewest = true;
     const char* how = "written both as a value and as a block";
     if (leaf.key.empty() && block.key.empty() && patterns)
     {
-        long newestLeaf = 0;
-        long newestBlock = 0;
+        // the pattern listed last of each kind, as FoamDict::find and subDict take it
         for (const auto& l : d.leaves)
         {
             if (matches(l.first))
             {
                 leaf.key = l.first;
-                newestLeaf = std::max(newestLeaf, mark(d.leafWritten, l.first));
             }
         }
         for (const auto& b : d.subs)
@@ -153,18 +144,16 @@ inline Entry entryFor(
             if (blocks && matches(b.first))
             {
                 block = Entry{b.first, true};
-                newestBlock = std::max(newestBlock, mark(d.subWritten, b.first));
             }
         }
-        listedNewest = (leaf.key.empty() || mark(d.leafWritten, leaf.key) == newestLeaf)
-                       && (block.key.empty() || mark(d.subWritten, block.key) == newestBlock);
         how = "matched both by a value's and by a block's pattern key";
     }
     if (!leaf.key.empty() && !block.key.empty())
     {
-        const long l = mark(d.leafWritten, leaf.key);
-        const long b = mark(d.subWritten, block.key);
-        if (l == 0 || b == 0 || !listedNewest || FoamDict::orderUnread())
+        // a copied dictionary tries the pattern listed last first (dictionary.C:111-125, solution.C:71-78)
+        const long l = d.listedAt(leaf.key);
+        const long b = d.listedAt(block.key);
+        if (l == 0 || b == 0 || l == b || FoamDict::orderUnread())
         {
             throw std::runtime_error("brae: fvSolution relaxationFactors: `" + name + "` is " + how + "; OpenFOAM "
                                      "takes the one written last (dictionarySearch.C:264-299, dictionary.C:641-670), "

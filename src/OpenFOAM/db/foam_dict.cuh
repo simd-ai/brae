@@ -97,10 +97,9 @@ struct FoamDict
     // asking a question about a dict is logically const.
     mutable std::set<std::string> queried;
 
-    // When each keyword's value and block were written, as parseDictBody read them (0: not known). OpenFOAM keeps one
-    // entry per keyword, the one written last (dictionary.C:641-670), and tries the newest pattern first
-    std::map<std::string, long> leafWritten;
-    std::map<std::string, long> subWritten;
+    // Each keyword's place in the dictionary's list (0: not known). OpenFOAM keeps one entry per keyword, a repeat
+    // replacing it in its place or merging into it (dictionary.C:641-670, :806-848); leaves and subs keep this order
+    std::map<std::string, long> listed;
 
     // a mark later than every one before it
     static long nextWriteMark()
@@ -144,8 +143,171 @@ struct FoamDict
         return on;
     }
 
-    // what OpenFOAM's search finds for `name` (dictionarySearch.C:264-299); `ordered` false where a value and a block
-    // both answer and brae does not know which was written last
+    // CONTROL BRAE_CONTROL_DICT_MERGE_SHALLOW=1: a re-opened block merges as before, its blocks replacing earlier ones
+    // wholesale and leaving an earlier value of their name in place
+    static bool mergeShallow()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_MERGE_SHALLOW") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_MERGE_SHALLOW INJECTED: a re-opened block merges one level "
+                            "deep, a value it meets kept; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
+    // CONTROL BRAE_CONTROL_DICT_REPEAT_APPENDED=1: a value written again in one block is added after the first, and
+    // fvSchemes' and fvSolution's resolver moves a replaced pattern last, as before
+    static bool repeatAppended()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_REPEAT_APPENDED") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_REPEAT_APPENDED INJECTED: a repeated value is appended and a "
+                            "replaced pattern moved last; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+
+    long listedAt(const std::string& key) const
+    {
+        const auto it = listed.find(key);
+        return it == listed.end() ? 0L : it->second;
+    }
+
+    // an entry at its place in the list: before the first of its kind listed after it
+    template <typename V>
+    void insertListed(std::vector<std::pair<std::string, V>>& kind, const std::string& key, V value)
+    {
+        const long at = listedAt(key);
+        auto it = kind.end();
+        while (it != kind.begin() && at > 0 && listedAt((it - 1)->first) > at)
+        {
+            --it;
+        }
+        kind.insert(it, std::make_pair(key, std::move(value)));
+    }
+
+    // a value written for `key` (dictionary.C:641-670): it replaces the entry of that name in its place, else is added
+    void putLeaf(
+        const std::string& key,
+        std::vector<std::string> vals,
+        bool uniform,
+        bool merging = false)
+    {
+        if (uniform)
+        {
+            uniformLists.insert(key);
+        }
+        else
+        {
+            uniformLists.erase(key);
+        }
+        if (!merging && repeatAppended())
+        {
+            leaves.emplace_back(key, std::move(vals));
+            listed[key] = nextWriteMark();
+            return;
+        }
+        for (auto& l : leaves)
+        {
+            if (l.first == key)
+            {
+                l.second = std::move(vals);
+                return;
+            }
+        }
+        const auto s = std::find_if(subs.begin(), subs.end(), [&](const auto& b) { return b.first == key; });
+        if (s != subs.end() && !orderUnread())
+        {
+            subs.erase(s);
+        }
+        else
+        {
+            listed[key] = nextWriteMark();
+        }
+        insertListed(leaves, key, std::move(vals));
+    }
+
+    // a block written for `key`: merged into the block of that name (dictionary.C:653-658, :806-848), else it replaces
+    // the entry in its place, else it is added
+    void putBlock(
+        const std::string& key,
+        FoamDict body,
+        bool merging = false)
+    {
+        for (auto& b : subs)
+        {
+            if (b.first == key)
+            {
+                if (merging && mergeShallow())
+                {
+                    b.second = std::move(body);
+                }
+                else
+                {
+                    b.second.mergeIn(std::move(body));
+                }
+                return;
+            }
+        }
+        const auto l = std::find_if(leaves.begin(), leaves.end(), [&](const auto& v) { return v.first == key; });
+        if (l != leaves.end() && merging && mergeShallow())
+        {
+            return;
+        }
+        if (l != leaves.end() && !orderUnread())
+        {
+            leaves.erase(l);
+            uniformLists.erase(key);
+        }
+        else
+        {
+            listed[key] = nextWriteMark();
+        }
+        insertListed(subs, key, std::move(body));
+    }
+
+    // dictionary::merge (dictionary.C:806-848): `from`'s entries in its list order, a block into a block recursively,
+    // any other entry replacing the one of its name in place, a new one added
+    void mergeIn(FoamDict from)
+    {
+        std::vector<std::pair<long, long>> order;
+        for (std::size_t i = 0; i < from.leaves.size(); ++i)
+        {
+            order.emplace_back(from.listedAt(from.leaves[i].first), static_cast<long>(i));
+        }
+        for (std::size_t i = 0; i < from.subs.size(); ++i)
+        {
+            order.emplace_back(from.listedAt(from.subs[i].first), -1 - static_cast<long>(i));
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const std::pair<long, long>& x, const std::pair<long, long>& y) { return x.first < y.first; });
+        for (const auto& o : order)
+        {
+            if (o.second >= 0)
+            {
+                auto& l = from.leaves[static_cast<std::size_t>(o.second)];
+                putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true);
+            }
+            else
+            {
+                auto& b = from.subs[static_cast<std::size_t>(-1 - o.second)];
+                putBlock(b.first, std::move(b.second), true);
+            }
+        }
+    }
+
+    // OpenFOAM's search for `name` (dictionarySearch.C:264-299): the literal keyword, else the pattern listed last,
+    // which a copied dictionary tries first (dictionary.C:111-125); `ordered` false where brae cannot tell
     struct Answer
     {
         std::string key;
@@ -157,11 +319,6 @@ struct FoamDict
         const std::string& name,
         bool patterns = true) const
     {
-        const auto mark = [](const std::map<std::string, long>& m, const std::string& k)
-        {
-            const auto it = m.find(k);
-            return it == m.end() ? 0L : it->second;
-        };
         Answer a;
         std::string leafKey;
         std::string subKey;
@@ -173,34 +330,20 @@ struct FoamDict
         {
             subKey = s.first == name ? name : subKey;
         }
-        // the newest among the matching keys of one kind, which find() and subDict() take as the last one listed
-        bool listedNewest = true;
         if (leafKey.empty() && subKey.empty())
         {
             if (!patterns)
             {
                 return a;
             }
-            long newestLeaf = 0;
-            long newestSub = 0;
             for (const auto& l : leaves)
             {
-                if (patternMatches(l.first, name))
-                {
-                    leafKey = l.first;
-                    newestLeaf = std::max(newestLeaf, mark(leafWritten, l.first));
-                }
+                leafKey = patternMatches(l.first, name) ? l.first : leafKey;
             }
             for (const auto& s : subs)
             {
-                if (patternMatches(s.first, name))
-                {
-                    subKey = s.first;
-                    newestSub = std::max(newestSub, mark(subWritten, s.first));
-                }
+                subKey = patternMatches(s.first, name) ? s.first : subKey;
             }
-            listedNewest = (leafKey.empty() || mark(leafWritten, leafKey) == newestLeaf)
-                           && (subKey.empty() || mark(subWritten, subKey) == newestSub);
         }
         if (leafKey.empty() && subKey.empty())
         {
@@ -213,9 +356,9 @@ struct FoamDict
             a.block = leafKey.empty();
             return a;
         }
-        const long l = mark(leafWritten, leafKey);
-        const long b = mark(subWritten, subKey);
-        a.ordered = l > 0 && b > 0 && listedNewest && !orderUnread();
+        const long l = listedAt(leafKey);
+        const long b = listedAt(subKey);
+        a.ordered = l > 0 && b > 0 && l != b && !orderUnread();
         a.block = b > l;
         a.key = a.block ? subKey : leafKey;
         return a;
@@ -496,66 +639,9 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 // which foamDictionary resolves to heRhoThermo + perfectGas. Replacing wholesale would have
                 // left a thermoType with nothing but `type`, and brae would refuse a case OpenFOAM runs.
                 FoamDict body = parseDictBody(ts, false);
-                const long mark = FoamDict::nextWriteMark();
-                FoamDict* existing = nullptr;
-                for (auto& sd : d.subs)
-                    if (sd.first == key) existing = &sd.second;
-                // a value of that name written since the block replaced it, and this block replaces the value
-                // (dictionary.C:641-670): nothing of the earlier block is merged
-                const auto leafAt = d.leafWritten.find(key);
-                const auto subAt = d.subWritten.find(key);
-                const bool afterValue = existing && !FoamDict::orderUnread() && leafAt != d.leafWritten.end()
-                                        && subAt != d.subWritten.end() && leafAt->second > subAt->second;
-                if (!existing || afterValue)
-                {
-                    if (existing)
-                    {
-                        *existing = std::move(body);
-                    }
-                    else
-                    {
-                        d.subs.emplace_back(key, std::move(body));
-                    }
-                    d.subWritten[key] = mark;
-                }
-                else
-                {
-                    // a merged block keeps its place (dictionary.C:641-650); its new entries are as written
-                    const auto copyMark = [](const std::map<std::string, long>& from, std::map<std::string, long>& to,
-                                             const std::string& k)
-                    {
-                        const auto it = from.find(k);
-                        if (it != from.end())
-                        {
-                            to[k] = it->second;
-                        }
-                    };
-                    for (auto& l : body.leaves)
-                    {
-                        bool replaced = false;
-                        for (auto& e : existing->leaves)
-                            if (e.first == l.first) { e.second = l.second; replaced = true; break; }
-                        if (!replaced) existing->leaves.push_back(l);
-                        copyMark(body.leafWritten, existing->leafWritten, l.first);
-                        // the mark follows the value that won
-                        existing->uniformLists.erase(l.first);
-                        if (body.uniformLists.count(l.first))
-                        {
-                            existing->uniformLists.insert(l.first);
-                        }
-                    }
-                    for (auto& sb : body.subs)
-                    {
-                        bool replaced = false;
-                        for (auto& e : existing->subs)
-                            if (e.first == sb.first) { e.second = sb.second; replaced = true; break; }
-                        if (!replaced)
-                        {
-                            existing->subs.push_back(sb);
-                            copyMark(body.subWritten, existing->subWritten, sb.first);
-                        }
-                    }
-                }
+                // merged into a block of that name, recursively, else replacing a value of that name in its place
+                // (dictionary.C:641-670, :806-848)
+                d.putBlock(key, std::move(body));
             }
         }
         else
@@ -601,14 +687,6 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 }
                 vals.push_back(ts.next());
             }
-            if (uniformList)
-            {
-                d.uniformLists.insert(key);
-            }
-            else
-            {
-                d.uniformLists.erase(key);
-            }
             // an unclosed `(` has taken the rest of the file: OpenFOAM refuses the entry, and so does brae, by name, rather
             // than read the entries after it as this one's value
             if (parens > 0)
@@ -616,8 +694,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 throw std::runtime_error("brae: dictionary entry '" + key + "' opens a list `(` that is not closed");
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
-            d.leaves.emplace_back(key, std::move(vals));
-            d.leafWritten[key] = FoamDict::nextWriteMark();
+            d.putLeaf(key, std::move(vals), uniformList);
         }
     }
     return d;
@@ -816,6 +893,13 @@ namespace dictEntries
 // `bodies` each read as a dictionary and merged into the ones before (dictionary.C:806-848), written out to `out`;
 // false where one holds a directive, a `$`, a repeat or a form the reader does not follow
 inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& out);
+inline bool readOnce(const std::string& body, std::string& out);
+}
+
+// CONTROL BRAE_CONTROL_DICT_SPLICE_RAW=1: a `$name;` keyword splices the dictionary's text as written, as before
+inline bool dictSpliceRaw()
+{
+    return dictControl("BRAE_CONTROL_DICT_SPLICE_RAW", "a `$name;` keyword splices the dictionary's text as written");
 }
 
 // CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1: a `;` after #default, #merge, #overwrite, #warn or #error spends it,
@@ -3026,6 +3110,58 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                 }
                 std::string body = useMerged ? mergedBody : hit ? *hit : std::string();
+                // `$name;` adds the dictionary's entries as it holds them once read (dictionary.C:415-444): a keyword its
+                // text writes as a value and then as a block is that block, merged into a block already there (:641-648)
+                if (hit && keyword && !namesBlock && !dictSpliceRaw())
+                {
+                    std::string twice;
+                    int depth = 0;
+                    bool atKey = true;
+                    bool opaque = false;
+                    std::set<std::string> values;
+                    const std::vector<std::string> w = tokenize(body);
+                    for (std::size_t k = 0; k < w.size() && twice.empty(); ++k)
+                    {
+                        const std::string& t = w[k];
+                        if (t == "{" || t == "}" || t == ";")
+                        {
+                            depth += t == "{" ? 1 : t == "}" ? -1 : 0;
+                            atKey = depth == 0;
+                            continue;
+                        }
+                        if (!atKey || depth != 0)
+                        {
+                            continue;
+                        }
+                        atKey = false;
+                        opaque = opaque || t[0] == '$' || t[0] == '#';
+                        const std::string key = isQuoted(t) ? t.substr(1, t.size() - 2) : t;
+                        if (k + 1 < w.size() && w[k + 1] == "{")
+                        {
+                            twice = values.count(key) ? key : twice;
+                        }
+                        else
+                        {
+                            values.insert(key);
+                        }
+                    }
+                    std::string once;
+                    if (!twice.empty() && (opaque || body.find_first_of("$#") != std::string::npos
+                                           || !dictEntries::readOnce(body, once)))
+                    {
+                        throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? std::string("a dictionary")
+                                                                                     : refuseRepeatsIn)
+                                                 + ": `" + text.substr(i, j - i) + "` substitutes a dictionary that "
+                                                 "writes `" + twice + "` as a value and then as a block. OpenFOAM "
+                                                 "reads that dictionary first and merges the block into one already "
+                                                 "there (dictionary.C:415-444, :641-648); brae could not read it "
+                                                 "first here. Refused.");
+                    }
+                    if (!twice.empty())
+                    {
+                        body = once;
+                    }
+                }
                 // a one-entry mode is spent on this substitution and all it adds (inputMode.C:139-187,
                 // entryIO.C:265-274): empty statements are no entry, and with nothing added it reads no later entry
                 bool firstKey = true;
@@ -3834,12 +3970,12 @@ private:
         return -1;
     }
 
-    // a pattern replaced goes to the front of patterns_ (dictionary.C:659-663), searched first: last in the text, where
-    // FoamDict and the text readers take the last pattern that matches
+    // an entry replaced keeps its place (dictionary.C:653-654); fvSchemes and fvSolution copy their dictionaries, whose
+    // patterns are then tried last listed first (dictionary.C:111-125, solution.C:71-78, schemesLookupDetail.C:103)
     static void replace(Node& node, std::size_t i, Entry e)
     {
         node.entries[i] = std::move(e);
-        if (node.entries[i].pattern)
+        if (node.entries[i].pattern && FoamDict::repeatAppended())
         {
             std::rotate(node.entries.begin() + static_cast<std::ptrdiff_t>(i),
                         node.entries.begin() + static_cast<std::ptrdiff_t>(i) + 1, node.entries.end());
@@ -4442,6 +4578,24 @@ inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& ou
     out.clear();
     Reader::write(all, out, 0);
     return true;
+}
+
+// a dictionary's text as OpenFOAM holds it once read, one entry per keyword, written out (dictionary.C:641-670)
+inline bool readOnce(const std::string& body, std::string& out)
+{
+    static const std::string name = "a substituted dictionary";
+    try
+    {
+        Reader r(body, name, false);
+        const Node n = r.read();
+        out.clear();
+        Reader::write(n, out, 0);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 // the first keyword written twice in one block, or the first directive, found by the braces alone: what a form the
