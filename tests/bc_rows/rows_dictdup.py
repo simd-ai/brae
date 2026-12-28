@@ -263,6 +263,13 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             desFactor `interpolate(DEShybrid:Factor) { a 1; }` under kOmegaSSTDDES and DEShybrid
                             (DEShybrid.H:334). rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under
                             `transonic yes` (pEqn.H:14-19). Each stops OpenFOAM: brae stops with its message
+  fvSchemes-v2Dictionaries  (simpleFoam, run under BRAE_SIMPLEFOAM_V2 as well) laplacian `laplacian(DT,T) { a 1; default
+                            Gauss linear uncorrected; }`, which no term looks up (skew mesh; wrong: uncorrected);
+                            lapNuEff `laplacian(nuEff,U) { a 1; }`, fluxRequired's and snGradSchemes' `default { a 1; }`,
+                            where OpenFOAM stops (dictionaryEntry.C:70-79): brae stops with its message; lapNamed
+                            `laplacian(nuEff,U) Gauss linear uncorrected;` beside a corrected default, which OpenFOAM runs
+                            with the momentum laplacian alone uncorrected: both drivers hold one setting for every
+                            laplacian, and refuse it by name
   fvSchemes-defaultDictionary  a block's `default { a 1; }`, which OpenFOAM looks up and stops on as it reads fvSchemes
                             (schemesLookupDetail.C:100-122, schemesLookup.C:74-96): interFoam d2dt2Schemes and divSchemes
                             (written after setFields, which reads fvSchemes), rhoCentralFoam d2dt2Schemes and
@@ -285,7 +292,8 @@ the one-level merge, and scopedSubstitution goes red;
 BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on; BRAE_CONTROL_DICT_UNFOLLOWED_
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
 word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 under BRAE_SIMPLEFOAM_V2=1 lets the rebuilt
-path's scheme helpers fall back past the #if refusal; BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1 leaves `${_${FOAM_EXECUTABLE}}`
+path's scheme helpers fall back past the #if refusal; BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1 under BRAE_SIMPLEFOAM_V2=1 leaves
+fvSchemes' sub-dictionaries unrefused and searches laplacianSchemes as text, and v2Dictionaries goes red; BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1 leaves `${_${FOAM_EXECUTABLE}}`
 unexpanded, and the executableBlock rows are refused; BRAE_CONTROL_DICT_ROOT_REF_NEAREST=1 takes the nearer relaxU, and
 rootReference goes red; BRAE_CONTROL_DICT_DIRECTIVE_SWALLOWS=1 reads a directive line with the entry after it, and
 directiveScope and executableBlock's afterRemove and afterInputMode go red; BRAE_CONTROL_DICT_SUBSTITUTED_UNRECORDED=1
@@ -1407,6 +1415,29 @@ def b_unused_dictionary(fx, base):
     return arms, {'geometry': 'skew'}
 
 
+def b_v2_dictionaries(fx, base):
+    """(simpleFoam) the sub-dictionaries the opt-in driver read as text (skew mesh): laplacian, unused, wrong uncorrected;
+    lapNuEff, fluxRequired and snGradDefault, where OpenFOAM stops; lapNamed, a momentum laplacian named apart from its
+    default, refused by name"""
+    s = schemes(fx)
+    lap = 'laplacianSchemes { default Gauss linear corrected; }'
+    sn = 'snGradSchemes { default corrected; }'
+    head = lambda block, inner: block.replace('{ ', '{ %s ' % inner, 1)
+    named = rows.arm('lapNamed', 'U', None, [], [])
+    named['system'] = {'fvSchemes': one(s, lap, head(lap, 'laplacian(nuEff,U) Gauss linear uncorrected;'))}
+    named['refused'] = (r'laplacianSchemes.*(one snGrad scheme for every laplacian|runs every laplacian with one '
+                        r'non-orthogonal setting)')
+    return [system_arm('laplacian', 'U',
+                       {'fvSchemes': one(s, lap, head(lap, 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }'))},
+                       {'fvSchemes': one(s, lap, 'laplacianSchemes { default Gauss linear uncorrected; }')}),
+            dict_stop_arm('lapNuEff', one(s, lap, head(lap, 'laplacian(nuEff,U) { a 1; }')),
+                          'laplacian(nuEff,U), the momentum diffusion, is a dictionary'),
+            dict_stop_arm('fluxRequired', s + 'fluxRequired { default { a 1; } }\n', "fluxRequired's default is a dictionary"),
+            dict_stop_arm('snGradDefault', one(s, sn, 'snGradSchemes { default { a 1; } }'),
+                          "snGradSchemes' default is a dictionary"),
+            named], {'geometry': 'skew'}
+
+
 def b_default_dictionary(fx, base):
     """a block's `default { a 1; }`, which OpenFOAM looks up as it reads fvSchemes and stops on (schemesLookupDetail.C:
     100-122, schemesLookup.C:74-96): d2dt2 (interFoam, rhoCentralFoam) and divDefault (interFoam) d2dt2Schemes and
@@ -1500,5 +1531,11 @@ TYPES = {
     'controlDict-repeatedPath': ('any', b_control_repeated_path, 'simpleFoam', False),
     'fvSchemes-unusedDictionary': ('any', b_unused_dictionary, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvSchemes-defaultDictionary': ('any', b_default_dictionary, 'simpleFoam interFoam rhoCentralFoam', False),
+    'fvSchemes-v2Dictionaries': ('any', b_v2_dictionaries, 'simpleFoam', False),
     'controlDict-inForce': ('any', b_control_in_force, 'simpleFoam', False),
+}
+
+
+UNDER = {
+    'simpleFoam/fvSchemes-v2Dictionaries': ('BRAE_SIMPLEFOAM_V2', 'simpleFoamV2.cu reads fvSchemes in its own envelope'),
 }

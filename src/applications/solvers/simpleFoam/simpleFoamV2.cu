@@ -361,14 +361,12 @@ bool divUBounded(const std::string& caseDir)
 // fvm::laplacianCorrFlux and gated by tests/limitedsngrad_vs_openfoam.sh; the coefficient is read out
 // here rather than refused, because running the UNCAPPED correction under a capped name applies a larger
 // correction than the case asked for and does not vanish at convergence.
-LaplacianScheme laplacianScheme(const std::string& caseDir)
+namespace {
+
+// one laplacianSchemes value (`Gauss linear corrected`, `Gauss linear limited corrected 0.33`, ...) as this driver runs it
+LaplacianScheme laplacianSchemeOf(const std::string& b)
 {
     LaplacianScheme r;
-    std::string text;
-    try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
-    const std::string b = fvSchemesBlock(text, "laplacianSchemes");
-    if (b.empty()) return r;                 // absent -> OpenFOAM default is `corrected`
-
     if (b.find("limited") != std::string::npos)
     {
         // OpenFOAM writes it BOTH ways: `limited <k>` and `limited <scheme> <k>` -- turbineSiting has
@@ -410,6 +408,66 @@ LaplacianScheme laplacianScheme(const std::string& caseDir)
     if (b.find("orthogonal") != std::string::npos && b.find("nonOrthogonal") == std::string::npos)
     { r.corrected = false; return r; }
     return r;   // `corrected` or unspecified
+}
+
+} // namespace
+
+LaplacianScheme laplacianScheme(const std::string& caseDir)
+{
+    LaplacianScheme r;
+    std::string text;
+    try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
+    // CONTROL BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1 (see simpleFoamV2Envelope): the words searched for in the whole block's
+    // text, its sub-dictionaries and every named entry included, as before
+    if (std::getenv("BRAE_CONTROL_V2_SCHEMES_AS_TEXT"))
+    {
+        const std::string b = fvSchemesBlock(text, "laplacianSchemes");
+        return b.empty() ? r : laplacianSchemeOf(b);   // absent -> OpenFOAM default is `corrected`
+    }
+    // Each laplacian looks its own name up, else `default` (schemesLookupDetail.C:76-89): an entry no term of this driver
+    // names, a sub-dictionary or a statement, is ignored, as OpenFOAM ignores it. The driver's terms: the momentum
+    // laplacian(nuEff,U) (turbulenceModel divDevSigma), the pressure laplacian((1|A(U)),p) (pEqn.H) and the transport
+    // models' laplacian(D<f>Eff,<f>) for the fields this case holds; they share one non-orthogonal setting here, so
+    // statements that differ among them are refused by name
+    const auto stmts = fvSchemesStatementsOf(fvSchemesBlocksMerged(text, "laplacianSchemes"));
+    if (stmts.empty()) return r;                 // absent -> OpenFOAM default is `corrected`
+    std::vector<std::string> names = {"laplacian(nuEff,U)", "laplacian((1|A(U)),p)"};
+    const std::set<std::string> fields = schemeCaseFields(caseDir);
+    for (const char* f : {"k", "omega", "epsilon", "nuTilda", "ReThetat", "gammaInt"})
+    {
+        if (fields.count(f) && std::filesystem::exists(caseDir + "/0/" + f))
+            names.push_back(std::string("laplacian(D") + f + "Eff," + f + ")");
+    }
+    bool first = true;
+    std::string firstName;
+    std::string firstValue;
+    for (const std::string& n : names)
+    {
+        FvSchemeEntry e = fvSchemeEntryNamed(stmts, n, true, "laplacianSchemes");
+        if (!e.found)
+        {
+            e = fvSchemeEntryNamed(stmts, "default", false, "laplacianSchemes");
+        }
+        if (!e.found)
+        {
+            continue;   // as before: nothing to read, the `corrected` default
+        }
+        const LaplacianScheme one = laplacianSchemeOf(e.value);
+        if (first)
+        {
+            r = one;
+            first = false;
+            firstName = n;
+            firstValue = e.value;
+            continue;
+        }
+        if (one.corrected != r.corrected || one.limitCoeff != r.limitCoeff || one.unsupported != r.unsupported)
+        {
+            r.mixed = firstName + " is `" + firstValue + "` and " + n + " is `" + e.value + "`";
+            return r;
+        }
+    }
+    return r;
 }
 
 namespace {   // reopened
@@ -504,6 +562,22 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
     else
     {
         (void)readFvSchemesText(caseDir);
+        // ...and the sub-dictionaries OpenFOAM stops on as it reads fvSchemes and looks its terms' schemes up, which the
+        // default driver refuses in parseFvSchemesControls: a `default` sub-dictionary in a block schemesLookup populates
+        // (schemesLookupDetail.C:100-122) and one a term of this case may look up (dictionaryEntry.C:70-79). CONTROL
+        // BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1: neither refused here, and laplacianSchemes searched as text, as before
+        if (std::getenv("BRAE_CONTROL_V2_SCHEMES_AS_TEXT"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_SCHEMES_AS_TEXT INJECTED: fvSchemes sub-dictionaries are not refused and "
+                        "laplacianSchemes is searched as text; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            const std::string merged = readFvSchemesMerged(caseDir + "/system/fvSchemes");
+            refuseSchemeSubDictionaries(merged);
+            refuseSchemeTermDictionaries(caseDir, merged);
+        }
     }
 
     const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
@@ -580,6 +654,9 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         // rebuilt path plateaued at ~0.5. The term vanishes at convergence, so a converged comparison
         // cannot see it -- which is precisely why the guard has to.
         const LaplacianScheme lap = laplacianScheme(caseDir);
+        if (!lap.mixed.empty())
+            r.blockers.push_back("laplacianSchemes: " + lap.mixed + ". This driver runs every laplacian with one "
+                                 "non-orthogonal setting; refused rather than run one of them under the other's name.");
         if (!lap.unsupported.empty())
             r.blockers.push_back("laplacianSchemes asks for `" + lap.unsupported + "`, which caps the "
                                  "non-orthogonal correction against the orthogonal part (limitedSnGrad). "
