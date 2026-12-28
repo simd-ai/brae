@@ -233,6 +233,46 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   controlDict-scopedSubstitution  `${/_t/s};` and `$./_t;` keywords after deltaT 2 add the dictionary's deltaT 1
                             (dictionary.C:415-444). Wrong: deltaT 2. `${./_t};`, a path from the working directory to
                             OpenFOAM, refused by name
+  fvSchemes-dictionaryEntry  a scheme entry written as a sub-dictionary, which OpenFOAM's lookup stops on with "Attempt
+                            to return stream of primitives from a dictionary entry" (dictionaryEntry.C:70-79): divU
+                            `div(phi,U) { type linearUpwind; }`, divDefault and ddtDefault a block's `default { ... }`
+                            (simpleFoam also interpolationDefault), looked up as fvSchemes is read (schemesLookupDetail.C:
+                            100-122), ddtU (pimpleFoam) `ddt(U) { a 1; }` beside `default Euler`. brae stops with it
+  fvSchemes-listBlock       a block inside a list, `_x ( a { b 1; } ddtSchemes { ... } );` before the file's ddtSchemes
+                            (ddt: simpleFoam Euler, pimpleFoam backward) and the same for divSchemes (divU, its momentum
+                            entry upwind): a list's tokens hold no entry (primitiveEntryIO.C:110-145). Wrong: the list's
+  controlDict-conditionalRefused  `#ifeq 1 1` and `#if 1` around writeInterval 20, 5 after `#else`, which OpenFOAM runs as
+                            it reads (ifeqEntry.C:280-420, ifEntry.C:75-127), refused by name
+  controlDict-forwardRefused  values naming an entry OpenFOAM has not read where they stand (primitiveEntry.C:127-167):
+                            forward `deltaT $_b;` before `_b 1;`, forwardPath `_t { dt $_b; }` before it and `deltaT
+                            $_t/dt;`, shadowed `_t { dt $_b; _b 1; }` after `_b 2;`, which OpenFOAM reads as 2: refused
+                            by name, written after meshing
+  controlDict-repeatedPath  deltaT `$_t/dt` after `_t { dt 2; }` and `_t { dt 1; }`, merged as OpenFOAM reads them
+                            (entryIO.C:345-372): deltaT 1. Wrong: deltaT 2
+  fvSchemes-unusedDictionary  a sub-dictionary named for a term on T, which simpleFoam never looks up, before the
+                            statement of its block it holds again (skew mesh): OpenFOAM looks each term's name up and
+                            ignores it (schemesLookupDetail.C:76-89). div `div(phi,T) { type upwind; div(phi,U) bounded
+                            Gauss upwind; }`, wrong: the momentum entry upwind; laplacian `laplacian(DT,T) { a 1; default
+                            Gauss linear uncorrected; }`, wrong: uncorrected; interpolate `interpolate(T)` and `default
+                            cubic`, grad `grad(T)` and `default leastSquares`, snGrad `snGrad(T)` and `default
+                            uncorrected`, wrong: the inner default. lapNuEff `laplacian(nuEff,U) { a 1; }`, gradP `grad(p) { a 1; }` and
+                            fluxHbyA `flux(HbyA) { a 1; }`, looked up, where OpenFOAM stops with "Attempt to return stream
+                            of primitives from a dictionary entry" (dictionaryEntry.C:70-79): brae stops with it.
+                            pimpleFoam ddt `ddt(T) { a 1; default backward; }` before `default Euler`, wrong: backward;
+                            dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332);
+                            desFactor `interpolate(DEShybrid:Factor) { a 1; }` under kOmegaSSTDDES and DEShybrid
+                            (DEShybrid.H:334). rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under
+                            `transonic yes` (pEqn.H:14-19). Each stops OpenFOAM: brae stops with its message
+  fvSchemes-defaultDictionary  a block's `default { a 1; }`, which OpenFOAM looks up and stops on as it reads fvSchemes
+                            (schemesLookupDetail.C:100-122, schemesLookup.C:74-96): interFoam d2dt2Schemes and divSchemes
+                            (written after setFields, which reads fvSchemes), rhoCentralFoam d2dt2Schemes and
+                            snGradSchemes, simpleFoam fluxRequired. brae stops with it
+  controlDict-inForce       a value naming an entry the file writes again elsewhere, which OpenFOAM takes as read where
+                            the value stands (primitiveEntry.C:127-167): rewritten `_d 1; deltaT $_d; _d 2;`, elsewhere
+                            `_d 1; deltaT $_d;` and a function object writing `_d 2`, include `_d 1;` from an #include
+                            before them: deltaT 1. Wrong: deltaT 2. includeEtc: the mag function object's `writeControl
+                            $executeControl;` after its #includeEtc and executeControl written after it (writeTime), whose
+                            setting reaches no field. Wrong: deltaT 2
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red; BRAE_CONTROL_DICT_MODES_AS_MERGE=1 reads every
@@ -283,13 +323,25 @@ dispatch's read, and controlDict-executableBlock is refused; BRAE_CONTROL_DICT_S
 as one word, and slashKeyword goes red; BRAE_CONTROL_DICT_COMMENT_IN_STRING=1 takes a `//` in a string for a comment,
 and commentInString goes red; BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 reads a field file's repeats and directives as
 they stand, and entryRepeat's refusals read on; BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS=1 reads a controlDict
-directive's word and the entry after it as one for `$name`, and refusalNarrowed's swallow arms go red.
+directive's word and the entry after it as one for `$name`, and refusalNarrowed's swallow arms go red;
+BRAE_CONTROL_SCHEME_DICT_ENTRY_DROPPED=1 leaves a block's sub-dictionaries out of its statements, and dictionaryEntry runs
+on; BRAE_CONTROL_DICT_PARENS_UNTRACKED=1 reads a list's braces as the file's, and listBlock goes red;
+BRAE_CONTROL_DICT_CONTROL_CONDITIONAL_UNREFUSED=1 reads controlDict's conditionals past, and conditionalRefused runs on;
+BRAE_CONTROL_DICT_CONTROL_FORWARD_READ=1 takes the entry written last for a value, and forwardRefused runs on;
+BRAE_CONTROL_DICT_CONTROL_SCOPED_VALUE_UNREAD=1 also turns repeatedPath red; BRAE_CONTROL_SCHEME_SUBDICT_ALL_REFUSED=1
+refuses every sub-dictionary in those blocks, and unusedDictionary's run arms are refused; BRAE_CONTROL_SCHEME_INNER_
+STATEMENTS_FILED=1 files a sub-dictionary's statements under its block, and its div arm goes red;
+BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY=1 leaves interFoam's, rhoCentralFoam's and fluxRequired's defaults unchecked,
+and defaultDictionary runs on; BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED=1 refuses inForce's values, as before;
+BRAE_CONTROL_SCHEME_FIELDS_INTERPOLATED_UNNAMED=1 leaves U_0, thermo:psi and DEShybrid:Factor out of the case's fields,
+and unusedDictionary's dotInterp, desFactor and psiTransonic arms run on.
 rows.py reads TYPES here (unit_types).
 """
 import re
 
 import fixtures
 import rows
+import rows_schemekeys
 
 
 def div_u(fx):
@@ -1209,6 +1261,194 @@ def b_control_scoped_substitution(fx, base):
                         r'`\$\{\./_t\}`, a `\$` reference brae could not expand')]
 
 
+DICT_STOP = r'Attempt to return stream of primitives from a dictionary entry: \S+'
+
+
+def dict_stop_arm(name, schemes_text, what):
+    a = rows.arm(name, 'U', None, [], [])
+    a['system'] = {'fvSchemes': schemes_text}
+    a['stop'] = (DICT_STOP, what)
+    return a
+
+
+def b_dictionary_entry(fx, base):
+    """a scheme entry written as a sub-dictionary: OpenFOAM asks the entry it looks up for its tokens, and a dictionary
+    entry stops it (dictionaryEntry.C:70-79). divU: `div(phi,U) { type linearUpwind; }`, looked up as the momentum
+    equation is assembled; divDefault, ddtDefault (simpleFoam also interpolationDefault): the block's `default { ... }`,
+    looked up as fvSchemes is read (schemesLookupDetail.C:100-122); ddtU (pimpleFoam): `ddt(U) { a 1; }` beside `default
+    Euler`, looked up as fvm::ddt(U) is assembled"""
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    ddt = 'Euler' if fx['transient'] else 'steadyState'
+    arms = [dict_stop_arm('divU', one(s, '    %s %s;\n' % (key, lu), '    %s { type linearUpwind; }\n' % key),
+                          'the momentum convection entry is a dictionary'),
+            dict_stop_arm('divDefault', one(s, '    default none;\n', '    default { type upwind; }\n'),
+                          "divSchemes' default is a dictionary"),
+            dict_stop_arm('ddtDefault', one(s, 'ddtSchemes { default %s; }' % ddt, 'ddtSchemes { default { type %s; } }' % ddt),
+                          "ddtSchemes' default is a dictionary")]
+    if fx['app'] == 'simpleFoam':
+        arms.append(dict_stop_arm('interpolationDefault', one(s, 'interpolationSchemes\n{\n    default linear;\n}',
+                                                              'interpolationSchemes\n{\n    default { type linear; }\n}'),
+                                  "interpolationSchemes' default is a dictionary"))
+    if fx['app'] == 'pimpleFoam':
+        arms.append(dict_stop_arm('ddtU', one(s, 'ddtSchemes { default Euler; }', 'ddtSchemes { default Euler; ddt(U) { a 1; } }'),
+                                  'ddt(U) is a dictionary'))
+    return arms
+
+
+def b_list_block(fx, base):
+    """a block written inside a list, `_x ( a { b 1; } ddtSchemes { ... } );`, before the file's ddtSchemes (simpleFoam
+    Euler, pimpleFoam backward), and divU the same for divSchemes, its momentum entry upwind: a list's tokens hold no entry
+    (primitiveEntryIO.C:110-145), so the file's own block is read. Wrong: the list's"""
+    s = schemes(fx)
+    key, lu, up = div_u(fx)
+    before = lambda text: one(s, 'ddtSchemes {', text + 'ddtSchemes {')
+    if fx['app'] == 'simpleFoam':
+        field, here, there = 'k', 'steadyState', 'Euler'
+    else:
+        field, here, there = 'U', 'Euler', 'backward'
+    moved = {'fvSchemes': one(s, 'ddtSchemes { default %s; }' % here, 'ddtSchemes { default %s; }' % there)}
+    return [system_arm('ddt', field, {'fvSchemes': before('_x ( a { b 1; } ddtSchemes { default %s; } );\n' % there)},
+                       moved),
+            system_arm('divU', 'U', {'fvSchemes': before('_y ( a { b 1; } divSchemes { %s %s; } );\n' % (key, up))},
+                       {'fvSchemes': upwind_first(fx)})]
+
+
+def b_control_conditional(fx, base):
+    """controlDict's `#ifeq 1 1` (ifeq) and `#if 1` (if) around writeInterval 20, and 5 after `#else`: OpenFOAM keeps the
+    first branch as it reads (ifeqEntry.C:280-420, ifEntry.C:75-127; foamDictionary -entry writeInterval 20), where
+    brae's read of controlDict kept neither. Refused by name"""
+    c, wrong = control_base(fx)
+    arms = []
+    for name, directive in (('ifeq', '#ifeq 1 1'), ('if', '#if 1')):
+        text = '%s\nwriteInterval 20;\n#else\nwriteInterval 5;\n#endif\n' % directive
+        arms.append(refusal_arm(name, {'controlDict': one(c, 'writeInterval 20;\n', text)},
+                                re.escape('`%s` is a conditional OpenFOAM runs' % directive.split()[0])))
+    return arms
+
+
+def b_control_forward(fx, base):
+    """controlDict values whose entry OpenFOAM has not read where the value stands, so that it takes the entry from a
+    dictionary above, else the environment, else stops (primitiveEntry.C:127-167): forward, `deltaT $_b;` before `_b 1;`;
+    forwardPath, `_t { dt $_b; }` before `_b 1;` and `deltaT $_t/dt;` after it; shadowed, `_t { dt $_b; _b 1; }` after
+    `_b 2;`, which OpenFOAM reads as 2. Refused by name, written after meshing"""
+    c, wrong = control_base(fx)
+    at = lambda text: {'controlDict': one(c, 'deltaT 1;\n', text)}
+    unread = r'`\$_b` names _b, which no dictionary open there holds before it'
+    return [late_refusal_arm('forward', at('deltaT $_b;\n_b 1;\n'), unread),
+            late_refusal_arm('forwardPath', at('_t { dt $_b; }\n_b 1;\ndeltaT $_t/dt;\n'), unread),
+            late_refusal_arm('shadowed', at('_b 2;\n_t { dt $_b; _b 1; }\ndeltaT $_t/dt;\n'),
+                             r'`\$_b` names _b, which OpenFOAM finds as _b where brae takes _t/_b')]
+
+
+def b_control_repeated_path(fx, base):
+    """deltaT `$_t/dt` after `_t { dt 2; }` and `_t { dt 1; }`: OpenFOAM merges the second block into the first as it
+    reads, its dt replacing the first's (entryIO.C:345-372, dictionary.C:632-708; foamDictionary -entry deltaT 1).
+    Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    return [system_arm('twice', 'U', {'controlDict': one(c, 'deltaT 1;\n', '_t { dt 2; }\n_t { dt 1; }\ndeltaT $_t/dt;\n')},
+                       {'controlDict': wrong})]
+
+
+def des_factor_arm(s, interp):
+    """kOmegaSSTDDES under DEShybrid with `interpolate(DEShybrid:Factor) { a 1; }`, the factor's lookup (DEShybrid.H:334)"""
+    a = dict_stop_arm('desFactor', one(one(s, interp, '    interpolate(DEShybrid:Factor) { a 1; }\n' + interp),
+                                       'div(phi,U) Gauss linearUpwind grad(U);', rows_schemekeys.DES_U),
+                      "interpolate(DEShybrid:Factor), DEShybrid's blending factor, is a dictionary")
+    a['constant'] = {'turbulenceProperties': rows_schemekeys.DDES}
+    return a
+
+
+def b_unused_dictionary(fx, base):
+    """a sub-dictionary named for a term on T, which simpleFoam never looks up, before the statement it repeats inside:
+    OpenFOAM looks each term's name up and ignores an entry none names (schemesLookupDetail.C:76-89). Wrong: the inner
+    statement taken (skew mesh). Named for a term simpleFoam looks up, where OpenFOAM stops (dictionaryEntry.C:70-79): brae
+    stops with OpenFOAM's message. pimpleFoam: ddt `ddt(T) { a 1; default backward; }` before `default Euler`. Wrong:
+    backward. pimpleFoam dotInterp `dotInterpolate(S,U_0) { a 1; }`, which ddtCorr looks up (ddtScheme.C:322-332),
+    desFactor `interpolate(DEShybrid:Factor) { a 1; }` under kOmegaSSTDDES and DEShybrid (DEShybrid.H:334), and
+    rhoSimpleFoam psiTransonic `interpolate(thermo:psi) { a 1; }` under `transonic yes` (pEqn.H:14-19): brae stops with
+    OpenFOAM's message"""
+    s = schemes(fx)
+    interp = '    default linear;\n'
+    if fx['app'] == 'rhoSimpleFoam':
+        a = dict_stop_arm('psiTransonic', one(s, interp, '    interpolate(thermo:psi) { a 1; }\n' + interp),
+                          'interpolate(thermo:psi), the transonic phid\'s, is a dictionary')
+        a['system']['fvSolution'] = one(solution(fx), 'transonic no;', 'transonic yes;')
+        return [a]
+    if fx['app'] == 'pimpleFoam':
+        ddt = 'ddtSchemes { default Euler; }'
+        return [system_arm('ddt', 'U', {'fvSchemes': one(s, ddt, 'ddtSchemes { ddt(T) { a 1; default backward; } '
+                                                                 'default Euler; }')},
+                           {'fvSchemes': one(s, ddt, 'ddtSchemes { default backward; }')}),
+                dict_stop_arm('dotInterp', one(s, interp, '    dotInterpolate(S,U_0) { a 1; }\n' + interp),
+                              'dotInterpolate(S,U_0), ddtCorr\'s, is a dictionary'), des_factor_arm(s, interp)], \
+            {'libs': ['turbulenceModelSchemes']}
+    key, lu, up = div_u(fx)
+    lap = 'laplacianSchemes { default Gauss linear corrected; }'
+    grad = 'gradSchemes { default Gauss linear; }'
+    sn = 'snGradSchemes { default corrected; }'
+    head = lambda block, inner: block.replace('{ ', '{ %s ' % inner, 1)
+    arms = [system_arm('div', 'U', {'fvSchemes': one(s, '    default none;\n', '    default none;\n    div(phi,T) { type '
+                                                    'upwind; %s %s; }\n' % (key, up))}, {'fvSchemes': upwind_first(fx)}),
+            system_arm('laplacian', 'U',
+                       {'fvSchemes': one(s, lap, head(lap, 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }'))},
+                       {'fvSchemes': one(s, lap, 'laplacianSchemes { default Gauss linear uncorrected; }')}),
+            system_arm('interpolate', 'U',
+                       {'fvSchemes': one(s, interp, '    interpolate(T) { a 1; default cubic; }\n' + interp)},
+                       {'fvSchemes': one(s, interp, '    default cubic;\n')}),
+            system_arm('grad', 'U', {'fvSchemes': one(s, grad, head(grad, 'grad(T) { a 1; default leastSquares; }'))},
+                       {'fvSchemes': one(s, grad, 'gradSchemes { default leastSquares; }')}),
+            system_arm('snGrad', 'p', {'fvSchemes': one(s, sn, head(sn, 'snGrad(T) { a 1; default uncorrected; }'))},
+                       {'fvSchemes': one(s, sn, 'snGradSchemes { default uncorrected; }')}),
+            dict_stop_arm('lapNuEff', one(s, lap, head(lap, 'laplacian(nuEff,U) { a 1; }')),
+                          'laplacian(nuEff,U), the momentum diffusion, is a dictionary'),
+            dict_stop_arm('gradP', one(s, grad, head(grad, 'grad(p) { a 1; }')), 'grad(p) is a dictionary'),
+            dict_stop_arm('fluxHbyA', one(s, interp, '    flux(HbyA) { a 1; }\n' + interp), 'flux(HbyA) is a dictionary')]
+    return arms, {'geometry': 'skew'}
+
+
+def b_default_dictionary(fx, base):
+    """a block's `default { a 1; }`, which OpenFOAM looks up as it reads fvSchemes and stops on (schemesLookupDetail.C:
+    100-122, schemesLookup.C:74-96): d2dt2 (interFoam, rhoCentralFoam) and divDefault (interFoam) d2dt2Schemes and
+    divSchemes, snGradDefault (rhoCentralFoam) snGradSchemes, fluxRequired (simpleFoam). brae stops with its message"""
+    s = schemes(fx)
+    arms = []
+    if fx['app'] in ('interFoam', 'rhoCentralFoam'):
+        arms.append(dict_stop_arm('d2dt2', s + 'd2dt2Schemes { default { a 1; } }\n', "d2dt2Schemes' default is a dictionary"))
+    if fx['app'] == 'interFoam':
+        arms.append(dict_stop_arm('divDefault', one(s, '    default none;\n', '    default { a 1; }\n'),
+                                  "divSchemes' default is a dictionary"))
+        # setFields reads fvSchemes as it builds the mesh: written after it
+        for a in arms:
+            a['system_late'] = a.pop('system')
+    if fx['app'] == 'rhoCentralFoam':
+        arms.append(dict_stop_arm('snGradDefault', one(s, 'snGradSchemes { default corrected; }',
+                                                       'snGradSchemes { default { a 1; } }'),
+                                  "snGradSchemes' default is a dictionary"))
+    if fx['app'] == 'simpleFoam':
+        arms.append(dict_stop_arm('fluxRequired', s + 'fluxRequired { default { a 1; } }\n',
+                                  "fluxRequired's default is a dictionary"))
+    return arms
+
+
+def b_control_in_force(fx, base):
+    """a value naming an entry the file writes again elsewhere: OpenFOAM takes the entry as read where the value stands
+    (primitiveEntry.C:127-167; foamDictionary -entry deltaT 1). rewritten `_d 1; deltaT $_d; _d 2;`; elsewhere `_d 1;
+    deltaT $_d;` and a function object writing `_d 2`; include `_d 1;` from an #include before them. Wrong: deltaT 2.
+    includeEtc: the mag function object's `writeControl $executeControl;` between its #includeEtc and `executeControl
+    timeStep;`, which no field shows. Wrong: deltaT 2"""
+    c, wrong = control_base(fx)
+    at = lambda text: one(c, 'deltaT 1;\n', text)
+    fo = ('functions\n{\n    magU\n    {\n        #includeEtc "caseDicts/postProcessing/fields/mag"\n        field U;\n'
+          '        writeControl $executeControl;\n        executeControl timeStep;\n    }\n}\n')
+    return [system_arm('rewritten', 'U', {'controlDict': at('_d 1;\ndeltaT $_d;\n_d 2;\n')}, {'controlDict': wrong}),
+            system_arm('elsewhere', 'U', {'controlDict': at('_d 1;\ndeltaT $_d;\nfunctions { fo { type none; enabled '
+                                                             'false; _d 2; } }\n')}, {'controlDict': wrong}),
+            system_arm('include', 'U', {'controlDict': at('#include "controlDictExtra"\ndeltaT $_d;\n_d 2;\n'),
+                                        'controlDictExtra': '_d 1;\n'}, {'controlDict': wrong}),
+            system_arm('includeEtc', 'U', {'controlDict': c + fo}, {'controlDict': wrong + fo})]
+
+
 TYPES = {
     'fvSchemes-repeatedBlock': ('any', b_repeated_block, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                                 False),
@@ -1253,4 +1493,12 @@ TYPES = {
     'controlDict-scopedValue': ('any', b_control_scoped_value, 'simpleFoam', False),
     'fvSolution-scopedValueRefused': ('any', b_scoped_value_refused, 'simpleFoam', False),
     'controlDict-scopedSubstitution': ('any', b_control_scoped_substitution, 'simpleFoam', False),
+    'fvSchemes-dictionaryEntry': ('any', b_dictionary_entry, 'simpleFoam pimpleFoam', False),
+    'fvSchemes-listBlock': ('any', b_list_block, 'simpleFoam pimpleFoam', False),
+    'controlDict-conditionalRefused': ('any', b_control_conditional, 'simpleFoam', False),
+    'controlDict-forwardRefused': ('any', b_control_forward, 'simpleFoam', False),
+    'controlDict-repeatedPath': ('any', b_control_repeated_path, 'simpleFoam', False),
+    'fvSchemes-unusedDictionary': ('any', b_unused_dictionary, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'fvSchemes-defaultDictionary': ('any', b_default_dictionary, 'simpleFoam interFoam rhoCentralFoam', False),
+    'controlDict-inForce': ('any', b_control_in_force, 'simpleFoam', False),
 }

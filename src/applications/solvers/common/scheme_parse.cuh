@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <map>
@@ -168,6 +169,12 @@ inline std::string fvSchemesBlock(const std::string& all, const std::string& nam
 // Whole-word match, so "uncorrected" does not match "corrected" and "linearUpwind" does not match
 // "linear". Hoisted out of parseFvSchemesControls, where it was a local lambda, so the limiter-gradient
 // resolver below uses the SAME predicate rather than a second copy that could drift from it.
+inline std::set<std::string> schemeCaseFields(const std::string& caseDir);
+inline std::string schemeTermDictionary(const std::vector<std::pair<std::string, std::string>>& stmts,
+                                        const std::set<std::string>& fields, std::string& on);
+inline std::runtime_error schemeTermDictionaryRefusal(const std::string& block, const std::string& key,
+                                                      const std::string& on);
+
 // The ddtSchemes entries a ddt term could take that are not the default's, as `keyword scheme` pairs. OpenFOAM resolves a
 // term's scheme by the term's own name before `default` (schemesLookupDetail.C:76-89): fvm::ddt(U) and fvc::ddtCorr(U, phi)
 // ask for `ddt(U)`, a closure's fvm::ddt(k) for `ddt(k)` (fvmDdt.C:83, fvcDdt.C:180), and a quoted keyword is a regex any of
@@ -189,10 +196,24 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
         }
     }
     std::vector<std::string> off;
+    if (statementIsDictionary(def))
+    {
+        throw schemeDictionaryRefusal("ddtSchemes", "default");
+    }
     for (const auto& e : st)
     {
         const bool quoted = e.first.size() > 1 && e.first.front() == '"' && e.first.back() == '"';
         const bool term = e.first.rfind("ddt(", 0) == 0;
+        if ((quoted || term) && statementIsDictionary(e.second))
+        {
+            // a sub-dictionary no ddt term of the case names is never looked up
+            std::string on;
+            if (!schemeTermDictionary({e}, schemeCaseFields(caseDir), on).empty())
+            {
+                throw schemeTermDictionaryRefusal("ddtSchemes", e.first, on);
+            }
+            continue;
+        }
         if ((quoted || term) && e.second != def)
         {
             off.push_back(e.first + " " + e.second);
@@ -202,7 +223,8 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
 }
 
 // A block body's statements as (keyword, value) pairs, the value's tokens joined by single spaces, in the order written,
-// a sub-dictionary in it left out (topLevelStatements). A quoted keyword keeps its quotes (fvSchemeEntryNamed reads them).
+// a sub-dictionary's value opening with `{` (topLevelStatements). A quoted keyword keeps its quotes (fvSchemeEntryNamed
+// reads them).
 inline std::vector<std::pair<std::string, std::string>> fvSchemesStatementsOf(
     const std::string& body)
 {
@@ -271,7 +293,8 @@ inline bool schemeDivDefaultUntaken()
 inline FvSchemeEntry fvSchemeEntryNamed(
     const std::vector<std::pair<std::string, std::string>>& stmts,
     const std::string& name,
-    bool patterns = true)
+    bool patterns = true,
+    const std::string& block = std::string())
 {
     FvSchemeEntry e;
     const bool asWritten = schemeKeysAsWritten();
@@ -285,6 +308,10 @@ inline FvSchemeEntry fvSchemeEntryNamed(
             e.value = s.second;
             break;
         }
+    }
+    if (e.found && statementIsDictionary(e.value))
+    {
+        throw schemeDictionaryRefusal(block, e.keyword);
     }
     if (e.found || asWritten || !patterns)
     {
@@ -310,6 +337,10 @@ inline FvSchemeEntry fvSchemeEntryNamed(
             e.keyword = s.first;
             e.value = s.second;
         }
+    }
+    if (e.found && statementIsDictionary(e.value))
+    {
+        throw schemeDictionaryRefusal(block, e.keyword);
     }
     return e;
 }
@@ -377,6 +408,165 @@ inline std::string fvSchemesBlocksMerged(
         merged += ";\n";
     }
     return merged;
+}
+
+// CONTROL BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY=1: a block's `default` sub-dictionary refused by the simpleFoam
+// family's reader alone, fluxRequired's unchecked, as before
+inline bool schemeDefaultDictSimpleOnly()
+{
+    return schemeControlOn("BRAE_CONTROL_SCHEME_DEFAULT_DICT_SIMPLE_ONLY",
+                           "a block's default sub-dictionary is checked by the simpleFoam family alone, fluxRequired's not");
+}
+
+// a `default` sub-dictionary, which OpenFOAM looks up and stops on as it reads fvSchemes (schemesLookupDetail.C:100-122,
+// schemesLookup.C:74-96); `simpleFamily`: parseFvSchemesControls' call, else another solver's reader
+inline void refuseSchemeDefaultDictionaries(const std::string& all, bool simpleFamily = false)
+{
+    const bool before = schemeDefaultDictSimpleOnly();
+    if (before && !simpleFamily)
+    {
+        return;
+    }
+    static const char* const populated[] = {"ddtSchemes", "d2dt2Schemes", "interpolationSchemes", "divSchemes",
+                                            "gradSchemes", "lnGradSchemes", "snGradSchemes", "laplacianSchemes",
+                                            "fluxRequired"};
+    for (const char* b : populated)
+    {
+        if (before && std::string(b) == "fluxRequired")
+        {
+            continue;
+        }
+        fvSchemeEntryNamed(fvSchemesStatementsOf(fvSchemesBlocksMerged(all, b)), "default", true, b);
+    }
+}
+
+// the simpleFoam family's check of the blocks' `default` entries, as fvSchemes is read
+inline void refuseSchemeSubDictionaries(const std::string& all)
+{
+    refuseSchemeDefaultDictionaries(all, true);
+}
+
+// the names a scheme keyword applies its operator to, its words no `(` follows: `laplacian(DT,T)` gives DT and T
+inline std::vector<std::string> schemeKeyOperands(const std::string& key)
+{
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < key.size(); )
+    {
+        if (!std::isalpha(static_cast<unsigned char>(key[i])) && key[i] != '_')
+        {
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < key.size() && (std::isalnum(static_cast<unsigned char>(key[j])) || key[j] == '_' || key[j] == '.'
+                                  || key[j] == ':'))
+        {
+            ++j;
+        }
+        if (j >= key.size() || key[j] != '(')
+        {
+            out.push_back(key.substr(i, j - i));
+        }
+        i = j;
+    }
+    return out;
+}
+
+// the fields a term of the case may operate on: the field files of 0/ and the drivers' own fields and intermediates
+inline std::set<std::string> schemeCaseFields(const std::string& caseDir)
+{
+    std::set<std::string> f = {"U", "p", "p_rgh", "k", "omega", "epsilon", "nuTilda", "nut", "nuEff", "mut", "muEff",
+                               "alphat", "alphaEff", "rho", "psi", "he", "h", "e", "K", "Ekp", "HbyA", "sigma", "DkEff",
+                               "DomegaEff", "DepsilonEff", "DnuTildaEff"};
+    // CONTROL BRAE_CONTROL_SCHEME_FIELDS_INTERPOLATED_UNNAMED=1: these interpolated names left out: U's old times
+    // (ddtScheme.C:322-332, backwardDdtScheme.C:767), thermo:psi (rhoThermo.C:65), DEShybrid's factor (DEShybrid.H:297)
+    if (!schemeControlOn("BRAE_CONTROL_SCHEME_FIELDS_INTERPOLATED_UNNAMED",
+                         "U_0, U_0_0, thermo:psi and DEShybrid:Factor are no field of the case"))
+    {
+        f.insert({"U_0", "U_0_0", "thermo:psi", "DEShybrid:Factor"});
+    }
+    for (const char* d : {"/0", "/0.orig"})
+    {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(caseDir + d, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::string n = it->path().filename().string();
+            for (const char* ext : {".gz", ".orig"})
+            {
+                const std::size_t l = std::strlen(ext);
+                if (n.size() > l && n.compare(n.size() - l, l, ext) == 0)
+                {
+                    n.resize(n.size() - l);
+                }
+            }
+            f.insert(n);
+        }
+    }
+    return f;
+}
+
+// CONTROL BRAE_CONTROL_SCHEME_SUBDICT_ALL_REFUSED=1: every sub-dictionary in divSchemes, gradSchemes, laplacianSchemes,
+// snGradSchemes and interpolationSchemes refused, as before
+inline bool schemeSubDictAllRefused()
+{
+    return schemeControlOn("BRAE_CONTROL_SCHEME_SUBDICT_ALL_REFUSED",
+                           "every sub-dictionary in the blocks parseFvSchemesControls reads is refused");
+}
+
+// a sub-dictionary in `block` that a term of this case may look up: a pattern, or a keyword naming one of `fields`;
+// empty when none. OpenFOAM looks each term's name up (schemesLookupDetail.C:76-89) and ignores an entry none names
+inline std::string schemeTermDictionary(const std::vector<std::pair<std::string, std::string>>& stmts,
+                                        const std::set<std::string>& fields, std::string& on)
+{
+    for (const auto& e : stmts)
+    {
+        if (!statementIsDictionary(e.second))
+        {
+            continue;
+        }
+        on.clear();
+        if (fvSchemeKeyQuoted(e.first) || schemeSubDictAllRefused())
+        {
+            return e.first;
+        }
+        for (const std::string& o : schemeKeyOperands(e.first))
+        {
+            if (fields.count(o))
+            {
+                on = o;
+                return e.first;
+            }
+        }
+    }
+    return std::string();
+}
+
+inline std::runtime_error schemeTermDictionaryRefusal(const std::string& block, const std::string& key,
+                                                      const std::string& on)
+{
+    const std::string what = !on.empty() ? " named for a term on " + on + ", a field of this case"
+                           : fvSchemeKeyQuoted(key) ? std::string(" under a pattern, which a term of this case may match")
+                                                    : std::string();
+    return std::runtime_error("brae: fvSchemes " + block + " `" + key + " { ... }` is a sub-dictionary" + what
+                              + ". Where a term looks its scheme up by that name, OpenFOAM stops: Attempt to return "
+                                "stream of primitives from a dictionary entry: " + key + " (dictionaryEntry.C:70-79); "
+                                "brae does not hold every name this case's terms look up. A sub-dictionary no term "
+                                "names is ignored, as OpenFOAM ignores it (schemesLookupDetail.C:76-89). Refused.");
+}
+
+// the sub-dictionaries of the blocks parseFvSchemesControls reads that a term of the case may look up, refused
+inline void refuseSchemeTermDictionaries(const std::string& caseDir, const std::string& all)
+{
+    const std::set<std::string> fields = schemeCaseFields(caseDir);
+    for (const char* b : {"divSchemes", "gradSchemes", "laplacianSchemes", "snGradSchemes", "interpolationSchemes"})
+    {
+        std::string on;
+        const std::string key = schemeTermDictionary(fvSchemesStatementsOf(fvSchemesBlocksMerged(all, b)), fields, on);
+        if (!key.empty())
+        {
+            throw schemeTermDictionaryRefusal(b, key, on);
+        }
+    }
 }
 
 // One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block (every block of that name, merged),
@@ -1685,6 +1875,13 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
 {
     // Refuse an unimplemented wall-distance method here, where every solver already passes.
     checkWallDistMethod(caseDir, ctl);
+    const std::string merged = readFvSchemesMerged(caseDir + "/system/fvSchemes");
+    refuseSchemeSubDictionaries(merged);
+    // a term's name looked up where its entry is a sub-dictionary stops OpenFOAM (dictionaryEntry.C:70-79)
+    auto lookedUp = [&](const char* block, const std::string& name)
+    {
+        fvSchemeEntryNamed(fvSchemesStatementsOf(fvSchemesBlocksMerged(merged, block)), name, true, block);
+    };
     const std::string secondField = rasSecondField(caseDir);
 
             std::string schemesText = readFileExpanded(caseDir + "/system/fvSchemes");   // $var expanded ($turbulence)
@@ -1717,12 +1914,52 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     while (st > 0 && !std::isspace((unsigned char)b[st-1]) && b[st-1] != '{' && b[st-1] != '}') --st;
                     return b.substr(st, e - st);
                 };
-                for (char c : schemesText)
+                // a list's `{`, `}` and `;` are its tokens (dictEntries::insideList); a string's parentheses none
+                const bool lists = !dictEntries::dictParensUntracked();
+                // CONTROL BRAE_CONTROL_SCHEME_INNER_STATEMENTS_FILED=1: a sub-dictionary's statements filed under its block
+                const bool innerFiled = schemeControlOn("BRAE_CONTROL_SCHEME_INNER_STATEMENTS_FILED",
+                                                        "a sub-dictionary's statements are read as its block's");
+                int paren = 0;
+                bool quoted = false;
+                bool closedSub = false;
+                for (std::size_t q = 0; q < schemesText.size(); ++q)
                 {
+                    const char c = schemesText[q];
+                    // a verbatim `#{ ... #}` is one token (ISstream.C:181-215): its quotes, braces and `;` are text
+                    if (lists && !quoted && c == '#' && q + 1 < schemesText.size() && schemesText[q + 1] == '{')
+                    {
+                        const std::size_t e = schemesText.find("#}", q + 2);
+                        const std::size_t end = e == std::string::npos ? schemesText.size() : e + 2;
+                        buf.append(schemesText, q, end - q);
+                        q = end - 1;
+                        closedSub = false;
+                        continue;
+                    }
+                    if (lists && c == '"') quoted = !quoted;
+                    if (lists && !quoted && (c == '(' || (c == ')' && paren > 0))) paren += c == '(' ? 1 : -1;
+                    if (paren > 0 && (c == '{' || c == '}' || c == ';')) { buf += c; continue; }
                     if (c == '{')      { stack.push_back(lastWord(buf)); buf.clear(); }
-                    else if (c == '}') { if (!stack.empty()) stack.pop_back(); buf.clear(); }
-                    else if (c == ';') { stmts.push_back({stack.empty() ? std::string() : stack.front(), buf}); buf.clear(); }
-                    else                 buf += c;
+                    else if (c == '}')
+                    {
+                        if (!stack.empty()) stack.pop_back();
+                        buf.clear();
+                        closedSub = !stack.empty();
+                    }
+                    else if (c == ';')
+                    {
+                        // a block's own statements: a sub-dictionary's, and the `;` after one, are none of them
+                        // (schemesLookupDetail.C:76-89 looks a scheme up by its name in the block)
+                        const bool blank = buf.find_first_not_of(" \t\r\n") == std::string::npos;
+                        if (innerFiled || (stack.size() <= 1 && !(closedSub && blank)))
+                            stmts.push_back({stack.empty() ? std::string() : stack.front(), buf});
+                        buf.clear();
+                        closedSub = false;
+                    }
+                    else
+                    {
+                        buf += c;
+                        closedSub = closedSub && std::isspace(static_cast<unsigned char>(c));
+                    }
                 }
             }
             // Each convection term and gradient the rules below read, resolved as OpenFOAM does and written back as one
@@ -1814,6 +2051,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     std::vector<std::pair<std::string, std::string>> resolved;
                     for (const std::string& t : divTerms)
                     {
+                        lookedUp("divSchemes", t);
                         // div(phi,U) takes its default below
                         const bool viaDefault = t != "div(phi,U)" && !schemeDivDefaultUntaken();
                         const FvSchemeEntry e = viaDefault ? fvSchemeLookup(kv, t) : fvSchemeEntryNamed(kv, t);
@@ -1836,6 +2074,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     for (const std::string& g : gradNames)
                     {
                         if (!seen.insert(g).second) continue;
+                        lookedUp("gradSchemes", g);
                         const FvSchemeEntry e = fvSchemeEntryNamed(kv, g);
                         if (e.found) resolved.emplace_back(g, e.value);
                     }
@@ -1845,6 +2084,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     rewrite("gradSchemes", gradNames, resolved);
                 }
             }
+            refuseSchemeTermDictionaries(caseDir, merged);
             // OF looks div(phi,U) up in divSchemes and falls back to the `default` entry when it is not
             // listed (dictionary lookup with a default); `default none` is the idiom that says "there is
             // no fallback, name every scheme", and there OF itself throws. brae refused BOTH alike, which
@@ -2003,6 +2243,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 const auto p = fvSchemesStatementsOf(st.text);
                 if (!p.empty()) snGradKv.push_back(p.front());
             }
+            lookedUp("snGradSchemes", "snGrad(p)");
             const FvSchemeEntry snGradP = fvSchemeLookup(snGradKv, "snGrad(p)");
             // CONTROL BRAE_CONTROL_SCHEME_SNGRAD_EVERY_STATEMENT=1: every statement sets the flags, whatever its key
             const bool snGradEvery = schemeControlOn("BRAE_CONTROL_SCHEME_SNGRAD_EVERY_STATEMENT",

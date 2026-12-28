@@ -1119,9 +1119,37 @@ inline bool dictControlScopedValueUnread()
                        "values naming an entry by its path, and a `${./a}` keyword, are read as before");
 }
 
+// CONTROL BRAE_CONTROL_DICT_CONTROL_FORWARD_READ=1: controlDict's `$name` value takes the entry the file writes last,
+// wherever it stands, as before
+inline bool dictControlForwardRead()
+{
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_FORWARD_READ", "controlDict's `$name` value takes the last entry written");
+}
+
+// CONTROL BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED=1: a controlDict value whose entry brae's map holds from another
+// write than the one in force is refused, as before
+inline bool dictControlInForceRefused()
+{
+    return dictControl("BRAE_CONTROL_DICT_CONTROL_IN_FORCE_REFUSED",
+                       "a controlDict `$name` value is refused where brae's map holds another write than the one in force");
+}
+
 namespace dictEntries
 {
-inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(const std::string& s);
+inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(const std::string& s, bool last = false);
+// the entry `name` a value at `at` of `s` takes (primitiveEntry.C:127-167): the dictionaries open there, innermost
+// first, each as read so far, a block written again a new one until it closes (entryIO.C:360-372)
+struct InForce
+{
+    bool found = false;
+    bool block = false;
+    std::string path;
+    std::string value;                // its words, single-spaced
+    std::vector<std::string> chain;   // the blocks open at `at` and the key of the entry holding it
+};
+
+inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted);
+inline bool referenceNames(const std::string& s, std::size_t at, const std::vector<std::string>& names);
 }
 
 inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string(),
@@ -1232,6 +1260,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     // being present and different. Measured, with the block spelled out instead, k lands at 1.00x of
     // OpenFOAM's residual and epsilon at 0.90x; with the shipped `$U;` they sat at 2.56x and 3.16x.
     std::map<std::string, std::string> vars;
+    std::map<std::string, std::string> varsAt;   // the full path of the definition `vars` holds
     std::map<std::string, std::string> scoped;
     std::map<std::string, int> definitions;   // how many times the text defines each full path
     std::vector<std::string> path;          // the enclosing block names, innermost last
@@ -1241,6 +1270,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         std::string full;
         for (const std::string& p : path) { full += p; full += '/'; }
         full += name;
+        varsAt[name] = full;
         scoped[full] = val;
         ++definitions[full];
     };
@@ -1259,8 +1289,14 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     std::vector<PatternDef> patternDefs;
     // the full paths written as blocks, by the file or a substitution
     std::set<std::string> blockPaths;
-    // controlDict: where each path is first written, and where that entry ends (dictEntries::firstWrites)
+    // controlDict: where each path is first written, and where that entry ends (dictEntries::firstWrites); its last write
     std::map<std::string, std::pair<std::size_t, std::size_t>> writesAt;
+    std::map<std::string, std::pair<std::size_t, std::size_t>> lastWritesAt;
+    // an entry directive changes how a repeat is read (entryIO.C:193-212)
+    static const std::regex directiveRe("(^|[\\s{};])#(remove|inputMode|default|merge|overwrite|warn|error)\\b");
+    const bool entryDirectives = controlDict && std::regex_search(raw, directiveRe);
+    // a `$name;` keyword read before: the entries it adds are none of firstWrites'
+    bool keywordAdds = false;
     auto scopeOf = [](const std::vector<std::string>& p, std::size_t depth)
     {
         std::string sc;
@@ -2615,6 +2651,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     ++own;
                 }
                 const bool inBody = own < useScope.size() || insideQuote(text, i);
+                keywordAdds = keywordAdds || (pass == 0 && atEntry);
                 // a value naming an entry by its path (`$a/b`, `${a/b}`, `${/a/b}`, `${../a}`, `$:a.b`, `$a.b`): controlDict's
                 // looked up as OpenFOAM does (primitiveEntry.C:127-139, dictionarySearch.C:89-350), fvSchemes' and fvSolution's refused
                 if ((controlDict || (fv && !dictUnfollowedUnrefused())) && !atEntry && !inBody
@@ -2755,7 +2792,19 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             }
                         }
                         const auto v = scoped.find(full);
-                        if (full.empty() || v == scoped.end() || blockPaths.count(full) || definitions[full] != 1)
+                        // written more than once: the value its last write leaves, that write before the reference and no
+                        // directive changing how a repeat is read (entryIO.C:345-372, dictionary.C:632-708)
+                        bool once = definitions[full] == 1;
+                        if (!once && pass == 0 && !entryDirectives)
+                        {
+                            if (lastWritesAt.empty())
+                            {
+                                lastWritesAt = dictEntries::firstWrites(text, true);
+                            }
+                            const auto l = lastWritesAt.find(full);
+                            once = l != lastWritesAt.end() && l->second.second <= i;
+                        }
+                        if (full.empty() || v == scoped.end() || blockPaths.count(full) || !once)
                         {
                             throw refuse(full.empty() ? std::string("which names no entry")
                                          : "whose entry " + full + " brae does not hold as one value written once");
@@ -2907,6 +2956,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                 }
                 bool unscoped = false;
+                std::string inForceValue;
                 if (!name.empty())
                 {
                     if (!hit && !rooted)
@@ -2914,6 +2964,64 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         const auto it = vars.find(name);
                         if (it != vars.end()) hit = &it->second;
                         unscoped = hit != nullptr;
+                    }
+                }
+                // controlDict: OpenFOAM substitutes the entry it has read where the value stands, in that dictionary or one
+                // above, else the environment, else stops (primitiveEntry.C:127-167); this map holds the last one written
+                if (controlDict && hit && !keyword && !inBody && pass == 0 && !keywordAdds && !dictControlForwardRead())
+                {
+                    if (writesAt.empty())
+                    {
+                        writesAt = dictEntries::firstWrites(text);
+                    }
+                    if (lastWritesAt.empty())
+                    {
+                        lastWritesAt = dictEntries::firstWrites(text, true);
+                    }
+                    std::string read;
+                    for (std::size_t k = rooted ? 1 : useScope.size() + 1; k > 0 && read.empty(); --k)
+                    {
+                        const std::string sc = scopeOf(useScope, k - 1);
+                        const std::string p = sc.empty() ? name : sc + '/' + name;
+                        const auto w = writesAt.find(p);
+                        if (w != writesAt.end() && w->second.second <= i)
+                        {
+                            read = p;
+                        }
+                    }
+                    const std::string taken = hitPath ? *hitPath : varsAt[name];
+                    const auto l = lastWritesAt.find(taken);
+                    std::string why;
+                    if (read.empty())
+                    {
+                        why = "which no dictionary open there holds before it";
+                    }
+                    else if (taken != read)
+                    {
+                        why = "which OpenFOAM finds as " + read + " where brae takes " + taken;
+                    }
+                    else if (definitions[taken] > 1 && (l == lastWritesAt.end() || l->second.second > i))
+                    {
+                        why = "which the file writes again after it";
+                    }
+                    // ...where that entry holds words and no other reference copies the entry this one stands in, its
+                    // words substituted
+                    const dictEntries::InForce f = why.empty() || read.empty() || entryDirectives
+                                                   || dictControlInForceRefused()
+                                                 ? dictEntries::InForce()
+                                                 : dictEntries::inForce(text, i, name, rooted);
+                    if (f.found && !f.block && f.path == read && f.value.find_first_of("$#{}") == std::string::npos
+                        && !f.value.empty() && !dictEntries::referenceNames(text, i, f.chain))
+                    {
+                        inForceValue = f.value;
+                        hit = &inForceValue;
+                    }
+                    else if (!why.empty())
+                    {
+                        throw std::runtime_error("brae: controlDict: `" + text.substr(i, j - i) + "` names " + name + ", "
+                                                 + why + ". OpenFOAM substitutes the entry it has read where the value "
+                                                 "stands, in that dictionary or one above, else the environment, and stops "
+                                                 "where neither holds it (primitiveEntry.C:127-167). Refused.");
                     }
                 }
                 // a dotted name: OpenFOAM looks its first part up in that dictionary only and descends, a leading `.` climbs
@@ -3562,9 +3670,9 @@ inline std::vector<Token> tokens(const std::string& s)
     return out;
 }
 
-// where each path of `s` is first written, its keyword's start and its entry's end (past its `;` or its block's `}`):
-// OpenFOAM's search finds an entry only once it is read (entryIO.C:440-457, primitiveEntry.C:127-139)
-inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(const std::string& s)
+// where each path of `s` is first written (`last`: last written), its keyword's start and its entry's end (past its `;`
+// or its block's `}`): OpenFOAM's search finds an entry only once it is read (entryIO.C:440-457, primitiveEntry.C:127-139)
+inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(const std::string& s, bool last)
 {
     std::map<std::string, std::pair<std::size_t, std::size_t>> out;
     const std::vector<Token> t = tokens(s);
@@ -3620,6 +3728,10 @@ inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(co
         }
         if (i + 1 < t.size() && t[i + 1].text == "{")
         {
+            if (last)
+            {
+                out[pathOf(w)] = std::make_pair(t[i].begin, std::string::npos);
+            }
             out.emplace(pathOf(w), std::make_pair(t[i].begin, std::string::npos));
             scope.push_back(w);
             ++i;
@@ -3636,10 +3748,146 @@ inline std::map<std::string, std::pair<std::size_t, std::size_t>> firstWrites(co
             }
             depth += (x == "(" || x == "[" || x == "{") ? 1 : (x == ")" || x == "]" || x == "}") ? -1 : 0;
         }
-        out.emplace(pathOf(w), std::make_pair(t[i].begin, k < t.size() ? t[k].end : s.size()));
+        const auto at = std::make_pair(t[i].begin, k < t.size() ? t[k].end : s.size());
+        if (last)
+        {
+            out[pathOf(w)] = at;
+        }
+        out.emplace(pathOf(w), at);
         i = (k < t.size() && t[k].text == ";") ? k : k - 1;
     }
     return out;
+}
+
+inline InForce inForce(const std::string& s, std::size_t at, const std::string& name, bool rooted)
+{
+    InForce r;
+    const std::vector<Token> t = tokens(s);
+    struct Frame
+    {
+        std::string key;
+        std::map<std::string, std::pair<bool, std::string>> held;
+    };
+    std::vector<Frame> open(1);
+    for (std::size_t i = 0; i < t.size() && t[i].begin < at; ++i)
+    {
+        const std::string& w = t[i].text;
+        if (w == "}")
+        {
+            if (open.size() > 1)
+            {
+                const std::string k = open.back().key;
+                open.pop_back();
+                open.back().held[k] = std::make_pair(true, std::string());
+            }
+            continue;
+        }
+        if (w == ";")
+        {
+            continue;
+        }
+        if (w.size() > 1 && w[0] == '#' && w[1] != '{')
+        {
+            const int n = directiveArgCount(w);
+            if (n == 1 && i + 1 < t.size())
+            {
+                ++i;
+                if (t[i].text == "(")
+                {
+                    while (i + 1 < t.size() && t[i].text != ")")
+                    {
+                        ++i;
+                    }
+                }
+            }
+            if (n >= 0)
+            {
+                continue;
+            }
+        }
+        if (i + 1 < t.size() && t[i + 1].text == "{")
+        {
+            open.push_back(Frame{w, {}});
+            ++i;
+            continue;
+        }
+        std::size_t k = i + 1;
+        int depth = 0;
+        std::string words;
+        for (; k < t.size(); ++k)
+        {
+            const std::string& x = t[k].text;
+            if (depth == 0 && (x == ";" || x == "}"))
+            {
+                break;
+            }
+            depth += (x == "(" || x == "[" || x == "{") ? 1 : (x == ")" || x == "]" || x == "}") ? -1 : 0;
+            words += (words.empty() ? "" : " ") + x;
+        }
+        if (k >= t.size() || t[k].begin >= at)
+        {
+            r.chain.push_back(w);
+            break;
+        }
+        open.back().held[w] = std::make_pair(false, words);
+        i = t[k].text == ";" ? k : k - 1;
+    }
+    std::vector<std::string> keys;
+    for (std::size_t d = 1; d < open.size(); ++d)
+    {
+        keys.push_back(open[d].key);
+    }
+    r.chain.insert(r.chain.begin(), keys.begin(), keys.end());
+    for (std::size_t d = rooted ? 1 : open.size(); d > 0 && !r.found; --d)
+    {
+        const auto h = open[d - 1].held.find(name);
+        if (h != open[d - 1].held.end())
+        {
+            r.found = true;
+            r.block = h->second.first;
+            r.value = h->second.second;
+            for (std::size_t k = 1; k < d; ++k)
+            {
+                r.path += open[k].key + "/";
+            }
+            r.path += name;
+        }
+    }
+    return r;
+}
+
+// whether a `$` reference of `s` other than the one at `at` names one of `names` in its path: one that may copy the
+// entry a substitution at `at` writes
+inline bool referenceNames(const std::string& s, std::size_t at, const std::vector<std::string>& names)
+{
+    for (std::size_t i = s.find('$'); i != std::string::npos; i = s.find('$', i + 1))
+    {
+        if (i == at)
+        {
+            continue;
+        }
+        std::size_t j = i + 1;
+        std::string part;
+        for (; j <= s.size(); ++j)
+        {
+            const char c = j < s.size() ? s[j] : ' ';
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')
+            {
+                part += c;
+                continue;
+            }
+            if (!part.empty() && std::find(names.begin(), names.end(), part) != names.end())
+            {
+                return true;
+            }
+            part.clear();
+            if (!(c == '/' || c == '.' || c == ':' || c == '{' || c == '$'))
+            {
+                break;
+            }
+        }
+    }
+    return false;
 }
 
 inline void sayOnce(const std::string& what)
@@ -4657,15 +4905,51 @@ inline std::string repeatOrDirective(const std::vector<Token>& t)
     return std::string();
 }
 
+// CONTROL BRAE_CONTROL_DICT_PARENS_UNTRACKED=1: a `{`, `}` or `;` inside a list `( ... )` read as the dictionary's own,
+// as before
+inline bool dictParensUntracked()
+{
+    static const bool on = dictControl("BRAE_CONTROL_DICT_PARENS_UNTRACKED",
+                                       "a brace or `;` inside a list is read as the dictionary's");
+    return on;
+}
+
+// whether the token at `w` is inside a list `( ... )` once read, `depth` its lists open: a list's tokens hold no entry
+// (primitiveEntryIO.C:110-145 reads them to the `;` after its `)`)
+inline bool insideList(const std::string& w, int& depth)
+{
+    if (dictParensUntracked())
+    {
+        return false;
+    }
+    if (w == "(")
+    {
+        ++depth;
+        return true;
+    }
+    if (w == ")" && depth > 0)
+    {
+        --depth;
+        return true;
+    }
+    return depth > 0;
+}
+
 // whether `t` repeats a keyword in one block at any depth, or holds a `$` keyword naming a path: what controlDict's
 // one-level read (parseDictBody) does not resolve as OpenFOAM does (entryIO.C:220-274, 345-372, dictionary.C:806-848)
 inline bool repeatsOrScopedSubstitution(const std::vector<Token>& t)
 {
     std::vector<std::set<std::string>> seen(1);
     bool atKey = true;
+    int lists = 0;
     for (std::size_t i = 0; i < t.size(); ++i)
     {
         const std::string& w = t[i].text;
+        if (insideList(w, lists))
+        {
+            atKey = false;
+            continue;
+        }
         if (w == "{" || w == "}" || w == ";")
         {
             if (w == "{")
@@ -4766,9 +5050,15 @@ inline std::vector<std::string> topLevelBlocks(const std::string& text, const st
     std::size_t key = std::string::npos;
     bool atKey = true;
     int depth = 0;
+    int lists = 0;
     for (std::size_t i = 0; i < t.size(); ++i)
     {
         const std::string& w = t[i].text;
+        if (dictEntries::insideList(w, lists))
+        {
+            atKey = false;
+            continue;
+        }
         if (w == "{")
         {
             if (depth == 0 && key != std::string::npos && key + 1 == i
@@ -4833,8 +5123,14 @@ inline std::vector<std::string> topLevelBlocks(const std::string& text, const st
     return out.empty() ? quotedOut : out;
 }
 
+// CONTROL BRAE_CONTROL_SCHEME_DICT_ENTRY_DROPPED=1: a sub-dictionary in a block left out of its statements, as before
+inline bool schemeDictEntryDropped()
+{
+    return dictControl("BRAE_CONTROL_SCHEME_DICT_ENTRY_DROPPED", "a sub-dictionary in a block is no statement of it");
+}
+
 // A block body's statements at its own level, `keyword value` with the value's words joined by single spaces, in the
-// order written; a sub-dictionary inside it, and a statement of one word, is none
+// order written; a sub-dictionary's value opens with `{` (statementIsDictionary), a statement of one word is none
 inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::string body)
 {
     if (!body.empty() && body[0] == '{')
@@ -4856,17 +5152,32 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
         std::string cur;
         int depth = 0;
         bool block = false;
+        // a sub-dictionary's text not kept: one with no keyword, or every one under the control
+        bool skip = false;
+        const bool dropped = schemeDictEntryDropped();
+        const bool lists = !dictEntries::dictParensUntracked();
+        int paren = 0;
         for (std::size_t i = 0; i < body.size(); ++i)
         {
             const char c = body[i];
             if (c == '"')
             {
                 const std::size_t e = quotedStringEnd(body, i);
-                if (depth == 0 || !block)
+                if (depth == 0 || !skip)
                 {
                     cur.append(body, i, e - i);
                 }
                 i = e - 1;
+                continue;
+            }
+            // a list's braces and `;` are its tokens (dictEntries::insideList)
+            paren += lists && c == '(' ? 1 : lists && c == ')' && paren > 0 ? -1 : 0;
+            if (paren > 0 && (c == '{' || c == '}' || c == ';'))
+            {
+                if (depth == 0 || !skip)
+                {
+                    cur += c;
+                }
                 continue;
             }
             if (c == '{')
@@ -4879,9 +5190,10 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
                     int n = 0;
                     for (std::string x; n < 2 && words >> x; ) ++n;
                     block = n < 2;
+                    skip = block && (n == 0 || dropped);
                 }
                 ++depth;
-                if (!block)
+                if (!skip)
                 {
                     cur += " { ";
                 }
@@ -4891,10 +5203,15 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
             {
                 if (depth > 0 && --depth == 0 && block)
                 {
+                    if (!skip)
+                    {
+                        raws.push_back(cur + " }");
+                    }
                     cur.clear();
                     block = false;
+                    skip = false;
                 }
-                else if (!block)
+                else if (!skip)
                 {
                     cur += " } ";
                 }
@@ -4902,7 +5219,7 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
             }
             if (depth > 0)
             {
-                if (!block)
+                if (!skip)
                 {
                     cur += c;
                 }
@@ -4946,6 +5263,22 @@ inline std::vector<std::pair<std::string, std::string>> topLevelStatements(std::
         out.emplace_back(w[0], val);
     }
     return out;
+}
+
+// whether a topLevelStatements value is a sub-dictionary's
+inline bool statementIsDictionary(const std::string& value)
+{
+    return value.size() >= 2 && value[0] == '{' && value[1] == ' ';
+}
+
+// a scheme OpenFOAM looks up whose entry is a sub-dictionary: it asks the entry for its tokens and a dictionary entry
+// stops it (dictionaryEntry.C:70-79)
+inline std::runtime_error schemeDictionaryRefusal(const std::string& block, const std::string& keyword)
+{
+    return std::runtime_error("brae: fvSchemes " + (block.empty() ? std::string() : block + " ") + "`" + keyword
+                              + " { ... }` is a sub-dictionary that OpenFOAM looks up for a scheme, and the lookup "
+                              "stops: Attempt to return stream of primitives from a dictionary entry: "
+                              + keyword + " (dictionaryEntry.C:70-79). Refused.");
 }
 
 // whether a dictionary's text #includes another file; a commented one is no directive (expandIncludes reads past it).
@@ -5270,6 +5603,22 @@ inline std::vector<std::pair<std::size_t, std::string>> removedNames(const std::
 inline void refuseControlDictForms(const std::string& text, const std::string& path)
 {
     const std::string t = stripFoamComments(text);
+    // OpenFOAM keeps one branch of a conditional (ifeqEntry.C:280-420, ifEntry.C:75-127), brae neither.
+    // CONTROL BRAE_CONTROL_DICT_CONTROL_CONDITIONAL_UNREFUSED=1: read past, as before
+    if (t.find('#') != std::string::npos
+        && !dictControl("BRAE_CONTROL_DICT_CONTROL_CONDITIONAL_UNREFUSED", "controlDict's #if and #ifeq are read past"))
+    {
+        static const std::set<std::string> conditional = {"#if", "#ifeq", "#else", "#elif", "#endif"};
+        for (const dictEntries::Token& k : dictEntries::tokens(t))
+        {
+            if (conditional.count(k.text))
+            {
+                throw std::runtime_error("brae: " + path + ": `" + k.text + "` is a conditional OpenFOAM runs while "
+                                         "it reads the file, keeping one branch's entries (ifeqEntry.C:280-420, "
+                                         "ifEntry.C:75-127); brae's reading of controlDict keeps neither. Refused.");
+            }
+        }
+    }
     std::size_t inl = t.find("${{");
     // one inside a string is text (ISstream.C:909-990)
     for (std::size_t i = 0; inl != std::string::npos && i < inl; )
