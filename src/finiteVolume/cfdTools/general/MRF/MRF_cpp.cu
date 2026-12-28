@@ -2,6 +2,8 @@
 #include <stdexcept>
 #include "foam_dict.cuh"
 #include "mrf_read.cuh"      // readCellZones: the polyMesh cellZones parser (ASCII + binary)
+#include "foam_field_reader.cuh"
+#include "patch_entry_lookup.cuh"
 
 #include <cmath>
 #include <fstream>
@@ -55,6 +57,7 @@ std::vector<ZoneSpec> readMRFProperties(const std::string& constantDir)
     {
         const FoamDict& mrf = s.second;
         ZoneSpec z;
+        z.name = s.first;
         // a Switch (MRFZone.C:553): read by hand, `active y;` dropped the zone
         z.active = mrf.switchOr("active", true);
         if (!z.active) continue;
@@ -129,6 +132,7 @@ Zone buildZone(
     const std::vector<FvPatch>& patches)
 {
     Zone z;
+    z.cellZone = spec.cellZone;
     z.active = spec.active;
     z.origin = spec.origin;
 
@@ -262,6 +266,112 @@ void correctBoundaryVelocity(
             U.boundary[pi]->setValue(pf);
         }
     }
+}
+
+// OpenFOAM forces Omega x r on these faces before each UEqn (MRFZone.C:499-526). A condition whose updateCoeffs
+// rewrites it ends on its own value; zeroGradient, slip, symmetry and inletOutlet read it before the next evaluate.
+std::string unheldFrameVelocity(
+    const std::vector<Zone>&        zones,
+    const std::vector<FvPatch>&     patches,
+    const std::vector<std::string>& uTypes)
+{
+    for (const Zone& z : zones)
+    {
+        if (!z.active) continue;
+        for (std::size_t pi = 0; pi < patches.size() && pi < z.includedFaces.size(); ++pi)
+        {
+            if (z.includedFaces[pi].empty()) continue;
+            const std::string type = pi < uTypes.size() ? uTypes[pi] : std::string();
+            // kept by fixedValue, noSlip and, on a static mesh, movingWallVelocity
+            // (movingWallVelocityFvPatchVectorField.C:140-144)
+            if (type == "fixedValue" || type == "noSlip" || type == "movingWallVelocity") continue;
+            return "patch `" + patches[pi].name + "` has " + std::to_string(z.includedFaces[pi].size())
+                   + " face(s) in the zone and U `" + (type.empty() ? std::string("<unknown>") : type) + "` there";
+        }
+    }
+    return std::string();
+}
+
+std::vector<ZoneSpec> readSimpleFoamZones(const std::string& constantDir)
+{
+    const std::vector<ZoneSpec> specs = readMRFProperties(constantDir);
+    if (specs.size() > 1)
+    {
+        std::string names;
+        std::string zones;
+        for (const ZoneSpec& sp : specs)
+        {
+            names += (names.empty() ? "" : ", ") + sp.name;
+            zones += (zones.empty() ? "" : ", ") + sp.cellZone;
+        }
+        throw std::runtime_error("brae: constant/MRFProperties has " + std::to_string(specs.size()) + " active zones ("
+                                 + names + ") on cellZones " + zones + "; OpenFOAM rotates every one and this solver "
+                                 "path rotates one. Refused rather than run the first alone.");
+    }
+    return specs;
+}
+
+std::vector<Zone> setUpSimpleFoamZones(
+    const std::string&                         caseDir,
+    const PrimitiveMesh&                       m,
+    const std::vector<FvPatch>&                patches,
+    const std::vector<PatchFieldData<vector>>& U)
+{
+    const std::vector<ZoneSpec> specs = readSimpleFoamZones(caseDir + "/constant");
+    std::vector<Zone> zones;
+    if (specs.empty())
+    {
+        return zones;
+    }
+    const auto cellZones = readCellZones(caseDir + "/constant/polyMesh");
+    for (const ZoneSpec& sp : specs)
+    {
+        const auto it = cellZones.find(sp.cellZone);
+        if (it == cellZones.end())
+        {
+            std::string avail;
+            for (const auto& z : cellZones) avail += (avail.empty() ? "" : ", ") + z.first;
+            throw std::runtime_error("brae: cannot find MRF cellZone " + sp.cellZone
+                                     + " in constant/polyMesh/cellZones (zones: "
+                                     + (avail.empty() ? std::string("none") : avail)
+                                     + "). OpenFOAM stops here (MRFZone.C:583-590).");
+        }
+        zones.push_back(buildZone(sp, it->second, m, patches));
+    }
+    // a coupled patch's frame flux (MRFZoneTemplates.C:96-108) would belong on the interface flux the driver keeps
+    // apart from phi's boundary
+    for (const Zone& z : zones)
+    {
+        for (std::size_t pi = 0; pi < patches.size() && pi < z.excludedFaces.size(); ++pi)
+        {
+            if (!z.excludedFaces[pi].empty() && isCoupledInterfaceType(patches[pi].type))
+            {
+                throw std::runtime_error("brae MRF: the zone owns " + std::to_string(z.excludedFaces[pi].size())
+                                         + " face(s) of the coupled patch `" + patches[pi].name + "` ("
+                                         + patches[pi].type + "), whose frame flux OpenFOAM subtracts there "
+                                           "(MRFZoneTemplates.C:96-108) and this driver does not. Refused.");
+            }
+        }
+    }
+    std::vector<std::string> uTypes(patches.size());
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        const PatchFieldData<vector>* d = findPatchEntry(U, patches[pi]);
+        if (d)
+        {
+            uTypes[pi] = d->fileType.empty() ? d->type : d->fileType;
+        }
+    }
+    const std::string unheld = unheldFrameVelocity(zones, patches, uTypes);
+    if (!unheld.empty())
+    {
+        throw std::runtime_error("brae MRF: " + unheld + ". OpenFOAM forces Omega x r there before each UEqn "
+                                 "(MRFZone.C:499-526, UEqn.H:3): a condition whose updateCoeffs rewrites its value "
+                                 "ends on its own, and zeroGradient, slip, symmetry or inletOutlet read the forced "
+                                 "value before the next evaluate. This driver holds it on fixedValue, noSlip and "
+                                 "movingWallVelocity (a static mesh) only. Refused.");
+    }
+    return zones;
 }
 
 void addCoriolis(

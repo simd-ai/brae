@@ -47,6 +47,7 @@
 #include "cell_wall_dist.cuh"
 #include "cell_max_delta.cuh"      // cellMaxDeltaXYZ -> hmax_ (SA-IDDES filter width, maxDeltaxyz)
 #include "device_mrf.cuh"
+#include "device_MRF.cuh"   // DeviceMRFZone: OpenFOAM's face classification (MRFZone.C:48-193)
 #include "device_divdevreff.cuh"
 #include "device_ddt.cuh"          // transient fvm::ddt(U) for the PIMPLE path (no-op in steady SIMPLE)
 #include "device_amg.cuh"
@@ -633,6 +634,12 @@ public:
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<std::string>& nonRotating = {});
+    // MRFZoneList on cpu::MRF::buildZone's zones: DDt (UEqn.H:8), makeRelative (pEqn.H:5) and the frame velocity before
+    // each momentum assembly (UEqn.H:3). phi is left as createPhi made it
+    void setMRFZones(
+        const std::vector<cpu::MRF::Zone>& zones,
+        const PrimitiveMesh& m,
+        const FvGeometry& g);
 
     // Enable fvOptions (system/fvOptions). Empty data -> every hook below stays a no-op (bit-identical to no file),
     // exactly like fv::options::New on a case without the dict. Copies the precomputed per-cell source terms to the
@@ -1536,11 +1543,14 @@ private:
     DeviceBoundary dbPcorr_;
     DeviceWallData wall_;
     DeviceMRF mrf_;                       // optional rotating zone (inactive by default)
+    std::vector<DeviceMRFZone> mrfZones_;     // setMRFZones' zones (empty by default)
+    DeviceBuffer<label> mrfUFaces_;           // the included faces, as boundary-face indices
+    DeviceBuffer<scalar> mrfUFrame_[3];       // Omega x (Cf - origin) on them, by component
     // fvOptions (empty by default -> no-op). Momentum source per component (relaxSrc) + implicit Sp (diagonal);
     // scalar sources keyed by field name. See setFvOptions / the unconditional hooks in step().
     bool   hasFvoMom_ = false;
     int fvoCount_ = 0;
-    DeviceBuffer<scalar> fvoMomSu_[3], fvoMomSp_;
+    DeviceBuffer<scalar> fvoMomSu_[3], fvoMomSp_, fvoMomSpLagged_, fvoMomSpLaggedU_;
     std::map<std::string, DeviceBuffer<scalar>> fvoScaSu_, fvoScaSp_;
     DevicePorosity por_;                  // explicitPorositySource (DarcyForchheimer), evaluated each iter
     // meanVelocityForce: accumulated pressure gradient gradP_ driving the mean velocity to Ubar (channel flow).

@@ -43,11 +43,14 @@ struct DeviceMRFZone
     bool active = false;
 };
 
+// skipCoupled: the boundary arrays leave out the coupled interface patches, for a driver whose boundary flux holds only
+// the other patches (buildDeviceMesh's layout); its caller refuses a zone with faces on those patches
 DeviceMRFZone buildDeviceMRFZone(
     const cpu::MRF::Zone&       z,
     const PrimitiveMesh&        m,
     const FvGeometry&           g,
-    const std::vector<FvPatch>& patches);
+    const std::vector<FvPatch>& patches,
+    bool                        skipCoupled = false);
 
 // MRFZoneList::DDt as UEqn.H adds it: src[c] -= V[c]*(Omega x U)_kk on the zone cells, per component.
 void deviceMrfCoriolisZone(

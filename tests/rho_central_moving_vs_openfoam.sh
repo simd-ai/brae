@@ -118,7 +118,14 @@ for c in $ALL; do for r in "" _np2 _np4 _ulp; do grep -qx End "$W/of_$c$r/log" |
 # ---- brae -------------------------------------------------------------------------------------------------------------
 for c in mc_shipped mc_tight; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
 copyr "$W/mc_restart" "$W/b_mc_restart"; braerun "$W/b_mc_restart"
-control() { copy "$W/mc_tight" "$W/c$1_mc_tight"; ctlrun "$W/c$1_mc_tight" BRAE_CONTROL_RCF="$1"; }
+# motionWallStatic's e solve takes maxIter (1000) every step, 46.6 ms a step on a GH200: its run ends at 4e-06, the write
+# where it is red (7.0e5 x the bound), 1751 of the 8542 steps, inside ctlrun's limit
+control()
+{
+    copy "$W/mc_tight" "$W/c$1_mc_tight"
+    [ "$1" != motionWallStatic ] || python3 "$MOV" end "$W/c$1_mc_tight" 4e-06 || fail "stage control $1"
+    ctlrun "$W/c$1_mc_tight" BRAE_CONTROL_RCF="$1"
+}
 for k in motionFluxAbsolute motionDdtStatic motionWallStatic motionPiovStatic; do control "$k"; done
 copy "$W/mc_tight" "$W/h_mc_tight"
 (cd "$W/h_mc_tight" && BRAE_RHOCENTRALFOAM_ARM=cpu "$BIN" -case . > log 2>&1 < /dev/null; echo $? > rc)
