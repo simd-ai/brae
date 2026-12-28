@@ -15,8 +15,14 @@ model's kappa 0.41, which only r() reads (kOmegaSSTDES.C:59-74, :202-228); Cdt1 
                   Wrong: the model's kappa and E on both walls
       deltaCubeRootVol  `delta cubeRootVol`, on which OpenFOAM stops (kOmegaSSTIDDES.C:43-47); brae stops with its message
 
+  turbulenceProperties-kOmegaSSTDESGbyNu
+      DES, DDES   kOmegaSSTDES and kOmegaSSTDDES on cubeRootVol (deltaCoeff 0.5) from the same start, where GbyNu0 is above
+                  kOmegaSSTBase's limit (kOmegaSSTBase.C:183-196), which the DES family does not apply (kOmegaSSTDES.C:154-163,
+                  kOmegaSSTDDES.C:124-133). Wrong: CDESkom 0.78 and CDESkeps 0.61, so the premise shows the DES length acts
+
 CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from kOmegaSSTIDDESCoeffs alone and the length scale
-from the omega before its solve. rows.py reads TYPES here (unit_types).
+from the omega before its solve. CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED=1: the limit under the DES family too. rows.py
+reads TYPES here (unit_types).
 """
 import fixtures
 import rows
@@ -81,6 +87,21 @@ def b_iddes(fx, base):
     return arms
 
 
+def des(model, coeffs=''):
+    body = ('LESModel %s; turbulence on; printCoeffs off; delta cubeRootVol; cubeRootVolCoeffs { deltaCoeff 0.5; }'
+            % model)
+    if coeffs:
+        body += ' %sCoeffs { %s }' % (model, coeffs)
+    return fixtures.header('dictionary', 'turbulenceProperties') + 'simulationType LES;\nLES { %s }\n' % body
+
+
+def b_des_gbynu(fx, base):
+    """kOmegaSSTDES and kOmegaSSTDDES from the sheared start, their GbyNu unlimited"""
+    return [model_arm(fx, name, des(m), des(m, 'CDESkom 0.78; CDESkeps 0.61;'))
+            for name, m in (('DES', 'kOmegaSSTDES'), ('DDES', 'kOmegaSSTDDES'))]
+
+
 TYPES = {
     'turbulenceProperties-kOmegaSSTIDDESCoeffs': ('ras', b_iddes, 'pimpleFoam', False),
+    'turbulenceProperties-kOmegaSSTDESGbyNu': ('ras', b_des_gbynu, 'pimpleFoam', False),
 }
