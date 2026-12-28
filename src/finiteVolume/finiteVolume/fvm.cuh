@@ -194,7 +194,11 @@ std::vector<T> laplacianCorrFlux(
     std::vector<T> ffc(nIf);
     for (label f = 0; f < nIf; ++f)
     {
-        const G gf = w[f] * gradVf[own[f]] + (1.0 - w[f]) * gradVf[nei[f]];
+        // Separate statements fix which product contracts into an FMA: GCC evaluates call arguments
+        // right to left on x86-64 and left to right on aarch64.
+        const G gfO = w[f] * gradVf[own[f]];
+        const G gfN = (1.0 - w[f]) * gradVf[nei[f]];
+        const G gf = gfO + gfN;
         T corr = dotCorr(cv[f], gf);
         if (limited)
         {
