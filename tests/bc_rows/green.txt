@@ -125,8 +125,8 @@ interFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet) (
 interFoam/fvSchemes-nestedBlock	job 7359983 on 9e5331f3: gate 3.253e-10 (U outlet) (worst of 2 arms)
 interFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet)
 interFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 6.480e-10 (U outlet)
-interFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
-interFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+interFoam/fvSchemes-select	job 7527560 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 3.235e-01 (job 7507995 on f08b471e)
+interFoam/fvSolution-select	job 7527562 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 5.138e-01 (job 7507995 on f08b471e)
 interFoam/inletOutlet	job 6737824 on b3bbe180: gate 3.253e-10 (U outlet)
 interFoam/inletOutlet-kRestartSST	job 7291110 on bc6d9f96: gate 8.941e-10 (nut internal), restart 1.958e-09
 interFoam/interfaceCompression	job 6737824 on b3bbe180: gate 1.892e-09 (U top)
@@ -453,7 +453,7 @@ pimpleFoam/fvOptions-injectionRateSuSpDict	job 7479368 on 68bb4e42: gate 9.571e-
 pimpleFoam/fvOptions-limitSelection	job 7509091 on 9801499a: 1 refusal arm names the cellSet, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against every cell limited 1.834e+00 (job 7507995 on f08b471e)
 pimpleFoam/fvOptions-porosity	job 7519687 on 142c4c76: gate 5.964e-12 (p internal) (worst of 6 arms)
 pimpleFoam/fvOptions-selectionModeRequired	job 7506416 on 333e4f19: 4 stop arms
-pimpleFoam/fvOptions-semiImplicitRead	job 7509091 on 9801499a: 4 refusal arms name the Function1 entry and the cellZones, cellSet and points selections, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against the source dropped 1.037e+00, 1.095e+00, 1.095e+00, 4.004e-02 (job 7507995 on f08b471e)
+pimpleFoam/fvOptions-semiImplicitRead	job 7527565 on da6ad29b: gate 9.571e-12 (p internal) (worst of 3 arms: the Function1 entry, the cellZones and cellSet selections), 1 refusal arm names the points selection, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against the source dropped 1.037e+00, 1.095e+00, 1.095e+00
 pimpleFoam/fvOptions-semiImplicitSp	job 7478808 on f504e415: gate 2.350e-11 (p internal) (worst of 5 arms)
 pimpleFoam/fvOptions-semiSelection	job 7479368 on 68bb4e42: gate 2.310e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvOptions-sourcesLiteral	job 7479368 on 68bb4e42: gate 1.698e-11 (p internal) (worst of 2 arms), 2 arms, brae stops with OpenFOAM's "Entry 'sources' not found in dictionary"
@@ -469,7 +469,7 @@ pimpleFoam/fvSchemes-listBlock	job 7359983 on 9e5331f3: gate 1.698e-11 (p intern
 pimpleFoam/fvSchemes-nestedBlock	job 7359983 on 9e5331f3: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 3.359e-12 (p internal)
-pimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+pimpleFoam/fvSchemes-select	job 7527565 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 6.799e-03 (job 7507995 on f08b471e)
 pimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.698e-11 (p internal), 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/fvSchemes-unusedLaplacian	job 7507627 on 052c33ca: gate 2.630e-10 (nut internal)
 pimpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
@@ -480,7 +480,7 @@ pimpleFoam/fvSolution-relaxationOrder	job 7474657 on 1b7c065c: gate 2.852e-11 (p
 pimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 6.481e-13 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-rootReference	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-scopedKeyword	job 7313294 on b22060e4: gate 1.390e-10 (p internal) (worst of 3 arms)
-pimpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+pimpleFoam/fvSolution-select	job 7527558 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 1.287e-01 (job 7507995 on f08b471e)
 pimpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.390e-10 (p internal), 1 refusal arm, brae stops and names it
 pimpleFoam/fvSolution-switchToken	job 7507403 on 562dd2c4: 3 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string, a `+`, a double)
 pimpleFoam/fvSolution-switchWords	job 7361784 on 1cc4b4b3: gate 2.979e-11 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
@@ -882,8 +882,8 @@ rhoCentralFoam/fvSchemes-defaultDictionary	job 7477597 on 30827c9e: 2 arms, brae
 rhoCentralFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.027e-15 (p internal) (worst of 2 arms)
 rhoCentralFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.818e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.027e-15 (p internal)
-rhoCentralFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
-rhoCentralFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+rhoCentralFoam/fvSchemes-select	job 7527562 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 1.953e-01 (job 7508109 on 68ade460)
+rhoCentralFoam/fvSolution-select	job 7527563 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 6.232e-04 (job 7508109 on 68ade460)
 rhoCentralFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoCentralFoam/humidityTemperatureCoupledMixed	job 6826694 on 08e80fbc: gate 9.402e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.090e-13 (p internal)
@@ -1222,17 +1222,17 @@ rhoSimpleFoam/fvOptions-semiImplicitSp	job 7480482 on 2e64d298: gate 2.259e-13 (
 rhoSimpleFoam/fvOptions-steadyWindow	job 7515988 on 47d9bf74: gate 2.052e-13 (nut outlet) (worst of 3 arms)
 rhoSimpleFoam/fvOptions-temperatureSelection	job 7509091 on 9801499a: brae stops where OpenFOAM stops on 4 arms (limitTemperature and fixedTemperatureConstraint, no selectionMode and a zone the mesh does not have)
 rhoSimpleFoam/fvOptions-temperatureZones	job 7507627 on 052c33ca: 4 stop arms
-rhoSimpleFoam/fvOptions-timeWindow	job 7513872 on 4259f989: gate 2.756e-13 (U internal), 1 refusal arm names the window, brae stops where OpenFOAM stops on timeStart with no duration; OpenFOAM against the source always on 3.613e-03 (job 7508884 on 210d2551), the covering window against the source dropped 2.030e-03 (job 7513877 on 4259f989)
+rhoSimpleFoam/fvOptions-timeWindow	job 7527566 on da6ad29b: gate 2.756e-13 (U internal) (worst of 2 arms, the window and the covering window), brae stops where OpenFOAM stops on timeStart with no duration; OpenFOAM against the source always on 3.613e-03, the covering window against the source dropped 2.030e-03
 rhoSimpleFoam/fvSchemes-include	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal) (worst of 3 arms)
 rhoSimpleFoam/fvSchemes-nestedBlock	job 7359984 on 9e5331f3: gate 1.554e-13 (k internal) (worst of 2 arms)
 rhoSimpleFoam/fvSchemes-otherFieldLaplacian	job 7512427 on 87fe6846: gate 1.697e-13 (k internal)
 rhoSimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
 rhoSimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
-rhoSimpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/fvSchemes-select	job 7527564 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 1.099e-02 (job 7507995 on f08b471e)
 rhoSimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 rhoSimpleFoam/fvSolution-relaxationFunction1	job 7361071 on 933024f1: gate 2.604e-13 (U internal) (worst of 3 arms)
 rhoSimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 9.267e-14 (k internal) (worst of 2 arms)
-rhoSimpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it
+rhoSimpleFoam/fvSolution-select	job 7527558 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 9.478e-02 (job 7507995 on f08b471e)
 rhoSimpleFoam/fvSolution-switchWords	job 7361784 on 1cc4b4b3: gate 5.852e-13 (k bottom) (worst of 3 arms)
 rhoSimpleFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoSimpleFoam/humidityTemperatureCoupledMixed	job 6808693 on c501a1ee: gate 2.342e-13 (k plate_master) (worst of 2 arms)
@@ -1609,15 +1609,15 @@ simpleFoam/fvOptions-porosity	job 7519687 on 142c4c76: gate 3.269e-11 (k top) (w
 simpleFoam/fvOptions-rotorDiskForms	job 7516671 on 8adb2c46: 7 refusal arms, brae stops and names each form
 simpleFoam/fvOptions-rotorDiskProfiles	job 7515988 on 47d9bf74: gate 6.631e-12 (p internal), brae stops with OpenFOAM's "Profile profileC could not be found in profile list"
 simpleFoam/fvOptions-rotorDiskRequired	job 7515988 on 47d9bf74: 9 arms, brae stops with OpenFOAM's message on each
-simpleFoam/fvOptions-rotorProfiles	job 7509091 on 9801499a: 1 refusal arm names the two profiles, brae stops where OpenFOAM stops on a profile the list does not have; OpenFOAM against both sections on the first 1.549e-01 (job 7509031 on 9801499a)
+simpleFoam/fvOptions-rotorProfiles	job 7527560 on da6ad29b: gate 2.656e-12 (p internal), brae stops where OpenFOAM stops on a profile the list does not have; OpenFOAM against both sections on the first 1.549e-01
 simpleFoam/fvOptions-selectionModeRequired	job 7506416 on 333e4f19: 4 stop arms
-simpleFoam/fvOptions-semiImplicitRead	job 7509091 on 9801499a: 4 refusal arms name the Function1 entry and the cellZones, cellSet and points selections, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against the source dropped 1.040e+00, 1.105e+00, 1.105e+00, 3.607e-02 (job 7507995 on f08b471e)
+simpleFoam/fvOptions-semiImplicitRead	job 7527563 on da6ad29b: gate 2.357e-11 (p internal) (worst of 3 arms: the Function1 entry, the cellZones and cellSet selections), 1 refusal arm names the points selection, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against the source dropped 1.040e+00, 1.105e+00, 1.105e+00
 simpleFoam/fvOptions-semiImplicitSp	job 7478808 on f504e415: gate 2.357e-11 (p internal) (worst of 5 arms)
 simpleFoam/fvOptions-semiSelection	job 7479368 on 68bb4e42: gate 2.990e-13 (p internal) (worst of 2 arms)
 simpleFoam/fvOptions-sourcesLiteral	job 7479368 on 68bb4e42: gate 7.893e-12 (p internal) (worst of 2 arms), 2 arms, brae stops with OpenFOAM's "Entry 'sources' not found in dictionary"
 simpleFoam/fvOptions-steadyWindow	job 7515988 on 47d9bf74: gate 2.357e-11 (p internal) (worst of 3 arms)
 simpleFoam/fvOptions-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
-simpleFoam/fvOptions-timeWindow	job 7513872 on 4259f989: gate 2.260e-11 (p internal), 1 refusal arm names the window, brae stops where OpenFOAM stops on timeStart with no duration; OpenFOAM against the source always on 2.990e+01 (job 7508884 on 210d2551), the covering window against the source dropped 1.032e+00 (job 7513877 on 4259f989)
+simpleFoam/fvOptions-timeWindow	job 7527560 on da6ad29b: gate 2.260e-11 (p internal) (worst of 2 arms, the window and the covering window), brae stops where OpenFOAM stops on timeStart with no duration; OpenFOAM against the source always on 2.990e+01, the covering window against the source dropped 1.032e+00
 simpleFoam/fvOptions-typeZones	job 7507627 on 052c33ca: gate 8.281e-12 (p internal), 7 stop arms
 simpleFoam/fvOptions-volumeMode	job 7479368 on 68bb4e42: 2 arms, brae stops with OpenFOAM's "Entry 'volumeMode' not found in dictionary", brae stops with OpenFOAM's "Lookup:volumeMode enumeration bogus is not in enumeration"
 simpleFoam/fvSchemes-defaultDictionary	job 7477597 on 30827c9e: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
@@ -1629,11 +1629,11 @@ simpleFoam/fvSchemes-listBlock	job 7359985 on 9e5331f3: gate 7.893e-12 (p intern
 simpleFoam/fvSchemes-nestedBlock	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
 simpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.324e-11 (p internal)
-simpleFoam/fvSchemes-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it; under BRAE_SIMPLEFOAM_V2 1 refusal arm, brae stops and names it
+simpleFoam/fvSchemes-select	job 7527565 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); under BRAE_SIMPLEFOAM_V2 2 refusal arms (job 7527566 on da6ad29b); OpenFOAM's sub-dictionary against the top level 2.501e-02 (job 7507995 on f08b471e)
 simpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.544e-11 (p internal) (worst of 5 arms), 3 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/fvSchemes-unusedLaplacian	job 7507627 on 052c33ca: gate 1.544e-11 (p internal); under BRAE_SIMPLEFOAM_V2 gate 1.544e-11 (p internal)
 simpleFoam/fvSchemes-v2Dictionaries	job 7506416 on 333e4f19: gate 1.544e-11 (p internal), 1 refusal arm, 3 stop arms; under BRAE_SIMPLEFOAM_V2 gate 1.544e-11 (p internal), 1 refusal arm, 3 stop arms
-simpleFoam/fvSchemes-v2Entries	job 7509091 on 9801499a: gate 1.544e-11 (p internal), 1 refusal arm (the default path refuses the sub-dictionary's `a 1`); under BRAE_SIMPLEFOAM_V2 2 refusal arms; OpenFOAM against uncorrected 3.168e-01 (job 7507995 on f08b471e)
+simpleFoam/fvSchemes-v2Entries	job 7527560 on da6ad29b: gate 1.544e-11 (p internal) (worst of 2 arms); under BRAE_SIMPLEFOAM_V2 gate 1.544e-11 (p internal) (worst of 2 arms); OpenFOAM against uncorrected 3.168e-01
 simpleFoam/fvSolution-blockTwice	job 7313294 on b22060e4: gate 1.490e-11 (p internal) (worst of 5 arms), brae stops with OpenFOAM's "Attempt to return primitive entry"
 simpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 simpleFoam/fvSolution-caretReference	job 7316101 on bc458bfe: gate 3.298e-12 (p internal) (worst of 3 arms)
@@ -1662,7 +1662,7 @@ simpleFoam/fvSolution-scopedKeywordRefused	job 7316101 on bc458bfe: brae stops w
 simpleFoam/fvSolution-scopedNameRefused	job 7295552 on c21e3d3c: 6 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-scopedPattern	job 7359985 on 9e5331f3: gate 3.298e-12 (p internal)
 simpleFoam/fvSolution-scopedValueRefused	job 7359985 on 9e5331f3: 3 refusal arms, brae stops and names each form
-simpleFoam/fvSolution-select	job 7507403 on 562dd2c4: 1 refusal arm, brae stops and names it; under BRAE_SIMPLEFOAM_V2 1 refusal arm, brae stops and names it
+simpleFoam/fvSolution-select	job 7527566 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); under BRAE_SIMPLEFOAM_V2 2 refusal arms (job 7527562 on da6ad29b); OpenFOAM's sub-dictionary against the top level 1.120e-01 (job 7507995 on f08b471e)
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
