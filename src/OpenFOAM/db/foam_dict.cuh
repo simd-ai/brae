@@ -3541,8 +3541,27 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                     else if (k.found && k.path != taken)
                     {
-                        why = "which OpenFOAM finds as " + k.path + (taken.empty() ? std::string(" where brae finds none")
-                                                                                     : " where brae takes " + taken);
+                        // the block OpenFOAM finds, where brae holds it as one block written once, its `$` names read
+                        // where it is written
+                        const auto sv = scoped.find(k.path);
+                        const auto as = blockAs.find(k.path);
+                        const bool held = k.block && definitions[k.path] == 1 && blockPaths.count(k.path)
+                                          && sv != scoped.end();
+                        if (held && sv->second.find('$') == std::string::npos)
+                        {
+                            inForceValue = sv->second;
+                            hit = &inForceValue;
+                        }
+                        else if (held && plain && as != blockAs.end() && as->second.find('$') == std::string::npos)
+                        {
+                            inForceValue = as->second;
+                            hit = &inForceValue;
+                        }
+                        else
+                        {
+                            why = "which OpenFOAM finds as " + k.path
+                                  + (taken.empty() ? std::string(" where brae finds none") : " where brae takes " + taken);
+                        }
                     }
                     else if (k.found && !k.block)
                     {

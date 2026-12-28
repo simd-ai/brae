@@ -19,7 +19,9 @@
   controlDict-keywordUnplaced  `_f { _s { e 1; } } _f { $_s; e2 $e; }`: the re-opened _f is read as a new dictionary
                             (entryIO.C:364-370), `$_s;` finds nothing there or above and is dropped, and `$e` stops
                             OpenFOAM: "Illegal dictionary entry or environment variable name e". brae stops with that
-                            message, written after meshing
+                            message, written after meshing. otherBlock: `_s { e 1; } _f { _s { e 2; } } _f { $_s; e2
+                            $e; } deltaT $_f/e2;`, where OpenFOAM adds the top-level _s to the re-opened _f and runs
+                            deltaT 1 (foamDictionary -expand) and brae took _f/_s, deltaT 2: refused by name
 
 The controls: BRAE_CONTROL_DICT_PLAIN_FLAT=1 reads the plain dictionaries' `$name` values through the flat map (the four
 scopedValue and scopedSplice rows go red); BRAE_CONTROL_DICT_KEYWORD_UNPLACED=1 splices the block brae's map holds and
@@ -98,7 +100,10 @@ def b_keyword_unplaced(fx, base):
     return [rows_dictfix.stop_arm('reopened', 'U', r'Illegal dictionary entry or environment variable name e\b',
                                   'the re-opened _f holds no _s, and no e (primitiveEntry.C:160-166)',
                                   late={'controlDict': rows_dictfix.one(c, 'deltaT 1;\n', 'deltaT 1;\n_f { _s { e 1; } }\n'
-                                                                        '_f { $_s; e2 $e; }\n')})]
+                                                                        '_f { $_s; e2 $e; }\n')}),
+            rows_dictdup.late_refusal_arm('otherBlock', {'controlDict': rows_dictfix.one(
+                c, 'deltaT 1;\n', '_s { e 1; }\n_f { _s { e 2; } }\n_f { $_s; e2 $e; }\ndeltaT $_f/e2;\n')},
+                r'`\$e` names e, which a `\$name;` keyword before it may add to a dictionary open there')]
 
 
 TYPES = {
