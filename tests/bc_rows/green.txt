@@ -1206,6 +1206,7 @@ rhoSimpleFoam/freestreamPressure-restart	job 6844279 on f62ebfdc: gate 2.494e-13
 rhoSimpleFoam/freestreamPressure-useImplicit	job 6893220 on ba50bd17: gate 4.418e-13 (nut outlet)
 rhoSimpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 2.191e-12 (k internal)
 rhoSimpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 4.134e-13 (alphat outlet), restart 4.000e-13
+rhoSimpleFoam/fvOptions-rotorDiskRho	job 7516671 on 8adb2c46: 1 refusal arm, brae stops and names it
 rhoSimpleFoam/fvOptions-semiImplicitSp	job 7480482 on 2e64d298: gate 2.259e-13 (U internal) (worst of 5 arms)
 rhoSimpleFoam/fvOptions-steadyWindow	job 7515988 on 47d9bf74: gate 2.052e-13 (nut outlet) (worst of 3 arms)
 rhoSimpleFoam/fvOptions-temperatureZones	job 7507627 on 052c33ca: 4 stop arms
@@ -1585,8 +1586,10 @@ simpleFoam/fvOptions-cellSetFile	job 7506416 on 333e4f19: gate 7.893e-12 (p inte
 simpleFoam/fvOptions-cellZonesMatch	job 7506416 on 333e4f19: gate 2.990e-13 (p internal) (worst of 3 arms), 3 stop arms
 simpleFoam/fvOptions-coeffsOnly	job 7507627 on 052c33ca: 1 stop arm
 simpleFoam/fvOptions-diskDirZero	job 7479368 on 68bb4e42: 2 arms, brae stops with OpenFOAM's "Actuator disk surface-normal vector is zero"
+simpleFoam/fvOptions-diskWindow	job 7516671 on 8adb2c46: gate 1.820e-11 (p internal) (worst of 2 arms); under BRAE_SIMPLEFOAM_V2 gate 1.820e-11 (p internal) (worst of 2 arms)
 simpleFoam/fvOptions-function1Dicts	job 7474657 on 1b7c065c: gate 2.358e-11 (p internal) (worst of 4 arms)
 simpleFoam/fvOptions-injectionRateSuSpDict	job 7479368 on 68bb4e42: gate 2.358e-11 (p internal) (worst of 2 arms)
+simpleFoam/fvOptions-rotorDiskForms	job 7516671 on 8adb2c46: 7 refusal arms, brae stops and names each form
 simpleFoam/fvOptions-rotorDiskProfiles	job 7515988 on 47d9bf74: gate 6.631e-12 (p internal), brae stops with OpenFOAM's "Profile profileC could not be found in profile list"
 simpleFoam/fvOptions-rotorDiskRequired	job 7515988 on 47d9bf74: 9 arms, brae stops with OpenFOAM's message on each
 simpleFoam/fvOptions-selectionModeRequired	job 7506416 on 333e4f19: 4 stop arms
