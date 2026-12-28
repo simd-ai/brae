@@ -281,7 +281,9 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 // a quoted name reaches here as written, its `$` names unexpanded, and the table expands them where it
                 // opens the file (Table.C:59-64, TableFile.C:45-49, fileName::expand): $FOAM_CASE the case's absolute
                 // path, another name the environment's
-                if (file.find('$') != std::string::npos)
+                // CONTROL BRAE_CONTROL_FAN_FILE_UNEXPANDED=1: the name opened as written, as before
+                if (file.find('$') != std::string::npos
+                    && !dictControl("BRAE_CONTROL_FAN_FILE_UNEXPANDED", "fanPressure opens its file name as written"))
                 {
                     Function1Context fc;
                     fc.who = "fanPressure on patch " + fp.name + ": ";
