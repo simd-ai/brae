@@ -3121,6 +3121,25 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     {
                         why = "which the file writes again after it";
                     }
+                    // ...and in the dictionaries open there as read so far: a block written again is read as a new
+                    // dictionary until it closes (entryIO.C:364-370), and holds none of the earlier one's entries
+                    // CONTROL BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD=1: a block written again holds the earlier one's
+                    // entries for a `$name` value, as before
+                    if (why.empty() && !entryDirectives && !dictControlInForceRefused()
+                        && !dictControl("BRAE_CONTROL_DICT_CONTROL_REOPENED_UNREAD", "a controlDict block written again "
+                                        "holds the earlier one's entries for a `$name` value"))
+                    {
+                        const dictEntries::InForce open = dictEntries::inForce(text, i, name, rooted);
+                        if (!open.found)
+                        {
+                            why = "which no dictionary open there holds, a block written again being read as a new "
+                                  "dictionary (entryIO.C:364-370)";
+                        }
+                        else if (open.path != read)
+                        {
+                            why = "which OpenFOAM finds as " + open.path + " where brae takes " + read;
+                        }
+                    }
                     // ...where that entry holds words and no other reference copies the entry this one stands in, its
                     // words substituted
                     const dictEntries::InForce f = why.empty() || read.empty() || entryDirectives
