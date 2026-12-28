@@ -114,12 +114,14 @@ class Coordinator:
             self.tests[t['name']] = Test(t)
         self.order = list(self.tests)
         self.machines = []
-        for spec in a.worker:
+        for spec in a.worker or []:
             name, rest = spec.split('=', 1)
             d, kind = rest.rsplit(':', 1)
             os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
             self.machines.append(Machine(name, d, kind))
-        self.kinds = sorted({m.kind for m in self.machines})
+        # --pool ROOT:KIND: every directory under ROOT is a machine of that kind, whenever it appears
+        self.pools = [tuple(p.rsplit(':', 1)) for p in a.pool or []]
+        self.kinds = sorted({m.kind for m in self.machines} | {k for _, k in self.pools})
         self.batches = {}
         self.next_batch = 0
         self.events = []
@@ -386,18 +388,29 @@ class Coordinator:
                 bad.append(t)
         return bad
 
+    def join(self):
+        known = {m.dir for m in self.machines}
+        for root, kind in self.pools:
+            for n in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+                d = os.path.join(root, n)
+                if os.path.isdir(d) and d not in known and NAME.fullmatch(n):
+                    os.makedirs(os.path.join(d, 'queue'), exist_ok=True)
+                    self.machines.append(Machine(n, d, kind))
+                    self.log('joined', machine=n, kind=kind)
+
     def run(self):
         deadline = self.t0 + self.a.deadline if self.a.deadline else None
         while True:
+            self.join()
             for m in self.machines:
                 self.poll_machine(m)
             for t in self.unplaceable():
-                if all(m.ident or m.lost for m in self.machines):
+                if not self.pools and all(m.ident or m.lost for m in self.machines):
                     self.final(t, 'failed', None, why='no machine may run it')
             self.fill()
             if all(t.state == 'done' for t in self.tests.values()):
                 break
-            if not any(not m.lost for m in self.machines):
+            if self.machines and not self.pools and not any(not m.lost for m in self.machines):
                 for t in self.tests.values():
                     if t.state != 'done':
                         self.final(t, 'failed', None, why='every machine stopped')
@@ -498,7 +511,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--tests', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--worker', action='append', required=True, help='NAME=DIR:KIND')
+    ap.add_argument('--worker', action='append', help='NAME=DIR:KIND')
+    ap.add_argument('--pool', action='append', help='ROOT:KIND: each directory that appears under ROOT is a machine')
     ap.add_argument('--times', action='append', help='KIND=FILE')
     ap.add_argument('--placement')
     ap.add_argument('--inventory')
