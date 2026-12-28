@@ -109,3 +109,10 @@ TYPES = {
     'MRFZone-start': ('ras', b_start, 'simpleFoam', False),
     'MRFProperties': ('ras', b_properties, 'simpleFoam', False),
 }
+
+# each row's gate again under the opt-in driver, which has its own MRF set-up and start order (rows.py UNDER_VARS)
+UNDER = {
+    'simpleFoam/MRFZone': ('BRAE_SIMPLEFOAM_V2', 'simpleFoamV2.cu builds its own zones and frame velocity'),
+    'simpleFoam/MRFZone-start': ('BRAE_SIMPLEFOAM_V2', 'its frame velocity at each UEqn, after validate()'),
+    'simpleFoam/MRFProperties': ('BRAE_SIMPLEFOAM_V2', 'its own MRFProperties read and zone refusal'),
+}

@@ -69,8 +69,7 @@ struct KOmegaSSTCoeffs
     // whether the dict named it, which is what :137-138's getOrDefault asks.
     scalar Cmu = 0.09;
     bool   CmuInDict = false;
-    // kOmegaSST-IDDES's C_DES blend as this IDDES has always read it: keys CDES1 and CDES2, 0.78 and 0.61. NOT OpenFOAM's
-    // (kOmegaSSTIDDES inherits kOmegaSSTDES's CDESkom and CDESkeps below); IDDES keeps it until its own witness.
+    // keys OpenFOAM never reads, for the controls only (BRAE_CONTROL_SST_DES_OLD_COEFFS, BRAE_CONTROL_SST_IDDES_OLD_COEFFS)
     scalar CDES1 = 0.78, CDES2 = 0.61;
     // kOmegaSSTDES and kOmegaSSTDDES (kOmegaSSTDES.C, kOmegaSSTDDES.C, v2412), from LES.optionalSubDict(type() + "Coeffs"):
     // CDES = F1 CDESkom + (1 - F1) CDESkeps (kOmegaSSTDES.C:211-225, .H:104-107); the DDES delay function's Cd1 and Cd2
@@ -81,10 +80,19 @@ struct KOmegaSSTCoeffs
     scalar Cd1 = 20.0, Cd2 = 3.0;
     scalar desKappa = 0.41;
     bool   desShielded = true;
-    // kOmegaSST-IDDES (Gritskevich/Garbaruk/Schuetze/Menter 2012) blending constants. Exponents fixed per the reference
-    // (f_dt cube, f_l ^10, f_t cube); only the multipliers are carried here (shared values with SA-IDDES).
+    // kOmegaSSTIDDES's Cdt1 20, Cdt2 3, Cl 5, Ct 1.87, fe on (kOmegaSSTIDDES.C:160-204); IDDESDelta's Cw 0.15 (IDDESDelta.C:142-149)
     scalar Cdt1 = 20.0, Cl = 5.0, Ct = 1.87, Cw = 0.15;
+    scalar Cdt2 = 3.0;
+    bool   iddesFe = true;
 };
+
+// CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: kOmegaSSTIDDES's old reads and length scale (the reader and the closure),
+// and kOmegaSSTBase's GbyNu limit with them
+inline bool sstIddesOldCoeffs()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_SST_IDDES_OLD_COEFFS") != nullptr;
+    return on;
+}
 
 // Read RAS.kOmegaSSTCoeffs into c (absent keys keep OF defaults). `ras` may be null (-> all defaults).
 // The dict is RASModel.C:72's optionalSubDict: with no kOmegaSSTCoeffs sub-dictionary OpenFOAM reads the

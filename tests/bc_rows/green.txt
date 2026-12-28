@@ -1,6 +1,7 @@
 # Rows whose gate passed on Arrhenius (GH200, the default path, serial OpenFOAM v2412 as the oracle): the row, then
 # the job that proved it. tests/cmake/bc_rows.cmake registers exactly these (rows.py --list-registered). red.txt says why the
 # others are not registered; a row in neither has not run yet.
+# A row also registered under an opt-in driver (rows.py UNDER) carries that run's figure after `under`.
 interFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 2.922e-10 (U internal) (worst of 2 arms), restart 4.871e-10
 interFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 3.915e-10 (U outlet), restart 3.076e-10
 interFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 3.697e-10 (U outlet), restart 2.886e-10
@@ -570,6 +571,9 @@ pimpleFoam/timeVaryingUniformFixedValue	job 6783729 on c42c7be6: gate 8.242e-12 
 pimpleFoam/totalPressure	job 6737824 on b3bbe180: gate 4.125e-12 (p internal)
 pimpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 3.626e-12 (p internal)
 pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p internal)
+pimpleFoam/turbulenceProperties-SpalartAllmarasIDDESDelta	job 7489950 on fcb89360: 2 arms stop where OpenFOAM stops, with its message "The delta function must be set to a IDDESDelta -based model"
+pimpleFoam/turbulenceProperties-kOmegaSSTDESGbyNu	job 7486917 on 4b844730: gate 4.159e-12 (p internal) (worst of 2 arms)
+pimpleFoam/turbulenceProperties-kOmegaSSTIDDESCoeffs	job 7486917 on 4b844730: gate 2.837e-12 (p internal) (worst of 5 arms), 1 arm stops where OpenFOAM stops, with its message "The delta function must be set to a IDDESDelta -based model"
 pimpleFoam/turbulentDFSEMInlet	job 6824070 on 56ad3eaa: gate 1.029e-10 (p internal), restart 1.073e-10
 pimpleFoam/turbulentDigitalFilterInlet	job 6824070 on 56ad3eaa: gate 1.688e-11 (p internal) (worst of 3 arms), restart 3.647e-12
 pimpleFoam/turbulentInlet	job 6824070 on 56ad3eaa: gate 1.362e-11 (p internal), restart 3.855e-11
@@ -1209,9 +1213,9 @@ rhoSimpleFoam/wallHeatTransfer	job 6783729 on c42c7be6: gate 2.925e-12 (p intern
 rhoSimpleFoam/wallHeatTransfer-useImplicit	job 6893220 on ba50bd17: gate 2.296e-13 (U internal)
 rhoSimpleFoam/wedge	job 6737824 on b3bbe180: gate 2.930e-12 (p internal)
 rhoSimpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
-simpleFoam/MRFProperties	job 7476294 on 31ba0688: gate 1.095e-11 (p internal) (worst of 2 arms); 1 refusal arm names the missing origin, brae stops where OpenFOAM stops on the missing cellZone
-simpleFoam/MRFZone	job 7481317 on 7b6f9292: gate 6.525e-11 (p internal) (worst of 5 arms); 3 refusal arms name the unheld frame velocity and the cyclic in the zone
-simpleFoam/MRFZone-start	job 7476294 on 31ba0688: gate 9.480e-11 (p internal) (worst of 4 arms)
+simpleFoam/MRFProperties	job 7486426 on 6c4bc234: gate 1.095e-11 (p internal) (worst of 2 arms); 1 refusal arm names the missing origin, brae stops where OpenFOAM stops on the missing cellZone; under BRAE_SIMPLEFOAM_V2 gate 1.095e-11 (p internal) (worst of 2 arms), 2 refusal arms
+simpleFoam/MRFZone	job 7486426 on 6c4bc234: gate 6.525e-11 (p internal) (worst of 5 arms); 3 refusal arms name the unheld frame velocity and the cyclic in the zone; under BRAE_SIMPLEFOAM_V2 gate 6.521e-11 (p internal) (worst of 5 arms), 3 refusal arms
+simpleFoam/MRFZone-start	job 7486426 on 6c4bc234: gate 9.480e-11 (p internal) (worst of 4 arms); under BRAE_SIMPLEFOAM_V2 gate 9.422e-11 (p internal) (worst of 4 arms)
 simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p internal)
 simpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 3.781e-11 (p internal)
 simpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 9.003e-11 (p internal), restart 9.171e-11

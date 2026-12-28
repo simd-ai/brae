@@ -653,3 +653,7 @@ FvPatch ap nf  # same
 FvPatch ap magSf  # same
 FvPatch ap deltaCoeffs  # same
 FvPatch ap ppMin  # same
+
+# buildDeviceWallData leaves the wall velocity a snapshot (refreshUw false); a caller whose walls take a later value asks
+# for the re-gather itself (simpleFoamV2.cu, an MRF zone on a wall)
+DeviceWallData w refreshUw  # buildDeviceWallData's own local: its callers set it

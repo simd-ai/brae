@@ -558,7 +558,7 @@ inline const std::vector<std::string>& lesModelNames()
 
 inline const std::vector<std::string>& lesDeltaNames()
 {
-    static const std::vector<std::string> n = {"cubeRootVol", "maxDeltaxyz"};
+    static const std::vector<std::string> n = {"cubeRootVol", "maxDeltaxyz", "IDDESDelta"};
     return n;
 }
 
@@ -760,7 +760,7 @@ inline void readTurbulenceModel(
                     std::printf("  LES delta vanDriest around %s: kappa=%.4g Aplus=%.4g Cdelta=%.4g calcInterval=%d\n",
                                 geo.c_str(), ctl.vdKappa, ctl.vdAplus, ctl.vdCdelta, ctl.vdCalcInterval);
                 }
-                else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // IDDES computes its own (maxDeltaxyz-based) length scale internally
+                else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // the IDDES models take IDDESDelta alone (below)
                     // Refused, not substituted: the filter width IS the model on an LES, and this used to
                     // print a warning and run cubeRootVol under the case's own `delta` (item 16e).
                     throw std::runtime_error("brae: LES delta '" + delta + "' is not ported (cubeRootVol, "
@@ -866,6 +866,9 @@ inline void readTurbulenceModel(
                     }
                     if (saIddes)
                     {
+                        if (delta != "IDDESDelta")   // SpalartAllmarasIDDES.C:43-47, from its constructor (:211)
+                            throw std::runtime_error("brae: SpalartAllmarasIDDES with `delta " + delta + "`: The delta function must "
+                                                     "be set to a IDDESDelta -based model, as OpenFOAM stops (SpalartAllmarasIDDES.C:43-47)");
                         // SpalartAllmarasIDDES's own five (SpalartAllmarasIDDES.C:165-209; defaults 8, 3, 3.55,
                         // 1.63, true -- SpalartAllmarasCoeffs carries them).
                         // BRAE_CONTROL_SA_IDDES_SST_DEFAULTS=1 starts from 20 / 5 / 1.87, kOmegaSSTIDDES's, which
@@ -919,22 +922,17 @@ inline void readTurbulenceModel(
                         throw std::runtime_error("brae: " + model + " with `useSigma true` is not ported (the sigma invariant "
                                                  "in S2 and GbyNu0, kOmegaSSTDDES.C:57-86); refusing rather than running "
                                                  "without it");
+                    if (std::getenv("BRAE_CONTROL_DES_GBYNU_LIMITED") != nullptr)
+                        std::printf("CONTROL BRAE_CONTROL_DES_GBYNU_LIMITED INJECTED: %s takes kOmegaSSTBase's GbyNu "
+                                    "limit; deliberately wrong\n", model.c_str());
+                    KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
+                    const KOmegaSSTCoeffs def;
                     if (!sstIddes)
                     {
-                        // kOmegaSSTDES and kOmegaSSTDDES as OpenFOAM v2412 reads them, from LES.optionalSubDict(type() + "Coeffs")
-                        // (LESModel.C:72): CDESkom 0.82 and CDESkeps 0.60 (kOmegaSSTDES.C:211-225), the model's kappa 0.41
-                        // (:202-206), DDES's Cd1 20 and Cd2 3 (kOmegaSSTDDES.C:163-187); plain DES has no delay function. This
-                        // reader took CDES1 and CDES2 at 0.78 and 0.61, keys OpenFOAM never reads, and handed the model's kappa
-                        // (and an E it never reads) to the omega wall function, which in OpenFOAM takes the wall patch's own
-                        // (omegaWallFunctionFvPatchScalarField.C:191-193): that is the patch default here, a patch's own
-                        // non-default value being announced and not honoured. See tests/pimple_des_step_vs_openfoam.sh.
-                        // CONTROL BRAE_CONTROL_SST_DES_OLD_COEFFS=1: CDES1/CDES2 at 0.78/0.61 and the dictionary's kappa and E
-                        // on the walls, as before. CONTROL BRAE_CONTROL_DES_AS_DDES=1: plain DES with DDES's delay function.
+                        // kOmegaSSTDES/DDES: CDESkom, CDESkeps (kOmegaSSTDES.C:211-228), Cd1, Cd2 (kOmegaSSTDDES.C:163-187); walls keep the patch's kappa, E
+                        // CONTROL BRAE_CONTROL_SST_DES_OLD_COEFFS=1: CDES1/CDES2, the dictionary's kappa and E on the walls. BRAE_CONTROL_DES_AS_DDES=1: DES with fd
                         static const bool oldCoeffs = std::getenv("BRAE_CONTROL_SST_DES_OLD_COEFFS") != nullptr;
                         static const bool desAsDdes = std::getenv("BRAE_CONTROL_DES_AS_DDES") != nullptr;
-                        KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
-                        const KOmegaSSTCoeffs def;
-                        // c.desKappa: readKOmegaSSTCoeffs above read the model dictionary's kappa into it
                         c.Cd1 = sdc->scalarOr("Cd1", def.Cd1);
                         c.Cd2 = sdc->scalarOr("Cd2", def.Cd2);
                         c.desShielded = (model == "kOmegaSSTDDES") || desAsDdes;
@@ -953,20 +951,46 @@ inline void readTurbulenceModel(
                             c.E = def.E;
                         }
                     }
-                    if (sstIddes && dc)   // IDDES blending-constant overrides (defaults = Gritskevich et al. 2012)
+                    else
                     {
-                        ctl.ksstCoeffs.Cdt1 = dc->scalarOr("Cdt1", ctl.ksstCoeffs.Cdt1);
-                        ctl.ksstCoeffs.Cl   = dc->scalarOr("Cl",   ctl.ksstCoeffs.Cl);
-                        ctl.ksstCoeffs.Ct   = dc->scalarOr("Ct",   ctl.ksstCoeffs.Ct);
-                    }
-                    if (sstIddes)
-                    {
+                        // kOmegaSSTIDDES: CDESkom, CDESkeps, kappa (kOmegaSSTDES.C:202-228), Cdt1, Cdt2, Cl, Ct, fe (kOmegaSSTIDDES.C:160-204)
+                        // CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: CDES1/CDES2, Cdt1/Cl/Ct from <model>Coeffs alone, the old length scale
+                        // and kOmegaSSTBase's GbyNu limit
+                        if (delta != "IDDESDelta")   // kOmegaSSTIDDES.C:43-47
+                            throw std::runtime_error("brae: kOmegaSSTIDDES with `delta " + delta + "`: The delta function must be "
+                                                     "set to a IDDESDelta -based model, as OpenFOAM stops (kOmegaSSTIDDES.C:43-47)");
+                        if (sstIddesOldCoeffs())
+                        {
+                            std::printf("CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS INJECTED: kOmegaSSTIDDES reads CDES1/CDES2 "
+                                        "and runs the length scale before the omega solve and the limited GbyNu; "
+                                        "deliberately wrong\n");
+                            c.CDESkom = c.CDES1;
+                            c.CDESkeps = c.CDES2;
+                            if (dc)
+                            {
+                                c.Cdt1 = dc->scalarOr("Cdt1", c.Cdt1);
+                                c.Cl   = dc->scalarOr("Cl",   c.Cl);
+                                c.Ct   = dc->scalarOr("Ct",   c.Ct);
+                            }
+                        }
+                        else
+                        {
+                            c.CDESkom = sdc->scalarOr("CDESkom", def.CDESkom);
+                            c.CDESkeps = sdc->scalarOr("CDESkeps", def.CDESkeps);
+                            c.Cdt1 = sdc->scalarOr("Cdt1", def.Cdt1);
+                            c.Cdt2 = sdc->scalarOr("Cdt2", def.Cdt2);
+                            c.Cl = sdc->scalarOr("Cl", def.Cl);
+                            c.Ct = sdc->scalarOr("Ct", def.Ct);
+                            c.iddesFe = sdc->switchOr("fe", def.iddesFe);
+                        }
                         // Cw and hmax are IDDESDelta's (readIddesDelta)
-                        ctl.ksstCoeffs.Cw = readIddesDelta(*les, dc, ctl.ksstCoeffs.Cw, ctl);
+                        c.Cw = readIddesDelta(*les, dc, c.Cw, ctl);
                     }
                     if (sstIddes)
-                        std::printf("  %s (kOmegaSST-IDDES, delta=IDDESDelta [maxDeltaxyz+hwn]): CDES1=%.4g CDES2=%.4g Cdt1=%.4g Cl=%.4g Ct=%.4g Cw=%.4g betaStar=%.4g\n",
-                                    model.c_str(), ctl.ksstCoeffs.CDES1, ctl.ksstCoeffs.CDES2, ctl.ksstCoeffs.Cdt1, ctl.ksstCoeffs.Cl, ctl.ksstCoeffs.Ct, ctl.ksstCoeffs.Cw, ctl.ksstCoeffs.betaStar);
+                        std::printf("  %s (kOmegaSST-IDDES, delta=IDDESDelta [hmax %s, hwn]): CDESkom=%.4g CDESkeps=%.4g kappa=%.4g "
+                                    "Cdt1=%.4g Cdt2=%.4g Cl=%.4g Ct=%.4g fe=%s Cw=%.4g betaStar=%.4g\n",
+                                    model.c_str(), ctl.iddesHmaxCubeRoot ? "maxDeltaxyzCubeRoot" : "maxDeltaxyz", c.CDESkom,
+                                    c.CDESkeps, c.desKappa, c.Cdt1, c.Cdt2, c.Cl, c.Ct, c.iddesFe ? "on" : "off", c.Cw, c.betaStar);
                     else
                         std::printf("  %s (kOmegaSST-%s, delta=%s): CDESkom=%.4g CDESkeps=%.4g kappa=%.4g%s betaStar=%.4g a1=%.4g\n",
                                     model.c_str(), ctl.ksstCoeffs.desShielded ? "DDES" : "DES",
