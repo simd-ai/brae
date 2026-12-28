@@ -1078,6 +1078,8 @@ int main(int argc, char** argv)
         // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
         if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
             fvo.unsupported.push_back(why);
+        if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
         if (fvo.radiation.size() > 1)
         {
             throw std::runtime_error("brae: fvOptions names " + std::to_string(fvo.radiation.size()) + " radiation "

@@ -67,6 +67,7 @@ struct FvOptionsData
     scalar              porAlphaT[9] = {0,0,0,0,0,0,0,0,0};
     scalar              porBetaT[9]  = {0,0,0,0,0,0,0,0,0};
     scalar              porRhoRef = 1.0;
+    std::string         porName;                    // its source's name
     // meanVelocityForce: a uniform body force adjusted each iter to drive the mean velocity to Ubar (channel flow).
     bool                mvfActive = false;
     vector              mvfUbar{0,0,0};
@@ -418,6 +419,17 @@ inline std::string rotorDiskNotApplied(const FvOptionsData& fo, const std::strin
     if (!fo.rotor.active) return "";
     return "source '" + fo.rotorName + "' (rotorDisk): " + driver + " does not apply a rotorDisk (only the simpleFoam and "
            "pimpleFoam drivers hand one to their solver); OpenFOAM adds its force to the momentum equation";
+}
+
+// a DarcyForchheimer porosity on a driver whose momentum equation is in force units: OpenFOAM builds
+// Cd = mu*D + (rho*|U|)*F from the per-cell laminar mu and density (DarcyForchheimer.C:195-209,
+// DarcyForchheimerTemplates.C:52-53), and the device kernel takes the kinematic nu and rho 1. The refusal, or ""
+inline std::string darcyForchheimerNotApplied(const FvOptionsData& fo, const std::string& driver)
+{
+    if (!fo.porActive || fo.porFixed) return "";
+    return "source '" + fo.porName + "' (explicitPorositySource, DarcyForchheimer): OpenFOAM builds Cd = mu*D + rho*|U|*F "
+           "from the per-cell laminar viscosity and density (DarcyForchheimerTemplates.C:52-53); " + driver + "'s device "
+           "kernel takes the kinematic viscosity and density 1. BRAE_RHOSIMPLEFOAM_MIRROR=1 applies it as OpenFOAM does";
 }
 
 inline FvOptionsData readFvOptions(
@@ -1184,6 +1196,7 @@ inline FvOptionsData readFvOptions(
                 if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
                 fo.porActive = true;
                 fo.porFixed  = true;
+                fo.porName   = s.first;
                 ++fo.count;
                 continue;
             }
@@ -1202,6 +1215,7 @@ inline FvOptionsData readFvOptions(
             fo.porCells = it->second;
             if (fo.porActive) fo.unsupported.push_back("source '" + s.first + "': a 2nd explicitPorositySource -- brae keeps only one");
             fo.porActive = true;
+            fo.porName   = s.first;
             ++fo.count;
             continue;
         }

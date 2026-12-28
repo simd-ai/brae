@@ -961,6 +961,14 @@ inline int checkCommand(int argc, char** argv)
                 const std::string why = rotorDiskNotApplied(fo, "rhoSimpleFoam");
                 if (!why.empty()) refused.push_back(why);
             }
+            // and of a DarcyForchheimer porosity, which only the host mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1) applies
+            const char* mirrorEnv = std::getenv("BRAE_RHOSIMPLEFOAM_MIRROR");
+            const std::string mirror = mirrorEnv ? mirrorEnv : "";
+            if (app == "rhoSimpleFoam" && mirror != "1" && mirror != "cpu")
+            {
+                const std::string why = darcyForchheimerNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
             if (!refused.empty())
             {
                 std::string all;
