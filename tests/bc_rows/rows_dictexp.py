@@ -9,6 +9,10 @@
   transportProperties-evalClimb  `nuS 1e-05; nu #eval{ $.nuS * 1 };`, the body expanded in the #eval's dictionary, its
                             own entry there only (evalEntry.C:105, stringOps.C:377-420, dictionarySearch.C:84-122): nu
                             1e-05. Wrong: nu 2e-05
+  transportProperties-climbSplice  `_bC { $_sC; c { n ${..nuC:-1e-05}; } }` and `_bE { nuE 3e-05; $_sE; x #eval{
+                            $.nuE * 1 }; }`: the `$_sC;` and `$_sE;` keywords add or replace the entry the name finds
+                            (entryIO.C:215-274), which brae's record of writes does not see: refused by name. Wrong:
+                            brae read n 1e-05 and x 3e-05, where OpenFOAM reads 2e-05 for both
   U-evalClimb               the inlet `value uniform ( #eval{ $...Um * 1 } 0 0 );`, Um u at the top, two dictionaries
                             up from the inlet's: the inlet at u. Wrong: the inlet at 2u
   transportProperties-evalNested  `nu #eval{ 1e-05 * #eval{ 1 } };`: the expression scanner has no `#`, OpenFOAM stops,
@@ -24,13 +28,16 @@
 An arm's `env` is set for both codes' runs (row_gate.py). The controls: BRAE_CONTROL_DICT_ALTERNATIVE_CLIMB_REFUSED=1
 refuses `${..name:-word}` as a path (alternativeClimb); BRAE_CONTROL_DICT_ALTERNATIVE_WORDS_REFUSED=1 refuses a word
 holding white space (alternativeWords); BRAE_CONTROL_DICT_EVAL_CLIMB_UNREAD=1 leaves an #eval body's `$.name` as
-written (evalClimb); BRAE_CONTROL_DICT_EVAL_NESTED=1 evaluates the inner #eval (evalNested);
+written (evalClimb); BRAE_CONTROL_DICT_CLIMB_SPLICE_UNSEEN=1 does not look for a `$name;` keyword in the dictionary
+a climbed name is read in (climbSplice); BRAE_CONTROL_DICT_EVAL_NESTED=1 evaluates the inner #eval (evalNested);
 BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1 expands a file name's tags before its `$` names, and a fan curve's `<constant>`
 alone wherever it stands (fileNameTag).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
+import rows
 import rows_dicteval
+import rows_dictscope
 import rows_dictsign
 import rows_fancurve
 import rows_point
@@ -51,6 +58,21 @@ def b_transport_alternative_words(fx, base):
 def b_transport_eval_climb(fx, base):
     """`nu #eval{ $.nuS * 1 }`, nuS 1e-05: nu 1e-05. Wrong: nu 2e-05"""
     return rows_dicteval.nu_arms([('own', 'nuS 1e-05;\nnu #eval{ $.nuS * 1 };\n')])
+
+
+def b_transport_climb_splice(fx, base):
+    """a climbed name in a dictionary a `$name;` keyword changes before it: refused by name"""
+    out = []
+    for name, text, refused in (
+            ('alternative', '_sC { nuC 2e-05; }\n_bC { $_sC; c { n ${..nuC:-1e-05}; } }\nnu 1e-05;\n',
+             r"`\$\{\.\.nuC:-1e-05\}` climbs to a dictionary holding a `\$name;` keyword before it"),
+            ('eval', '_sE { nuE 2e-05; }\n_bE { nuE 3e-05; $_sE; x #eval{ $.nuE * 1 }; }\nnu 1e-05;\n',
+             r"`\$\.nuE` in an #eval's expression names an entry of a dictionary holding a `\$name;` keyword")):
+        a = rows.arm(name, 'U', None, [], [])
+        a['constant'] = {'transportProperties': rows_dictscope.transport(text)}
+        a['refused'] = refused
+        out.append(a)
+    return out
 
 
 def b_u_eval_climb(fx, base):
@@ -89,6 +111,7 @@ TYPES = {
     'transportProperties-alternativeClimb': ('any', b_transport_alternative_climb, 'simpleFoam pimpleFoam', False),
     'transportProperties-alternativeWords': ('any', b_transport_alternative_words, 'simpleFoam pimpleFoam', False),
     'transportProperties-evalClimb': ('any', b_transport_eval_climb, 'simpleFoam pimpleFoam', False),
+    'transportProperties-climbSplice': ('any', b_transport_climb_splice, 'simpleFoam pimpleFoam', False),
     'U-evalClimb': ('any', b_u_eval_climb, 'simpleFoam', False),
     'transportProperties-evalNested': ('any', b_transport_eval_nested, 'simpleFoam pimpleFoam', False),
     'fanPressure-fileNameTag': ('any', b_fan_file_tag, 'simpleFoam pimpleFoam', False),
