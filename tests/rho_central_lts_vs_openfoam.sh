@@ -86,6 +86,8 @@ export PYTHONDONTWRITEBYTECODE=1
 BOUND=${BRAE_RCF_SOD_BOUND:-8e-14}
 fails=0
 passes=0
+# biconic's 10000 steps need about 940 s on a GB10 in a full suite (9617 ran in 900 s): 1.5 x that, rounded up
+RUN_LIMIT=1500
 . "$ROOT/tests/rho_central_gate_lib.sh"
 J=${BRAE_GATE_JOBS:-10}
 throttle() { while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do sleep 1; done; }

@@ -2,7 +2,7 @@
 # (the wedge, forwardstep, restart, riemann and viscous gates). Sourced, not run.
 #
 # The caller sets: W (work directory), BIN, STEPS, FIELDS, OFBASHRC and BOUND (the field floor). It gets ok/fail
-# counting into passes/fails.
+# counting into passes/fails. It may set RUN_LIMIT, each brae run's time limit in s (900).
 #
 # THE ENVELOPE (approved 2026-11-17, milestone C; declared here, never widened by a gate in passing): a field of brae's
 # at a write time is within ten times OpenFOAM's own spread for that field at that time, never below BOUND. OpenFOAM's
@@ -93,7 +93,7 @@ braerun()   # braerun <dir> [env ...]
 {
     local d=$1
     shift
-    (cd "$d" && env "$@" timeout 900 "$BIN" -case . > log 2> err < /dev/null; echo $? > rc)
+    (cd "$d" && env "$@" timeout "${RUN_LIMIT:-900}" "$BIN" -case . > log 2> err < /dev/null; echo $? > rc)
     [ "$(cat "$d/rc")" = 0 ] || { fail "$(basename "$d") exited $(cat "$d/rc"): $(head -c 300 "$d/err")"; return 1; }
 }
 # the write times of a case: its time directories less 0 and the controlDict's startTime (a restart's)
@@ -241,7 +241,7 @@ ctlrun()
 {
     local d=$1
     shift
-    (cd "$d" && env "$@" timeout 900 "$BIN" -case . > log 2> err < /dev/null; echo $? > rc)
+    (cd "$d" && env "$@" timeout "${RUN_LIMIT:-900}" "$BIN" -case . > log 2> err < /dev/null; echo $? > rc)
 }
 # red <name> <control dir> <OF dir> "<refs>": some field at some write time beyond 100 x its bound, or the control
 # stopped on an unphysical state (rho, p or T not positive, or the e -> T inversion failing) where OpenFOAM ran on
