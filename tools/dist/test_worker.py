@@ -303,5 +303,98 @@ class GpuLanes(unittest.TestCase):
         self.assertGreaterEqual(waited, 1.0)
 
 
+FAKE_MPS = r'''#!/bin/bash
+# stands in for nvidia-cuda-mps-control: -d starts (or fails with FAKE_MPS_FAIL), a command on stdin is recorded
+if [ "${1:-}" = -d ]; then
+    echo "start pipe=$CUDA_MPS_PIPE_DIRECTORY log=$CUDA_MPS_LOG_DIRECTORY" >> "$FAKE_MPS_CALLS"
+    [ -n "${FAKE_MPS_FAIL:-}" ] && { echo "cannot start"; exit 1; }
+    echo "[time] Control started" >> "$CUDA_MPS_LOG_DIRECTORY/control.log"
+    exit 0
+fi
+read -r cmd
+echo "$cmd pipe=$CUDA_MPS_PIPE_DIRECTORY" >> "$FAKE_MPS_CALLS"
+'''
+
+
+class GpuMps(unittest.TestCase):
+    """--gpu-mps: one MPS daemon for the worker's tests, used only once a CUDA context went through it; otherwise
+    stopped again, and the tests run without it"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='dist-mps-test-')
+        os.makedirs(os.path.join(self.d, 'bin'))
+        with open(os.path.join(self.d, 'bin', worker.MPS_CONTROL), 'w') as f:
+            f.write(FAKE_MPS)
+        os.chmod(os.path.join(self.d, 'bin', worker.MPS_CONTROL), 0o755)
+        self.calls = os.path.join(self.d, 'calls')
+        self.env = {k: os.environ.get(k) for k in ('PATH', 'FAKE_MPS_CALLS', 'FAKE_MPS_FAIL')}
+        os.environ['PATH'] = os.path.join(self.d, 'bin') + os.pathsep + os.environ['PATH']
+        os.environ['FAKE_MPS_CALLS'] = self.calls
+        os.environ.pop('FAKE_MPS_FAIL', None)
+        self.log_dir = os.path.join(self.d, 'run', 'mps-log')
+        self.pipes = []
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for p in self.pipes:
+            shutil.rmtree(p, ignore_errors=True)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def calls_made(self):
+        return open(self.calls).read().split('\n')[:-1] if os.path.exists(self.calls) else []
+
+    def client(self, env):
+        """a probe whose context reaches the daemon: the daemon logs a client"""
+        with open(os.path.join(env['CUDA_MPS_LOG_DIRECTORY'], 'control.log'), 'a') as f:
+            f.write('[time] NEW CLIENT 4242 from user 1\n')
+        return ''
+
+    def start(self, probe):
+        env, why = worker.start_mps(self.log_dir, probe=probe)
+        self.pipes.append(env.get('CUDA_MPS_PIPE_DIRECTORY') or '')
+        return env, why
+
+    def test_used_once_a_context_went_through_it_and_quit_at_the_end(self):
+        env, why = self.start(self.client)
+        self.assertEqual(why, '')
+        pipe = env['CUDA_MPS_PIPE_DIRECTORY']
+        self.assertTrue(os.path.isdir(pipe))
+        self.assertLess(len(pipe), 60, 'socket paths under it must stay short')
+        self.assertEqual(env['CUDA_MPS_LOG_DIRECTORY'], os.path.realpath(self.log_dir))
+        worker.stop_mps(env)
+        self.assertEqual(self.calls_made(), ['start pipe=%s log=%s' % (pipe, os.path.realpath(self.log_dir)),
+                                             'quit pipe=%s' % pipe])
+
+    def test_a_failed_probe_stops_it_and_says_why(self):
+        env, why = self.start(lambda env: 'CUDA probe: exit 1: cuInit: CUDA error 999')
+        self.assertEqual(env, {})
+        self.assertIn('CUDA error 999', why)
+        self.assertEqual([c.split()[0] for c in self.calls_made()], ['start', 'quit'])
+
+    def test_a_context_that_did_not_go_through_it_is_not_enough(self):
+        env, why = self.start(lambda env: '')
+        self.assertEqual(env, {})
+        self.assertIn('did not go through', why)
+        self.assertEqual([c.split()[0] for c in self.calls_made()], ['start', 'quit'])
+
+    def test_a_daemon_that_does_not_start(self):
+        os.environ['FAKE_MPS_FAIL'] = '1'
+        probed = []
+        env, why = self.start(lambda env: probed.append(env) or '')
+        self.assertEqual((env, probed), ({}, []))
+        self.assertIn('exit 1: cannot start', why)
+
+    def test_no_daemon_on_the_machine(self):
+        os.environ['PATH'] = os.pathsep.join(p for p in os.environ['PATH'].split(os.pathsep)
+                                             if p != os.path.join(self.d, 'bin') and not
+                                             os.path.exists(os.path.join(p, worker.MPS_CONTROL)))
+        self.assertEqual(self.start(self.client), ({}, 'no ' + worker.MPS_CONTROL))
+        self.assertEqual(self.calls_made(), [])
+
+
 if __name__ == '__main__':
     unittest.main()

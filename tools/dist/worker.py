@@ -15,7 +15,8 @@ per slot. ctest's TIMEOUT, SKIP_RETURN_CODE, WILL_FAIL and the pass and fail exp
 Resources on this machine: a batch holds `units` of U (its tests' MPI ranks) while it runs; it waits while another
 batch holds one of its `locks` (ctest's RESOURCE_LOCK, and a fixed scratch path two tests write); an exclusive batch
 (RUN_SERIAL) runs alone. With --gpu-lanes N, at most N brae runs use the GPU at once (install_gpu_lanes); the
-rest of a test (OpenFOAM, its references, the comparison) is not held back.
+rest of a test (OpenFOAM, its references, the comparison) is not held back. With --gpu-mps, every CUDA process of a
+test shares one MPS server this worker starts and stops (start_mps); if it cannot start, the tests run without it.
 """
 import argparse
 import glob
@@ -26,9 +27,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -172,6 +175,85 @@ def gpu_waits(root, name):
     runs = [l.split() for l in lines if l.startswith('lane ')]
     return (len(runs), round(sum(int(r[3]) for r in runs if len(r) == 4) / 1e6, 3),
             sum(1 for r in runs if r[1] == 'none'))
+
+
+# CUDA MPS. Separate processes on one GPU take turns (a GPU round trip: 5 us alone, 251 us with two processes, the
+# kernels themselves unchanged); under one MPS server they share it: 16 runs of a 640-cell case in 41 s against 169 s
+# one at a time on a GH200, every output byte-identical.
+MPS_CONTROL = 'nvidia-cuda-mps-control'
+CUDA_PROBE = r'''
+import ctypes, sys
+c = ctypes.CDLL('libcuda.so.1')
+d, x = ctypes.c_int(), ctypes.c_void_p()
+for f, args in (('cuInit', (0,)), ('cuDeviceGet', (ctypes.byref(d), 0)), ('cuDevicePrimaryCtxRetain', (ctypes.byref(x), d))):
+    r = getattr(c, f)(*args)
+    if r:
+        sys.exit('%s: CUDA error %d' % (f, r))
+c.cuDevicePrimaryCtxRelease(d)
+'''
+
+
+def cuda_probe(env, timeout=120):
+    """'' once a child process opens a CUDA context on device 0 with env added (so through MPS when env names its
+    pipe directory), else what failed; the worker itself never holds a context"""
+    try:
+        p = subprocess.run([sys.executable, '-I', '-c', CUDA_PROBE], env=dict(os.environ, **env), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 'CUDA probe: %s' % e
+    out = p.stdout.decode(errors='replace').strip()
+    return 'CUDA probe: exit %d: %s' % (p.returncode, out.splitlines()[-1][:200] if out else '') if p.returncode else ''
+
+
+def mps_control(env, command, timeout=60):
+    """(exit status, output) of one command to the MPS control daemon env names; (-1, why) if it cannot run"""
+    exe = shutil.which(MPS_CONTROL)
+    if not exe:
+        return -1, 'no ' + MPS_CONTROL
+    try:
+        p = subprocess.run([exe], input=(command + '\n').encode(), env=dict(os.environ, **env), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e)
+    return p.returncode, p.stdout.decode(errors='replace').strip()
+
+
+def start_mps(log_dir, probe=cuda_probe):
+    """one MPS control daemon for this worker's tests: (the environment that sends a CUDA process to it, '') once a
+    probe's context went through it, else ({}, why not) with the daemon stopped"""
+    exe = shutil.which(MPS_CONTROL)
+    if not exe:
+        return {}, 'no ' + MPS_CONTROL
+    # the pipe directory holds unix sockets, whose paths may not pass 107 bytes: a short directory of its own
+    pipe = tempfile.mkdtemp(prefix='brae-mps.', dir='/tmp' if os.path.isdir('/tmp') else None)
+    os.makedirs(log_dir, exist_ok=True)
+    env = {'CUDA_MPS_PIPE_DIRECTORY': pipe, 'CUDA_MPS_LOG_DIRECTORY': os.path.realpath(log_dir)}
+    try:
+        p = subprocess.run([exe, '-d'], env=dict(os.environ, **env), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        why = '%s -d: exit %d: %s' % (MPS_CONTROL, p.returncode, p.stdout.decode(errors='replace').strip()[:200]) \
+            if p.returncode else ''
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = '%s -d: %s' % (MPS_CONTROL, e)
+    if not why:
+        why = probe(env)
+    if not why:
+        try:
+            log = open(os.path.join(log_dir, 'control.log'), errors='replace').read()
+        except OSError:
+            log = ''
+        if 'NEW CLIENT' not in log:
+            why = "the probe's CUDA context did not go through the MPS daemon (no client in its control.log)"
+    if why:
+        stop_mps(env)
+        return {}, why
+    return env, ''
+
+
+def stop_mps(env):
+    """quit the MPS control daemon env names (and its server); nothing if env is empty"""
+    if env:
+        mps_control(env, 'quit')
 
 
 def junit_case(path, name):
@@ -456,6 +538,8 @@ def main():
                     help='at most this many brae runs use the GPU at once (0: no limit)')
     ap.add_argument('--gpu-lane-wait', type=float, default=60,
                     help='seconds a brae run waits for a lane before it goes ahead without one')
+    ap.add_argument('--gpu-mps', action='store_true',
+                    help="run the tests' CUDA processes under one MPS server (without it if it cannot start)")
     a = ap.parse_args()
     a.build = os.path.realpath(a.build)
     a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
@@ -466,10 +550,23 @@ def main():
         return failed(a, 'the GPU is unusable: ' + why, 1)
     a.lanes_root = os.path.join(a.dir, 'gpu-lanes')
     a.lanes_bin = install_gpu_lanes(a.build, a.lanes_root, a.gpu_lanes, a.gpu_lane_wait) if a.gpu_lanes > 0 else None
+    a.mps_env, a.mps_why = start_mps(os.path.join(a.dir, 'mps-log')) if a.gpu_mps else ({}, '')
+    if a.mps_why:
+        print('worker: running without MPS: ' + a.mps_why, flush=True)
+    os.environ.update(a.mps_env)            # every ctest a slot starts inherits it
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # through the finally below: the daemon is stopped
+    try:
+        return serve(a)
+    finally:
+        stop_mps(a.mps_env)
+
+
+def serve(a):
     ident = identity(a.build, a.src or os.path.dirname(a.build))
     ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs),
                  gpu_lanes=a.gpu_lanes if a.lanes_bin else 0,
-                 gpu_lane_paths=mirror_testfiles(a.build, os.path.join(a.dir, 'slots', '0'), a.lanes_bin))
+                 gpu_lane_paths=mirror_testfiles(a.build, os.path.join(a.dir, 'slots', '0'), a.lanes_bin),
+                 gpu_mps=bool(a.mps_env), gpu_mps_off=a.mps_why)
     tmp = os.path.join(a.dir, '.identity.json')
     with open(tmp, 'w') as f:
         json.dump(ident, f)
@@ -488,7 +585,9 @@ def main():
         # no heartbeat from now: the coordinator loses this machine and runs what it holds elsewhere; the tests still
         # running here end with the container (or the job)
         sys.stdout.flush()
-        os._exit(failed(a, 'the GPU became unusable: ' + machine.lost, 3))
+        rc = failed(a, 'the GPU became unusable: ' + machine.lost, 3)
+        stop_mps(a.mps_env)
+        os._exit(rc)
     with open(os.path.join(a.dir, 'finished'), 'w') as f:
         f.write('%.0f\n' % time.time())
     return 0
