@@ -240,7 +240,9 @@ interFoam/schemeKey-stressRegex	job 7300982 on 6838282b: 1 refusal arm, brae sto
 interFoam/schemeKey-stressRegexNone	job 7300982 on 6838282b: gate 3.253e-10 (U outlet)
 interFoam/slip	job 6737824 on b3bbe180: gate 3.221e-10 (U outlet)
 interFoam/solidBodyMotionDisplacement	job 6783729 on c42c7be6: gate 3.156e-12 (U internal), restart 3.679e-12 (worst of 6 arms)
+interFoam/solidBodyMotionDisplacement-fileNameExpand	job 7533263 on bec718eb: gate 7.910e-13 (U internal), brae stops with OpenFOAM's "Unknown variable '_sixEmpty'"
 interFoam/solidBodyMotionDisplacement-omegaEntry	job 7477890 on 19150d7c: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+interFoam/solidBodyMotionDisplacement-tableSignApart	job 7533263 on bec718eb: gate 7.910e-13 (U internal)
 interFoam/solverNorm-refused	job 7278873 on 8196af0e: 4 refusal arms, brae stops and names each
 interFoam/solverNorm-refused-base	job 7288803 on 1a58941d: 4 refusal arms, brae stops and names each
 interFoam/solverNorm-refused-kEpsilon	job 7288803 on 1a58941d: 1 refusal arm, brae stops and names it
@@ -403,6 +405,8 @@ pimpleFoam/fan-modes	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal) (wor
 pimpleFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 3.071e-12 (nut internal) (worst of 3 arms), restart 6.657e-12
 pimpleFoam/fanPressure	job 6737824 on b3bbe180: gate 4.371e-13 (p internal)
 pimpleFoam/fanPressure-curveNoType	job 7181186 on 0f1ee2c3: brae stops where OpenFOAM stops
+pimpleFoam/fanPressure-fileNameExpand	job 7533263 on bec718eb: gate 6.425e-13 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Unknown variable '_fanEmpty'"
+pimpleFoam/fanPressure-fileSignApart	job 7533263 on bec718eb: gate 6.425e-13 (p internal)
 pimpleFoam/fanPressure-in	job 6836959 on 69e491a7: gate 9.562e-13 (p internal)
 pimpleFoam/fanPressure-inflow	job 6836959 on 69e491a7: gate 4.821e-12 (p internal)
 pimpleFoam/fanPressure-inlineBesideCoeffs	job 7181186 on 0f1ee2c3: worst 6.425e-13 (p internal)
@@ -483,6 +487,7 @@ pimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 6.481e-13 (p i
 pimpleFoam/fvSolution-rootReference	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
 pimpleFoam/fvSolution-scopedKeyword	job 7313294 on b22060e4: gate 1.390e-10 (p internal) (worst of 3 arms)
 pimpleFoam/fvSolution-select	job 7527558 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 1.287e-01 (job 7507995 on f08b471e)
+pimpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (punctuation '-' and '+')
 pimpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.390e-10 (p internal), 1 refusal arm, brae stops and names it
 pimpleFoam/fvSolution-switchToken	job 7507403 on 562dd2c4: 3 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string, a `+`, a double)
 pimpleFoam/fvSolution-switchWords	job 7361784 on 1cc4b4b3: gate 2.979e-11 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
@@ -712,14 +717,17 @@ pimpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 
 pimpleFoam/timeVaryingMappedFixedValue-setAverageShift	job 6891473 on 69ab7d32: gate 6.719e-12 (p internal), restart 6.754e-12
 pimpleFoam/timeVaryingMappedFixedValue_variants	job 6785876 on 1dc54735: gate 1.793e-11 (p internal) (worst of 2 arms), restart 1.830e-11
 pimpleFoam/timeVaryingUniformFixedValue	job 6783729 on c42c7be6: gate 8.242e-12 (p internal), restart 8.050e-12
+pimpleFoam/timeVaryingUniformFixedValue-tableSignApart	job 7533263 on bec718eb: gate 8.242e-12 (p internal)
 pimpleFoam/totalPressure	job 6737824 on b3bbe180: gate 4.125e-12 (p internal)
 pimpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 3.626e-12 (p internal)
 pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p internal)
 pimpleFoam/transportProperties-alternativeName	job 7531018 on 69be6523: gate 1.698e-11 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name _nuMissing"
+pimpleFoam/transportProperties-environmentName	job 7533263 on bec718eb: gate 1.698e-11 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name _bEmpty"
 pimpleFoam/transportProperties-evalParen	job 7527774 on 6652b505: gate 1.698e-11 (p internal) (worst of 2 arms)
 pimpleFoam/transportProperties-includeTag	job 7515988 on 47d9bf74: gate 1.698e-11 (p internal), brae stops with OpenFOAM's "Cannot open include file"
 pimpleFoam/transportProperties-removeRead	job 7531018 on 69be6523: gate 1.698e-11 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name nuS"
 pimpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 1.698e-11 (p internal) (worst of 6 arms)
+pimpleFoam/transportProperties-signApart	job 7533263 on bec718eb: gate 1.698e-11 (p internal) (worst of 4 arms), brae stops with OpenFOAM's "ill defined primitiveEntry"
 pimpleFoam/transportProperties-splicedName	job 7527774 on 6652b505: gate 1.698e-11 (p internal)
 pimpleFoam/turbulenceProperties-SpalartAllmarasIDDESDelta	job 7489950 on fcb89360: 2 arms stop where OpenFOAM stops, with its message "The delta function must be set to a IDDESDelta -based model"
 pimpleFoam/turbulenceProperties-decayPattern	job 7479368 on 68bb4e42: gate 1.698e-11 (p internal)
@@ -1451,9 +1459,11 @@ simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p int
 simpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 3.781e-11 (p internal)
 simpleFoam/SpalartAllmaras-switchWords	job 7361784 on 1cc4b4b3: 1 refusal arm, brae stops and names it
 simpleFoam/U-climbSplice	job 7527774 on 6652b505: gate 7.893e-12 (p internal)
+simpleFoam/U-environmentName	job 7533263 on bec718eb: gate 7.893e-12 (p internal)
 simpleFoam/U-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/U-evalSign	job 7531018 on 69be6523: gate 7.893e-12 (p internal)
 simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
+simpleFoam/U-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 simpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 9.003e-11 (p internal), restart 9.171e-11
 simpleFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 1.903e-11 (p internal), restart 3.658e-11
@@ -1530,6 +1540,7 @@ simpleFoam/controlDict-replacedPattern	job 7507403 on 562dd2c4: gate 7.893e-12 (
 simpleFoam/controlDict-scopedKeyword	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 3 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/controlDict-scopedSubstitution	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 2 arms), 1 refusal arm, brae stops and names it
 simpleFoam/controlDict-scopedValue	job 7359985 on 9e5331f3: gate 7.893e-12 (p internal) (worst of 6 arms), 2 refusal arms, brae stops and names each form
+simpleFoam/controlDict-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/controlDict-writeCompressionWord	job 7477890 on 19150d7c: brae stops with OpenFOAM's "Wrong token type - expected word, found"
 simpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 8.537e-12 (p internal)
 simpleFoam/cyclic	job 6737824 on b3bbe180: gate 1.880e-10 (p internal)
@@ -1562,6 +1573,8 @@ simpleFoam/fan-modes	job 6836959 on 69e491a7: gate 8.599e-12 (p baffle_slave) (w
 simpleFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 8.528e-12 (p baffle_slave) (worst of 3 arms), restart 3.470e-12
 simpleFoam/fanPressure	job 6746091 on f73ba727: gate 6.342e-14 (p internal)
 simpleFoam/fanPressure-curveNoType	job 7181186 on 0f1ee2c3: brae stops where OpenFOAM stops
+simpleFoam/fanPressure-fileNameExpand	job 7533263 on bec718eb: gate 1.606e-13 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Unknown variable '_fanEmpty'"
+simpleFoam/fanPressure-fileSignApart	job 7533263 on bec718eb: gate 1.606e-13 (p internal)
 simpleFoam/fanPressure-in	job 6836959 on 69e491a7: gate 3.399e-13 (p internal)
 simpleFoam/fanPressure-inflow	job 6836959 on 69e491a7: gate 4.047e-12 (p internal)
 simpleFoam/fanPressure-inlineBesideCoeffs	job 7181186 on 0f1ee2c3: worst 1.606e-13 (p internal)
@@ -1676,6 +1689,7 @@ simpleFoam/fvSolution-scopedNameRefused	job 7295552 on c21e3d3c: 6 refusal arms,
 simpleFoam/fvSolution-scopedPattern	job 7359985 on 9e5331f3: gate 3.298e-12 (p internal)
 simpleFoam/fvSolution-scopedValueRefused	job 7359985 on 9e5331f3: 3 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-select	job 7527566 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); under BRAE_SIMPLEFOAM_V2 2 refusal arms (job 7527562 on da6ad29b); OpenFOAM's sub-dictionary against the top level 1.120e-01 (job 7507995 on f08b471e)
+simpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (punctuation '-' and '+')
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
@@ -1875,10 +1889,12 @@ simpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 4.293e-12 (
 simpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.009e-12 (p internal)
 simpleFoam/transportProperties-alternativeName	job 7531018 on 69be6523: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name _nuMissing"
 simpleFoam/transportProperties-climbValue	job 7527774 on 6652b505: gate 7.893e-12 (p internal)
+simpleFoam/transportProperties-environmentName	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name _bEmpty"
 simpleFoam/transportProperties-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/transportProperties-includeTag	job 7515988 on 47d9bf74: gate 7.893e-12 (p internal), brae stops with OpenFOAM's "Cannot open include file"
 simpleFoam/transportProperties-removeRead	job 7531018 on 69be6523: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name nuS"
 simpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 7.893e-12 (p internal) (worst of 6 arms)
+simpleFoam/transportProperties-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 4 arms), brae stops with OpenFOAM's "ill defined primitiveEntry"
 simpleFoam/transportProperties-splicedName	job 7527774 on 6652b505: gate 7.893e-12 (p internal)
 simpleFoam/transportProperties-unfoundName	job 7527774 on 6652b505: brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name" message on 3 arms
 simpleFoam/turbulenceProperties-coeffOrder	job 7474657 on 1b7c065c: gate 9.988e-13 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
