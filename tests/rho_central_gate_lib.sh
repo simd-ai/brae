@@ -68,6 +68,7 @@ of() { bash -c "set +u; source '$OFBASHRC' > /dev/null 2>&1; export OMPI_MCA_mpi
 # start took ~0.1 s on the GB10 and a gate's judging made tens of thousands. Bash closes the coprocess in ( ) and & and
 # to programs it runs, so those, or a gate whose coprocess has gone, run python3 -c themselves.
 coproc RCPY { exec python3 -u "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rho_central_py.py"; }
+disown "${RCPY_PID:-}" 2> /dev/null   # out of the job table: a gate's bare wait and throttle's jobs see only its runs
 py()
 {
     local LC_ALL=C h rc ol el out="" err=""
