@@ -1172,6 +1172,121 @@ std::string expandEvalDirectives(const std::string& text, bool body = false)
     return out;
 }
 
+// An #eval written inside another #eval's expression. OpenFOAM reads the outer one's body whole (`{ }` to its balancing
+// `}`, a string, or `#{ #}`; evalEntry.C:194-225), expands its `$` names and hands it to the expression scanner
+// (evalEntry.C:105, :150-155), which has no `#`: it stops, "Parse error while scanning in expression"
+// (fieldExprScanner.rl:592, genericRagelLemonDriver.C:155-170). Checked on the text as written, before any `$` name is
+// expanded: an #eval a `$` name brings into a body is the number that entry's #eval gave, which expandEvalDirectives
+// evaluates first. CONTROL BRAE_CONTROL_DICT_EVAL_NESTED=1: the inner #eval evaluated, as before
+static void refuseNestedEval(const std::string& text)
+{
+    if (text.find("#eval") == std::string::npos
+        || dictControl("BRAE_CONTROL_DICT_EVAL_NESTED", "an #eval inside an #eval's expression is evaluated"))
+    {
+        return;
+    }
+    // the text without its comments, its strings kept whole
+    const auto uncommented = [](const std::string& t)
+    {
+        std::string out;
+        for (std::size_t i = 0; i < t.size(); ++i)
+        {
+            if (t[i] == '"')
+            {
+                const std::size_t e = t.find('"', i + 1);
+                const std::size_t end = e == std::string::npos ? t.size() : e + 1;
+                out += t.substr(i, end - i);
+                i = end - 1;
+            }
+            else if (t.compare(i, 2, "//") == 0)
+            {
+                const std::size_t e = t.find('\n', i);
+                i = e == std::string::npos ? t.size() : e - 1;
+            }
+            else if (t.compare(i, 2, "/*") == 0)
+            {
+                const std::size_t e = t.find("*/", i + 2);
+                i = e == std::string::npos ? t.size() : e + 1;
+                out += ' ';
+            }
+            else
+            {
+                out += t[i];
+            }
+        }
+        return out;
+    };
+    const std::string t = uncommented(text);
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        if (t[i] == '"')
+        {
+            const std::size_t e = t.find('"', i + 1);
+            i = e == std::string::npos ? t.size() : e;
+            continue;
+        }
+        if (t.compare(i, 5, "#eval") != 0 || (i + 5 < t.size() && std::isalnum(static_cast<unsigned char>(t[i + 5]))))
+        {
+            continue;
+        }
+        std::size_t k = i + 5;
+        while (k < t.size() && std::isspace(static_cast<unsigned char>(t[k]))) ++k;
+        // `#eval INT ...`: the field width (evalEntry.C:194-203)
+        if (k < t.size() && std::isdigit(static_cast<unsigned char>(t[k])))
+        {
+            while (k < t.size() && std::isdigit(static_cast<unsigned char>(t[k]))) ++k;
+            while (k < t.size() && std::isspace(static_cast<unsigned char>(t[k]))) ++k;
+        }
+        std::size_t b = std::string::npos, e = std::string::npos, next = k;
+        if (t.compare(k, 2, "#{") == 0)
+        {
+            b = k + 2;
+            e = t.find("#}", b);
+            next = e == std::string::npos ? t.size() : e + 1;
+        }
+        else if (k < t.size() && t[k] == '"')
+        {
+            b = k + 1;
+            e = t.find('"', b);
+            next = e == std::string::npos ? t.size() : e;
+        }
+        else if (k < t.size() && t[k] == '{')
+        {
+            b = k + 1;
+            int depth = 1;
+            for (std::size_t q = b; q < t.size(); ++q)
+            {
+                depth += t[q] == '{' ? 1 : t[q] == '}' ? -1 : 0;
+                if (depth == 0)
+                {
+                    e = q;
+                    break;
+                }
+            }
+            next = e == std::string::npos ? t.size() : e;
+        }
+        if (e == std::string::npos)
+        {
+            i = next;
+            continue;
+        }
+        const std::string body = t.substr(b, e - b);
+        const std::size_t inner = body.find("#eval");
+        if (inner != std::string::npos)
+        {
+            std::string shown = t.substr(i, next + 1 - i);
+            for (char& c : shown)
+            {
+                c = c == '\n' ? ' ' : c;
+            }
+            throw std::runtime_error("brae: `" + shown + "` holds an #eval in its expression, which OpenFOAM's expression "
+                                     "scanner does not read: it stops, \"Parse error while scanning in expression\" "
+                                     "(evalEntry.C:105, :150-155, fieldExprScanner.rl:592). Refused.");
+        }
+        i = next;
+    }
+}
+
 TokenStream::TokenStream(const std::string& path, bool expandVars)
 {
     // Verbatim blocks first -- see captureVerbatim -- and once more after the includes, for a block that
@@ -1182,6 +1297,7 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    refuseNestedEval(txt);
     if (control) txt = controlInlineExpressions(txt);
     if (control) refuseControlDictForms(txt, path);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
