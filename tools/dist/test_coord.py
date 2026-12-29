@@ -187,9 +187,12 @@ class ReleaseIdle(unittest.TestCase):
             def machine(k):     # two slots; long passes after 1.5 s, the others after 0.1 s
                 m, started = dirs[k], {}
                 while not stop.is_set():
-                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
-                    if os.path.exists(os.path.join(m, 'queue', 'STOP')) and k not in seen['stop_at']:
-                        seen['stop_at'][k] = time.time()
+                    if os.path.exists(os.path.join(m, 'queue', 'STOP')):
+                        seen['stop_at'].setdefault(k, time.time())
+                        if not any(q not in started for q in os.listdir(os.path.join(m, 'queue')) if q.endswith('.json')):
+                            break       # a worker told to stop exits, and its heartbeat ends
+                    open(os.path.join(m, '.heartbeat'), 'w').write('%f' % time.time())
+                    os.rename(os.path.join(m, '.heartbeat'), os.path.join(m, 'heartbeat'))   # as worker.py does
                     for q in os.listdir(os.path.join(m, 'queue')):
                         if q.endswith('.json') and not q.startswith('.') and q not in started:
                             started[q] = time.time()
@@ -208,7 +211,8 @@ class ReleaseIdle(unittest.TestCase):
                 th.start()
             p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
                                 '--pool', os.path.join(d, 'pool') + ':x86', '--times', 'x86=' + times,
-                                '--deadline', '60', '--poll', '0.05'] + (['--keep-machines'] if keep else []),
+                                '--deadline', '60', '--poll', '0.05', '--lost', '0.6']
+                               + (['--keep-machines'] if keep else []),
                                capture_output=True, text=True, timeout=90)
             stop.set()
             for th in ths:
@@ -224,6 +228,7 @@ class ReleaseIdle(unittest.TestCase):
         self.assertIsNotNone(released[other])
         self.assertIsNone(released[holder], 'the last machine stays while a test is out')
         self.assertLess(seen['stop_at'][other], done_at, 'told to stop while the last test still ran elsewhere')
+        self.assertFalse(any(m['lost'] for m in summary['machines']), 'a machine that stopped when told is not lost')
         self.assertTrue(all(r['status'] == 'passed' for r in summary['tests'].values()))
 
     def test_keep_machines_releases_none(self):

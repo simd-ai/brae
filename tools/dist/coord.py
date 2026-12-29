@@ -383,8 +383,8 @@ class Coordinator:
             beat = float(open(os.path.join(m.dir, 'heartbeat')).read())
         except (OSError, ValueError):
             beat = m.up_at
-        if now() - max(beat, m.up_at) > self.a.lost:
-            self.lose(m, 'no heartbeat for %.0f s' % (now() - max(beat, m.up_at)))
+        if now() - max(beat, m.up_at) > self.a.lost and not (m.released and not m.inflight):
+            self.lose(m, 'no heartbeat for %.0f s' % (now() - max(beat, m.up_at)))   # a released worker exits
 
     def lose(self, m, why):
         m.lost = True
