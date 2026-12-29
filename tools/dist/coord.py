@@ -276,7 +276,12 @@ class Coordinator:
             for lk in b['locks']:
                 held[lk] = held.get(lk, 0) + 1
         cap = lambda lk: int((m.ident.get('lock_capacity') or {}).get(lk, 1))        # noqa: E731 - worker --gpu-share
-        blocked = lambda t: any(held.get(lk, 0) >= cap(lk) for lk in t.locks)       # noqa: E731
+        # --long-per-machine K: at most K tests of --long-s or more at once here, so a machine up before the others
+        # does not take every long test (measured: the five longest together on the first one, the longest 1.4x slower)
+        k_long, s_long = getattr(self.a, 'long_per_machine', 0), getattr(self.a, 'long_s', 0)
+        n_long = sum(1 for b in m.inflight.values() if b.get('long'))
+        is_long = lambda t: bool(k_long) and t.est[m.kind] >= s_long                 # noqa: E731
+        blocked = lambda t: any(held.get(lk, 0) >= cap(lk) for lk in t.locks) or (is_long(t) and n_long >= k_long)  # noqa: E731
         cands = [self.tests[n] for n in self.order if self.eligible(self.tests[n], m)]
         if not cands:
             return None
@@ -314,7 +319,8 @@ class Coordinator:
         self.next_batch += 1
         b = {'id': bid, 'tests': [t.name for t in batch], 'units': max(t.units for t in batch),
              'exclusive': any(t.exclusive for t in batch), 'locks': sorted(set().union(*[t.locks for t in batch])),
-             'est': round(total, 1), 'machine': m.name, 'queued': round(now() - self.t0, 3)}
+             'est': round(total, 1), 'machine': m.name, 'queued': round(now() - self.t0, 3),
+             'long': any(is_long(t) for t in batch)}
         for t in batch:
             t.state = 'running'
         self.batches[bid] = b
@@ -819,6 +825,9 @@ def main():
                                                           'that kind\'s machines are sent, batch by batch')
     ap.add_argument('--refs-manifest', action='append', help='KIND=FILE: its trusted manifest')
     ap.add_argument('--refs-index', action='append', help='KIND=FILE: ofrefs.py index output, the records per test')
+    ap.add_argument('--long-per-machine', type=int, default=0,
+                    help='at most this many tests of --long-s or more at once on a machine (0: no limit)')
+    ap.add_argument('--long-s', type=float, default=400, help='a test estimated at this many seconds or more is long')
     ap.add_argument('--refs-min-gain', type=float, default=0,
                     help='with --refs replay: send a record only when its OpenFOAM run took at least this many seconds '
                          'per GiB it carries; the others run OpenFOAM on the machine, as with --refs off')

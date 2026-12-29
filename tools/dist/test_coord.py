@@ -232,5 +232,59 @@ class ReleaseIdle(unittest.TestCase):
         self.assertEqual(seen['stop_at'], {})
 
 
+
+class LongPerMachine(unittest.TestCase):
+    """--long-per-machine K: a machine runs at most K long tests at once, whatever its free slots, and fills the rest
+    with short ones"""
+
+    def peak_long(self, k):
+        names = ['L1', 'L2', 'L3', 's0', 's1', 's2', 's3']
+        with tempfile.TemporaryDirectory(prefix='dist-long-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(*[(n, []) for n in names]), open(path, 'w'))
+            times = os.path.join(d, 'times.json')
+            json.dump({n: (500.0 if n[0] == 'L' else 1.0) for n in names}, open(times, 'w'))
+            m = os.path.join(d, 'pool', 'm1')
+            os.makedirs(os.path.join(m, 'queue'))
+            os.makedirs(os.path.join(m, 'done'))
+            json.dump({'tests': names, 'slots': 3}, open(os.path.join(m, 'identity.json'), 'w'))
+            stop = threading.Event()
+            started, peak = {}, [0]
+
+            def machine():
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    for q in os.listdir(os.path.join(m, 'queue')):
+                        if q.endswith('.json') and not q.startswith('.') and q not in started:
+                            started[q] = (time.time(), json.load(open(os.path.join(m, 'queue', q)))['tests'])
+                    running = [q for q in started if not os.path.exists(os.path.join(m, 'done', q))]
+                    peak[0] = max(peak[0], sum(1 for q in running for n in started[q][1] if n[0] == 'L'))
+                    for q in running:
+                        if time.time() - started[q][0] > 0.3:
+                            res = {'id': q[:-5], 'wall': 0.3,
+                                   'tests': {n: {'status': 'passed', 'secs': 0.3} for n in started[q][1]}}
+                            json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
+                            os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
+                    time.sleep(0.02)
+            th = threading.Thread(target=machine, daemon=True)
+            th.start()
+            p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                                '--pool', os.path.join(d, 'pool') + ':x86', '--times', 'x86=' + times,
+                                '--long-per-machine', str(k), '--long-s', '400', '--deadline', '60', '--poll', '0.05'],
+                               capture_output=True, text=True, timeout=90)
+            stop.set()
+            th.join(5)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            summary = json.load(open(os.path.join(d, 'out', 'summary.json')))
+        self.assertTrue(all(r['status'] == 'passed' for r in summary['tests'].values()))
+        return peak[0]
+
+    def test_one_long_test_at_a_time(self):
+        self.assertEqual(self.peak_long(1), 1)
+
+    def test_no_limit_takes_them_all(self):
+        self.assertEqual(self.peak_long(0), 3)
+
+
 if __name__ == '__main__':
     unittest.main()
