@@ -276,6 +276,9 @@ class GpuLanes(unittest.TestCase):
         self.assertEqual(plain, 0)
         self.assertEqual(open(os.path.join(self.d, 'plain', 'tests', 'CTestTestfile.cmake')).read(),
                          open(os.path.join(self.build, 'tests', 'CTestTestfile.cmake')).read())
+        custom = open(os.path.join(self.d, 'plain', 'CTestCustom.cmake')).read()
+        self.assertIn('set(CTEST_CUSTOM_MAXIMUM_PASSED_TEST_OUTPUT_SIZE 4194304)', custom, 'a passed test keeps its output')
+        self.assertIn('set(CTEST_CUSTOM_MAXIMUM_FAILED_TEST_OUTPUT_SIZE 4194304)', custom)
 
     def test_one_lane_runs_one_brae_at_a_time_and_keeps_its_arguments_environment_and_status(self):
         rcs = self.run_brae(self.lanes(1), 4, FAKE_RC='7', BRAE_FOO='bar')

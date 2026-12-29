@@ -81,9 +81,13 @@ def identity(build, src):
             'cpus': os.cpu_count(), 'cpu': cpu, 'of_refs': os.environ.get('BRAE_OF_REFS', 'off')}
 
 
+OUTPUT_BYTES = 4 * 2**20      # a test's output kept in its JUnit file, passed or failed
+
+
 def mirror_testfiles(build, dest, lanes_bin=None):
-    """the build tree's CTestTestfile.cmake files, and nothing else, under dest. With lanes_bin (install_gpu_lanes),
-    every path to a brae executable in them names its lane wrapper instead; returns how many paths were changed."""
+    """the build tree's CTestTestfile.cmake files, and nothing else, under dest, and a CTestCustom.cmake that keeps up to
+    OUTPUT_BYTES of each test's output. With lanes_bin (install_gpu_lanes), every path to a brae executable in them
+    names its lane wrapper instead; returns how many paths were changed."""
     wrapped = set()
     if lanes_bin:
         wrapped = {e for e in os.listdir(lanes_bin) if not os.path.islink(os.path.join(lanes_bin, e))}
@@ -111,6 +115,10 @@ def mirror_testfiles(build, dest, lanes_bin=None):
     for f in ('DartConfiguration.tcl', 'CTestCustom.cmake'):
         if os.path.exists(os.path.join(build, f)):
             shutil.copy2(os.path.join(build, f), os.path.join(dest, f))
+    # a passed test's whole output in its JUnit file (ctest keeps 1,024 bytes): its GATE lines, compared across machines
+    with open(os.path.join(dest, 'CTestCustom.cmake'), 'a') as f:
+        f.write('\nset(CTEST_CUSTOM_MAXIMUM_PASSED_TEST_OUTPUT_SIZE %d)\nset(CTEST_CUSTOM_MAXIMUM_FAILED_TEST_OUTPUT_SIZE %d)\n'
+                % (OUTPUT_BYTES, OUTPUT_BYTES))
     return changed[0]
 
 
