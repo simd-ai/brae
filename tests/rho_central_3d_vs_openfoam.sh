@@ -172,10 +172,10 @@ for t in $(times "$W/of_$c"); do
         vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
         v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
         v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-        bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+        bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-        r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-        python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
+        r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+        py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
             && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
     done
 done
@@ -200,10 +200,10 @@ for d in ('$W/b_$c', '$W/of_${c}_np2', '$W/of_${c}_np4'):
     oo = o if o.size == v.size else np.full(v.shape, o.ravel()[0])
     out.append('%.3e' % (np.abs(v - oo).max()/s))
 print(' '.join(out))")"
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): $* on $pt within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
@@ -240,12 +240,12 @@ uz=$(python3 -c "
 import sys; sys.path.insert(0, '$ROOT/tests')
 import rho_central_3d as r, numpy as np
 U = r._read_internal('$W/of_corner_inv/$t/U'); print('%.4f' % (np.abs(U[:, 2]).max()/r.U_INF))")
-if python3 -c "import sys; sys.exit(0 if float('${uz:-0}') > 0.01 else 1)"
+if py "import sys; sys.exit(0 if float('${uz:-0}') > 0.01 else 1)"
 then ok "corner_inv: premise, three-dimensional: OpenFOAM's |U_z| reaches $uz of the free stream at t = $t"
 else fail "corner_inv: premise, |U_z| only ${uz:-?} of the free stream"; fi
 t=$(times "$W/of_corner_sst" | awk '{print $NF}')
 read -r _ rmax rmed won wn <<< "$(python3 "$TURB" premise "$W/of_corner_sst" "$t" floor)"
-if python3 -c "import sys; sys.exit(0 if float('${rmax:-0}') > 10 else 1)" && [ "${won:-0}" -gt 0 ]
+if py "import sys; sys.exit(0 if float('${rmax:-0}') > 10 else 1)" && [ "${won:-0}" -gt 0 ]
 then ok "corner_sst: premise, OpenFOAM's nut/nu at t = $t up to $rmax (median $rmed); the wall function active on $won of $wn floor faces"
 else fail "corner_sst: premise, nut/nu up to ${rmax:-?}, wall function on ${won:-?} of ${wn:-?} floor faces"; fi
 

@@ -275,6 +275,12 @@ add_test(NAME gate_record_selftest
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/gate_record_selftest.sh ${PROJECT_SOURCE_DIR}/tools/gate_record.py)
 set_tests_properties(gate_record_selftest PROPERTIES TIMEOUT 120)
 
+# py in tests/rho_central_gate_lib.sh, the rhoCentralFoam gates' arithmetic one-liners in one python, against python3 -c
+# on the same snippets: stdout, stderr and exit status, in $( ), ( ) and &, refused snippets, and once that python is gone.
+add_test(NAME rho_central_py_selftest
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_py_selftest.sh)
+set_tests_properties(rho_central_py_selftest PROPERTIES TIMEOUT 120)
+
 # tests/mpi_ranks_run.sh, which every _np<N> test runs through (tests/cmake/distributed.cmake): it must fail a run that
 # was not on N ranks, singletons included, and keep the launcher's own exit code.
 add_test(NAME mpi_ranks_run_selftest

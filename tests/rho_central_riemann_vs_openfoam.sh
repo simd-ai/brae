@@ -149,7 +149,7 @@ for c in $DONE; do
     case " $DONE " in *" $ref "*) ;; *) continue ;; esac
     tl=$(times "$W/of_$c" | awk '{print $NF}')
     v=$(python3 "$FIELDS" maxrel "$W/of_$c/$tl" "$W/of_$ref/$tl" | awk '{print $2}')
-    if python3 -c "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
+    if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c differs from its $ref by $v at t = $tl (the limiter is exercised)"
     else fail "premise: OpenFOAM's $c is $v from its $ref: the limiter changes nothing here"; fi
 done

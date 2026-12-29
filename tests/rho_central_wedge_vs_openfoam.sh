@@ -159,7 +159,7 @@ do
     o=$(shockline "$W/of_$c" "$t" "$k")
     want=$(python3 "$FIELDS" theory "$k" | sed -n "s/.* $th \([^ ]*\).*/\1/p")
     got=$(field "$o" "$m")
-    if python3 -c "import sys; sys.exit(0 if abs(float('${got:-nan}') - float('${want:-nan}')) <= 1.0 else 1)" 2> /dev/null
+    if py "import sys; sys.exit(0 if abs(float('${got:-nan}') - float('${want:-nan}')) <= 1.0 else 1)" 2> /dev/null
     then
         ok "premise: OpenFOAM's $c $m shock angle $got degrees, inviscid theory $want (within 1 degree)"
     else
@@ -207,10 +207,10 @@ do
     for r in $(spread $rc)
     do
         gr=$(field "$(shockline "$r" "$t" "$k")" "$m")
-        sp=$(python3 -c "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
+        sp=$(py "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
     done
-    sb=$(python3 -c "print('%.3e' % max(1e-6, 10*float('$sp')))")
-    if python3 -c "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
+    sb=$(py "print('%.3e' % max(1e-6, 10*float('$sp')))")
+    if py "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
     then
         ok "shock $c $m: brae $gb, OpenFOAM $go (OpenFOAM's own spread $sp): within $sb"
     else
