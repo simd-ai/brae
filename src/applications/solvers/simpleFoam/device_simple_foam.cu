@@ -7502,6 +7502,12 @@ SimplecSnGrad simplecSnGrad(
         if ((hasCyclic_ && cyc_.rotational) || (hasAMI_ && ami_.rotational))
             for (int kk = 0; kk < 3; ++kk)
                 deviceCopy(Usnap[kk], Uk_[kk]);
+        // the porosity's explicit part takes |U| of U at assembly, as addSup reads eqn.psi() once for the vector
+        // (DarcyForchheimerTemplates.C:52-57, fixedCoeff.C): the components below are solved in turn, in place
+        DeviceBuffer<scalar> porU[3];
+        if (por_.active)
+            for (int kk = 0; kk < 3; ++kk)
+                deviceCopy(porU[kk], Uk_[kk]);
         // rotational AMI deferred: the UN-rotated AMI-interpolated neighbour of the U_old snapshot (per src face),
         // consistent across components (the deferred mixing reads it, not the live Uk_).
         DeviceBuffer<scalar> Uint[3];
@@ -7981,7 +7987,7 @@ SimplecSnGrad simplecSnGrad(
                 deviceHadamard(fvoMomSpLaggedU_, fvoMomSpLagged_, Uk_[kk]);
                 deviceAxpy(1.0, fvoMomSpLaggedU_, relaxSrc[kk]);
             }
-            if (por_.active) deviceFvoPorositySource(por_, kk, ctl_.nu, dm.V, Uk_[0], Uk_[1], Uk_[2], relaxSrc[kk]);  // porosity anisotropic remainder
+            if (por_.active) deviceFvoPorositySource(por_, kk, ctl_.nu, dm.V, porU[0], porU[1], porU[2], relaxSrc[kk]);  // porosity anisotropic remainder
             if (mvfActive_) deviceAxpy((kk==0?mvfFlowDir_.x:kk==1?mvfFlowDir_.y:mvfFlowDir_.z)*(mvfGradP0_ + mvfDGradP_), mvfMaskV_, relaxSrc[kk]);  // meanVelocityForce body force (OF addSup: flowDir*(gradP0+dGradP)*V)
             // actuationDisk: OF adds T*diskDir DIRECTLY to eqn.source() (= eqn -= ., opposite cf's relaxSrc convention,
             // which mirrors meanVelocityForce's eqn += Su) -> relaxSrc -= (V/Vtot)*T*diskDir (a momentum sink/turbine).

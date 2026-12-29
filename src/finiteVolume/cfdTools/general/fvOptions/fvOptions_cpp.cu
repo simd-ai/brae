@@ -3,6 +3,7 @@
 #include "fv_matrix_ops.cuh"
 #include "cell_selection.cuh"   // resolveCellSelection: OF cellSetOption::setSelection, already ported for MRF
 #include "mrf_read.cuh"         // readCellZones
+#include "start_time.cuh"       // resolveStartTime: the run a source's time window is held against
 #include <cmath>
 #include <filesystem>
 
@@ -155,7 +156,9 @@ std::string OptionList::firstUnsupported(const std::vector<std::string>& impleme
         // checks its options one by one. Every driver that asks this function treats an implemented
         // option it does not recognise as a porosity (simpleFoamV2's device path builds one from D and
         // F, zero here), so to them a mangrove option is reported as what it is: not theirs.
-        if (o.active && o.unsupported.empty() && o.mangroves != Option::Mangroves::none)
+        // the disks likewise: addSup adds nothing for them, and only a driver that builds them from readFvOptions
+        // (simpleFoamV2) applies them
+        if (o.active && o.unsupported.empty() && (o.mangroves != Option::Mangroves::none || o.rotorDisk || o.actuationDisk))
         {
             bool ok = false;
             for (const std::string& t : implementedByCaller)
@@ -200,6 +203,75 @@ void recordSelection(
 //                     (axesRotation.C:160-199, coordinateSystem.C:96-122). Only e1 and e2 were read, each
 //                     defaulting to an axis of the mesh.
 namespace {
+// The porous zone: porosityModel's cellZone, named by the selection's zoneName() or, under `all`, by the coefficients'
+// `cellZone` (explicitPorositySource.C:62, cellSetOptionI.H:77-80, porosityModel.C:102-120). Under cellSet the set must
+// exist too (cellSetOption.C:269-276). The reason, or "" with the zone's cells set and recorded as the selection
+std::string porousZone(
+    Option&                                          o,
+    const FoamDict&                                  src,
+    const std::string&                               polyMeshDir,
+    const std::map<std::string, std::vector<label>>& zones)
+{
+    const std::string sm = src.wordOr("selectionMode", "");
+    std::string zn;
+    if (sm == "cellZone")
+    {
+        if (leafOf(src, "cellZones"))
+        {
+            return "a `cellZones` list, which OpenFOAM reads before `cellZone` and matches as patterns and groups "
+                   "(cellSetOption.C:115-126); brae reads one `cellZone`";
+        }
+        zn = src.wordOr("cellZone", "");
+    }
+    else if (sm == "cellSet")
+    {
+        zn = src.wordOr("cellSet", "");
+        if (zn.empty())
+        {
+            return "Entry 'cellSet' not found in dictionary; OpenFOAM reads it with no default (cellSetOption.C:109-110) "
+                   "and stops";
+        }
+        const CellSelection set = resolveCellSelection(polyMeshDir, "cellSet", zn, zones);
+        if (!set.ok)
+        {
+            return set.reason;
+        }
+    }
+    else if (sm == "all")
+    {
+        zn = src.wordOr("cellZone", "");
+    }
+    else
+    {
+        for (const char* m : {"geometric", "points", "movingPoints", "cellType"})
+        {
+            if (sm == m)
+            {
+                return "selectionMode " + sm + "; brae carries the porous zone of `all`, `cellZone` and `cellSet` only";
+            }
+        }
+        return "Lookup:selectionMode enumeration " + sm + " is not in enumeration: (all geometric points movingPoints "
+               "cellSet cellZone cellType); OpenFOAM stops there (cellSetOption.C:362, Enum.C:158-172)";
+    }
+    if (zn.empty())
+    {
+        return "Entry 'cellZone' not found in dictionary; OpenFOAM reads it with no default (cellSetOption.C:122-123, "
+               "porosityModel.C:102-106) and stops";
+    }
+    const auto it = zones.find(zn);
+    if (it == zones.end())
+    {
+        return "Cannot find porous cellZone " + zn + ": the mesh has no zone of that name, and brae matches zone names "
+               "exactly; OpenFOAM matches them as names, patterns and zone groups, and stops when they match none "
+               "(porosityModel.C:108-120)";
+    }
+    o.cells = it->second;
+    o.allCells = false;
+    o.selectionMode = "cellZone";
+    o.selectionName = zn;
+    return "";
+}
+
 std::string porosityNotAsWritten(
     const FoamDict& option,
     const FoamDict& model,
@@ -210,7 +282,13 @@ std::string porosityNotAsWritten(
     {
         return "no `selectionMode`, which OpenFOAM reads with no default (cellSetOption.C:362)";
     }
-    if (option.found("timeStart"))
+    if (option.found("timeStart") && !option.found("duration"))
+    {
+        return "`timeStart` without `duration`: Entry 'duration' not found in dictionary; OpenFOAM reads it with no "
+               "default (cellSetOption.C:438-440) and stops";
+    }
+    // a negative timeStart is always on (cellSetOptionI.H:43-52)
+    if (option.found("timeStart") && option.scalarOr("timeStart", -1) >= scalar(0))
     {
         return "`timeStart` and `duration`: the option acts inside that time window "
                "(cellSetOption.C:438-440), which is not ported";
@@ -245,6 +323,26 @@ std::string porosityNotAsWritten(
 }
 }   // namespace
 
+std::string windowNotCovering(const std::string& caseDir, const FoamDict& coeffs)
+{
+    if (!coeffs.found("timeStart")) return "";
+    if (!coeffs.found("duration"))
+    {
+        return "gives timeStart without duration: Entry 'duration' not found in dictionary; OpenFOAM reads it with no "
+               "default (cellSetOption.C:438-440) and stops";
+    }
+    const scalar ts = coeffs.scalarOr("timeStart", -1);
+    const scalar dur = coeffs.scalarOr("duration", 0);
+    if (ts < scalar(0)) return "";   // always on (cellSetOptionI.H:43-52)
+    const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
+    const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
+    const scalar end = controlDict.scalarOr("endTime", 0);
+    if (ts <= start && ts + dur >= end) return "";
+    return "acts only for t in [" + std::to_string(ts) + ", " + std::to_string(ts + dur) + "] (timeStart, duration; "
+           "cellSetOptionI.H:43-52), which does not cover this run [" + std::to_string(start) + ", "
+           + std::to_string(end) + "]; brae applies it at every step";
+}
+
 OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
 {
     (void)m;
@@ -275,8 +373,9 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
         o.name = entry.first;
         const FoamDict& d = entry.second;
         o.type = d.wordOr("type", "");
-        // a Switch (fvOption.C:72): read by hand, `active none;` or `n` left the option on
-        o.active = d.switchOr("active", true);
+        // a bool through Switch(token) (fvOption.C:72, bool.C:53-57): read by hand, `active none;` or `n` left the option
+        // on; an integer is on unless it is 0
+        o.active = d.boolOr("active", true, "fvOption '" + o.name + "' (" + o.type + ")");
         if (!o.active)
         {
             list.options.push_back(o);
@@ -310,6 +409,23 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
         {
             const FoamDict* cc = d.subDict(o.type + "Coeffs");
             const FoamDict& cs = cc ? *cc : d;
+            if (cs.found("timeStart"))
+            {
+                const std::string why = windowNotCovering(caseDir, cs);
+                if (!why.empty())
+                {
+                    o.unsupported = o.type + ": " + why;
+                    list.options.push_back(o);
+                    continue;
+                }
+            }
+            if (!cs.found("selectionMode"))
+            {
+                o.unsupported = o.type + ": Entry 'selectionMode' not found in dictionary; OpenFOAM reads it with no "
+                                "default (cellSetOption.C:362) and stops";
+                list.options.push_back(o);
+                continue;
+            }
             const CellSelection csel = resolveCellSelection(
                 polyMeshDir, cs.wordOr("selectionMode", "all"),
                 cs.wordOr("cellZone", cs.wordOr("cellSet", "")), zones);
@@ -459,18 +575,12 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
                     continue;
                 }
             }
-            const CellSelection fsel = resolveCellSelection(
-                polyMeshDir, src.wordOr("selectionMode", "all"),
-                src.wordOr("cellZone", src.wordOr("cellSet", "")), zones);
-            if (!fsel.ok)
+            if (const std::string why = porousZone(o, src, polyMeshDir, zones); !why.empty())
             {
-                o.unsupported = "explicitPorositySource: " + fsel.reason;
+                o.unsupported = "explicitPorositySource: " + why;
                 list.options.push_back(o);
                 continue;
             }
-            recordSelection(o, src);
-            o.cells    = fsel.cells;
-            o.allCells = fsel.all;
 
             const FoamDict* fcc = src.subDict("fixedCoeffCoeffs");
             const FoamDict& fc  = fcc ? *fcc : src;
@@ -513,18 +623,12 @@ OptionList read(const std::string& caseDir, const PrimitiveMesh& m)
                 continue;
             }
         }
-        const CellSelection sel = resolveCellSelection(
-            polyMeshDir, src.wordOr("selectionMode", "all"),
-            src.wordOr("cellZone", src.wordOr("cellSet", "")), zones);
-        if (!sel.ok)
+        if (const std::string why = porousZone(o, src, polyMeshDir, zones); !why.empty())
         {
-            o.unsupported = "explicitPorositySource: " + sel.reason;
+            o.unsupported = "explicitPorositySource: " + why;
             list.options.push_back(o);
             continue;
         }
-        recordSelection(o, src);
-        o.cells = sel.cells;
-        o.allCells = sel.all;
 
         const FoamDict* dfc = src.subDict("DarcyForchheimerCoeffs");
         const FoamDict& df = dfc ? *dfc : src;

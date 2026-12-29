@@ -896,24 +896,84 @@ inline int checkCommand(int argc, char** argv)
     // fvOptions, through readFvOptions, the reader every solver here calls: a source it cannot apply -- an unsupported type, a
     // velocityDampingConstraint with no UMax or a selection it does not implement, a zone the mesh does not have -- is refused by
     // name, as the solver refuses it at its set-up. The reader takes cell volumes and centres for a few sources' coefficients;
-    // check has no geometry, so it hands arrays the size of the zones' cells (what a selection indexes), and their values are
+    // check has no geometry, so it hands arrays the size of the mesh's cells (zero centres, unit volumes), and their values are
     // not reported.
     if (legacyFamily && (std::filesystem::exists(caseDir + "/system/fvOptions") || std::filesystem::exists(caseDir + "/constant/fvOptions")))
     {
         checkStep(r, "fvOptions", [&]() {
-            const std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            // a case not meshed yet has no zones to look in: each zone a source names is taken as found and empty, so a zone
+            // the mesh lacks is the run's refusal, not check's
+            if (!std::filesystem::exists(caseDir + "/constant/polyMesh/faces") &&
+                !std::filesystem::exists(caseDir + "/constant/polyMesh/faces.gz"))
+            {
+                const std::string p = std::filesystem::exists(caseDir + "/system/fvOptions") ? caseDir + "/system/fvOptions"
+                                                                                            : caseDir + "/constant/fvOptions";
+                std::vector<const FoamDict*> todo{};
+                const FoamDict d = readDict(p);
+                todo.push_back(&d);
+                while (!todo.empty())
+                {
+                    const FoamDict* x = todo.back();
+                    todo.pop_back();
+                    for (const auto& l : x->leaves)
+                        if (l.first == "cellZone" && l.second.size() == 1) zones.emplace(l.second[0], std::vector<label>{});
+                    for (const auto& s : x->subs) todo.push_back(&s.second);
+                }
+            }
             label n = 0;
             for (const auto& z : zones)
                 for (const label c : z.second)
                     n = std::max(n, c + 1);
+            // the mesh's cell count, so a source on every cell or on a cellSet selects the run's cells: the owner file's
+            // `nCells:` note, else the mesh read; a mesh check cannot read keeps the zones' size
+            const std::string poly = caseDir + "/constant/polyMesh";
+            if (std::filesystem::exists(poly + "/owner") || std::filesystem::exists(poly + "/owner.gz"))
+            {
+                std::ifstream f(poly + "/owner");
+                std::string head(4096, '\0');
+                f.read(&head[0], static_cast<std::streamsize>(head.size()));
+                head.resize(static_cast<std::size_t>(f.gcount()));
+                const std::size_t at = head.find("nCells:");
+                if (at != std::string::npos)
+                    n = std::max(n, static_cast<label>(std::atol(head.c_str() + at + 7)));
+                else
+                    try
+                    {
+                        PrimitiveMesh m;
+                        m.read(poly);
+                        n = std::max(n, m.nCells());
+                    }
+                    catch (const std::exception&) {}
+            }
             const std::vector<scalar> V(static_cast<std::size_t>(n), scalar(1));
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
-            if (!fo.unsupported.empty())
+            std::vector<std::string> refused = fo.unsupported;
+            if ((app == "simpleFoam" || app == "rhoSimpleFoam") && !fo.windows.empty())   // refuseSteadyTimeWindows'
+            {
+                const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
+                for (const std::string& w : steadyWindowsNotCovering(fo, start, controlDict.scalarOr("endTime", 1000)))
+                    refused.push_back(w);
+            }
+            if (app == "rhoSimpleFoam")   // the rhoSimpleFoam drivers' refusal of a rotorDisk they do not apply
+            {
+                const std::string why = rotorDiskNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
+            // and of a DarcyForchheimer porosity, which only the host mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1) applies
+            const char* mirrorEnv = std::getenv("BRAE_RHOSIMPLEFOAM_MIRROR");
+            const std::string mirror = mirrorEnv ? mirrorEnv : "";
+            if (app == "rhoSimpleFoam" && mirror != "1" && mirror != "cpu")
+            {
+                const std::string why = darcyForchheimerNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
+            if (!refused.empty())
             {
                 std::string all;
-                for (const std::string& u : fo.unsupported) all += "\n              " + u;
-                throw std::runtime_error(std::to_string(fo.unsupported.size()) + " fvOptions source(s) brae cannot apply:" + all);
+                for (const std::string& u : refused) all += "\n              " + u;
+                throw std::runtime_error(std::to_string(refused.size()) + " fvOptions source(s) brae cannot apply:" + all);
             }
             std::string what = std::to_string(fo.count) + " source(s)";
             if (fo.vdcActive)

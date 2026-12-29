@@ -233,6 +233,76 @@ int main(int argc, char** argv)
         fs::remove_all(tmp);
     }
 
+    // ---- the porous zone, the disks and `active`, read from a scratch case on this mesh ----------
+    // porosity acts on porosityModel's cellZone (explicitPorositySource.C:62, porosityModel.C:102-120); `active` is
+    // Switch(token), so an integer is on unless 0 (bool.C:53-57, Switch.C:223-242)
+    {
+        namespace fs = std::filesystem;
+        const std::string polyMeshDir = caseDir + "/constant/polyMesh";
+        const auto zones = readCellZones(polyMeshDir);
+        const std::string zone = zones.empty() ? std::string() : zones.begin()->first;
+        const std::size_t zoneSize = zones.empty() ? 0 : zones.begin()->second.size();
+        check(zoneSize > 2, "vacuity guard: the fixture's zone has more than two cells");
+        const fs::path tmp = fs::temp_directory_path() / ("brae_fvoptions_zone_" + std::to_string(::getpid()));
+        fs::create_directories(tmp / "constant" / "polyMesh" / "sets");
+        fs::create_directories(tmp / "system");
+        for (const auto& e : fs::directory_iterator(polyMeshDir))
+            if (e.path().filename() != "sets")
+                fs::create_symlink(fs::absolute(e.path()), tmp / "constant" / "polyMesh" / e.path().filename());
+        // a set of two of the zone's cells, under the zone's name and under another
+        for (const std::string& name : {zone, std::string("other")})
+        {
+            const std::vector<label>& zc = zones.begin()->second;
+            std::ofstream(tmp / "constant" / "polyMesh" / "sets" / name)
+                << "FoamFile { version 2.0; format ascii; class cellSet; object " << name << "; }\n2\n(\n"
+                << zc[0] << "\n" << zc[1] << "\n)\n";
+        }
+        auto porous = [&](const std::string& selection)
+        {
+            std::ofstream(tmp / "system" / "fvOptions")
+                << "FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n"
+                << "p { type explicitPorositySource; explicitPorositySourceCoeffs { type DarcyForchheimer; " << selection
+                << " d (1e5 1e5 1e5); f (0 0 0); coordinateSystem { origin (0 0 0); e1 (1 0 0); e2 (0 1 0); } } }\n";
+            return fvOptions::read(tmp.string(), m);
+        };
+        auto first = [](const fvOptions::OptionList& l) { return l.options.empty() ? fvOptions::Option{} : l.options[0]; };
+        fvOptions::Option o = first(porous("selectionMode all; cellZone " + zone + ";"));
+        check(o.unsupported.empty() && !o.allCells && o.cells.size() == zoneSize,
+              "porosity under `all` acts on the coefficients' cellZone, not every cell");
+        o = first(porous("selectionMode all;"));
+        check(o.unsupported.find("Entry 'cellZone' not found") != std::string::npos,
+              "...and with no cellZone there is refused, as OpenFOAM stops");
+        o = first(porous("selectionMode cellSet; cellSet " + zone + ";"));
+        check(o.unsupported.empty() && o.cells.size() == zoneSize,
+              "porosity under cellSet acts on the zone of the set's name, not the set's two cells");
+        o = first(porous("selectionMode cellSet; cellSet other;"));
+        check(o.unsupported.find("Cannot find porous cellZone other") != std::string::npos,
+              "...and a set with no zone of its name is refused, as OpenFOAM stops");
+        o = first(porous("selectionMode cellZone; cellZone " + zone + ";"));
+        check(o.unsupported.empty() && o.cells.size() == zoneSize, "...a cellZone selection as before");
+
+        std::ofstream(tmp / "system" / "fvOptions")
+            << "FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n"
+            << "r { type rotorDisk; selectionMode cellZone; cellZone " << zone << "; }\n"
+            << "a { type actuationDiskSource; selectionMode cellZone; cellZone " << zone << "; }\n";
+        const fvOptions::OptionList disks = fvOptions::read(tmp.string(), m);
+        check(disks.firstUnsupported() == "rotorDisk", "a driver that builds no rotorDisk is told it is not its own");
+        check(disks.firstUnsupported({"rotorDisk"}) == "actuationDiskSource", "...nor an actuationDiskSource");
+        check(disks.firstUnsupported({"rotorDisk", "actuationDiskSource"}).empty(), "...and one that names both is not");
+
+        for (const auto& [word, on] : std::vector<std::pair<std::string, bool>>{{"2", true}, {"0", false}, {"y", true}})
+        {
+            std::ofstream(tmp / "system" / "fvOptions")
+                << "FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n"
+                << "p { type explicitPorositySource; active " << word << "; explicitPorositySourceCoeffs { type "
+                << "DarcyForchheimer; selectionMode cellZone; cellZone " << zone << "; d (1e5 1e5 1e5); f (0 0 0); "
+                << "coordinateSystem { origin (0 0 0); e1 (1 0 0); e2 (0 1 0); } } }\n";
+            const fvOptions::OptionList l = fvOptions::read(tmp.string(), m);
+            check(!l.options.empty() && l.options[0].active == on, ("`active " + word + "` read as OpenFOAM reads it").c_str());
+        }
+        fs::remove_all(tmp);
+    }
+
     std::printf("%s\n", g_fails == 0 ? "PASS" : "FAIL");
     return g_fails == 0 ? 0 : 1;
 }

@@ -142,6 +142,12 @@ struct OptionList
 // Read system/fvOptions or constant/fvOptions (OpenFOAM looks in both). Absent file => empty list.
 OptionList read(const std::string& caseDir, const PrimitiveMesh& m);
 
+// A cellSetOption's time window (cellSetOption.C:436-440), from its coefficients, held against the case's run
+// [startTime, endTime] on pimpleFoam's rule (gpuPimpleFoam.cu:197-205): "" with no window, a negative timeStart (always
+// on, cellSetOptionI.H:43-52) or one that covers the run; else why the option, applied at every step, cannot be
+// carried. A timeStart with no duration stops OpenFOAM (:438-440)
+std::string windowNotCovering(const std::string& caseDir, const FoamDict& coeffs);
+
 // ...and the SAME resolution again on the mesh as it stands now, which is what OpenFOAM does at every
 // topology change. `zones` is the LIVE cellZone map -- the caller's, carried through the change -- and
 // `polyMeshDir` is only read by the cellSet mode, which is the one OpenFOAM re-reads from disk too.
