@@ -482,7 +482,11 @@ int main(int argc, char** argv)
                 return WallShearStressFO::make(foName, fd, wssCtx);
             });
         time.readFunctionObjects(controlDict, foTypes);
-        const int   endTime   = controlDict.intOr("endTime", 1000);
+        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: this driver counts iterations from its integer
+        // prefix, as it always has
+        controlDict.refuseBlockValue("endTime");
+        const auto* endEntry  = controlDict.find("endTime");
+        const int   endTime   = endEntry && !endEntry->empty() ? std::stoi(endEntry->back()) : 1000;
         // Steady simpleFoam's endTime is an INTEGER iteration count. A fractional endTime (e.g. 0.3, copy-pasted from
         // a transient case) truncates to 0 -> the loop runs 0 iterations and would write the initial field as "the
         // solution". Refuse endTime < 1.
