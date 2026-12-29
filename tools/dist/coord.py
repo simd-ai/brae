@@ -252,7 +252,12 @@ class Coordinator:
         return sum(t.est.get(kind, DEFAULT_S) for t in self.tests.values() if t.state != 'done')
 
     def make_batch(self, m):
-        held = set().union(*[b['locks'] for b in m.inflight.values()]) if m.inflight else set()
+        held = {}
+        for b in m.inflight.values():
+            for lk in b['locks']:
+                held[lk] = held.get(lk, 0) + 1
+        cap = lambda lk: int((m.ident.get('lock_capacity') or {}).get(lk, 1))        # noqa: E731 - worker --gpu-share
+        blocked = lambda t: any(held.get(lk, 0) >= cap(lk) for lk in t.locks)       # noqa: E731
         cands = [self.tests[n] for n in self.order if self.eligible(self.tests[n], m)]
         if not cands:
             return None
@@ -264,9 +269,9 @@ class Coordinator:
         for t in cands:
             for lk in t.locks:
                 chain[lk] = chain.get(lk, 0.0) + t.est[m.kind]
-        due = lambda t: max([t.est[m.kind]] + [chain[lk] / live for lk in t.locks])     # noqa: E731
+        due = lambda t: max([t.est[m.kind]] + [chain[lk] / (live * cap(lk)) for lk in t.locks])     # noqa: E731
         cands.sort(key=lambda t: (len(t.kinds) > 1, -due(t)))
-        first = next((t for t in cands if not (t.locks & held) and (not t.exclusive or not m.inflight)), None)
+        first = next((t for t in cands if not blocked(t) and (not t.exclusive or not m.inflight)), None)
         if first is None:
             return None
         batch = [first]
@@ -279,7 +284,7 @@ class Coordinator:
             for t in cands:
                 if total >= target or t is first or t.exclusive or t.est[m.kind] >= SOLO_S:
                     continue
-                if t.locks & held:
+                if blocked(t):
                     continue
                 if total + t.est[m.kind] > BATCH_S[1]:
                     continue

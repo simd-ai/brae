@@ -90,5 +90,59 @@ class Drain(unittest.TestCase):
         self.assertEqual(len(ev), 1, summary['events'])
 
 
+class LockCapacity(unittest.TestCase):
+    """A machine's identity may let N batches hold one lock at once (worker.py --gpu-share under MPS): brae_gpu tests
+    then run N at a time there, and one at a time on a machine that names no capacity."""
+
+    def peak(self, capacity):
+        names = ['g%d' % i for i in range(4)]
+        doc = {'kind': 'ctestInfo', 'tests': [{'name': n, 'properties': [{'name': 'RESOURCE_LOCK', 'value': ['brae_gpu']}]}
+                                              for n in names]}
+        with tempfile.TemporaryDirectory(prefix='dist-lockcap-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(doc, open(path, 'w'))
+            m = os.path.join(d, 'pool', 'm1')
+            os.makedirs(os.path.join(m, 'queue'))
+            os.makedirs(os.path.join(m, 'done'))
+            ident = {'tests': names, 'slots': 4}
+            if capacity:
+                ident['lock_capacity'] = {'brae_gpu': capacity}
+            json.dump(ident, open(os.path.join(m, 'identity.json'), 'w'))
+            stop = threading.Event()
+            started, peak = {}, [0]
+
+            def machine():      # four slots: each batch passes 0.4 s after it is queued
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    for q in os.listdir(os.path.join(m, 'queue')):
+                        if q.endswith('.json') and q not in started:
+                            started[q] = time.time()
+                    running = [q for q in started if not os.path.exists(os.path.join(m, 'done', q))]
+                    peak[0] = max(peak[0], len(running))
+                    for q in running:
+                        if time.time() - started[q] > 0.4:
+                            spec = json.load(open(os.path.join(m, 'queue', q)))
+                            res = {'id': spec['id'], 'wall': 0.4,
+                                   'tests': {n: {'status': 'passed', 'secs': 0.4} for n in spec['tests']}}
+                            json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
+                            os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
+                    time.sleep(0.02)
+            th = threading.Thread(target=machine, daemon=True)
+            th.start()
+            p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                                '--pool', os.path.join(d, 'pool') + ':x86', '--deadline', '60', '--poll', '0.05'],
+                               capture_output=True, text=True, timeout=90)
+            stop.set()
+            th.join(5)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return peak[0]
+
+    def test_a_machine_with_capacity_two_runs_two_at_once(self):
+        self.assertEqual(self.peak(2), 2)
+
+    def test_without_a_capacity_one_at_a_time(self):
+        self.assertEqual(self.peak(0), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

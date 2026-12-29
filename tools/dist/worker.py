@@ -17,6 +17,7 @@ batch holds one of its `locks` (ctest's RESOURCE_LOCK, and a fixed scratch path 
 (RUN_SERIAL) runs alone. With --gpu-lanes N, at most N brae runs use the GPU at once (install_gpu_lanes); the
 rest of a test (OpenFOAM, its references, the comparison) is not held back. With --gpu-mps, every CUDA process of a
 test shares one MPS server this worker starts and stops (start_mps); if it cannot start, the tests run without it.
+With --gpu-share N and the MPS server running, N batches may hold brae_gpu at once (the identity's lock_capacity).
 """
 import argparse
 import glob
@@ -325,12 +326,13 @@ def gpu_problem(timeout=60):
 class Machine:
     """this machine's CPU units, its locks, and exclusive batches"""
 
-    def __init__(self, units):
+    def __init__(self, units, capacity=None):
         self.lost = ''              # why the GPU is unusable: no batch is claimed and the worker ends
         self.units = units
         self.free = units
         self.running = 0
-        self.locks = set()
+        self.capacity = dict(capacity or {})      # batches that may hold a lock at once; 1 for any lock not named
+        self.locks = {}                           # lock -> batches holding it
         self.waiting = []           # batches waiting, in the order they asked
         self.cv = threading.Condition()
 
@@ -346,7 +348,7 @@ class Machine:
 
             def my_turn():
                 for w, u, ex, lk in self.waiting:
-                    if self.locks & lk:
+                    if any(self.locks.get(x, 0) >= self.capacity.get(x, 1) for x in lk):
                         continue
                     return w is me and (self.running == 0 if ex else self.free >= u)
                 return False
@@ -354,7 +356,8 @@ class Machine:
             self.waiting = [x for x in self.waiting if x[0] is not me]
             self.free -= units
             self.running += 1
-            self.locks |= locks
+            for x in locks:
+                self.locks[x] = self.locks.get(x, 0) + 1
             self.cv.notify_all()        # the next in line may fit too
         return units, locks
 
@@ -363,7 +366,10 @@ class Machine:
         with self.cv:
             self.free += units
             self.running -= 1
-            self.locks -= locks
+            for x in locks:
+                self.locks[x] -= 1
+                if not self.locks[x]:
+                    del self.locks[x]
             self.cv.notify_all()
 
 
@@ -592,6 +598,10 @@ def main():
                     help='seconds a brae run waits for a lane before it goes ahead without one')
     ap.add_argument('--gpu-mps', action='store_true',
                     help="run the tests' CUDA processes under one MPS server (without it if it cannot start)")
+    # 12 brae_gpu tests on a GH200, OpenFOAM replayed: one at a time 621 s, three at once 813 s without MPS and 238 s
+    # under it, every verdict and GATE line the same
+    ap.add_argument('--gpu-share', type=int, default=1,
+                    help='with the MPS server running, this many batches may hold brae_gpu at once')
     a = ap.parse_args()
     a.build = os.path.realpath(a.build)
     a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
@@ -614,17 +624,22 @@ def main():
         stop_mps(a.mps_env)
 
 
+def lock_capacity(a):
+    """batches that may hold a lock at once here: brae_gpu --gpu-share times, only on a running MPS server"""
+    return {'brae_gpu': max(1, a.gpu_share)} if a.mps_env and a.gpu_share > 1 else {}
+
+
 def serve(a):
     ident = identity(a.build, a.src or os.path.dirname(a.build))
     ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs),
                  gpu_lanes=a.gpu_lanes if a.lanes_bin else 0,
                  gpu_lane_paths=mirror_testfiles(a.build, os.path.join(a.dir, 'slots', '0'), a.lanes_bin),
-                 gpu_mps=bool(a.mps_env), gpu_mps_off=a.mps_why)
+                 gpu_mps=bool(a.mps_env), gpu_mps_off=a.mps_why, lock_capacity=lock_capacity(a))
     tmp = os.path.join(a.dir, '.identity.json')
     with open(tmp, 'w') as f:
         json.dump(ident, f)
     os.rename(tmp, os.path.join(a.dir, 'identity.json'))
-    machine = Machine(a.units)
+    machine = Machine(a.units, ident['lock_capacity'])
     threads = [threading.Thread(target=slot_loop, args=(a, k, machine), daemon=True) for k in range(a.slots)]
     for t in threads:
         t.start()

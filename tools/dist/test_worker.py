@@ -473,5 +473,47 @@ class MpsFaultRerun(unittest.TestCase):
         self.assertEqual((f.count(), f.count()), (2, 2))
 
 
+class LockShare(unittest.TestCase):
+    """Machine(units, capacity): a lock held by as many batches as its capacity (1 when not named) holds the rest
+    back; --gpu-share counts only with the MPS server running."""
+
+    def test_capacity(self):
+        m = worker.Machine(8, {'brae_gpu': 2})
+        a = m.acquire(1, False, ['brae_gpu'])
+        second = []
+        t0 = threading.Thread(target=lambda: second.append(m.acquire(1, False, ['brae_gpu', 'brae_bigmesh'])), daemon=True)
+        t0.start()
+        t0.join(0.3)
+        self.assertEqual(len(second), 1, 'a second brae_gpu batch starts beside the first')
+        b = second[0]
+        got = []
+        t = threading.Thread(target=lambda: got.append(m.acquire(1, False, ['brae_gpu'])), daemon=True)
+        t.start()
+        t.join(0.3)
+        self.assertEqual(got, [], 'a third brae_gpu batch waits')
+        c = []
+        t2 = threading.Thread(target=lambda: c.append(m.acquire(1, False, ['brae_bigmesh'])), daemon=True)
+        t2.start()
+        t2.join(0.3)
+        self.assertEqual(c, [], 'brae_bigmesh has no capacity named: one at a time')
+        m.release(a)
+        t.join(5)
+        self.assertEqual(len(got), 1, 'a brae_gpu batch ended: the waiting one starts')
+        m.release(b)
+        t2.join(5)
+        self.assertEqual(len(c), 1)
+        m.release(got[0])
+        m.release(c[0])
+        self.assertEqual(m.locks, {})
+
+    def test_share_only_under_mps(self):
+        a = argparse.Namespace(gpu_share=3, mps_env={'CUDA_MPS_PIPE_DIRECTORY': '/tmp/x'})
+        self.assertEqual(worker.lock_capacity(a), {'brae_gpu': 3})
+        a.mps_env = {}
+        self.assertEqual(worker.lock_capacity(a), {}, 'MPS did not start: one at a time')
+        a.mps_env, a.gpu_share = {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/x'}, 1
+        self.assertEqual(worker.lock_capacity(a), {})
+
+
 if __name__ == '__main__':
     unittest.main()

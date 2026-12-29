@@ -6,6 +6,7 @@
 #   BRAE_DIST_GPU_LANES  brae runs on the GPU at once (default 0: no limit; worker.py --gpu-lanes)
 #   BRAE_DIST_MPS    0 (default) or 1: the tests share one CUDA MPS server (worker.py --gpu-mps); a test whose run
 #                    spans a fatal GPU error on it runs again without MPS
+#   BRAE_DIST_GPU_SHARE  under MPS, tests holding brae_gpu at once (default 3; worker.py --gpu-share)
 #   BRAE_DIST_NAME   the machine's name in the results
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -28,4 +29,4 @@ mkdir -p "$refs"
     || fail "tools/of_refs shims could not be made"
 python3 tools/dist/worker.py --build build --dir "$dir" --slots "${BRAE_DIST_SLOTS:-16}" --units "$(nproc)" \
     --name "${BRAE_DIST_NAME:-$(hostname)}" --refs "$refs" --gpu-lanes "${BRAE_DIST_GPU_LANES:-0}" \
-    $([ "${BRAE_DIST_MPS:-0}" = 1 ] && echo --gpu-mps)
+    $([ "${BRAE_DIST_MPS:-0}" = 1 ] && echo --gpu-mps --gpu-share "${BRAE_DIST_GPU_SHARE:-3}")

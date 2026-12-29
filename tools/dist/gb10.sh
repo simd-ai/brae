@@ -8,6 +8,7 @@
 #   BRAE_DIST_SLOTS  tests at once here (default 4, gpu-full's -j4)
 #   BRAE_DIST_GPU_LANES  brae runs on the GPU at once (default 0: no limit; worker.py --gpu-lanes)
 #   BRAE_DIST_MPS    0 (default) or 1: the tests share one CUDA MPS server (worker.py --gpu-mps)
+#   BRAE_DIST_GPU_SHARE  under MPS, tests holding brae_gpu at once (default 1: not measured here)
 #   BRAE_DIST_TIMES  measured times per kind of machine, read for the order and updated (default ~/.cache/brae/dist-times)
 #   BRAE_DIST_REFS_MODE  OpenFOAM's runs (tools/of_refs): off (default: every run fresh), replay or strict (the trusted
 #                    records in BRAE_REFS_ROOT/<kind>; replay runs fresh what has none, strict fails it), generate (every
@@ -62,7 +63,7 @@ serve)
     fi
     python3 tools/dist/worker.py --build build --dir "$run/gb10" --slots "${BRAE_DIST_SLOTS:-4}" \
         --units "$(nproc)" --name gb10 --refs "$refs" --gpu-lanes "${BRAE_DIST_GPU_LANES:-0}" \
-        $([ "${BRAE_DIST_MPS:-0}" = 1 ] && echo --gpu-mps) > "$run/gb10-worker.log" 2>&1
+        $([ "${BRAE_DIST_MPS:-0}" = 1 ] && echo --gpu-mps --gpu-share "${BRAE_DIST_GPU_SHARE:-1}") > "$run/gb10-worker.log" 2>&1
     w=$?
     while [ ! -f "$run/coord.rc" ]; do sleep 5; done
     cat "$run/out/report.txt" 2>/dev/null || tail -50 "$run/coord.log"
