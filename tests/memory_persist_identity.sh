@@ -11,7 +11,11 @@
 # refusals: the cases a saving does not cover, each by its default arm, which its stress arm (and the reference, where one is
 # given) must match: a moving mesh (movingCone), a coded condition (pitzDaily's inlet), Maxwell (planarPoiseuille), an
 # orthogonal laplacian (pitzDaily). CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1 releases the deltaCoeffs on the orthogonal case,
-# whose laplacian must stop by name: the premise that an uncovered case keeps what it reads.
+# whose laplacian must stop by name: the premise that an uncovered case keeps what it reads. planarPoiseuille does not
+# repeat itself to the bit on any build: its p and phi are round-off of a zero field (p 2.5e-15 at most, two runs of one
+# binary 1e-22 apart; phi 4e-19, 8e-27 apart). It is held on U, U_0 and sigma to 1e-15 relative (two runs: 3e-24), with
+# default twice as the premise and nu nudged by one part in 1e9 as the CONTROL that must fail the bound; p and phi are
+# reported, not gated.
 # Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
 # (reference arm on an older build).
 set -u
@@ -216,7 +220,56 @@ then
     ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh planarPoiseuille"; exit 1; }
     dt=$(sed -n -E 's/^deltaT\s+([^;]*);.*/\1/p' "$S/system/controlDict" | head -n 1)
     edit "$S/system/controlDict" endTime "$(python3 -c "print(3 * $dt)")" writeControl timeStep writeInterval 3 purgeWrite 0
-    uncovered "$S" maxwell "planarPoiseuille, Maxwell (its stress reads nu as a field)"
+    # near <a> <b>: U, U_0 and sigma of a's last written time against b's at 1e-15 relative (check_fields.py); prints
+    # "<exit> <worst figure>"
+    near()
+    {
+        local d
+        d=$(timedirs "$W/$1" | awk '{print $NF}')
+        [ -n "$d" ] && [ -d "$W/$2/$d" ] || { echo "1 no common time"; return; }
+        python3 "$ROOT/tests/check_fields.py" fields "$W/$1/$d" "$W/$2/$d" 1e-15 U U_0 sigma > "$W/$2.near" 2>&1
+        echo "$? $(tail -n 1 "$W/$2.near")"
+    }
+    # roundoff <a> <b>: p and phi's worst relative difference, reported
+    roundoff()
+    {
+        local d
+        d=$(timedirs "$W/$1" | awk '{print $NF}')
+        python3 "$ROOT/tests/check_fields.py" fields "$W/$1/$d" "$W/$2/$d" 1 p phi 2>&1 | tail -n 1
+    }
+    what="planarPoiseuille, Maxwell (its stress reads nu as a field)"
+    arm "$S" maxwell
+    arm "$S" maxwell-2
+    arm "$S" maxwell-stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+    C=$W/stage-maxwell-control
+    rm -rf "$C"
+    cp -r "$S" "$C"
+    sed -i -E 's/^(nu[[:space:]]+)0\.1;/\10.1000000001;/' "$C/constant/transportProperties"
+    grep -Eq '^nu[[:space:]]+0\.1000000001;' "$C/constant/transportProperties" \
+        || { echo "FAIL: staging the Maxwell control (nu 0.1 not found)"; exit 1; }
+    arm "$C" maxwell-control
+    ran maxwell && say "$what: the default arm runs" ok \
+        || say "$what: the default arm runs ($(tail -n 1 "$W/maxwell/err.brae" | cut -c1-100))" FAIL
+    read -r rc fig <<< "$(near maxwell maxwell-2)"
+    ran maxwell-2 && [ "$rc" = 0 ] && say "PREMISE  $what: default twice, U U_0 sigma ($fig)" ok \
+        || say "PREMISE  $what: default twice, U U_0 sigma ($fig)" FAIL
+    read -r t n <<< "$(same maxwell maxwell-2)"
+    say "$what: default twice, $t written files, $n differ in bytes; p and phi $(roundoff maxwell maxwell-2)" reported
+    read -r rc fig <<< "$(near maxwell maxwell-stress)"
+    ran maxwell-stress && [ "$rc" = 0 ] && say "$what: stress against default, U U_0 sigma ($fig)" ok \
+        || say "$what: stress against default, U U_0 sigma ($fig)" FAIL
+    if [ -n "$REF" ]
+    then
+        BIN=$REF
+        arm "$S" maxwell-ref
+        BIN=$BRAE
+        read -r rc fig <<< "$(near maxwell maxwell-ref)"
+        ran maxwell-ref && [ "$rc" = 0 ] && say "$what: the reference against default, U U_0 sigma ($fig)" ok \
+            || say "$what: the reference against default, exit $(cat "$W/maxwell-ref/exit.txt"), U U_0 sigma ($fig)" FAIL
+    fi
+    read -r rc fig <<< "$(near maxwell maxwell-control)"
+    ran maxwell-control && [ "$rc" != 0 ] && say "CONTROL  $what: nu nudged by 1e-9 fails the bound ($fig)" ok \
+        || say "CONTROL  $what: nu nudged by 1e-9 fails the bound ($fig)" FAIL
 
     S=$W/stage-orth
     stage_pitz "$S" "$TUT/incompressible/simpleFoam/pitzDaily" 1

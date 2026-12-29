@@ -67,8 +67,8 @@
 // from the previous pass (the residual falls about 10x per sweep here) is off by far more -- for
 // the fused launches' pass and for the explicit kernel's; and two identical solves report the same
 // bits (no atomics anywhere). (l2) the vector write changes no arithmetic: the same solve with it
-// off reports the same counts and residuals and leaves the same psi to the bit, and a sentinel in
-// rP survives it. (l3) the 3-class split's explicit kernel against the 2-colour fused launches:
+// off reports the same counts and residuals and leaves the same psi to the bit, and it keeps no
+// residual vector (rP is handed back at its end). (l3) the 3-class split's explicit kernel against the 2-colour fused launches:
 // the same per-row numbers in both, both fixed-order sums, but NOT the same order -- the block
 // partition follows the colour bounds, and the split cuts colour 1's rows into two blocks where
 // the 2-colour layout has one, so the partials pair different rows and the sums can differ in the
@@ -876,8 +876,10 @@ int main()
     // device's OWN losort/ownerStart so the summation-order claim is checked rather than asserted;
     // and A x through the layout equals deviceAmul on the natural layout for a random x. The layout
     // stores no face or side per entry -- the solve's coefficient gather reads them off the matrix's
-    // addressing -- so the side is checked on what that gather wrote: a solve of this ASYMMETRIC
-    // matrix, and every entry's coefficient bit for bit the one its face and side name.
+    // addressing -- so the side is checked on what that gather writes for this ASYMMETRIC matrix,
+    // every entry's coefficient bit for bit the one its face and side name. A solve hands its scratch
+    // back at its end, so the gather is read through deviceColourLayoutAmul, which runs the same
+    // launchCoeff on the same layout.
     {
         std::vector<label> cells, rowStart, nbr;
         std::vector<scalar> coeff;
@@ -885,8 +887,16 @@ int main()
         col.cells.copyTo(cells);
         col.rowStart.copyTo(rowStart);
         col.nbr.copyTo(nbr);
-        runDevice(dm, U, L, std3, nfStd, col, pa);
-        col.coeff.copyTo(coeff);
+        DeviceBuffer<scalar> D;
+        D.copyFrom(std3[0].diag);
+        const DeviceLduView Av = deviceLduView(dm, D, U, L);
+        {
+            DeviceBuffer<scalar> x0(std::vector<scalar>((std::size_t)A.nC, scalar(0)));
+            DeviceBuffer<scalar> Ax0;
+            DeviceBuffer<scalar> gathered;
+            deviceColourLayoutAmul(Av, col, x0, Ax0, &gathered);
+            gathered.copyTo(coeff);
+        }
         bool bijection = (int)cells.size() == A.nC && (int)newIndex.size() == A.nC
                       && col.startH.front() == 0 && col.startH.back() == A.nC;
         std::vector<int> seen((std::size_t)A.nC, 0);
@@ -929,10 +939,8 @@ int main()
         std::vector<scalar> xh((std::size_t)A.nC);
         for (scalar& v : xh)
             v = uni(rng);
-        DeviceBuffer<scalar> D, x, Ax, AxLayout;
-        D.copyFrom(std3[0].diag);
+        DeviceBuffer<scalar> x, Ax, AxLayout;
         x.copyFrom(xh);
-        const DeviceLduView Av = deviceLduView(dm, D, U, L);
         deviceAmul(Av, x, Ax);
         deviceColourLayoutAmul(Av, col, x, AxLayout);
         std::vector<scalar> a, b;
@@ -1284,23 +1292,21 @@ int main()
             check(det, "(l1) determinism control: two identical solves report the same residuals and counts bit for bit");
         }
 
-        // (l2) The vector write changes no arithmetic. rP is filled with a sentinel, the solve runs
-        // with the write off (the production path), and the sentinel must survive it; the solve
-        // with the write on must then report the same counts and residuals and leave the same psi,
-        // bit for bit. The residual is reduced from the same register either way; the flag only
-        // adds the store.
+        // (l2) The vector write changes no arithmetic. The solve runs with the write off (the
+        // production path), which keeps no residual vector: rP is handed back at its end. rP is then
+        // filled with a sentinel and the solve with the write on must store its rows over it, report
+        // the same counts and residuals and leave the same psi, bit for bit. The residual is reduced
+        // from the same register either way; the flag only adds the store. Whether the off solve
+        // stores a row before the hand-back is not observable from here; the bits are the claim.
         {
             const std::vector<scalar> sentinel((std::size_t)A.nC, scalar(-12345.0));
             col.writeResidualVector = false;
-            for (int k = 0; k < NCOMP; ++k)
-                col.rP[k].copyFrom(sentinel);
             const DeviceRun off = runDevice(dm, U, L, std3, nfStd, col, pa);
             bool untouched = true;
             for (int k = 0; k < NCOMP; ++k)
             {
-                std::vector<scalar> r;
-                col.rP[k].copyTo(r);
-                untouched = untouched && r == sentinel;
+                untouched = untouched && col.rP[k].size() == 0;
+                col.rP[k].copyFrom(sentinel);
             }
             col.writeResidualVector = true;
             const DeviceRun on = runDevice(dm, U, L, std3, nfStd, col, pa);
@@ -1316,7 +1322,7 @@ int main()
                 col.rP[k].copyTo(r);
                 stored = stored && r != sentinel;
             }
-            check(untouched, "(l2) with the vector write off the solve stored no residual row: the sentinel in rP survived");
+            check(untouched, "(l2) with the vector write off the solve keeps no residual vector: rP is handed back at its end");
             check(stored, "(l2) with it on the rows were stored (the sentinel was overwritten), so the off solve's silence is not the buffer's");
             check(same, "(l2) the two solves report the same counts and residuals and leave the same psi, bit for bit");
         }

@@ -323,11 +323,14 @@ void deviceColourGaussSeidelFused(
 // solver itself never calls it. It gathers into scratch of its own, allocated per call, and touches
 // none of the colouring's: a captured graph of the solver (the WHILE-graph next step) will hold the
 // addresses of the colouring's scratch, and a diagnostic must not rewrite what a replay reads.
-// Throws as deviceColourGaussSeidelFused does on a colouring that is not the matrix's.
+// Throws as deviceColourGaussSeidelFused does on a colouring that is not the matrix's. `coeffOut`, where
+// given, receives the coefficients the sweep's own gather (launchCoeff) wrote for the layout: a solve hands
+// its scratch back at its end, so arm (i) reads them here.
 void deviceColourLayoutAmul(
     const DeviceLduView& A,
     const DeviceCellColouring& colouring,
     const DeviceBuffer<scalar>& psi,
-    DeviceBuffer<scalar>& Apsi);
+    DeviceBuffer<scalar>& Apsi,
+    DeviceBuffer<scalar>* coeffOut = nullptr);
 
 }   // namespace brae

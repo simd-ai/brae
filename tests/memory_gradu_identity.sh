@@ -368,12 +368,14 @@ case $KIND in pitzDaily|pitzDailyLim|pitzDailyT|chanDES) arm "$S" control-gradu 
 if [ "$KIND" = pitzDaily ]
 then
     # a leastSquares grad(U): its fused and per-component fits are not held to each other bit for bit, so every site makes
-    # its own, the code the held tensor replaced elsewhere
+    # its own, the code the held tensor replaced elsewhere. Three iterations: on this mesh epsilon is bounded from the
+    # fourth and the run stops on a NaN at the sixth, on every build back to the one before the held tensor
     L=$W/stage-lsq
     rm -rf "$L"
     cp -r "$S" "$L"
     schemes "$L/system/fvSchemes" 'gradSchemes\s*\{[^}]*\}' 'gradSchemes\n{\n    default Gauss linear;\n    grad(U) leastSquares;\n}' \
         || { echo "FAIL: staging the leastSquares variant"; exit 1; }
+    edit "$L/system/controlDict" endTime 3 writeControl timeStep writeInterval 3 purgeWrite 0
     arm "$L" lsq
     arm "$L" lsq-stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
     arm "$L" lsq-check BRAE_GRADU_ONCE_CHECK=1

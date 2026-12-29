@@ -1643,7 +1643,8 @@ void deviceColourLayoutAmul(
     const DeviceLduView& A,
     const DeviceCellColouring& colouring,
     const DeviceBuffer<scalar>& psi,
-    DeviceBuffer<scalar>& Apsi)
+    DeviceBuffer<scalar>& Apsi,
+    DeviceBuffer<scalar>* coeffOut)
 {
     validateLayout(colouring, A);
     if ((int)psi.size() != A.nCells)
@@ -1676,6 +1677,16 @@ void deviceColourLayoutAmul(
         psiP.data(),
         Apsi.data());
     cudaCheck(cudaGetLastError(), "colourGaussSeidel layout Amul");
+    if (coeffOut != nullptr)
+    {
+        coeffOut->resize(coeff.size());
+        cudaCheck(cudaMemcpyAsync(coeffOut->data(),
+                                  coeff.data(),
+                                  coeff.size()*sizeof(scalar),
+                                  cudaMemcpyDeviceToDevice,
+                                  cudaStreamPerThread),
+                  "colourGaussSeidel layout Amul: the gathered coefficients");
+    }
 }
 
 }   // namespace brae
