@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# The persistent-buffer switches of the memory profile (DeviceSimpleSolver's mesh, boundaries and constant arrays) must write
-# what the solver wrote without them, byte for byte, and refuse by name where a case is not covered.
-#   memx_persist_identity.sh <brae> <pitzDaily|pitzDailyT|rhoBox|refusals>
-# Identity arms: off (every switch of the package =0), on (the profile), control (BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1: an
-# array views the first of its length whatever its bytes; the run must stop or write other bytes).
-# refusals: each switch forced on a case it does not cover stops by name, and the profile takes the default path there with
-# its notice: a moving mesh (movingCone), a coded condition (pitzDaily's inlet), Maxwell (planarPoiseuille), an orthogonal
-# laplacian (pitzDaily); CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1 releases the deltaCoeffs on the orthogonal case, whose
-# laplacian must stop by name.
+# DeviceSimpleSolver's persistent buffers, the only path wherever the case takes them: the mesh's, the boundaries' and the
+# constant arrays shared by content, dropped where nothing reads them, or made where they are read. Under the slab stress the
+# run must write the default run's bytes, byte for byte, and a case a saving does not cover must run the code it replaced.
+#   memory_persist_identity.sh <brae> <pitzDaily|pitzDailyT|rhoBox|refusals>
+# Arms: default; on pitzDailyT default twice (the premise: the case repeats itself here); stress
+# (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given back holds 0xff, extents move); reference (optional: BRAE_REFERENCE_BRAE,
+# a brae built from an earlier tree, on the same stage; NOT RUN when it is unset).
+# CONTROL, against the default arm, and the premise that the sharing runs on the case: BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1 (an
+# array views the first of its length, whatever its bytes) must stop or write other bytes.
+# refusals: the cases a saving does not cover, each by its default arm, which its stress arm (and the reference, where one is
+# given) must match: a moving mesh (movingCone), a coded condition (pitzDaily's inlet), Maxwell (planarPoiseuille), an
+# orthogonal laplacian (pitzDaily). CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1 releases the deltaCoeffs on the orthogonal case,
+# whose laplacian must stop by name: the premise that an uncovered case keeps what it reads.
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailyT, rhoBox or refusals}"
@@ -17,6 +23,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh stages the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -32,14 +47,6 @@ mkdir -p "$W"
 export PYTHONDONTWRITEBYTECODE=1
 fail=0
 say() { printf '  %-110s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
-SWITCHES="BRAE_MEMX_FIELDS_BND_COMP0 BRAE_MEMX_MESH_INVNW_WALLCELL BRAE_MEMX_MESH_NO_DC BRAE_MEMX_MESH_NO_WALLW
-BRAE_MEMX_FIELDS_CONST_DROP BRAE_MEMX_FIELDS_ONES_SHARED BRAE_MEMX_PERSIST_ALIAS BRAE_MEMX_PERSIST_PCORR
-BRAE_MEMX_PERSIST_CODED_CF BRAE_MEMX_PERSIST_EXTRAP"
-OFF=()
-for s in $SWITCHES
-do
-    OFF+=("$s=0")
-done
 # edit <controlDict> key value ...: the entries set, the function objects removed
 edit()
 {
@@ -108,7 +115,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$st" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -146,18 +153,33 @@ stage_pitz()
 
 if [ "$KIND" = refusals ]
 then
-    # forced <stage> <arm> <switch> <why>: the switch forced stops the run by name; the profile alone takes the default path
-    # with its notice
-    forced()
+    if [ -n "$REF" ]
+    then
+        echo "== reference: $REF"
+    else
+        echo "  NOT RUN  the reference arms: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+    fi
+    # uncovered <stage> <arm> <what>: a case a saving does not cover runs the code the saving replaced there: its default arm
+    # runs, and its stress arm, and the reference where one is given, write the default arm's bytes
+    uncovered()
     {
-        local st=$1 a=$2 sw=$3 why=$4
-        arm "$st" "$a-forced" "$sw=1"
-        ! ran "$a-forced" && said "$a-forced" "$sw=1: $why: refused" \
-            && say "$sw forced on $a: stops, '$sw=1: $why: refused'" ok \
-            || say "$sw forced on $a: stops, '$sw=1: $why: refused' (exit $(cat "$W/$a-forced/exit.txt"))" FAIL
-        said "$a-profile" "NOTICE: $sw (memory profile single) not taken: $why; the default path" \
-            && say "$sw from the profile on $a: the notice, the default path" ok \
-            || say "$sw from the profile on $a: the notice, the default path" FAIL
+        local st=$1 a=$2 what=$3 t n
+        arm "$st" "$a"
+        arm "$st" "$a-stress" BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+        ran "$a" && say "$what: the default arm runs" ok \
+            || say "$what: the default arm runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-100))" FAIL
+        read -r t n <<< "$(same "$a" "$a-stress")"
+        [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what: stress against default, $t written files, $n differ" ok \
+            || say "$what: stress against default, $t written files, $n differ" FAIL
+        if [ -n "$REF" ]
+        then
+            BIN=$REF
+            arm "$st" "$a-ref"
+            BIN=$BRAE
+            read -r t n <<< "$(same "$a" "$a-ref")"
+            what="$what: the reference against default, exit $(cat "$W/$a-ref/exit.txt"), $t written files, $n differ"
+            ran "$a-ref" && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+        fi
     }
     S=$W/stage-cone
     rm -rf "$S"
@@ -168,11 +190,7 @@ then
     ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh movingCone"; exit 1; }
     dt=$(sed -n -E 's/^deltaT\s+([^;]*);.*/\1/p' "$S/system/controlDict" | head -n 1)
     edit "$S/system/controlDict" endTime "$(python3 -c "print(3 * $dt)")" writeControl timeStep writeInterval 3 purgeWrite 0
-    arm "$S" cone-profile
-    ran cone-profile && say "movingCone under the profile runs" ok \
-        || say "movingCone under the profile runs ($(tail -n 1 "$W/cone-profile/err.brae" | cut -c1-100))" FAIL
-    forced "$S" cone BRAE_MEMX_PERSIST_ALIAS "a moving mesh, whose refresh writes the boundary geometry"
-    forced "$S" cone BRAE_MEMX_PERSIST_PCORR "a moving mesh, whose correctPhi reads the pcorr boundary"
+    uncovered "$S" cone "movingCone (a moving mesh: its refresh writes the boundary geometry, its correctPhi reads pcorr's)"
 
     S=$W/stage-coded
     stage_pitz "$S" "$TUT/incompressible/simpleFoam/pitzDaily" 1
@@ -183,8 +201,7 @@ then
             operator==(10.0*this->patch().Cf() ^ axis);
         #};'
     edit "$S/system/controlDict" endTime 3 writeControl timeStep writeInterval 3 purgeWrite 0
-    arm "$S" coded-profile
-    forced "$S" coded BRAE_MEMX_PERSIST_CODED_CF "a coded condition, whose kernel reads the boundary face centres"
+    uncovered "$S" coded "pitzDaily, a coded inlet (its kernel reads the boundary face centres)"
 
     S=$W/stage-maxwell
     PP="$TUT/incompressible/pimpleFoam/laminar/planarPoiseuille/setups.orig"
@@ -199,10 +216,7 @@ then
     ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh planarPoiseuille"; exit 1; }
     dt=$(sed -n -E 's/^deltaT\s+([^;]*);.*/\1/p' "$S/system/controlDict" | head -n 1)
     edit "$S/system/controlDict" endTime "$(python3 -c "print(3 * $dt)")" writeControl timeStep writeInterval 3 purgeWrite 0
-    arm "$S" maxwell-profile
-    ran maxwell-profile && say "planarPoiseuille (Maxwell) under the profile runs" ok \
-        || say "planarPoiseuille (Maxwell) under the profile runs ($(tail -n 1 "$W/maxwell-profile/err.brae" | cut -c1-100))" FAIL
-    forced "$S" maxwell BRAE_MEMX_FIELDS_CONST_DROP "Maxwell, whose stress reads nu as a field"
+    uncovered "$S" maxwell "planarPoiseuille, Maxwell (its stress reads nu as a field)"
 
     S=$W/stage-orth
     stage_pitz "$S" "$TUT/incompressible/simpleFoam/pitzDaily" 1
@@ -214,16 +228,13 @@ s = re.sub(r'snGradSchemes\s*\{[^}]*\}', 'snGradSchemes\n{\n    default         
 open(p, 'w').write(s)
 PY
     edit "$S/system/controlDict" endTime 3 writeControl timeStep writeInterval 3 purgeWrite 0
-    arm "$S" orth-profile
-    ran orth-profile && say "pitzDaily with an orthogonal laplacian under the profile runs" ok \
-        || say "pitzDaily with an orthogonal laplacian under the profile runs" FAIL
-    forced "$S" orth BRAE_MEMX_MESH_NO_DC "a laplacian or snGrad of the case takes the orthogonal deltaCoeffs"
+    uncovered "$S" orth "pitzDaily, an orthogonal laplacian (it reads the plain deltaCoeffs)"
     arm "$S" orth-control BRAE_CONTROL_MESH_NO_DC_ANY=1
-    ! ran orth-control && said orth-control "plain deltaCoeffs, which BRAE_MEMX_MESH_NO_DC released" \
+    ! ran orth-control && said orth-control "reads the device mesh's plain deltaCoeffs, which the solver released as unread" \
         && say "CONTROL  the deltaCoeffs released on the orthogonal case: its laplacian stops by name" ok \
         || say "CONTROL  the deltaCoeffs released on the orthogonal case: its laplacian stops by name" FAIL
-    [ "$fail" = 0 ] && { echo "PASS: memx_persist_identity refusals"; exit 0; }
-    echo "FAIL: memx_persist_identity refusals"
+    [ "$fail" = 0 ] && { echo "PASS: memory_persist_identity refusals"; exit 0; }
+    echo "FAIL: memory_persist_identity refusals"
     exit 1
 fi
 
@@ -265,59 +276,51 @@ esac
 cells=$(grep -a -m 1 -o 'nCells: *[0-9]*' "$S/constant/polyMesh/owner" | grep -o '[0-9]*$')
 echo "== $KIND: $cells cells"
 
-arm "$S" off "${OFF[@]}"
-[ "$KIND" = pitzDailyT ] && arm "$S" off2 "${OFF[@]}"
-arm "$S" on BRAE_MEMX_VERBOSE=1
-arm "$S" control BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1
-for a in off on
+arm "$S" default
+[ "$KIND" = pitzDailyT ] && arm "$S" default2
+arm "$S" stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+arm "$S" control BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1
+if [ -n "$REF" ]
+then
+    echo "== reference: $REF"
+    BIN=$REF
+    arm "$S" ref
+    BIN=$BRAE
+fi
+for a in default stress
 do
     ran "$a" && say "arm $a runs" ok || say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_persist_identity $KIND"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_persist_identity $KIND"; exit 1; }
 
-# the premises: each switch says where it acts on the profile's arm, and none on the off arm
-nshare=$(grep -a -m 1 -o 'BRAE_MEMX_PERSIST_ALIAS (memory profile single): [0-9]* boundary arrays' "$W/on/log.brae" \
-         | grep -o '[0-9]* boundary' | grep -o '[0-9]*')
-[ "${nshare:-0}" -gt 0 ] && say "PREMISE  the boundaries share $nshare arrays by content" ok \
-    || say "PREMISE  the boundaries share '${nshare:-}' arrays by content" FAIL
-ACTS="BRAE_MEMX_MESH_NO_DC BRAE_MEMX_MESH_NO_WALLW BRAE_MEMX_FIELDS_CONST_DROP BRAE_MEMX_FIELDS_ONES_SHARED
-BRAE_MEMX_PERSIST_PCORR BRAE_MEMX_PERSIST_CODED_CF BRAE_MEMX_PERSIST_EXTRAP"
-if [ "$KIND" = rhoBox ]
-then
-    # rhoBox's laplacian is orthogonal: the plain deltaCoeffs are read, and the switch says so
-    ACTS=${ACTS/BRAE_MEMX_MESH_NO_DC /}
-    said on "NOTICE: BRAE_MEMX_MESH_NO_DC (memory profile single) not taken: a laplacian or snGrad of the case takes the orthogonal" \
-        && say "PREMISE  BRAE_MEMX_MESH_NO_DC keeps the deltaCoeffs an orthogonal laplacian reads, with its notice" ok \
-        || say "PREMISE  BRAE_MEMX_MESH_NO_DC keeps the deltaCoeffs an orthogonal laplacian reads, with its notice" FAIL
-fi
-for s in $ACTS
-do
-    if said on "brae: memx: $s (memory profile single):" && ! said off "$s"
-    then
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" ok
-    else
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" FAIL
-    fi
-done
+# the premise
 if [ "$KIND" = pitzDailyT ]
 then
-    read -r t n <<< "$(same off off2)"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-        || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+    read -r t n <<< "$(same default default2)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+        || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 fi
 
 # the gate
-read -r t n <<< "$(same off on)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "on against off: $t written files, $n differ" ok \
-    || say "on against off: $t written files, $n differ" FAIL
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 if ran control
 then
-    read -r t n <<< "$(same off control)"
+    read -r t n <<< "$(same default control)"
     [ "$n" != 0 ] && say "CONTROL  arrays shared by length alone: the run ends and $n of $t files differ" ok \
         || say "CONTROL  arrays shared by length alone: the run ends and $n of $t files differ" FAIL
 else
     say "CONTROL  arrays shared by length alone: the run stops (exit $(cat "$W/control/exit.txt"))" ok
 fi
-[ "$fail" = 0 ] && { echo "PASS: memx_persist_identity $KIND"; exit 0; }
-echo "FAIL: memx_persist_identity $KIND"
+[ "$fail" = 0 ] && { echo "PASS: memory_persist_identity $KIND"; exit 0; }
+echo "FAIL: memory_persist_identity $KIND"
 exit 1

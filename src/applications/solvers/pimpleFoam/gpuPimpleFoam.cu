@@ -71,7 +71,7 @@
 #include <utility>
 #include <vector>
 #include "case_renumbering.cuh"   // BRAE_RENUMBER
-#include "memory_profile_single.cuh"   // the memory switches this solver takes by default; the pool census
+#include "pool_steps.cuh"   // what the loop tells the device pool and the host heap; the pool census
 
 using namespace brae;
 
@@ -119,8 +119,6 @@ try
         else if (a[0] != '-')                  caseDir = a;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
-    // the memory profile's table for this solver, before the first device buffer
-    registerMemoryProfileSingle("pimpleFoam");
 
     // ---- case dictionaries ----
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
@@ -913,7 +911,7 @@ try
         stageDump("stage_geom_magSf", g.magSf());
         stageDump("stage_geom_weights", g.weights());
     }
-    tellMemxSimpleCase(true, meshMotion.active || vclMotion.active || hasACMITimeScale(m), fieldDir, ctl, secondName);
+    tellSimpleSolverCase(true, meshMotion.active || vclMotion.active || hasACMITimeScale(m), fieldDir, ctl, secondName);
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
@@ -2226,7 +2224,8 @@ try
     }
     interPhase::start();
     poolStatsAt("start-up", false);
-    memxHostTrim("the loop's start");
+    // the host heap's free pages back to the kernel at the loop's start, and after its first step
+    hostTrim();
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2527,8 +2526,8 @@ try
         const bool isWrite = stepWrites;   // taken before the step; indexDone == startIndex + timeIndex here
         if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
         poolStatsAtStepEnd(static_cast<long>(timeIndex));
-        memxPoolStepEnd();
-        memxHostTrimAfterFirstStep();
+        poolStepEnd();
+        hostTrimAfterFirstStep();
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is

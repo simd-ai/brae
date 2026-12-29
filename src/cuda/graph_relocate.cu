@@ -10,7 +10,6 @@
 #include <cstring>
 #include <map>
 #include <set>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -549,14 +548,9 @@ GraphMove graphRelocate(
         if (!unique.empty() && unique.back().from + unique.back().bytes > m.from) return recapture("two old blocks overlap", 0);
         unique.push_back(m);
     }
-    static const bool off = []()
+    if (graphs.empty() || exec == nullptr)
     {
-        const char* v = std::getenv("BRAE_GRAPH_RELOCATE");
-        return v != nullptr && std::string(v) == "0";
-    }();
-    if (off || graphs.empty() || exec == nullptr)
-    {
-        return recapture(off ? "BRAE_GRAPH_RELOCATE=0" : "no graph", 0);
+        return recapture("no graph", 0);
     }
     static const bool skip = std::getenv("BRAE_CONTROL_GRAPH_RELOCATE_SKIP") != nullptr;
     if (skip)

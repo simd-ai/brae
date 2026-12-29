@@ -4,6 +4,7 @@
 // a named call, so the G7 goal (device-resident SIMPLE loop, zero copies per iteration) is measurable.
 // The CPU baseline stays the oracle; each GPU kernel is validated against it.
 #include "cf_types.cuh"
+// read by no code here; kept for code built against this header that includes memx.cuh through it
 #include "memx.cuh"
 #include <chrono>
 #include <cstdio>
@@ -20,7 +21,7 @@
 #include <execinfo.h>
 #include <cstdlib>
 #include <cstdio>
-#include <cstring>      // BRAE_MEMX_ALLOC_SPLIT_STRESS: the switch's value
+#include <cstring>      // BRAE_MEMX_ALLOC_SPLIT_STRESS: the control's value
 
 namespace brae {
 
@@ -79,7 +80,7 @@ public:
             throw std::runtime_error(std::string("brae: BRAE_POOL_KEEP_STEPS=") + e + " is not a count of 1 or more.");
         }
         if (asked > 0) keep_ = static_cast<unsigned long>(asked);
-        readMemx();
+        readSlabs();
     }
     // A REQUEST IS ROUNDED UP TO A SIZE CLASS, and the free list is keyed on the class. Keyed on the exact byte
     // count, a block was reusable only by a request of exactly that size -- right on a mesh that keeps its
@@ -123,35 +124,21 @@ public:
                 + std::to_string(cls) + ", which is shorter than the buffer it is for.");
         }
         if (enabled_ && split_ && cls >= splitMin_) return takeExtent(bytes, cls);
-        // the bytes the block holds: its class, or under BRAE_MEMX_ALLOC_FIT a request of 2 MiB or more in whole pages
-        const std::size_t want = blockFor(bytes, cls);
+        // below the slabs' smallest extent, or under a pool control, a block holds its whole class
+        const std::size_t want = cls;
         if (enabled_)
         {
             auto it = free_.find(cls);
             if (it != free_.end() && !it->second.empty())
             {
                 std::vector<Idle>& idle = it->second;
-                std::size_t pick = idle.size() - 1;
-                if (fit_)
-                {
-                    // the smallest idle block of the class that holds the request; of equal ones, the last given back
-                    pick = idle.size();
-                    for (std::size_t i = idle.size(); i-- > 0;)
-                    {
-                        if (idle[i].bytes < bytes) continue;
-                        if (pick == idle.size() || idle[i].bytes < idle[pick].bytes) pick = i;
-                    }
-                }
-                if (pick < idle.size())
-                {
-                    void* p = idle[pick].p;
-                    const std::size_t got = idle[pick].bytes;
-                    idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(pick));
-                    heldBytes_ -= got;
-                    if (fit_) blockBytes_[p] = got;
-                    countTake(p, cls, got, true);
-                    return p;
-                }
+                const std::size_t pick = idle.size() - 1;
+                void* p = idle[pick].p;
+                const std::size_t got = idle[pick].bytes;
+                idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(pick));
+                heldBytes_ -= got;
+                countTake(p, cls, got, true);
+                return p;
             }
         }
         void* p = driverMalloc(want);
@@ -165,7 +152,6 @@ public:
         hist_[cls].first += want;
         ++hist_[cls].second;
         if (stats_) mallocByPhase_[phase_] += want;
-        if (fit_) blockBytes_[p] = want;
         countTake(p, cls, want, false);
         return p;
     }
@@ -218,7 +204,6 @@ public:
             const std::size_t got = idle[i].bytes;
             idle.erase(idle.begin() + static_cast<std::ptrdiff_t>(i));
             heldBytes_ -= got;
-            if (fit_) blockBytes_[at] = got;
             countTake(at, cls, got, true);
             return at;
         }
@@ -234,16 +219,7 @@ public:
             giveExtent(p, bytes, cls);
             return;
         }
-        std::size_t block = cls;
-        if (fit_)
-        {
-            const auto b = blockBytes_.find(p);
-            if (b != blockBytes_.end())
-            {
-                block = b->second;
-                blockBytes_.erase(b);
-            }
-        }
+        const std::size_t block = cls;
         countGive(p, cls, block);
         if (enabled_ && bytes)
         {
@@ -380,19 +356,6 @@ public:
     bool enabled() const
     {
         return enabled_;
-    }
-    // the memory switches the pool took (readMemx), for a driver's notice
-    bool splitOn() const
-    {
-        return enabled_ && split_;
-    }
-    bool fitOn() const
-    {
-        return fit_;
-    }
-    std::size_t splitMinBytes() const
-    {
-        return splitMin_;
     }
     bool exactKeys() const
     {
@@ -646,7 +609,7 @@ private:
     {
         void*         p = nullptr;
         unsigned long step = 0;
-        std::size_t   bytes = 0;   // what the block holds: its class, or its capacity under BRAE_MEMX_ALLOC_FIT
+        std::size_t   bytes = 0;   // what the block holds: its class
     };
     // cudaMalloc, and on failure the idle blocks handed back and one more try, then the named error
     void* driverMalloc(std::size_t bytes)
@@ -703,16 +666,7 @@ private:
     {
         return (bytes + kPage - 1)/kPage*kPage;
     }
-    // BRAE_MEMX_ALLOC_FIT=1: a request of a page or more is given a block of its own size in whole pages, which cudaMalloc
-    // would round it to anyway; below a page, its class
-    std::size_t blockFor(
-        std::size_t bytes,
-        std::size_t cls) const
-    {
-        if (!fit_ || bytes < kPage) return cls;
-        return pageUp(bytes);
-    }
-    // BRAE_MEMX_ALLOC_SPLIT=1: a request whose class is BRAE_MEMX_ALLOC_SPLIT_MIB (32) or more is served from slabs, each one
+    // A request whose class is 2 MiB or more is served from slabs, each one
     // cudaMalloc of a request in whole pages, cut into extents: the smallest free extent that holds the request is split, and
     // a given-back extent is merged with the free ones beside it in its slab. A slab with no extent in use goes back to the
     // driver after `keep` steps idle, as a class's block does
@@ -921,44 +875,31 @@ private:
         --classStat_[cls].live;
         bigLive_.erase(p);
     }
-    static bool memxFlag(const char* name)
+    static bool envFlag(const char* name)
     {
         const char* v = std::getenv(name);
         return v && *v && std::strcmp(v, "0") != 0;
     }
-    // the memory study's switches (BRAE_MEMX_ALLOC_*): FIT, SPLIT and SPLIT_MIB through the memory profile (memx.cuh), the
-    // others off unless set
-    void readMemx()
+    // the slabs, and their controls
+    void readSlabs()
     {
-        // the pool controls keep the exact or the short class on purpose: a fitted block or a slab would hide what they test
-        const bool control = exact_ || short_;
-        const std::string controlWhy = "BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS keeps its own block sizes";
-        fit_ = memx::eligible("BRAE_MEMX_ALLOC_FIT", !control, controlWhy);
-        split_ = memx::eligible("BRAE_MEMX_ALLOC_SPLIT", !control, controlWhy);
-        const std::string m = memx::value("BRAE_MEMX_ALLOC_SPLIT_MIB");
-        if (!m.empty())
-        {
-            const long mib = std::atol(m.c_str());
-            if (mib < 2) throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_MIB=" + m + " is not 2 or more.");
-            splitMin_ = static_cast<std::size_t>(mib) << 20;
-        }
-        if ((fit_ || split_) && (exact_ || short_))
-        {
-            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_FIT and _SPLIT do not go with BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
-        }
+        // the pool controls keep the exact or the short class on purpose: a slab would hide what they test
+        split_ = !(exact_ || short_);
         splitShort_ = std::getenv("BRAE_CONTROL_POOL_SPLIT_SHORT") != nullptr;
         if (splitShort_ && !split_)
         {
-            throw std::runtime_error("brae: BRAE_CONTROL_POOL_SPLIT_SHORT=1 shortens the slabs' extents: it needs BRAE_MEMX_ALLOC_SPLIT.");
+            throw std::runtime_error("brae: BRAE_CONTROL_POOL_SPLIT_SHORT=1 shortens the slabs' extents: it does not go with "
+                                     "BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
         }
         if (splitShort_)
         {
             std::fprintf(stderr, "brae device pool: NEGATIVE CONTROL BRAE_CONTROL_POOL_SPLIT_SHORT=1 -- extents of half their request\n");
         }
-        stress_ = memxFlag("BRAE_MEMX_ALLOC_SPLIT_STRESS");
+        stress_ = envFlag("BRAE_MEMX_ALLOC_SPLIT_STRESS");
         if (stress_ && !split_)
         {
-            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_STRESS=1 moves the slabs' extents: it needs BRAE_MEMX_ALLOC_SPLIT=1.");
+            throw std::runtime_error("brae: BRAE_MEMX_ALLOC_SPLIT_STRESS=1 moves the slabs' extents: it does not go with "
+                                     "BRAE_CONTROL_POOL_EXACT or _SHORT_CLASS.");
         }
         if (stress_)
         {
@@ -968,14 +909,11 @@ private:
         }
     }
     std::unordered_map<std::size_t, std::vector<Idle>> free_;
-    // the memory study's pool variants (readMemx), all off by default: the page cudaMalloc rounds a large block to, the
-    // fitted blocks' sizes, and the slabs and their extents
+    // the page cudaMalloc rounds a large block to, and the slabs and their extents (readSlabs)
     static constexpr std::size_t kPage = std::size_t(2) << 20;
-    bool fit_ = false;
     bool split_ = false;
     bool splitShort_ = false;
-    std::size_t splitMin_ = std::size_t(32) << 20;
-    std::unordered_map<void*, std::size_t> blockBytes_;
+    std::size_t splitMin_ = kPage;
     struct Extent
     {
         std::size_t bytes = 0;

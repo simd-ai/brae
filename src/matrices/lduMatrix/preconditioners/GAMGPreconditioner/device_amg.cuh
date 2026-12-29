@@ -395,8 +395,12 @@ struct AMGData {
     int csr64FineCells = 0;
     int csr64FineFaces = 0;
     bool csr64FineFilled = false;
-    // BRAE_MEMX_PRESS_FINE_SRC: the finest grid keeps no csr64Src; each row's walk of its faces fills it
+    // the finest grid keeps no csr64Src: each row's walk of its faces fills it. Not for a view with no losort or losortStart to
+    // walk, nor where the caller keeps the source list (fineRowsKeepSource)
     bool csr64FineMerged = false;
+    // the caller's choice: the finest rows keep their csr64Src and gather from it. interFoam's, whose 20M-cell step took 2.6 ms
+    // longer for the 0.9 GiB without it
+    bool fineRowsKeepSource = false;
     // amgReleaseValues: the values are with the pool, and the sizes to take them again at, in amgForEachValue's order
     bool valuesReleased = false;
     std::vector<std::size_t> releasedSizes;
@@ -412,8 +416,8 @@ struct AMGData {
     ScratchKept scratchKept = ScratchKept::all;
     // the single-precision cycle forms each residual in vAxF: no vRF is made
     bool residualInProduct = false;
-    // BRAE_MEMX_PAMG3_VALUES: the cycle's values go back to the pool after each solve (amgParkSolveValues) and amgGalerkin takes
-    // them again; BRAE_MEMX_PAMG3_KRYLOV: the PCG's pA, Ax, wA and rA the same way. The sizes they were handed back at
+    // parkValues: the cycle's values go back to the pool after each solve (amgParkSolveValues) and amgGalerkin takes them again;
+    // parkKrylov: the PCG's pA, Ax, wA and rA the same way. The sizes they were handed back at
     bool parkValues = false;
     bool parkKrylov = false;
     bool valuesParked = false;
@@ -672,16 +676,15 @@ void amgFillFineCsr64From(
 // handed back, 0 (nothing released) where a form in force reads vR or vAx after the restriction: the scaled coarse correction, the
 // Chebyshev spectrum estimate, the fused level products, the single-precision cycle
 std::size_t amgReleaseResidualScratch(AMGData& amg);
-// Before the first solve: release the work vectors neither the cycle in force nor deviceAMGPCG reads (`unread`), and form each
-// grid's residual in its product's vector (`residual`). Returns the bytes; a cycle that reads a released vector throws
+// Before the first solve: release the work vectors neither the cycle in force nor deviceAMGPCG reads, and form each grid's
+// residual in its product's vector. Returns the bytes, 0 where amgPcgScratchReleasable says no; a cycle that reads a released
+// vector throws
 bool amgPcgScratchReleasable(
     const AMGData& amg,
     bool corrScaling);
 std::size_t amgReleasePcgUnreadScratch(
     AMGData& amg,
-    bool corrScaling,
-    bool unread,
-    bool residual);
+    bool corrScaling);
 // Once the disk cache is written: release faceRestrict and faceFlip, which only the cache writer and the clone read.
 // Returns the bytes, 0 for a smoothed hierarchy
 std::size_t amgReleaseFaceRestrict(
@@ -708,8 +711,8 @@ bool amgCoarseRowsOn();
 void amgValueKey(
     const AMGData& amg,
     std::vector<const void*>& key);
-// BRAE_MEMX_PAMG3_VALUES: the values and work vectors each solve writes whole go back to the pool after it, and amgGalerkin
-// takes them again; not for the forms that keep values across solves
+// AMGData::parkValues: the values and work vectors each solve writes whole go back to the pool after it, and amgGalerkin takes
+// them again; not for the forms that keep values across solves
 bool amgSolveValuesParkable(
     const AMGData& amg,
     bool corrScaling);
@@ -853,9 +856,6 @@ bool deviceGaussSeidelUsesHostSmoother(const DeviceLduView& A);
 // BRAE_GS_HOST_SMOOTHER=0.
 bool deviceGaussSeidelCoupledUsesHostSmoother();
 
-// BRAE_MEMX_GS3_RELEASE: whether a device Gauss-Seidel solve, level walk or colour sweep, hands its per-solve operands back to
-// the pool at its end (announced once)
-bool gaussSeidelReleaseOperands();
 
 // The components of ONE vector matrix, solved together (item 60a): their systems share topology, upper
 // and lower; each has its own folded diagonal, source, normFactor, residual, sweep count and stop. One

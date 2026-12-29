@@ -48,7 +48,7 @@
 #include "device_boundary.cuh"
 #include "device_kepsilon.cuh"   // deviceGradU, for the body's shear
 #include "forces_device.cuh"
-#include "memory_profile_single.cuh"   // BRAE_POOL_STATS: the pool census
+#include "pool_steps.cuh"   // the host heap trim; BRAE_POOL_STATS: the pool census
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -3864,7 +3864,7 @@ RunReport runInterFoamDevice(
             {
                 part.emplace("U hook: the device boundary built whole");
                 uEmptyCurrent();
-                db = uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f.U, fvp, g, false));
+                db = uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f.U, fvp, g, false), nullptr, false);
                 uBoundaryBuiltIn = &db;
                 uBoundaryBuiltShape = std::move(shape);
                 uBoundaryBuiltEpoch = meshGeometryEpoch;
@@ -5951,7 +5951,7 @@ RunReport runInterFoamDevice(
       // ghf on the pair: gravity dotted with the face centre, which does not change with the solution
       if (!cyclics.empty()) dGhfIf.copyFrom(coupledFace(gf, cyclics)); }
     DeviceBuffer<scalar> dRho, dMu, dNu;
-    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
     // the body's faces for its load on the device, kept across moves (deviceInterBodyLoad)
     InterBodyLoadFaces bodyLoadFaces;
     // the io switch on the state the run starts from, as rhoSimpleFoam's device arm does right after its
@@ -6313,7 +6313,7 @@ RunReport runInterFoamDevice(
     }
     interPhase::start();
     poolStatsAt("start-up", false);
-    memxHostTrim("the loop's start");
+    hostTrim();
     for (label s = 0; s < nSteps; ++s)
     {
         interPhase::mark("0 between steps (clock, write, downloads)");
@@ -6322,7 +6322,7 @@ RunReport runInterFoamDevice(
         poolPhase("step");
         // a step has ended: the pool hands back what has sat idle too long (DevicePool::endOfStep)
         if (s > 0) detail::devicePool().endOfStep();
-        if (s > 0) memxHostTrimAfterFirstStep();
+        if (s > 0) hostTrimAfterFirstStep();
         // the pool's counters once the first step has asked for every size a fixed mesh needs
         if (s == 1 && !poolAtLoopSet)
         {
@@ -7365,7 +7365,7 @@ RunReport runInterFoamDevice(
                 if (!uOldGeometry)
                 {
                     uEmptyCurrent();
-                    dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+                    dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
                 }
                 recordUBoundaryBuilt(dbU);
                 refreshPart.emplace("refresh: the turbulence closure's distances");
@@ -7918,7 +7918,7 @@ RunReport runInterFoamDevice(
                     dUFixes.copyFrom(uFixes);
                     dUNamesRhoPhi.copyFrom(uNamesRhoPhi);
                     uEmptyCurrent();
-                    dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+                    dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
                     recordUBoundaryBuilt(dbU);
                     if (uNamesRhoPhiAny) deviceUpdateInletOutlet(dbU, uSwitchFlux(dPhiB));
                     else                 deviceUpdateInletOutlet(dbU, dPhiB);

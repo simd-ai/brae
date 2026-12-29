@@ -1832,7 +1832,7 @@ void amgGalerkin(
 {
     if (A.valuesReleased)
         throw std::logic_error("brae AMG: amgGalerkin of a hierarchy whose values are handed back (amgReleaseValues): take them again first");
-    // BRAE_MEMX_PAMG3_VALUES: the values the last solve parked, back where they were if the pool still holds them free
+    // AMGData::parkValues: the values the last solve parked, back where they were if the pool still holds them free
     amgTakeSolveValues(A);
     // the coarse matrices are about to change: nothing kept describes them, and no cast is theirs
     A.keptValid = false;

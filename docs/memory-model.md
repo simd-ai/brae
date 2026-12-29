@@ -33,52 +33,41 @@ and reuses it — a device buffer, the AMG hierarchy, a captured CUDA graph.
 | **Caches beyond the pool** | AMG hierarchy structure serialized and reloaded warm (simpleFoam writes it by default; `-partition` builds it without solving); V-cycle and PCG body captured as CUDA graphs | same "reuse, don't rebuild" idea — and graph replay needs the stable pointers the pool provides |
 | **The tradeoff** | cell-gather over an unstructured mesh gives irregular neighbour access | inherent to unstructured FV; renumbering improves locality but does not remove it. Gather won because every stage shares LDU addressing — measured, not assumed |
 
-## Memory switches
+## Memory savings
 
-`src/cuda/memx.cuh` holds the memory switches. Every public solver registers the memory profile `single`
-(`src/applications/solvers/common/memory_profile_single.cuh`), so the switches below are on by default. None changes a
-computed value: each has a gate that compares every written file, byte for byte, with the switch off.
+Each saving below is the only code path: there is nothing to set and nothing to turn off. None changes a computed value:
+each keeps the same operations in the same order and changes only where a buffer lives and for how long. Measure memory
+with `nvidia-smi` or Nsight Systems; `BRAE_POOL_STATS=1` prints the device pool's census by site.
 
-| switches | simpleFoam | pimpleFoam | rhoSimpleFoam | interFoam | rhoCentralFoam |
+| saving | simpleFoam | pimpleFoam | rhoSimpleFoam | interFoam | rhoCentralFoam |
 |---|---|---|---|---|---|
-| device pool on shared slabs (`ALLOC_SPLIT`) | on | on | on | on | on |
-| idle blocks back to the driver at each step's end (`POOL_TRIM`) | | on | | | on |
-| pressure AMG-PCG work space (`AMG_LEAN_SCRATCH`, `PAMG_RESIDUAL`, `PAMG_NO_RESTRICT`) | on | on | on | on | |
-| finest AMG rows without their source list (`PRESS_FINE_SRC`) | on | on | on | | |
-| PCG graph on the solver's own pressure buffers (`PRESS_FEED`) | on | on | on | | |
-| pressure cycle values between solves (`PAMG3_VALUES`) | on | on | on | | |
-| pressure PCG vectors between solves (`PAMG3_KRYLOV`) | on | on | on | on | |
-| Gauss-Seidel descending walk and residual (`GS_LEAN_LEVELS`, `GS_LEAN_NORM`) | on | on | on | on | on |
-| Gauss-Seidel operands between solves (`GS3_RELEASE`) | on | on | on | on | |
-| unread persistent buffers (`FIELDS_BND_COMP0`, `FIELDS_CONST_DROP`, `FIELDS_ONES_SHARED`, `MESH_*`, `PERSIST_*`) | on | on | on | | |
-| all-zero boundary state arrays as views of one zero block, checked every step (`STORE3_STATE_ZERO`) | on | on | on | | |
-| old levels aged by a swap; second old levels and prevIter released after their last reader (`FIELDS_AGE_SWAP`, `FIELDS_STEP_RELEASE`) | | on | | | |
-| host heap trimmed at the loop's start and after the first step (`HOST_TRIM`) | on | on | on | on | on |
-| turbulence and transport temporaries (`TURB_RELEASE`, `TURB_ASM`) | on | on | on | | |
-| momentum temporaries, grad(p), the momentum matrix, grad(U), the pressure matrix after the flux (`MOM_LIFE`, `MOM3_GRADP`, `PSTEP_*`) | on | on | on | | |
-| grad(U) made once per momentum assembly and shared by its readers (`GRADU_ONCE`, `MOM_DESHELD`, `MOM_GLU`, `MOM3_LAPEARLY`, `MOM_MEMO`) | on | on | on | | |
+| device blocks of 2 MiB or more carved from shared slabs | yes | yes | yes | yes | yes |
+| idle blocks back to the driver at each step's end | | yes | | yes | yes |
+| pressure AMG-PCG work space: unread vectors, residual in place, no face restriction, PCG vectors between solves | yes | yes | yes | yes | |
+| finest AMG rows without their source list | yes | yes | yes | | |
+| PCG graph on the solver's own pressure buffers; cycle values back to the pool between solves | yes | yes | yes | | |
+| Gauss-Seidel: descending walk only where swept, residual in the product's vector | yes | yes | yes | yes | yes |
+| Gauss-Seidel operands back to the pool between solves | yes | yes | yes | yes | |
+| unread persistent buffers: boundary, mesh, constant arrays, uploads shared by content | yes | yes | yes | | |
+| all-zero boundary state arrays as views of one zero block, checked every step | yes | yes | yes | | |
+| old levels aged by a swap; second old levels and prevIter released after their last reader | | yes | | | |
+| host heap trimmed at the loop's start and after the first step | yes | yes | yes | yes | yes |
+| turbulence and transport temporaries released at their last read | yes | yes | yes | | |
+| momentum temporaries, grad(p), the momentum matrix and the pressure matrix released after their last reader | yes | yes | yes | | |
+| grad(U) made once per momentum assembly and shared by its readers | yes | yes | yes | | |
 
-- `BRAE_MEMX_PROFILE=off` turns every switch off. Use it to rule the switches out when troubleshooting.
-- `BRAE_MEMX_<NAME>=0` turns one switch off. `=1` forces one; a forced switch on a case it does not cover is refused by
-  name.
-- A switch decides whether it covers the case before it changes anything. Where it does not (`MOM3_GRADP` on a cyclic or
-  AMI mesh, for example) it stays off and says so.
-- `BRAE_MEMX_VERBOSE=1` prints every switch a run takes.
-- `GRADU_ONCE`: the stress term forms grad(U) once per momentum assembly. DEShybrid's factor, limitedLinearV's limiter,
-  Maxwell's term and the predictor's linearUpwind and non-orthogonal gradients then read that tensor wherever they would form
-  the same bits themselves. That means the same scheme, limiter and patch values. A site whose form differs makes its own:
-  a linearUpwind gradient with another limiter, or a site that re-derives patch values the stress term takes as stored.
-  The non-orthogonal correction takes the tensor only where another reader already holds it through the matrix. On its own
-  it makes its gradient after the matrix, as before.
-  The switch stays off on a mesh with both a cyclic and a cyclicAMI, and on a leastSquares grad(U).
-  `BRAE_GRADU_ONCE_CHECK=1` makes every site that takes the tensor form its own as well, and stops the run on one
-  differing bit.
-- `PAMG3_*`, `GS3_RELEASE` and `PSTEP_PMATREL` hand buffers that a captured graph names back to the pool between
-  solves. The next solve takes each one back at its old address when that block is still free. If it is not, the nodes
-  that name it are rewritten to the new address in place (`src/cuda/graph_relocate.cuh`), so the graph is not captured
-  again. A graph lists those nodes at its first move, and a later rewrite touches only them.
-- A rewrite costs about 0.7 us for each node it changes. With the defaults, the measured cases rewrite a graph rarely. With
-  `PSTEP_PMATREL` turned off alone, pimpleFoam at 20M cells rewrote two Gauss-Seidel operands at every solve, at 6 ms a
-  step.
-  `BRAE_GRAPH_RELOCATE=0` captures the graph again instead. `BRAE_POOL_STATS=1` prints one `[graph]` line for each
-  rewrite.
+interFoam keeps the finest AMG rows' source list: without it its 20M-cell step took 2.6 ms longer for 0.9 GiB.
+
+- Each saving checks its own case before it changes anything. Where the case is not covered (the held grad(p) on a cyclic
+  or AMI mesh, for example) that part runs as before.
+- grad(U) once: the stress term forms grad(U) once per momentum assembly. DEShybrid's factor, limitedLinearV's limiter,
+  Maxwell's term and the predictor's linearUpwind and non-orthogonal gradients then read that tensor wherever they would
+  form the same bits themselves: the same scheme, limiter and patch values. A site whose form differs makes its own: a
+  linearUpwind gradient with another limiter, or a site that re-derives patch values the stress term takes as stored.
+  The non-orthogonal correction takes the tensor only where another reader already holds it through the matrix. It is not
+  shared on a mesh with both a cyclic and a cyclicAMI, nor for a leastSquares grad(U). `BRAE_GRADU_ONCE_CHECK=1` makes
+  every site that takes the tensor form its own as well, and stops the run on one differing bit.
+- Buffers that a captured graph names go back to the pool between solves. The next solve takes each one back at its old
+  address when that block is still free. If it is not, the nodes that name it are rewritten to the new address in place
+  (`src/cuda/graph_relocate.cuh`), so the graph is not captured again. A rewrite costs about 0.7 us for each node it
+  changes; the measured cases rewrite a graph rarely. `BRAE_POOL_STATS=1` prints one `[graph]` line for each rewrite.

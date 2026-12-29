@@ -1,8 +1,12 @@
-// The pressure AMG-PCG's memory switches on pitzDaily's Laplacian, each leg in its own process:
-//   (a, b) the PCG graph on the caller's buffers, and recaptured when one moves (CONTROL BRAE_CONTROL_PCG_FEED_UNKEYED)
-//   (c) the finest rows without csr64Src (CONTROL BRAE_CONTROL_AMG_CSR64_ORDER)
-//   (d) the unread work vectors and the residual in place, single and double cycle; a cycle reading them throws
-//   (e) the face restriction released: same bits, and the cache writer and the clone refuse it
+// The pressure AMG-PCG's lean buffers (pressure_amg_lean.cuh) on pitzDaily's Laplacian, each leg in its own process. Every
+// reference is a hierarchy that never took the saving, set up in the same process by the AMGData fields a caller sets:
+//   (a, b) the PCG graph on the caller's buffers (pcgFeed), against a copying graph (pcgFeed false), and recaptured when one
+//          moves, against a fresh copying solver (CONTROL BRAE_CONTROL_PCG_FEED_UNKEYED)
+//   (c) the finest rows without csr64Src, against rows that keep it (fineRowsKeepSource, interFoam's choice)
+//       (CONTROL BRAE_CONTROL_AMG_CSR64_ORDER)
+//   (d) the unread work vectors and the residual in place, single and double cycle, against a hierarchy that released none;
+//       a cycle reading them throws
+//   (e) the face restriction released: same bits as a hierarchy that keeps it, and the cache writer and the clone refuse it
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
@@ -211,7 +215,7 @@ std::vector<scalar> solve(
 int main(int argc, char** argv)
 {
     const std::string caseDir = argc > 1 ? argv[1] : "validation/pitzDaily";
-    char tmpl[] = "/tmp/pressure_memx_XXXXXX";
+    char tmpl[] = "/tmp/pressure_memory_XXXXXX";
     const char* dirC = mkdtemp(tmpl);
     if (dirC == nullptr)
     {
@@ -219,7 +223,7 @@ int main(int argc, char** argv)
         return 1;
     }
     const std::string dir(dirC);
-    std::printf("The pressure AMG-PCG's memory switches (%s):\n", caseDir.c_str());
+    std::printf("The pressure AMG-PCG's lean buffers (%s):\n", caseDir.c_str());
 
 #ifdef BRAE_HAS_GS_DEVICE
     std::printf("(a, b) the PCG graph on the caller's matrix and source\n");
@@ -296,12 +300,11 @@ int main(int argc, char** argv)
 #endif
 
     std::printf("(c) the finest rows without their source list\n");
-    // arm: 0 the source list, 1 BRAE_MEMX_PRESS_FINE_SRC, 2 that with the CONTROL order
+    // arm: 0 the rows keep their source list (the caller's choice, as interFoam's), 1 the default, 2 that with the CONTROL order
     auto rowsArm = [&](int arm)
     {
         return inChild([&, arm]()
         {
-            setenv("BRAE_MEMX_PRESS_FINE_SRC", arm == 0 ? "0" : "1", 1);
             if (arm == 2)
             {
                 setenv("BRAE_CONTROL_AMG_CSR64_ORDER", "1", 1);
@@ -313,6 +316,8 @@ int main(int argc, char** argv)
             const DeviceBuffer<scalar> db(P.b);
             DeviceBuffer<scalar> x(std::vector<scalar>(P.nC, 0.0));
             AMGData A = hierarchy(P, v);
+            // asked where the rows are made, at the first solve (amgPrepareFineCsr64)
+            A.fineRowsKeepSource = arm == 0;
             const std::vector<scalar> sol = solve(A, v, db, x, P.normFactor);
             const bool merged = A.csr64FineMerged && !A.csr64Src.empty() && A.csr64Src[0].size() == 0;
             const bool listed = !A.csr64FineMerged && !A.csr64Src.empty() && A.csr64Src[0].size() > 0;
@@ -351,7 +356,7 @@ int main(int argc, char** argv)
             AMGData L = hierarchy(P, v);
             check(amgPcgScratchReleasable(L, false) && !amgPcgScratchReleasable(L, true),
                   "premise: releasable before the first solve, not under the scaled correction");
-            const std::size_t bytes = amgReleasePcgUnreadScratch(L, false, true, true);
+            const std::size_t bytes = amgReleasePcgUnreadScratch(L, false);
             std::printf("    %s cycle: %zu bytes handed back, %d grids\n", single ? "single" : "double", bytes, L.nLevels() + 1);
             check(bytes > 0, "bytes handed back");
             const std::vector<scalar> lean = solve(L, v, db, x, P.normFactor);
@@ -365,7 +370,7 @@ int main(int argc, char** argv)
                 check(noRF, "no vRF made: the single cycle's residual is in its product's vector");
             }
             check(sameBits(ref, lean), "the solve on the released hierarchy, bit for bit");
-            check(!amgPcgScratchReleasable(L, false) && amgReleasePcgUnreadScratch(L, false, true, true) == 0,
+            check(!amgPcgScratchReleasable(L, false) && amgReleasePcgUnreadScratch(L, false) == 0,
                   "after a solve: not released again");
             // a solve that reads a released vector: the scaled coarse correction, the double cycle
             bool refused = false;

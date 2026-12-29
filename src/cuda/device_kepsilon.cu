@@ -1565,11 +1565,8 @@ void deviceKEpsilonCorrect(
     const scalar kEqnGradLimit = turbGradControl().eqn ? scalar(0) : gradLim.kField;
     const scalar eEqnGradLimit = turbGradControl().eqn ? scalar(0) : gradLim.eField;
     const int nC = dm.nCells;
-    // BRAE_MEMX_TURB_RELEASE: each temporary back to the pool at its last read; not while a stage dump may read one later
-    static const bool releaseAsked = memxTurbOn("BRAE_MEMX_TURB_RELEASE",
-                                                "the kOmegaSST and kEpsilon closures' temporaries go back to the pool at "
-                                                "their last read, before the solves");
-    const bool rel = releaseAsked && !stageDumpActive();
+    // each temporary back to the pool at its last read; not while a stage dump may read one later
+    const bool rel = !stageDumpActive();
     // production + divU, wall functions + near-wall override.
     DeviceBuffer<scalar> gByNu, rCmu, magS;
     // realizableKE: the correct's grad(U), kept for correctNut below

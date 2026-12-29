@@ -1,12 +1,14 @@
-// The device Gauss-Seidel loop's memory switches on pitzDaily's Laplacian (made asymmetric), each arm in its own process:
-// a GaussSeidel pair (fused) and field, a symGaussSeidel field in the host loop that grows the level set, the field again
-// (its graph replayed on the grown set), the pair as symGaussSeidel, a GaussSeidel field in the host loop.
-//   BRAE_MEMX_GS_LEAN_LEVELS: the level set holds no descending walk until the first symmetric solve, then grows it in place
-//   BRAE_MEMX_GS_LEAN_NORM: the loop's residuals in the product's vector
-// Every arm's fields, residuals and sweep counts are the reference arm's bits, with the level gather and with the index gather.
-// CONTROLS: BRAE_CONTROL_GS_LEVELS_MOVED (the growth moves the walk the set held: the address check sees it, and the
-// index gather's replay must differ) and
-// BRAE_CONTROL_GS_LEAN_NORM_SKIP (the initial residual left as A psi: the residuals must differ).
+// The device Gauss-Seidel loop's memory savings, the only path, on pitzDaily's Laplacian (made asymmetric), each arm in its own
+// process: the level set holds no descending walk until the first symmetric solve, then grows it in place; the loop's
+// residuals in the product's vector. The sequence: a GaussSeidel pair (fused) and field, a symGaussSeidel field that grows the
+// level set, the field again (its graph replayed on the grown set), the pair as symGaussSeidel, a GaussSeidel field of two
+// sweeps a residual.
+// The reference is the host smoother (BRAE_GS_HOST_SMOOTHER=1): OpenFOAM's sweep on the CPU, its residuals by amul, copy and
+// axpy into vectors of its own, no device level set walked, so neither saving is on its path. Its bits are the device loop's
+// (tests/gs_host_smoother_identity.sh, tests/gs_ladder) under either gather (tests/gs_level_gather_identity.sh). Every device
+// arm's fields, residuals and sweep counts must be its bits, with the level gather and with the index gather.
+// CONTROLS: BRAE_CONTROL_GS_LEVELS_MOVED (the growth moves the walk the set held: the address check sees it, and the index
+// gather's replay must differ) and BRAE_CONTROL_GS_LEAN_NORM_SKIP (the initial residual left as A psi: the bits must differ).
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
@@ -285,34 +287,31 @@ int main(int argc, char** argv)
         return 1;
     }
     const std::string dir(dirC);
-    std::printf("The device Gauss-Seidel loop's memory switches (%s):\n", caseDir.c_str());
-    // arm: name, the switches, the index gather, the controls
+    std::printf("The device Gauss-Seidel loop's memory savings (%s):\n", caseDir.c_str());
+    // arm: name, the host smoother, the index gather, the control
     struct Arm
     {
         const char* name;
-        bool lean;
+        bool host;
         bool index;
         const char* control;
     };
     const Arm arms[] =
     {
-        {"ref", false, false, nullptr},
-        {"lean", true, false, nullptr},
-        {"ref-index", false, true, nullptr},
-        {"lean-index", true, true, nullptr},
-        {"moved", true, false, "BRAE_CONTROL_GS_LEVELS_MOVED"},
-        {"moved-index", true, true, "BRAE_CONTROL_GS_LEVELS_MOVED"},
-        {"norm-skip", true, false, "BRAE_CONTROL_GS_LEAN_NORM_SKIP"},
+        {"ref", true, false, nullptr},
+        {"lean", false, false, nullptr},
+        {"lean-index", false, true, nullptr},
+        {"moved", false, false, "BRAE_CONTROL_GS_LEVELS_MOVED"},
+        {"moved-index", false, true, "BRAE_CONTROL_GS_LEVELS_MOVED"},
+        {"norm-skip", false, false, "BRAE_CONTROL_GS_LEAN_NORM_SKIP"},
     };
-    int rc[7] = {};
-    for (int a = 0; a < 7; ++a)
+    int rc[6] = {};
+    for (int a = 0; a < 6; ++a)
     {
         const Arm arm = arms[a];
         rc[a] = inChild([&, arm]()
         {
-            setenv("BRAE_GS_HOST_SMOOTHER", "0", 1);
-            setenv("BRAE_MEMX_GS_LEAN_LEVELS", arm.lean ? "1" : "0", 1);
-            setenv("BRAE_MEMX_GS_LEAN_NORM", arm.lean ? "1" : "0", 1);
+            setenv("BRAE_GS_HOST_SMOOTHER", arm.host ? "1" : "0", 1);
             if (arm.index)
             {
                 setenv("BRAE_GS_LEVEL_GATHER", "0", 1);
@@ -325,34 +324,30 @@ int main(int argc, char** argv)
         });
         std::printf("    arm %-12s exit %d: %s", arm.name, rc[a], readFile(dir + "/" + arm.name + ".txt").c_str());
     }
-    for (int a = 0; a < 4; ++a)
+    for (int a = 0; a < 3; ++a)
     {
         check(rc[a] == 0, (std::string("arm ") + arms[a].name + " runs").c_str());
     }
     const std::string ref = readFile(dir + "/ref.bin");
-    const std::string refIndex = readFile(dir + "/ref-index.bin");
-    check(!ref.empty() && ref.size() == refIndex.size(), "premise: the reference arms wrote their bits");
+    check(!ref.empty(), "premise: the reference, the host smoother, wrote its bits");
     const std::string leanTxt = readFile(dir + "/lean.txt");
-    const std::string refTxt = readFile(dir + "/ref.txt");
-    check(refTxt.find("after GaussSeidel: backward 1") != std::string::npos,
-          "premise: without the switch the GaussSeidel solve builds the descending walk");
     check(leanTxt.find("after GaussSeidel: backward 0 bwdCells 0 bwdEntNbr 0") != std::string::npos,
-          "BRAE_MEMX_GS_LEAN_LEVELS: after the GaussSeidel solve the set holds no descending walk");
+          "after the GaussSeidel solve the set holds no descending walk");
     check(leanTxt.find("after symGaussSeidel: backward 1") != std::string::npos
           && leanTxt.find("in place 1") != std::string::npos,
           "...and the symGaussSeidel solve grows it in place: the set and its ascending walk where they were");
     check(readFile(dir + "/lean-index.txt").find("in place 1") != std::string::npos,
           "...with the index gather too");
-    check(ref == readFile(dir + "/lean.bin"), "the switches: every field, residual and sweep count the reference's bits");
-    check(refIndex == readFile(dir + "/lean-index.bin"), "...and with the index gather");
+    check(ref == readFile(dir + "/lean.bin"), "every field, residual and sweep count the host smoother's bits");
+    check(ref == readFile(dir + "/lean-index.bin"), "...and with the index gather");
     check(readFile(dir + "/moved.txt").find("in place 0") != std::string::npos
           && readFile(dir + "/moved-index.txt").find("in place 0") != std::string::npos,
           "CONTROL, the growth moves the walk held: the address check sees it");
     const std::string movedIndex = readFile(dir + "/moved-index.bin");
-    check(rc[5] != 0 || (movedIndex != refIndex && !movedIndex.empty()),
+    check(rc[4] != 0 || (movedIndex != ref && !movedIndex.empty()),
           "CONTROL, ...and the index gather's replay reads the moved walk: the bits differ");
     const std::string skip = readFile(dir + "/norm-skip.bin");
-    check(rc[6] != 0 || (skip != ref && !skip.empty()), "CONTROL, the initial residual left as A psi: the bits differ");
+    check(rc[5] != 0 || (skip != ref && !skip.empty()), "CONTROL, the initial residual left as A psi: the bits differ");
     std::string rm = "rm -rf '" + dir + "'";
     if (std::system(rm.c_str()) != 0)
     {

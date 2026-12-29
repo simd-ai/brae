@@ -1449,11 +1449,8 @@ void deviceKOmegaSSTCorrect(
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
-    // BRAE_MEMX_TURB_RELEASE: each temporary back to the pool at its last read; not while a stage dump may read one later
-    static const bool releaseAsked = memxTurbOn("BRAE_MEMX_TURB_RELEASE",
-                                                "the kOmegaSST and kEpsilon closures' temporaries go back to the pool at "
-                                                "their last read, before the solves");
-    const bool rel = releaseAsked && !stageDumpActive();
+    // each temporary back to the pool at its last read; not while a stage dump may read one later
+    const bool rel = !stageDumpActive();
     // production (raw GbyNu0) + G = nut*GbyNu0, divU, S2 (shared gradU = OF tgradU = grad(U) scheme).
     DeviceBuffer<scalar> gradU;
     deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);   // interface-aware grad(U), the case's base scheme

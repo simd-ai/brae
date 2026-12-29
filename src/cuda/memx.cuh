@@ -1,12 +1,8 @@
 #pragma once
-
-// Memory switches and the memory profile. A switch named in the environment is taken as set ("1" forces it, "0" or any
-// other value turns it off; a non-boolean switch returns its value). A switch the environment does not name takes its
-// value from the profile, whose name and table a driver registers before any switch is read (BRAE_MEMX_PROFILE: off, or
-// that name); a program that registers none has every switch off unless named.
-// A switch from the profile that does not cover the case falls back to the default path and says so once; a switch
-// forced by the environment on such a case is refused by name.
-
+// No brae solver reads a memory switch: every memory saving is the only code path. This header stays for code built
+// against brae that keeps switches of its own. A switch named in the environment is taken as set ("1" forces it, "0" or
+// any other value turns it off; a non-boolean switch returns its value); one the environment does not name takes its
+// value from the profile a driver registers (BRAE_MEMX_PROFILE: off, or that name).
 #include <cstdio>
 #include <cstdlib>
 #include <map>

@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# The turbulence switches of the memory profile (BRAE_MEMX_TURB_RELEASE: the kOmegaSST and kEpsilon closures' temporaries,
-# BRAE_MEMX_TURB_ASM: the scalar transport's) hand each temporary back at its last read and must write what the solver wrote
-# without them, byte for byte.
-#   memx_turb_identity.sh <brae> <pitzDaily|pitzDailySST|pitzDailyT|rhoBox>
-# Arms: off (both =0), on (the profile), and two controls that release one buffer before its last read
-# (BRAE_CONTROL_TURB_ASM_EARLY=1: the laplacian's diagonal; BRAE_CONTROL_TURB_RELEASE_EARLY=1: F1, or epsilon's production):
-# each must stop or write other bytes. rhoBox is laminar: its energy equation is the transport the switch reaches.
+# The turbulence closures (kOmegaSST, kEpsilon) and the scalar transport hand each temporary back at its last read, the only
+# path; under the slab stress the run must write the default run's bytes, byte for byte.
+#   memory_turb_identity.sh <brae> <pitzDaily|pitzDailySST|pitzDailyT|rhoBox>
+# Arms: default; on pitzDailyT default twice (the premise: the case repeats itself here); stress
+# (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given back holds 0xff, extents move); reference (optional: BRAE_REFERENCE_BRAE,
+# a brae built from an earlier tree, on the same stage; NOT RUN when it is unset). rhoBox is laminar: its energy equation is
+# the transport the release reaches.
+# CONTROLS, against the default arm, each releasing one buffer before its last read (each must stop or write other bytes);
+# they are the premise that the releases run on the case: BRAE_CONTROL_TURB_ASM_EARLY=1 (the transport laplacian's diagonal)
+# and BRAE_CONTROL_TURB_RELEASE_EARLY=1 (F1, or epsilon's production; not on the laminar rhoBox).
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailySST, pitzDailyT or rhoBox}"
@@ -15,6 +20,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh stages the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -30,12 +44,6 @@ mkdir -p "$W"
 export PYTHONDONTWRITEBYTECODE=1
 fail=0
 say() { printf '  %-110s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
-SWITCHES="BRAE_MEMX_TURB_RELEASE BRAE_MEMX_TURB_ASM"
-OFF=()
-for s in $SWITCHES
-do
-    OFF+=("$s=0")
-done
 # edit <controlDict> key value ...: the entries set, the function objects removed
 edit()
 {
@@ -84,7 +92,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$st" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -108,7 +116,6 @@ same()
     echo "$t $n"
 }
 ran() { [ "$(cat "$W/$1/exit.txt" 2> /dev/null)" = 0 ]; }
-said() { grep -aq -- "$2" "$W/$1/log.brae" "$W/$1/err.brae"; }
 stage_pitz()
 {
     local S=$1 SRC=$2 k=$3
@@ -119,7 +126,6 @@ stage_pitz()
     [ "$k" -gt 1 ] && { refine "$S/system/blockMeshDict" "$k" || { echo "FAIL: refine"; exit 1; }; }
     ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh $SRC"; exit 1; }
 }
-
 
 S=$W/stage
 case $KIND in
@@ -168,52 +174,56 @@ esac
 cells=$(grep -a -m 1 -o 'nCells: *[0-9]*' "$S/constant/polyMesh/owner" | grep -o '[0-9]*$')
 echo "== $KIND: $cells cells"
 
-arm "$S" off "${OFF[@]}"
-[ "$KIND" = pitzDailyT ] && arm "$S" off2 "${OFF[@]}"
-arm "$S" on BRAE_MEMX_VERBOSE=1
-arm "$S" control-asm BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_TURB_ASM_EARLY=1
-[ "$KIND" = rhoBox ] || arm "$S" control-rel BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_TURB_RELEASE_EARLY=1
-for a in off on
+arm "$S" default
+[ "$KIND" = pitzDailyT ] && arm "$S" default2
+arm "$S" stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+arm "$S" control-asm BRAE_CONTROL_TURB_ASM_EARLY=1
+[ "$KIND" = rhoBox ] || arm "$S" control-rel BRAE_CONTROL_TURB_RELEASE_EARLY=1
+if [ -n "$REF" ]
+then
+    echo "== reference: $REF"
+    BIN=$REF
+    arm "$S" ref
+    BIN=$BRAE
+fi
+for a in default stress
 do
     ran "$a" && say "arm $a runs" ok || say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_turb_identity $KIND"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_turb_identity $KIND"; exit 1; }
 
-# the premises: each switch says where it acts on the profile's arm, none on the off arm; the laminar case has no closure
-ACTS="BRAE_MEMX_TURB_ASM BRAE_MEMX_TURB_RELEASE"
-[ "$KIND" = rhoBox ] && ACTS="BRAE_MEMX_TURB_ASM"
-for s in $ACTS
-do
-    if said on "brae: memx: $s (memory profile single):" && ! said off "brae: memx: $s"
-    then
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" ok
-    else
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" FAIL
-    fi
-done
+# the premise
 if [ "$KIND" = pitzDailyT ]
 then
-    read -r t n <<< "$(same off off2)"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-        || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+    read -r t n <<< "$(same default default2)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+        || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 fi
 
 # the gate
-read -r t n <<< "$(same off on)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "on against off: $t written files, $n differ" ok \
-    || say "on against off: $t written files, $n differ" FAIL
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 for c in control-asm control-rel
 do
     [ -d "$W/$c" ] || continue
     if ran "$c"
     then
-        read -r t n <<< "$(same off "$c")"
+        read -r t n <<< "$(same default "$c")"
         [ "$n" != 0 ] && say "CONTROL  $c (a buffer released before its last read): the run ends and $n of $t files differ" ok \
             || say "CONTROL  $c (a buffer released before its last read): the run ends and $n of $t files differ" FAIL
     else
         say "CONTROL  $c (a buffer released before its last read): the run stops (exit $(cat "$W/$c/exit.txt"))" ok
     fi
 done
-[ "$fail" = 0 ] && { echo "PASS: memx_turb_identity $KIND"; exit 0; }
-echo "FAIL: memx_turb_identity $KIND"
+[ "$fail" = 0 ] && { echo "PASS: memory_turb_identity $KIND"; exit 0; }
+echo "FAIL: memory_turb_identity $KIND"
 exit 1

@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
-# grad(U) made once a momentum assembly (BRAE_MEMX_GRADU_ONCE) and held for the assembly's other grad(U) sites whose own form is
-# the same bits: DEShybrid's factor (BRAE_MEMX_MOM_DESHELD), limitedLinearV's limiter, the predictor's linearUpwind and
-# non-orthogonal gradients as views of its blocks (BRAE_MEMX_MOM_GLU), the capped laplacian's fluxes folded early
-# (BRAE_MEMX_MOM3_LAPEARLY), and the closure's grad(U) memo back after its last read (BRAE_MEMX_MOM_MEMO). Each must write what
-# the solver wrote without them, byte for byte.
-#   memx_gradu_identity.sh <brae> <pitzDaily|pitzDailyLim|pitzDailyLV|pitzDailyLap|pitzDailyT|chanDES|pipeCyclic|rhoBox>
-# Arms: off (the five =0), on (the profile), check (BRAE_GRADU_ONCE_CHECK=1: every site that takes the tensor makes its own too
-# and the run stops on one differing bit; it must run and name the sites the case has), and the controls: the first assembly's
-# tensor held across every later U (BRAE_CONTROL_GRADU_ONCE_STALE=1) must write other bytes, and under the check must stop;
-# every gradient family released before the loop (BRAE_CONTROL_PSTEP_GRADU_ALL=1) must stop or write other bytes where the loop
-# reads the held blocks. pitzDaily also names a leastSquares grad(U), on which a forced BRAE_MEMX_GRADU_ONCE=1 is refused.
+# grad(U) made once a momentum assembly and held for the assembly's other grad(U) sites whose own form is the same bits:
+# DEShybrid's factor, limitedLinearV's limiter, the predictor's linearUpwind and non-orthogonal gradients as views of its
+# blocks; beside it the capped laplacian's fluxes folded early and the closure's grad(U) memo back after its last read. It is
+# the only path wherever the case takes it (device_simple_foam.cu: not on a mesh with a cyclic and a cyclicAMI, nor under a
+# leastSquares grad(U)). Under the slab stress the run must write the default run's bytes, byte for byte, and every site that
+# takes the held tensor must find in it the bits of its own.
+#   memory_gradu_identity.sh <brae> <pitzDaily|pitzDailyLim|pitzDailyLV|pitzDailyLap|pitzDailyT|chanDES|pipeCyclic|rhoBox>
+# Arms: default; on pitzDailyT and chanDES default twice (the premise: the case repeats itself here); stress
+# (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given back holds 0xff, extents move); check (BRAE_GRADU_ONCE_CHECK=1: every site
+# that takes the tensor makes its own too and the run stops on one differing bit; it must run, write the default arm's bytes
+# and name the sites the case has, and none it has not); reference (optional: BRAE_REFERENCE_BRAE, a brae built from an
+# earlier tree, on the same stage; NOT RUN when it is unset). pitzDaily also runs a leastSquares grad(U), which the held
+# tensor does not serve: under the check no site takes it, and its stress arm writes its default arm's bytes.
+# CONTROLS, against the default arm; with the check's site lines they are the premise that the saving runs on the case: the
+# first assembly's tensor held across every later U (BRAE_CONTROL_GRADU_ONCE_STALE=1) must write other bytes, and under the
+# check stop by name; every gradient family released before the loop (BRAE_CONTROL_PSTEP_GRADU_ALL=1) must stop or write other
+# bytes where the loop reads the held blocks.
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailyLim, pitzDailyLV, pitzDailyLap, pitzDailyT, chanDES, pipeCyclic or rhoBox}"
@@ -19,6 +27,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh stages the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -34,12 +51,6 @@ mkdir -p "$W"
 export PYTHONDONTWRITEBYTECODE=1
 fail=0
 say() { printf '  %-110s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
-SWITCHES="BRAE_MEMX_GRADU_ONCE BRAE_MEMX_MOM_DESHELD BRAE_MEMX_MOM_GLU BRAE_MEMX_MOM3_LAPEARLY BRAE_MEMX_MOM_MEMO"
-OFF=()
-for s in $SWITCHES
-do
-    OFF+=("$s=0")
-done
 # edit <controlDict> key value ...: the entries set, the function objects removed
 edit()
 {
@@ -102,7 +113,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$st" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -346,42 +357,41 @@ echo "== $KIND: $cells cells"
 
 TRANSIENT=0
 case $KIND in pitzDailyT|chanDES) TRANSIENT=1 ;; esac
-arm "$S" off "${OFF[@]}"
-[ "$TRANSIENT" = 1 ] && arm "$S" off2 "${OFF[@]}"
-arm "$S" on BRAE_MEMX_VERBOSE=1
-arm "$S" check BRAE_MEMX_VERBOSE=1 BRAE_GRADU_ONCE_CHECK=1
+arm "$S" default
+[ "$TRANSIENT" = 1 ] && arm "$S" default2
+arm "$S" stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+arm "$S" check BRAE_GRADU_ONCE_CHECK=1
 arm "$S" control-stale BRAE_CONTROL_GRADU_ONCE_STALE=1
 arm "$S" control-stale-check BRAE_CONTROL_GRADU_ONCE_STALE=1 BRAE_GRADU_ONCE_CHECK=1
 # the loop reads the held blocks where the linearUpwind family takes them
 case $KIND in pitzDaily|pitzDailyLim|pitzDailyT|chanDES) arm "$S" control-gradu BRAE_CONTROL_PSTEP_GRADU_ALL=1 ;; esac
 if [ "$KIND" = pitzDaily ]
 then
+    # a leastSquares grad(U): its fused and per-component fits are not held to each other bit for bit, so every site makes
+    # its own, the code the held tensor replaced elsewhere
     L=$W/stage-lsq
     rm -rf "$L"
     cp -r "$S" "$L"
     schemes "$L/system/fvSchemes" 'gradSchemes\s*\{[^}]*\}' 'gradSchemes\n{\n    default Gauss linear;\n    grad(U) leastSquares;\n}' \
         || { echo "FAIL: staging the leastSquares variant"; exit 1; }
-    arm "$L" forced-lsq BRAE_MEMX_GRADU_ONCE=1
+    arm "$L" lsq
+    arm "$L" lsq-stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+    arm "$L" lsq-check BRAE_GRADU_ONCE_CHECK=1
 fi
-for a in off on check
+if [ -n "$REF" ]
+then
+    echo "== reference: $REF"
+    BIN=$REF
+    arm "$S" ref
+    BIN=$BRAE
+fi
+for a in default stress check
 do
     ran "$a" && say "arm $a runs" ok || say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_gradu_identity $KIND"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_gradu_identity $KIND"; exit 1; }
 
-# the premises: each switch says where it acts on the profile's arm, none on the off arm
-ACTS="BRAE_MEMX_GRADU_ONCE BRAE_MEMX_MOM_GLU BRAE_MEMX_MOM_MEMO"
-[ "$KIND" = chanDES ] && ACTS="$ACTS BRAE_MEMX_MOM_DESHELD"
-[ "$KIND" = pitzDailyLap ] && ACTS="$ACTS BRAE_MEMX_MOM3_LAPEARLY"
-for s in $ACTS
-do
-    if said on "brae: memx: $s (memory profile single):" && ! said off "brae: memx: $s"
-    then
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" ok
-    else
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" FAIL
-    fi
-done
+# the premises: under the check each site the case has takes the held tensor, and a site whose own form differs does not
 for site in "${SITES[@]}"
 do
     said check "brae: BRAE_GRADU_ONCE_CHECK: $site takes the held grad(U), the bits of its own" \
@@ -396,24 +406,32 @@ do
 done
 if [ "$TRANSIENT" = 1 ]
 then
-    read -r t n <<< "$(same off off2)"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-        || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+    read -r t n <<< "$(same default default2)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+        || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 fi
 
 # the gate
-read -r t n <<< "$(same off on)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "on against off: $t written files, $n differ" ok \
-    || say "on against off: $t written files, $n differ" FAIL
-read -r t n <<< "$(same off check)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "the check arm against off: $t written files, $n differ" ok \
-    || say "the check arm against off: $t written files, $n differ" FAIL
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+read -r t n <<< "$(same default check)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "the check arm against default: $t written files, $n differ" ok \
+    || say "the check arm against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 for c in control-stale control-gradu
 do
     [ -d "$W/$c" ] || continue
     if ran "$c"
     then
-        read -r t n <<< "$(same off "$c")"
+        read -r t n <<< "$(same default "$c")"
         [ "$n" != 0 ] && say "CONTROL  $c: the run ends and $n of $t files differ" ok \
             || say "CONTROL  $c: the run ends and $n of $t files differ" FAIL
     else
@@ -428,10 +446,18 @@ grep -q "CONTROL BRAE_CONTROL_GRADU_ONCE_STALE INJECTED" "$W/control-stale/log.b
     || say "CONTROL  the stale tensor under the check: the run stops, refused by name" FAIL
 if [ "$KIND" = pitzDaily ]
 then
-    ! ran forced-lsq && said forced-lsq "BRAE_MEMX_GRADU_ONCE=1: a leastSquares grad(U)" \
-        && say "a forced BRAE_MEMX_GRADU_ONCE=1 on a leastSquares grad(U) is refused by name" ok \
-        || say "a forced BRAE_MEMX_GRADU_ONCE=1 on a leastSquares grad(U) is refused by name" FAIL
+    for a in lsq lsq-stress lsq-check
+    do
+        ran "$a" && say "arm $a (a leastSquares grad(U)) runs" ok \
+            || say "arm $a (a leastSquares grad(U)) runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL
+    done
+    ran lsq-check && ! said lsq-check "takes the held grad(U), the bits of its own" \
+        && say "PREMISE  a leastSquares grad(U): under the check no site takes the held tensor" ok \
+        || say "PREMISE  a leastSquares grad(U): under the check no site takes the held tensor" FAIL
+    read -r t n <<< "$(same lsq lsq-stress)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "a leastSquares grad(U): stress against default, $t written files, $n differ" ok \
+        || say "a leastSquares grad(U): stress against default, $t written files, $n differ" FAIL
 fi
-[ "$fail" = 0 ] && { echo "PASS: memx_gradu_identity $KIND"; exit 0; }
-echo "FAIL: memx_gradu_identity $KIND"
+[ "$fail" = 0 ] && { echo "PASS: memory_gradu_identity $KIND"; exit 0; }
+echo "FAIL: memory_gradu_identity $KIND"
 exit 1

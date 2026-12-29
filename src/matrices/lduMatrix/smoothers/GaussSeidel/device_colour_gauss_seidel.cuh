@@ -214,7 +214,7 @@ struct DeviceCellColouring
     mutable bool meshRecorded = false;
     mutable const label* owner = nullptr;
     mutable const label* nei = nullptr;
-    // Per-solve scratch on the permuted layout, sized on first use and kept across solves: the
+    // Per-solve scratch on the permuted layout, sized at each solve and handed back at its end (releaseScratch): the
     // per-entry coefficient, and per component the permuted diagonal, source and field, the old
     // values a speculative launch saves (one colour's rows), the per-block residual partials
     // (partP[k*nBlocks + g] is component k's sum|r| over block g) and the residual sums the

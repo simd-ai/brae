@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# The device Gauss-Seidel loop's memory switches (BRAE_MEMX_GS_LEAN_LEVELS, BRAE_MEMX_GS_LEAN_NORM) must write what the solver
-# wrote without them, byte for byte, on pimpleFoam's pitzDaily with U swept by GaussSeidel and k, epsilon by symGaussSeidel
-# (the level set grows its descending walk in place), the device loop pinned (BRAE_GS_HOST_SMOOTHER=0).
-#   memx_gs_identity.sh <brae>
-# Arms: off (both switches =0, twice), on (the profile), stress (on, BRAE_MEMX_ALLOC_SPLIT_STRESS=1).
-# CONTROL: BRAE_CONTROL_GS_LEAN_NORM_SKIP=1 on the on arm: the initial residual left as A psi; the files must differ.
+# The device Gauss-Seidel loop's memory savings, the only path: a GaussSeidel solve's level set holds its ascending walk only
+# and a symGaussSeidel solve grows the descending one in place, the loop forms its residuals in the product's vector, and a
+# solve's operands go back to the pool at its end. Under the slab stress the run must write the default run's bytes, byte for
+# byte, on pimpleFoam's pitzDaily with U swept by GaussSeidel and k, epsilon by symGaussSeidel, the device loop pinned
+# (BRAE_GS_HOST_SMOOTHER=0).
+#   memory_gs_identity.sh <brae>
+# Arms: default, twice (the premise: the case repeats itself here); stress (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given
+# back holds 0xff, extents move); reference (optional: BRAE_REFERENCE_BRAE, a brae built from an earlier tree, on the same
+# stage; NOT RUN when it is unset).
+# CONTROL, against the default arm, and the premise that the residual in place runs on the case: BRAE_CONTROL_GS_LEAN_NORM_SKIP=1
+# (the initial residual left as A psi) must stop or write other bytes. The default arm's own path lines say every smoothSolver
+# field takes the device loop.
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND=pitzDailyT
@@ -14,6 +22,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh and setFields stage the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -102,7 +119,6 @@ open(p, 'w').write(s)
 PY2
 cells=$(grep -a -m 1 -o 'nCells: *[0-9]*' "$S/constant/polyMesh/owner" | grep -o '[0-9]*$')
 echo "== $KIND: $cells cells"
-OFF="BRAE_MEMX_GS_LEAN_LEVELS=0 BRAE_MEMX_GS_LEAN_NORM=0"
 
 # arm <name> [NAME=VALUE ...]: a copy of the stage run through the front door, its caches removed; its exit code in <arm>/exit.txt
 arm()
@@ -118,7 +134,7 @@ run()
 {
     local a=$1
     shift
-    ( cd "$W/$a" && env BRAE_GS_HOST_SMOOTHER=0 "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env BRAE_GS_HOST_SMOOTHER=0 "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -143,55 +159,57 @@ same()
 }
 ran() { [ "$(cat "$W/$1/exit.txt" 2> /dev/null)" = 0 ]; }
 
-# shellcheck disable=SC2086
-arm off $OFF
-# shellcheck disable=SC2086
-arm off2 $OFF
-arm on BRAE_MEMX_VERBOSE=1
+arm default
+arm default2
 arm stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
 arm control BRAE_CONTROL_GS_LEAN_NORM_SKIP=1
-for a in off off2 on stress
+if [ -n "$REF" ]
+then
+    echo "== reference: $REF"
+    BIN=$REF
+    arm ref
+    BIN=$BRAE
+fi
+for a in default default2 stress
 do
     ran "$a" && say "arm $a runs" ok || { say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL; }
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_gs_identity"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_gs_identity"; exit 1; }
 
-# the premises: the device loop on U (GaussSeidel) and on k and epsilon (symGaussSeidel); the switches the on arm took, by
-# their own lines (BRAE_MEMX_VERBOSE=1), none in the off arm
-grep -aq "smoothSolver: device loop for field" "$W/on/log.brae" && ! grep -aq "smoothSolver: host smoother" "$W/on/log.brae" \
+# the premises: the device loop on U (GaussSeidel) and on k and epsilon (symGaussSeidel), and the default arm repeats itself
+grep -aq "smoothSolver: device loop for field" "$W/default/log.brae" && ! grep -aq "smoothSolver: host smoother" "$W/default/log.brae" \
     && say "PREMISE  every smoothSolver field takes the device loop" ok \
     || say "PREMISE  every smoothSolver field takes the device loop" FAIL
 # brae's pimpleFoam prints one residual line a corrector (Ux Uy ...) and no line a solve: U is solved when that line is there,
 # and k and epsilon when kEpsilon's two fields take the device loop after U's two (the 2-D pitzDaily solves no Uz)
-nloop=$(grep -ac "smoothSolver: device loop for field" "$W/on/log.brae")
-grep -aqE "^ +Ux [0-9]" "$W/on/log.brae" && grep -aq "turbulence=kEpsilon" "$W/on/log.brae" && [ "$nloop" -ge 4 ] \
+nloop=$(grep -ac "smoothSolver: device loop for field" "$W/default/log.brae")
+grep -aqE "^ +Ux [0-9]" "$W/default/log.brae" && grep -aq "turbulence=kEpsilon" "$W/default/log.brae" && [ "$nloop" -ge 4 ] \
     && say "PREMISE  U and k are solved ($nloop fields in the device loop)" ok \
     || say "PREMISE  U and k are solved ($nloop fields in the device loop)" FAIL
-for v in BRAE_MEMX_GS_LEAN_LEVELS BRAE_MEMX_GS_LEAN_NORM
-do
-    grep -aq "brae: memx: $v (memory profile single)" "$W/on/log.brae" && ! grep -aq "$v" "$W/off/log.brae" \
-        && say "PREMISE  the on arm takes $v; the off arm does not" ok \
-        || say "PREMISE  the on arm takes $v; the off arm does not" FAIL
-done
-read -r t n <<< "$(same off off2)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-    || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+read -r t n <<< "$(same default default2)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+    || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 
 # the gate
-for a in on stress
-do
-    read -r t n <<< "$(same off "$a")"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$a against off: $t written files, $n differ" ok \
-        || say "$a against off: $t written files, $n differ" FAIL
-done
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 if ran control
 then
-    read -r t n <<< "$(same off control)"
+    read -r t n <<< "$(same default control)"
     [ "$n" != 0 ] && say "CONTROL  the initial residual left as A psi: $n of $t files differ" ok \
         || say "CONTROL  the initial residual left as A psi: $n of $t files differ" FAIL
 else
     say "CONTROL  the initial residual left as A psi: the run stops (exit $(cat "$W/control/exit.txt"))" ok
 fi
-[ "$fail" = 0 ] && { echo "PASS: memx_gs_identity"; exit 0; }
-echo "FAIL: memx_gs_identity"
+[ "$fail" = 0 ] && { echo "PASS: memory_gs_identity"; exit 0; }
+echo "FAIL: memory_gs_identity"
 exit 1

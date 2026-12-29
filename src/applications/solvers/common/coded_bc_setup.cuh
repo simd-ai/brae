@@ -103,9 +103,10 @@ inline void setupCodedBCs(DeviceSimpleSolver& solver,
     }
 }
 
-// What the solver's memory switches are decided on, told before it is built (memxSimpleCase): a transient run, a moving
-// mesh, and a coded or expression condition, whose kernels read the boundary face centres. The fields setupCodedBCs reads
-inline void tellMemxSimpleCase(
+// What the solver's buffer lifetimes are decided on, told before it is built (simpleSolverCase): a transient run, a
+// moving mesh, and a coded or expression condition, whose kernels read the boundary face centres. The fields setupCodedBCs
+// reads
+inline void tellSimpleSolverCase(
     bool transient,
     bool moving,
     const std::string& fieldDir,
@@ -133,7 +134,7 @@ inline void tellMemxSimpleCase(
             }
         }
     }
-    MemxSimpleCase& c = memxSimpleCase();
+    SimpleSolverCase& c = simpleSolverCase();
     c.told = true;
     c.transient = transient;
     c.moving = moving;

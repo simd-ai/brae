@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# The slab pool (BRAE_MEMX_ALLOC_SPLIT, the profile's default) must write what the class pool wrote, byte for byte.
-#   memx_alloc_split_identity.sh <brae> <pitzDaily|pitzDailyT|rhoBox|damBreak|corner>
-# Arms: off (BRAE_MEMX_PROFILE=off), split, stress (_SPLIT_STRESS=1: addresses move, freed blocks hold 0xff).
-# CONTROL: BRAE_CONTROL_POOL_SPLIT_SHORT=1 overlaps buffers; the run must stop or write other bytes.
+# The device pool's slabs (src/cuda/device_buffer.cuh: every block of 2 MiB or more carved from a slab, the only path) under
+# the slab stress must write what the default run writes, byte for byte: no buffer is read after it is given back and no
+# captured graph replays a stale address.
+#   memory_alloc_split_identity.sh <brae> <pitzDaily|pitzDailyT|rhoBox|damBreak|corner>
+# Arms: default (no stress variable), on pitzDailyT default twice (the premise: the case repeats itself here), stress
+# (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given back filled with 0xff, an extent cut from a slab's end on odd steps, so
+# a read after release or a stale address changes the bytes), and reference (optional: BRAE_REFERENCE_BRAE, a brae built
+# from an earlier tree, on the same stage; NOT RUN when it is unset).
+# CONTROLS, against the default arm; they also show the slabs serve the case: BRAE_CONTROL_POOL_SPLIT_SHORT=1 (extents of
+# half their request, so buffers overlap) must stop or write other bytes, and on rhoBox alphat left unset under the stress
+# (BRAE_CONTROL_THERMO_ALPHAT_UNSET=1) must write other bytes. The stress arm's census counts the blocks it filled.
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailyT, rhoBox, damBreak or corner}"
@@ -12,6 +21,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh and setFields stage the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -131,7 +149,7 @@ esac
 cells=$(grep -a -m 1 -o 'nCells: *[0-9]*' "$S/constant/polyMesh/owner" | grep -o '[0-9]*$')
 echo "== $KIND: $cells cells"
 
-# arm <name> [NAME=VALUE ...]: a copy of the stage run through the front door; its exit code in <arm>/exit.txt
+# arm <name> [NAME=VALUE ...]: a copy of the stage run through the front door ($BIN); its exit code in <arm>/exit.txt
 arm()
 {
     local a=$1
@@ -139,7 +157,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$S" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -164,22 +182,24 @@ same()
 }
 ran() { [ "$(cat "$W/$1/exit.txt" 2> /dev/null)" = 0 ]; }
 
-arm off BRAE_MEMX_PROFILE=off
-[ "$KIND" = pitzDailyT ] && arm off2 BRAE_MEMX_PROFILE=off
-arm split
+arm default
+[ "$KIND" = pitzDailyT ] && arm default2
 arm stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1 BRAE_POOL_STATS=1
 arm control BRAE_CONTROL_POOL_SPLIT_SHORT=1
-for a in off split stress
+if [ -n "$REF" ]
+then
+    echo "== reference: $REF"
+    BIN=$REF
+    arm ref
+    BIN=$BRAE
+fi
+for a in default stress
 do
     ran "$a" && say "arm $a runs" ok || { say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL; }
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_alloc_split_identity $KIND"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_alloc_split_identity $KIND"; exit 1; }
 
 # the premises
-grep -aq "brae: NOTICE: memory profile single in force" "$W/split/log.brae" \
-    && ! grep -aq "memory profile single" "$W/off/log.brae" \
-    && say "PREMISE  the default arm's log says the profile is in force; the off arm's does not" ok \
-    || say "PREMISE  the default arm's log says the profile is in force; the off arm's does not" FAIL
 slabs=$(grep -a "^\[pool\] loop end *slabs" "$W/stress/err.brae" | sed -E 's/.*slabs ([0-9]+),.*/\1/')
 stress=$(grep -a "^\[pool\] loop end *stress:" "$W/stress/err.brae")
 fills=$(echo "$stress" | sed -E 's/.*stress: ([0-9]+) blocks filled.*/\1/')
@@ -197,21 +217,26 @@ else
 fi
 if [ "$KIND" = pitzDailyT ]
 then
-    read -r t n <<< "$(same off off2)"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-        || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+    read -r t n <<< "$(same default default2)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+        || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 fi
 
 # the gate
-for a in split stress
-do
-    read -r t n <<< "$(same off "$a")"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$a against off: $t written files, $n differ" ok \
-        || say "$a against off: $t written files, $n differ" FAIL
-done
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 if ran control
 then
-    read -r t n <<< "$(same off control)"
+    read -r t n <<< "$(same default control)"
     [ "$n" != 0 ] && say "CONTROL  extents of half their request: the run ends and $n of $t files differ" ok \
         || say "CONTROL  extents of half their request: the run ends and $n of $t files differ" FAIL
 else
@@ -222,10 +247,10 @@ fi
 if [ "$KIND" = rhoBox ]
 then
     arm unset BRAE_MEMX_ALLOC_SPLIT_STRESS=1 BRAE_CONTROL_THERMO_ALPHAT_UNSET=1
-    read -r t n <<< "$(same off unset)"
+    read -r t n <<< "$(same default unset)"
     what="CONTROL  alphat unset under the stress: exit $(cat "$W/unset/exit.txt"), $n of $t files differ"
     { ! ran unset || [ "$n" != 0 ]; } && say "$what" ok || say "$what" FAIL
 fi
-[ "$fail" = 0 ] && { echo "PASS: memx_alloc_split_identity $KIND"; exit 0; }
-echo "FAIL: memx_alloc_split_identity $KIND"
+[ "$fail" = 0 ] && { echo "PASS: memory_alloc_split_identity $KIND"; exit 0; }
+echo "FAIL: memory_alloc_split_identity $KIND"
 exit 1

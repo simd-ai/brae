@@ -195,9 +195,9 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     const int nC = A.nCells;
     amg.corrScaling = false;
     if (amg.valuesParked)
-        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (BRAE_MEMX_PAMG3_VALUES): amgGalerkin "
+        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (AMGData::parkValues): amgGalerkin "
                                "takes them again first");
-    // BRAE_MEMX_PAMG3_KRYLOV: the vectors the last solve parked, back where they were if the pool still holds them free
+    // AMGData::parkKrylov: the vectors the last solve parked, back where they were if the pool still holds them free
     if (amg.wA.size() == 0) amg.wA.resize(nC);
     if (amg.rA.size() == 0) amg.rA.resize(nC);
     DeviceBuffer<scalar>& wA = amg.wA;
@@ -756,9 +756,9 @@ DeviceSolverPerf deviceAMGPCG(
 #endif
     const int nC = A.nCells;
     if (amg.valuesParked)
-        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (BRAE_MEMX_PAMG3_VALUES): amgGalerkin "
+        throw std::logic_error("brae AMG-PCG: a solve of a hierarchy whose values are parked (AMGData::parkValues): amgGalerkin "
                                "takes them again first");
-    // BRAE_MEMX_PAMG3_KRYLOV: a graph solve of this hierarchy parked them, and a V-cycle graph of this loop names their old blocks
+    // AMGData::parkKrylov: a graph solve of this hierarchy parked them, and a V-cycle graph of this loop names their old blocks
     if (amg.wA.size() == 0 || amg.rA.size() == 0)
     {
         amg.wA.resize(nC);

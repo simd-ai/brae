@@ -28,7 +28,7 @@
 #include "dict_audit.cuh"
 #include "scheme_parse.cuh"
 #include "linear_solver_setup.cuh"   // readLinearSolverControls (shared with gpuRhoSimpleFoam)   // parseFvSchemesControls: shared fvSchemes div/laplacian scheme parse (steady + transient)
-#include "memory_profile_single.cuh"   // registerMemoryProfileSingle: the memory switches this solver takes by default
+#include "pool_steps.cuh"   // hostTrim, poolStepCount: what the loop tells the device pool and the host heap
 #include "solver_dispatch.cuh"   // dispatchSolver + execSibling: route to the solver / component that owns the work
 #include "brae_cli.cuh"        // brae --version | solvers | capabilities | check | run: the command line
 #include "simpleFoamV2.cuh"      // the rebuilt path + its envelope guard (BRAE_SIMPLEFOAM_V2)
@@ -360,8 +360,6 @@ int main(int argc, char** argv)
             gpu::runSimpleFoamV2(caseDir);
             return 0;
         }
-        // the memory profile's table for this solver, before the first device buffer; the rebuilt driver keeps none
-        registerMemoryProfileSingle("simpleFoam");
 
         // -partition is cf's analogue of OF decomposePar: do the one-time prep (parse mesh + build AMG hierarchy) and
         // persist it to constant/polyMesh/.brae_mesh|amgcache, so the actual run reloads it warm. Forces the cache write.
@@ -933,7 +931,7 @@ int main(int argc, char** argv)
 
         // device-resident SIMPLE loop
         _tsLap("fields + patches");
-        tellMemxSimpleCase(false, false, fieldDir, ctl, secondName);
+        tellSimpleSolverCase(false, false, fieldDir, ctl, secondName);
         DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                                   ctl.turbulent ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa) ? &tf.eps : nullptr, ctl.turbulent ? &tf.nut : nullptr,
                                   ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr,
@@ -1381,7 +1379,8 @@ int main(int argc, char** argv)
         // BRAE_POOL_STATS=1: the device pool after start-up, after the first iterations and every 25th -- its
         // footprint, the bytes in use and their peak, and which phase asked the driver for what
         detail::devicePool().report("start-up");
-        memxHostTrim("the loop's start");
+        // the host heap's free pages back to the kernel at the loop's start, and after its first step
+        hostTrim();
         // BRAE_MEMORY_PROBE: the memory the run holds at fixed iterations (solvers/common/memory_probe.cuh)
         MemoryProbe memProbe;
         memProbe.startUp();
@@ -1658,8 +1657,8 @@ int main(int argc, char** argv)
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
             memProbe.iteration(iter);
-            memxPoolStepEnd();
-            memxHostTrimAfterFirstStep();
+            poolStepCount();
+            hostTrimAfterFirstStep();
         }
         // OpenFOAM writes this last step when it is a write time or the run converged (writeAndEnd); brae writes it below whatever
         // the cadence. A functionObject under writeControl writeTime fires on OpenFOAM's writes, so those are what is noted

@@ -10,7 +10,7 @@
 #include "device_mesh.cuh"   // the limiter selectors
 #include "device_ldu.cuh"    // setDeviceResidualFused
 #include "purge_write.cuh"
-#include "memory_profile_single.cuh"   // the pool census and its step end
+#include "pool_steps.cuh"   // the pool's step end and census, the host heap trim
 #include "run_clock.cuh"
 #include "time_dict_writer.cuh"
 #include "time_controls.cuh"
@@ -766,7 +766,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     // uniform/time) -- and ++runTime after setRDeltaT.H, :186-190; nothing in the step reads the time between
     interPhase::start();
     poolStatsAt("start-up", false);
-    memxHostTrim("the loop's start");
+    hostTrim();
     while (clock.run())
     {
         if (tc.adjustTimeStep && !cs.lts)
@@ -831,8 +831,8 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             interPhase::mark("loop: write");
         }
         poolStatsAtStepEnd(steps);
-        memxPoolStepEnd();
-        memxHostTrimAfterFirstStep();
+        poolStepEnd();
+        hostTrimAfterFirstStep();
     }
     flushArm();
     poolStatsAt("loop end", true);

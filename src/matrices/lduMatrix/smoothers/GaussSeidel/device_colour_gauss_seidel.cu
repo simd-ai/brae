@@ -1275,12 +1275,11 @@ void ensurePair(
     col.pairNKey = A.nCyc;
     col.pairAddressingKey = A.addressingId;
 }
-// BRAE_MEMX_GS3_RELEASE: the solve's operands in colour order back to the pool, queued after the scatter that last reads them;
-// each is written whole before it is read in every solve. The residual vectors stay where the colouring asks for them
+// the solve's operands in colour order back to the pool, queued after the scatter that last reads
+// them; each is written whole before it is read in every solve. The residual vectors stay where the colouring asks for them
 void releaseScratch(
     const DeviceCellColouring& col)
 {
-    if (!gaussSeidelReleaseOperands()) return;
     col.coeff.release();
     for (int k = 0; k < COLOUR_GS_MAX_COMPONENTS; ++k)
     {

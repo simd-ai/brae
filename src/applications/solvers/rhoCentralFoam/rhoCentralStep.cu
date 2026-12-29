@@ -1000,7 +1000,7 @@ public:
         X_.allocate(nC, cs.nIF, nB);
 
         // the patch fields, through brae's device boundary (the same flat layout: no coupled patch is accepted)
-        dbU_ = buildDeviceVectorBoundary(pf.U, cs.patches, cs.g);
+        dbU_ = buildDeviceVectorBoundary(pf.U, cs.patches, cs.g, false, nullptr, false);
         // U's inletOutlet faces start with the switch OFF: OpenFOAM's dictionary constructor sets valueFraction 0
         // (inletOutletFvPatchField.C) and nothing updates U's patches before :218's fvc::grad(U), whose patch
         // correction takes the mixed snGrad, refGrad = 0 there. The shared builder seeds the face fixedValue(inletValue)

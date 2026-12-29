@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# The momentum lifetimes of the memory profile (BRAE_MEMX_MOM_LIFE: the assembly's temporaries at their last read,
-# BRAE_MEMX_MOM3_GRADP: grad(p) made where the sources first read it, BRAE_MEMX_PSTEP_MOMREL: the momentum matrix back
-# after the last corrector's H(), BRAE_MEMX_PSTEP_GRADU: a grad(U) the sources do not read back before them) must write
-# what the solver wrote without them, byte for byte.
-#   memx_lifetimes_identity.sh <brae> <pitzDaily|pitzDailyLim|pitzDailyT|rhoBox|pipeCyclic>
-# Arms: off (all four =0), on (the profile), and one control per switch that releases a buffer before its last read; each
-# must stop or write other bytes. pitzDailyLim names limited gradients, so the bare one goes back before the sources.
-# pipeCyclic has a cyclicAMI pair, on which grad(p) is made where it was: the profile says so, a forced =1 is refused.
-# Every arm runs without the held grad(U) (BRAE_MEMX_GRADU_ONCE=0), under which the predictor makes the families these switches
-# release; memx_gradu_identity.sh holds the profile with it to the profile without it.
+# The momentum lifetimes, the only path wherever the case takes them: the assembly's temporaries back at their last read,
+# grad(p) made where the sources first read it (not across a cyclic or cyclicAMI interface, whose terms grad(p) adds), the
+# momentum matrix back after the last corrector's H(), and a grad(U) the sources do not read back before them. Under the slab
+# stress the run must write the default run's bytes, byte for byte.
+#   memory_lifetimes_identity.sh <brae> <pitzDaily|pitzDailyLim|pitzDailyT|rhoBox|pipeCyclic>
+# Arms: default; on pitzDailyT default twice (the premise: the case repeats itself here); stress
+# (BRAE_MEMX_ALLOC_SPLIT_STRESS=1: every block given back holds 0xff, extents move); reference (optional: BRAE_REFERENCE_BRAE,
+# a brae built from an earlier tree, on the same stage; NOT RUN when it is unset). Every arm runs with the held grad(U) where
+# the case takes it (memory_gradu_identity.sh holds that saving's own controls). pitzDailyLim names limited gradients, so the
+# bare one goes back before the sources; pipeCyclic has a cyclicAMI pair, on which grad(p) is made where it was.
+# CONTROLS, against the default arm, one per lifetime that releases a buffer before its last read (each must stop or write
+# other bytes): they are the premise that each lifetime's code runs on the case. delta before the last component reads it
+# (BRAE_CONTROL_MOM_LIFE_EARLY), the relaxed diagonal before the fold and H() (BRAE_CONTROL_PSTEP_MOMREL_EARLY), every
+# gradient family, the loop's included (BRAE_CONTROL_PSTEP_GRADU_ALL; not on rhoBox, which reads no grad(U)), and grad(p) made
+# after the loop that reads it (BRAE_CONTROL_MOM3_GRADP_LATE; not on pipeCyclic, which keeps grad(p) where it was).
+# Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
+# (reference arm on an older build).
 set -u
 BRAE="${1:?brae binary (the front door)}"
 KIND="${2:?pitzDaily, pitzDailyLim, pitzDailyT, rhoBox or pipeCyclic}"
@@ -18,6 +25,15 @@ TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}
 
 [ -x "$BRAE" ] || { echo "SKIP: no brae at $BRAE"; exit 77; }
 BRAE="$(cd "$(dirname "$BRAE")" && pwd)/$(basename "$BRAE")"
+REF=${BRAE_REFERENCE_BRAE:-}
+if [ -n "$REF" ]
+then
+    [ -x "$REF" ] || { echo "FAIL: BRAE_REFERENCE_BRAE=$REF is not an executable"; exit 1; }
+    REF="$(cd "$(dirname "$REF")" && pwd)/$(basename "$REF")"
+fi
+# the stress arm sets its own variable; every other arm runs without it
+unset BRAE_MEMX_ALLOC_SPLIT_STRESS
+BIN=$BRAE
 [ -f "$OFBASHRC" ] || { echo "SKIP: real OpenFOAM not available (its blockMesh stages the case)"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 set +u
@@ -33,12 +49,6 @@ mkdir -p "$W"
 export PYTHONDONTWRITEBYTECODE=1
 fail=0
 say() { printf '  %-110s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
-SWITCHES="BRAE_MEMX_MOM_LIFE BRAE_MEMX_MOM3_GRADP BRAE_MEMX_PSTEP_MOMREL BRAE_MEMX_PSTEP_GRADU"
-OFF=()
-for s in $SWITCHES
-do
-    OFF+=("$s=0")
-done
 # edit <controlDict> key value ...: the entries set, the function objects removed
 edit()
 {
@@ -87,7 +97,7 @@ arm()
     rm -rf "${W:?}/$a"
     cp -r "$st" "$W/$a"
     rm -f "$W/$a"/constant/polyMesh/.brae_*
-    ( cd "$W/$a" && env BRAE_MEMX_GRADU_ONCE=0 "$@" timeout 1500 "$BRAE" -case . > log.brae 2> err.brae
+    ( cd "$W/$a" && env "$@" timeout 1500 "$BIN" -case . > log.brae 2> err.brae
       echo $? > exit.txt )
 }
 timedirs()
@@ -111,7 +121,6 @@ same()
     echo "$t $n"
 }
 ran() { [ "$(cat "$W/$1/exit.txt" 2> /dev/null)" = 0 ]; }
-said() { grep -aq -- "$2" "$W/$1/log.brae" "$W/$1/err.brae"; }
 stage_pitz()
 {
     local S=$1 SRC=$2 k=$3
@@ -122,8 +131,6 @@ stage_pitz()
     [ "$k" -gt 1 ] && { refine "$S/system/blockMeshDict" "$k" || { echo "FAIL: refine"; exit 1; }; }
     ( cd "$S" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh $SRC"; exit 1; }
 }
-
-
 
 S=$W/stage
 case $KIND in
@@ -186,76 +193,60 @@ esac
 cells=$(grep -a -m 1 -o 'nCells: *[0-9]*' "$S/constant/polyMesh/owner" | grep -o '[0-9]*$')
 echo "== $KIND: $cells cells"
 
-arm "$S" off "${OFF[@]}"
-[ "$KIND" = pitzDailyT ] && arm "$S" off2 "${OFF[@]}"
-arm "$S" on BRAE_MEMX_VERBOSE=1
-arm "$S" control-life BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_MOM_LIFE_EARLY=1
-arm "$S" control-momrel BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_PSTEP_MOMREL_EARLY=1
+arm "$S" default
+[ "$KIND" = pitzDailyT ] && arm "$S" default2
+arm "$S" stress BRAE_MEMX_ALLOC_SPLIT_STRESS=1
+arm "$S" control-life BRAE_CONTROL_MOM_LIFE_EARLY=1
+arm "$S" control-momrel BRAE_CONTROL_PSTEP_MOMREL_EARLY=1
 # rhoBox reads no grad(U) (upwind, orthogonal), so releasing every family breaks nothing there
-[ "$KIND" = rhoBox ] || arm "$S" control-gradu BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_PSTEP_GRADU_ALL=1
-if [ "$KIND" = pipeCyclic ]
+[ "$KIND" = rhoBox ] || arm "$S" control-gradu BRAE_CONTROL_PSTEP_GRADU_ALL=1
+# across the cyclicAMI pair grad(p) is made where it was, so making it late is no control there
+[ "$KIND" = pipeCyclic ] || arm "$S" control-gradp BRAE_CONTROL_MOM3_GRADP_LATE=1
+if [ -n "$REF" ]
 then
-    arm "$S" forced-gradp BRAE_MEMX_MOM3_GRADP=1
-else
-    arm "$S" control-gradp BRAE_MEMX_VERBOSE=1 BRAE_CONTROL_MOM3_GRADP_LATE=1
+    echo "== reference: $REF"
+    BIN=$REF
+    arm "$S" ref
+    BIN=$BRAE
 fi
-for a in off on
+for a in default stress
 do
     ran "$a" && say "arm $a runs" ok || say "arm $a runs ($(tail -n 1 "$W/$a/err.brae" | cut -c1-120))" FAIL
 done
-[ "$fail" = 0 ] || { echo "FAIL: memx_lifetimes_identity $KIND"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: memory_lifetimes_identity $KIND"; exit 1; }
 
-# the premises: each switch says where it acts on the profile's arm, none on the off arm
-ACTS="BRAE_MEMX_MOM_LIFE BRAE_MEMX_PSTEP_MOMREL BRAE_MEMX_PSTEP_GRADU"
-[ "$KIND" = pipeCyclic ] || ACTS="$ACTS BRAE_MEMX_MOM3_GRADP"
-for s in $ACTS
-do
-    if said on "brae: memx: $s (memory profile single):" && ! said off "brae: memx: $s"
-    then
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" ok
-    else
-        say "PREMISE  $s acts on the profile's arm, not on the off arm" FAIL
-    fi
-done
-if [ "$KIND" = pitzDailyLim ]
-then
-    said on "BRAE_MEMX_PSTEP_GRADU (memory profile single): released before the momentum sources, which do not read them: Gauss" \
-        && say "PREMISE  the bare grad(U) goes back before the sources" ok \
-        || say "PREMISE  the bare grad(U) goes back before the sources" FAIL
-fi
-if [ "$KIND" = pipeCyclic ]
-then
-    said on "brae: NOTICE: BRAE_MEMX_MOM3_GRADP (memory profile single) not taken: a cyclic or cyclicAMI interface" \
-        && ! said on "brae: memx: BRAE_MEMX_MOM3_GRADP" \
-        && say "PREMISE  grad(p) is made where it was across the interface, and the profile says so" ok \
-        || say "PREMISE  grad(p) is made where it was across the interface, and the profile says so" FAIL
-    ! ran forced-gradp && said forced-gradp "BRAE_MEMX_MOM3_GRADP=1: a cyclic or cyclicAMI interface, whose terms grad(p) adds: refused" \
-        && say "a forced BRAE_MEMX_MOM3_GRADP=1 across the interface is refused by name" ok \
-        || say "a forced BRAE_MEMX_MOM3_GRADP=1 across the interface is refused by name" FAIL
-fi
+# the premise
 if [ "$KIND" = pitzDailyT ]
 then
-    read -r t n <<< "$(same off off2)"
-    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the off arm twice: $t files, $n differ" ok \
-        || say "PREMISE  the off arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
+    read -r t n <<< "$(same default default2)"
+    [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "PREMISE  the default arm twice: $t files, $n differ" ok \
+        || say "PREMISE  the default arm twice: $t files, $n differ (not reproducible here: byte identity cannot be asked)" FAIL
 fi
 
 # the gate
-read -r t n <<< "$(same off on)"
-[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "on against off: $t written files, $n differ" ok \
-    || say "on against off: $t written files, $n differ" FAIL
+read -r t n <<< "$(same default stress)"
+[ "$t" -gt 0 ] && [ "$n" = 0 ] && say "stress against default: $t written files, $n differ" ok \
+    || say "stress against default: $t written files, $n differ" FAIL
+if [ -n "$REF" ]
+then
+    read -r t n <<< "$(same default ref)"
+    what="the reference against default: exit $(cat "$W/ref/exit.txt"), $t written files, $n differ"
+    ran ref && [ "$t" -gt 0 ] && [ "$n" = 0 ] && say "$what" ok || say "$what" FAIL
+else
+    echo "  NOT RUN  the reference arm: BRAE_REFERENCE_BRAE is unset (a brae built from an earlier tree)"
+fi
 for c in control-life control-momrel control-gradu control-gradp
 do
     [ -d "$W/$c" ] || continue
     if ran "$c"
     then
-        read -r t n <<< "$(same off "$c")"
+        read -r t n <<< "$(same default "$c")"
         [ "$n" != 0 ] && say "CONTROL  $c (a buffer released before its last read): the run ends and $n of $t files differ" ok \
             || say "CONTROL  $c (a buffer released before its last read): the run ends and $n of $t files differ" FAIL
     else
         say "CONTROL  $c (a buffer released before its last read): the run stops (exit $(cat "$W/$c/exit.txt"))" ok
     fi
 done
-[ "$fail" = 0 ] && { echo "PASS: memx_lifetimes_identity $KIND"; exit 0; }
-echo "FAIL: memx_lifetimes_identity $KIND"
+[ "$fail" = 0 ] && { echo "PASS: memory_lifetimes_identity $KIND"; exit 0; }
+echo "FAIL: memory_lifetimes_identity $KIND"
 exit 1

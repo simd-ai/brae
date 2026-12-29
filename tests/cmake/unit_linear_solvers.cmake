@@ -76,16 +76,18 @@ add_test(NAME gs_fused_identity
          COMMAND ${PROJECT_SOURCE_DIR}/tests/gs_fused_identity.sh)
 set_tests_properties(gs_fused_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
-# The device Gauss-Seidel loop's memory switches: the level set grown in place, the residuals in the product's vector
+# The device Gauss-Seidel loop's memory savings: the level set grown in place, the residuals in the product's vector, every
+# solve the host smoother's bits
 add_executable(test_gs_lean_levels ${PROJECT_SOURCE_DIR}/tests/test_gs_lean_levels.cu)
 target_include_directories(test_gs_lean_levels PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_gs_lean_levels PRIVATE brae_core)
 add_test(NAME gs_lean_levels COMMAND test_gs_lean_levels ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
-# ...and on pimpleFoam's pitzDaily, GaussSeidel U then symGaussSeidel k and epsilon: the written files the switches' off arm's
-add_test(NAME memx_gs_identity
-         COMMAND ${PROJECT_SOURCE_DIR}/tests/memx_gs_identity.sh $<TARGET_FILE:brae>)
-set_tests_properties(memx_gs_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "slow"
+# ...and on pimpleFoam's pitzDaily, GaussSeidel U then symGaussSeidel k and epsilon: the written files under the slab stress the
+# default run's (a reference arm on BRAE_REFERENCE_BRAE, a brae built from an earlier tree, where it is set)
+add_test(NAME memory_gs_identity
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/memory_gs_identity.sh $<TARGET_FILE:brae>)
+set_tests_properties(memory_gs_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "slow"
                      ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 add_test(NAME gs_level_gather_identity
@@ -130,12 +132,6 @@ set_tests_properties(host_smoother_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT
 add_test(NAME device_memory_flat
          COMMAND ${PROJECT_SOURCE_DIR}/tests/device_memory_flat.sh)
 set_tests_properties(device_memory_flat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
-
-# The memory profile: registration, BRAE_MEMX_PROFILE=off, refusals and fallbacks; CONTROL: a read before registering.
-add_executable(test_memx_profile ${PROJECT_SOURCE_DIR}/tests/test_memx_profile.cu)
-target_include_directories(test_memx_profile PRIVATE ${BRAE_HEADER_DIRS})
-target_link_libraries(test_memx_profile PRIVATE brae_core)
-add_test(NAME memx_profile COMMAND test_memx_profile)
 
 add_executable(test_linear_solver_setup ${PROJECT_SOURCE_DIR}/tests/test_linear_solver_setup.cu)
 target_include_directories(test_linear_solver_setup PRIVATE ${BRAE_HEADER_DIRS})
@@ -270,12 +266,12 @@ target_include_directories(test_amg_one_off_diagonal PRIVATE ${BRAE_HEADER_DIRS}
 target_link_libraries(test_amg_one_off_diagonal PRIVATE brae_core)
 add_test(NAME amg_one_off_diagonal COMMAND test_amg_one_off_diagonal ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
-# The pressure AMG-PCG's memory switches: the PCG graph on the caller's buffers (with its stale-pointer control), the finest rows
+# The pressure AMG-PCG's lean buffers: the PCG graph on the caller's buffers (with its stale-pointer control), the finest rows
 # without their source list, the unread work vectors and the residual in place, the face restriction released.
-add_executable(test_pressure_memx ${PROJECT_SOURCE_DIR}/tests/test_pressure_memx.cu)
-target_include_directories(test_pressure_memx PRIVATE ${BRAE_HEADER_DIRS})
-target_link_libraries(test_pressure_memx PRIVATE brae_core)
-add_test(NAME pressure_memx COMMAND test_pressure_memx ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+add_executable(test_pressure_memory ${PROJECT_SOURCE_DIR}/tests/test_pressure_memory.cu)
+target_include_directories(test_pressure_memory PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_pressure_memory PRIVATE brae_core)
+add_test(NAME pressure_memory COMMAND test_pressure_memory ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
 # Captured graphs whose buffers go back to the pool between solves and come back elsewhere: the pressure AMG-PCG, the device
 # Gauss-Seidel loop and the colour sweep keep their bits, the graphs are rewritten in place; control: a move not applied.

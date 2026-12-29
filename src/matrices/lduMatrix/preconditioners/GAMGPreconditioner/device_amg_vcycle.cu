@@ -13,7 +13,6 @@
 #include "amg_kernels.cuh"         // zeroT/smoothT/residualT/restrictT/prolongT<T>
 #include "device_ldu.cuh"          // DeviceLduView / deviceAmul
 #include "device_blas.cuh"         // deviceCopy / deviceDot / deviceReciprocalV
-#include "memx.cuh"                // the memory switches and their profile
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <limits>
@@ -1374,18 +1373,15 @@ static bool csr64Stale()
     return on;
 }
 
-// BRAE_MEMX_PRESS_FINE_SRC (through the memory profile): host-made finest rows keep no csr64Src (an int per off-diagonal entry,
-// 380 MB a GPU on a 66 M-cell mesh over 4); the fill walks each row's faces instead, from addressing the caller already holds. A view
-// with no losort or losortStart to walk (owner, nei and losort left off the device and none borrowed) keeps its csr64Src: not taken
-// from the profile, refused forced. Asked per matrix, before its rows are made
+// Host-made finest rows keep no csr64Src (an int per off-diagonal entry, 380 MB a GPU on a 66 M-cell mesh over 4); the fill walks
+// each row's faces instead, from addressing the caller already holds. A view with no losort or losortStart to walk (owner, nei and
+// losort left off the device and none borrowed) keeps its csr64Src, as does a hierarchy whose caller keeps it
+// (AMGData::fineRowsKeepSource). Asked per matrix, before its rows are made
 static bool csr64NoSrc(
+    const AMGData& amg,
     const DeviceLduView& A)
 {
-    static const bool asked = memx::on("BRAE_MEMX_PRESS_FINE_SRC");
-    if (!asked) return false;
-    return memx::eligible("BRAE_MEMX_PRESS_FINE_SRC",
-                          A.losort != nullptr && A.losortStart != nullptr,
-                          "the finest grid's view has no losort or losortStart to walk its rows from");
+    return !amg.fineRowsKeepSource && A.losort != nullptr && A.losortStart != nullptr;
 }
 
 // csr64GatherK's copy without csr64Src: each row walks its faces in amgRows64OnHost's order, so the same values land at the same places
@@ -1562,8 +1558,8 @@ static void fillFineMerged(
     const scalar* lower)
 {
     if (A.ownerStart == nullptr || A.losortStart == nullptr || A.losort == nullptr)
-        throw std::runtime_error("brae AMG: BRAE_MEMX_PRESS_FINE_SRC=1: the finest grid is filled from a view with no ownerStart, losortStart "
-                                 "or losort to walk its rows from");
+        throw std::runtime_error("brae AMG: the finest rows keep no source list, and the view they are filled from has no ownerStart, "
+                                 "losortStart or losort to walk them from");
     csr64MergeK<<<nBlocks(A.nCells),TPB>>>(A.nCells,
                                            amg.csr64Row[0].data(),
                                            A.ownerStart,
@@ -1609,7 +1605,7 @@ bool amgPrepareFineCsr64(
             return false;
         }
         const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
-        amg.csr64FineMerged = csr64NoSrc(A);
+        amg.csr64FineMerged = csr64NoSrc(amg, A);
         buildRows64(A, amg.csr64Row[0], amg.csr64Col[0], amg.csr64Src[0], amg.csr64Val[0], !amg.csr64FineMerged);
         amg.csr64FineKey = A.ownerStart;
         amg.csr64FineCells = A.nCells;
@@ -1702,8 +1698,8 @@ void amgPrepareFineCsr64Host(
     amgRows64OnHost(A.nCells, ownerStart, losortStart, losort, nei, owner, row, col, src);
     amg.csr64Row[0].copyFrom(row);
     amg.csr64Col[0].copyFrom(col);
-    // BRAE_MEMX_PRESS_FINE_SRC: no csr64Src; the fill walks the view's ownerStart, losortStart and losort
-    amg.csr64FineMerged = csr64NoSrc(A);
+    // no csr64Src where csr64NoSrc says so; the fill then walks the view's ownerStart, losortStart and losort
+    amg.csr64FineMerged = csr64NoSrc(amg, A);
     if (amg.csr64FineMerged)
     {
         amg.csr64Src[0] = DeviceBuffer<label>();
@@ -2199,11 +2195,9 @@ bool amgPcgScratchReleasable(
 
 std::size_t amgReleasePcgUnreadScratch(
     AMGData& amg,
-    bool corrScaling,
-    bool unread,
-    bool residual)
+    bool corrScaling)
 {
-    if (!amgPcgScratchReleasable(amg, corrScaling) || (!unread && !residual)) return 0;
+    if (!amgPcgScratchReleasable(amg, corrScaling)) return 0;
     const bool single = amgSinglePrecisionCycle(amg);
     const int G = amg.nLevels();
     std::size_t bytes = 0;
@@ -2215,34 +2209,26 @@ std::size_t amgReleasePcgUnreadScratch(
     };
     for (int g = 0; g <= G; ++g)
     {
-        if (unread)
-        {
-            drop(amg.vD, g);
-            drop(amg.vPc, g);
-        }
-        if (unread && single && g < G)
+        drop(amg.vD, g);
+        drop(amg.vPc, g);
+        if (single && g < G)
         {
             // the single-precision cycle reads its own float vectors on every grid but the coarsest
             drop(amg.vAx, g);
             drop(amg.vX, g);
             drop(amg.vB, g);
         }
-        if ((unread && single) || residual)
-        {
-            drop(amg.vR, g);
-        }
+        // each grid's residual in its product's vector
+        drop(amg.vR, g);
     }
-    if (unread && !single)
+    if (!single)
     {
         // the finest grid's right-hand side and correction are the PCG's rA and wA
         drop(amg.vB, 0);
         drop(amg.vX, 0);
     }
-    amg.residualInProduct = single && residual;
-    if (unread)
-    {
-        amg.scratchKept = single ? AMGData::ScratchKept::singleCycle : AMGData::ScratchKept::doubleCycle;
-    }
+    amg.residualInProduct = single;
+    amg.scratchKept = single ? AMGData::ScratchKept::singleCycle : AMGData::ScratchKept::doubleCycle;
     return bytes;
 }
 

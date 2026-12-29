@@ -64,8 +64,9 @@ struct DeviceMesh
     DeviceBuffer<scalar> nonOrthDc, corrVecX, corrVecY, corrVecZ;   // per internal face
 };
 
-// the coefficients of a laplacian or snGrad: nonOrthDeltaCoeffs, or the plain deltaCoeffs, which BRAE_MEMX_MESH_NO_DC
-// releases where it finds no reader; a reader it missed stops here by name
+// the coefficients of a laplacian or snGrad: nonOrthDeltaCoeffs, or the plain deltaCoeffs, which a solver releases where
+// it finds no reader (DeviceSimpleSolver, every coefficient of the case nonOrthDeltaCoeffs); a reader it missed stops here
+// by name
 inline const scalar* deviceMeshDeltaCoeffs(
     const DeviceMesh& dm,
     bool nonOrth,
@@ -77,8 +78,9 @@ inline const scalar* deviceMeshDeltaCoeffs(
     }
     if (dm.dc.size() == 0 && dm.nInternalFaces > 0)
     {
-        throw std::logic_error(std::string("brae: ") + who + " reads the device mesh's plain deltaCoeffs, which "
-                               "BRAE_MEMX_MESH_NO_DC released: run again with BRAE_MEMX_MESH_NO_DC=0");
+        throw std::logic_error(std::string("brae: ") + who + " reads the device mesh's plain deltaCoeffs, which the "
+                               "solver released as unread (every laplacian and snGrad of the case reading "
+                               "nonOrthDeltaCoeffs): refused rather than read an empty buffer");
     }
     return dm.dc.data();
 }

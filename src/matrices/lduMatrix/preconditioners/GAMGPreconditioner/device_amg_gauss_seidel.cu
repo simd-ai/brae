@@ -12,7 +12,6 @@
 #include "device_ldu.cuh"          // DeviceLduView / deviceAmul
 #include "device_blas.cuh"         // deviceCopy / deviceAxpy / deviceSumMagInto
 #include "device_pcg.cuh"          // normFactorOnHost / announceNormFactorMode / deviceReadScalar
-#include "memx.cuh"
 #include "graph_relocate.cuh"
 #include <cuda_runtime.h>
 #include <map>
@@ -27,69 +26,24 @@
 
 namespace brae {
 
-// BRAE_MEMX_GS_LEAN_LEVELS: a GaussSeidel solve's level set holds the ascending walk only; a symGaussSeidel solve on
-// the same mesh grows the descending one in place, the buffers already held staying where they are
-static bool gsLeanLevels()
-{
-    static const bool lean = memx::on("BRAE_MEMX_GS_LEAN_LEVELS");
-    return lean;
-}
+// A GaussSeidel solve's level set holds the ascending walk only; a symGaussSeidel solve on the same mesh grows the descending
+// one in place, the buffers already held staying where they are
 static GSLevelParts gsSolveParts(
     bool symmetric)
 {
-    const bool lean = gsLeanLevels();
-    static bool said = false;
-    if (lean && !symmetric && !said)
-    {
-        said = true;
-        if (memx::announce("BRAE_MEMX_GS_LEAN_LEVELS"))
-        {
-            std::printf("brae: memx: BRAE_MEMX_GS_LEAN_LEVELS%s: a GaussSeidel solve's level set holds its ascending walk "
-                        "only\n",
-                        memx::how("BRAE_MEMX_GS_LEAN_LEVELS"));
-        }
-    }
     GSLevelParts parts;
-    parts.backward = symmetric || !lean;
+    parts.backward = symmetric;
     return parts;
 }
 
-// BRAE_MEMX_GS_LEAN_NORM: the device loop forms its residuals in the product's vector and keeps no residual vector
+// The device loop forms its residuals in the product's vector and keeps no residual vector, but under the control that puts
+// source - A psi back in the loop (BRAE_CONTROL_DEVICE_GS_RESIDUAL_AMUL), which reads both
 static bool gsLeanNorm()
 {
-    static const bool on = []()
-    {
-        const bool lean = memx::eligible("BRAE_MEMX_GS_LEAN_NORM",
-                                         !deviceResidualAsAmul(),
-                                         "the loop residual as source - A psi (BRAE_CONTROL_DEVICE_GS_RESIDUAL_AMUL) reads both");
-        if (lean && memx::announce("BRAE_MEMX_GS_LEAN_NORM"))
-        {
-            std::printf("brae: memx: BRAE_MEMX_GS_LEAN_NORM%s: the device smoothSolver loop's residuals are formed in its "
-                        "product's vector\n",
-                        memx::how("BRAE_MEMX_GS_LEAN_NORM"));
-        }
-        return lean;
-    }();
+    static const bool on = !deviceResidualAsAmul();
     return on;
 }
 
-// BRAE_MEMX_GS3_RELEASE: a device solve's per-solve operands go back to the pool at its end, each at its address (the level
-// walk's graphs are rewritten where one comes back elsewhere, graph_relocate.cuh; the colour sweep captures none)
-bool gaussSeidelReleaseOperands()
-{
-    static const bool on = []()
-    {
-        const bool release = memx::on("BRAE_MEMX_GS3_RELEASE");
-        if (release && memx::announce("BRAE_MEMX_GS3_RELEASE"))
-        {
-            std::printf("brae: memx: BRAE_MEMX_GS3_RELEASE%s: a device Gauss-Seidel solve's operands in walk order go back to "
-                        "the pool at its end\n",
-                        memx::how("BRAE_MEMX_GS3_RELEASE"));
-        }
-        return release;
-    }();
-    return on;
-}
 
 // r = b - A x in the product's vector: the copy-and-axpy's b + (-1) A x, the same bits
 __global__
@@ -105,7 +59,7 @@ void gsResidualInPlaceK(
     }
 }
 
-// the initial residual into r, or in place in Ax under BRAE_MEMX_GS_LEAN_NORM (r is then Ax)
+// the initial residual into r, or in place in Ax where the loop keeps no residual vector (gsLeanNorm: r is then Ax)
 static void gsInitialResidual(
     const DeviceLduView& A,
     const DeviceBuffer<scalar>& psi,
@@ -286,11 +240,11 @@ static GraphBuffers gsOperandsNamed(
     }
     return out;
 }
-// BRAE_MEMX_GS3_RELEASE: the set back to the pool at a solve's end; the next solve sizes it again
+// the set back to the pool at a solve's end, each at its address (a graph naming one that comes back elsewhere is
+// rewritten, graph_relocate.cuh); the next solve sizes it again
 static void gsOperandsPark(
     GSOperandSet& s)
 {
-    if (!gaussSeidelReleaseOperands()) return;
     s.gsUpper.park();
     s.gsLower.park();
     s.lc.fwd.park();
@@ -1436,9 +1390,7 @@ void announceGsPath(
     }
     // what the solve reads next: asked for less, a symmetric solve's set was built twice, each time making both walks'
     // schedules on the host (5.3 s of a 20M-cell pimpleFoam's start-up)
-    GSLevelParts least;
-    least.backward = symmetric || !gsLeanLevels();
-    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, least);
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A, gsSolveParts(symmetric));
     if (counted && (lv.levels() != gsShapeFor(A).levels || lv.maxLevelWidth != gsShapeFor(A).widest))
         throw std::logic_error("deviceSymGaussSeidel: the path rule counted " + std::to_string(gsShapeFor(A).levels)
                                + " levels, widest " + std::to_string(gsShapeFor(A).widest) + ", and the device schedule holds "

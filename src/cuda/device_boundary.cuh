@@ -9,7 +9,6 @@
 #include "fv_geometry.cuh"
 #include "geometric_field.cuh"
 #include "device_buffer.cuh"
-#include "memx.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1334,10 +1333,14 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
     return h;
 }
 
-// the upload half of buildDeviceVectorBoundary, from arrays already built
+// the upload half of buildDeviceVectorBoundary, from arrays already built. `wedgeSymComp0Only`: the wedge faces' faceT and
+// the symmetry faces' mirror normal on component 0 alone, and only where a face is a wedge or a symmetry face; false
+// uploads them to every component, the layout interFoam, rhoCentralFoam, the rebuilt simpleFoam and the rhoSimpleFoam
+// mirror keep (rhoCentralFoam's moving-mesh refresh writes every component's copy in place)
 inline DeviceVectorBoundary uploadDeviceVectorBoundary(
     const DeviceVectorBoundaryHost& h,
-    DeviceUploadShare* share = nullptr)   // as buildDeviceBoundary's
+    DeviceUploadShare* share = nullptr,   // as buildDeviceBoundary's
+    bool wedgeSymComp0Only = true)
 {
     const std::vector<label> (&ty)[3] = h.ty;
     const std::vector<label>& fc = h.fc;
@@ -1389,11 +1392,10 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(
             db.slipRef[k].copyFrom(h.sref[k]);
         }
     }
-    // BRAE_MEMX_FIELDS_BND_COMP0=1: the wedge faces' faceT (9 a face) and the symmetry faces' mirror normal (3 a face) uploaded to
-    // component 0 alone, and only when some face is a wedge or a symmetry face: every reader takes comp[0]'s, behind the face's
-    // own wedgeMask or gradSymMask (device_boundary_flow.cu, device_divdevreff.cu, device_maxwell.cu). The three copies of faceT
+    // wedgeSymComp0Only: the wedge faces' faceT (9 a face) and the symmetry faces' mirror normal (3 a face) on component 0
+    // alone, and only when some face is a wedge or a symmetry face: every reader takes comp[0]'s, behind the face's own
+    // wedgeMask or gradSymMask (device_boundary_flow.cu, device_divdevreff.cu, device_maxwell.cu). The three copies of faceT
     // are 216 bytes a boundary face; on a mesh with no wedge none of them is read, and comp[1] and comp[2]'s never are
-    static const bool comp0Only = brae::memx::on("BRAE_MEMX_FIELDS_BND_COMP0");
     const bool anyWedge = std::find_if(wdg.begin(), wdg.end(), [](label w) { return w != 0; }) != wdg.end();
     const bool anyGradSym = std::find_if(gsm.begin(), gsm.end(), [](label w) { return w != 0; }) != gsm.end();
     // what writes a component's state arrays after the build (as the scalar builder's): ioStored an inletOutlet / outletInlet
@@ -1417,12 +1419,12 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(
         uploadShared(share, db.comp[k].piovMask, pv, "piovMask");
         uploadShared(share, db.comp[k].symMask, sm, "symMask");
         uploadShared(share, db.comp[k].wedgeMask, wdg, "wedgeMask");
-        if (!comp0Only || (k == 0 && anyWedge))
+        if (!wedgeSymComp0Only || (k == 0 && anyWedge))
         {
             uploadShared(share, db.comp[k].wedgeT, wdgT, "wedgeT");
         }
         uploadShared(share, db.comp[k].gradSymMask, gsm, "gradSymMask");
-        if (!comp0Only || (k == 0 && anyGradSym))
+        if (!wedgeSymComp0Only || (k == 0 && anyGradSym))
         {
             uploadShared(share, db.comp[k].gradSymN, gsn, "gradSymN");
         }
@@ -1441,9 +1443,12 @@ inline DeviceVectorBoundary buildDeviceVectorBoundary(
     const std::vector<FvPatch>& fvp,
     const FvGeometry& g,
     bool storedIoSeed = false,   // as the scalar builder's
-    DeviceUploadShare* share = nullptr)
+    DeviceUploadShare* share = nullptr,
+    bool wedgeSymComp0Only = true)   // as uploadDeviceVectorBoundary's
 {
-    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed), share);
+    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed),
+                                      share,
+                                      wedgeSymComp0Only);
 }
 
 // THE GEOMETRY A MOVING MESH CHANGES in a built boundary, without building it again: every uncoupled patch's faces in

@@ -104,9 +104,9 @@ class DeviceP1;
 struct P1Model;
 }
 
-// What the memory switches that shape the solver's build are decided on, told by the driver before it builds the solver.
-// A solver built untold takes none of them.
-struct MemxSimpleCase
+// What the solver's build decides which buffers to hold on, told by the driver before it builds the solver. A solver built
+// untold holds every one a moving mesh or a coded condition reads.
+struct SimpleSolverCase
 {
     bool told = false;
     // pimpleStep, not step
@@ -117,9 +117,9 @@ struct MemxSimpleCase
     bool coded = false;
 };
 
-inline MemxSimpleCase& memxSimpleCase()
+inline SimpleSolverCase& simpleSolverCase()
 {
-    static MemxSimpleCase c;
+    static SimpleSolverCase c;
     return c;
 }
 
@@ -1749,7 +1749,7 @@ private:
     // Turbulence old-time levels for the URANS fvm::ddt(k/eps/omega/nuTilda): dk_ (k or nuTilda) + de_ (epsilon or omega).
     DeviceBuffer<scalar> kOld_, kOld2_, e2Old_, e2Old2_;
     // whether each second old level exists this step, set where advanceTime ages one into place. It is kept apart from the
-    // buffer, which BRAE_MEMX_FIELDS_STEP_RELEASE hands back after the level's last reader and the next ageing takes again
+    // buffer, which the step release hands back after the level's last reader and the next ageing takes again
     struct OldOldLevels
     {
         bool U = false;
@@ -1772,8 +1772,8 @@ private:
         const DeviceBuffer<scalar>& level,
         bool held,
         const char* what) const;
-    // BRAE_MEMX_FIELDS_STEP_RELEASE (a static mesh, not CrankNicolson): the flow's levels go after the final iteration's
-    // last corrector, the turbulence fields' after its correction
+    // the step release (a static mesh, not CrankNicolson): the flow's levels go after the final iteration's last corrector,
+    // the turbulence fields' after its correction
     bool stepReleaseTaken();
     int stepRelease_ = -1;   // decided at the first step: -1 not yet, 0 not taken, 1 taken
     void releaseStepFlowLevels();
@@ -2163,8 +2163,8 @@ private:
     // setOldLevelsRestart was called and the first advanceTime has not run: a level it was not given is copied from the field
     // there
     bool   restartSeedPending_ = false;
-    // ages `older` from `old`: a copy, or under BRAE_MEMX_FIELDS_AGE_SWAP the buffers swapped, the same doubles with one
-    // copy fewer, `old` then empty for its own copy from the field
+    // ages `older` from `old` by swapping the buffers: the same doubles with one copy fewer, `old` then left for its own
+    // copy from the field
     void ageLevel(
         DeviceBuffer<scalar>& older,
         DeviceBuffer<scalar>& old);
@@ -2177,24 +2177,23 @@ private:
     DeviceBuffer<scalar> mDiagR, mUp, mLo;
     DeviceBuffer<scalar> iC[3], bCb[3], relaxSrc[3];
     DeviceBuffer<scalar> gx, gy, gz;   // gradient workspace: grad(U) in the predictor, reused as grad(p) in the pressure phase
-    // BRAE_MEMX_MOM3_GRADP took this assembly: grad(p) made at the sources and handed back after the pressure phase
+    // this assembly made grad(p) at the sources (no coupled interface), and it goes back after the pressure phase
     bool gradPMadeLate_ = false;
     void releaseGradPAfterPressure();
-    // BRAE_MEMX_PSTEP_MOMREL: the last pressure corrector of an outer iteration hands the momentum matrix back
-    bool memxMomRel() const;
     DeviceBuffer<scalar> ReThetat_, gammaInt_, gammaIntEff_;                   // kOmegaSSTLM transition fields
     DeviceBuffer<scalar> dnutBndWall_;                                          // persistent Spalding wall-nut (SA warm seed)
-    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_, onesOwn_;
-    // the unit cell vector: onesOwn_, or deviceOnes' cached one under BRAE_MEMX_FIELDS_ONES_SHARED
+    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_;
+    // the unit cell vector: deviceOnes' cached one, which the turbulence solves take too
     const DeviceBuffer<scalar>& ones_;
-    // nuEff += nu: nuConst_, or the uniform nu while it is not held (BRAE_MEMX_FIELDS_CONST_DROP)
+    // nuEff += nu: nuConst_, or the uniform nu while it is not held
     void addNuConst(
         DeviceBuffer<scalar>& nuEff) const;
-    // BRAE_MEMX_STORE3_STATE_ZERO: the block of zeros the unwritten all-zero boundary state arrays and zeroBndU_ view, and
-    // the check at every step's end that it still holds zeros: a kernel that wrote through a view stops the run by name
+    // the block of zeros the unwritten all-zero boundary state arrays and zeroBndU_ view, and the check at every step's end
+    // that it still holds zeros: a kernel that wrote through a view stops the run by name
     DeviceBuffer<scalar> stateZero_;
     void checkStateZero();
-    // what BRAE_MEMX_PERSIST_ALIAS, _PCORR and _CODED_CF left out or shared at the build
+    // what the build shared or left out: the boundary arrays as views of one upload, pcorr's boundary, the boundary face
+    // centres
     bool persistAliased_ = false;
     bool persistPcorr_ = false;
     bool persistCodedCf_ = false;

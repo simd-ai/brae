@@ -1,10 +1,14 @@
 // Captured graphs whose buffers go back to the pool between solves (graph_relocate.cuh), on pitzDaily's Laplacian, each arm in
 // its own process. Between solves the arm's "blockers" take the blocks just handed back and fill them with 0xff, so every
 // buffer comes back at another address and a graph that replayed an old one would read NaN:
-//   (a) the pressure AMG-PCG with its cycle's values and its four vectors handed back (BRAE_MEMX_PAMG3_VALUES, _KRYLOV), the
-//       single and the double cycle: every solve the reference's bits, the graph rewritten and never captured again
-//   (b) the device Gauss-Seidel loop, a field and a fused pair, with its operands handed back (BRAE_MEMX_GS3_RELEASE): the same
-//   (c) the colour sweep with its operands handed back: the same bits, and nothing of the solve held after it
+//   (a) the pressure AMG-PCG with its cycle's values and its four vectors handed back (AMGData::parkValues, parkKrylov), the
+//       single and the double cycle: every solve the bits of a hierarchy that keeps them, the graph rewritten and never
+//       captured again
+//   (b) the device Gauss-Seidel loop, a field and a fused pair, whose operands go back at every solve's end: the same, against
+//       solves that each capture a graph of their own (a new psi every round: the graphs are keyed on it, so none is ever
+//       rewritten) on a pool without the stress
+//   (c) the colour sweep, whose operands go back at every solve's end: the bits of a new colouring for every solve (none
+//       runs on what a release left) on a pool without the stress, and nothing of the solve held after it
 //   (d) without blockers or stress: once the first rounds have taken their blocks, every buffer comes back where it was and
 //       no graph is rewritten
 //   (e) the rewrite itself on a memset, a kernel and a copy: two buffers trading blocks are each moved once, and the graph's
@@ -347,11 +351,13 @@ bool pcgArm(
     return true;
 }
 
-// (b): four rounds of a GaussSeidel field in the device loop and a symGaussSeidel pair in the fused walk
+// (b): four rounds of a GaussSeidel field in the device loop and a symGaussSeidel pair in the fused walk. fresh: every round on
+// new psi buffers, the same values, so that every solve captures its graph and none is rewritten
 bool gsArm(
     const std::string& caseDir,
     const std::string& out,
-    bool block)
+    bool block,
+    bool fresh)
 {
     const Problem P = problem(caseDir);
     const DeviceLduMatrix M = buildDeviceLdu(P.diag, P.upper, P.lower, P.owner, P.nei, P.nC);
@@ -360,9 +366,14 @@ bool gsArm(
     DeviceLduView v2 = v;
     v2.diag = diag2.data();
     const std::vector<scalar> zero(P.nC, 0.0);
-    DeviceBuffer<scalar> psiA(zero);
-    DeviceBuffer<scalar> psiU0(zero);
-    DeviceBuffer<scalar> psiU1(zero);
+    // every psi made before the first solve, so nothing but the solves takes a block between them
+    const int nPsi = fresh ? 12 : 3;
+    std::vector<DeviceBuffer<scalar>> psis;
+    psis.reserve(static_cast<std::size_t>(nPsi));
+    for (int k = 0; k < nPsi; ++k)
+    {
+        psis.emplace_back(zero);
+    }
     Record rec;
     Blockers blockers;
     const std::size_t cellBytes = static_cast<std::size_t>(P.nC)*sizeof(scalar);
@@ -394,6 +405,20 @@ bool gsArm(
         const DeviceBuffer<scalar>& dbA = dbAll[i];
         const DeviceBuffer<scalar>& dbU0 = dbAll[i + 1];
         const DeviceBuffer<scalar>& dbU1 = dbAll[i + 2];
+        const std::size_t at = fresh ? i : 0;
+        DeviceBuffer<scalar>& psiA = psis[at];
+        DeviceBuffer<scalar>& psiU0 = psis[at + 1];
+        DeviceBuffer<scalar>& psiU1 = psis[at + 2];
+        if (fresh && s > 0)
+        {
+            // the pair starts from the last round's solution, as on one psi
+            cudaCheck(cudaMemcpyAsync(psiU0.data(), psis[at - 2].data(), cellBytes, cudaMemcpyDeviceToDevice,
+                                      cudaStreamPerThread),
+                      "psi carried");
+            cudaCheck(cudaMemcpyAsync(psiU1.data(), psis[at - 1].data(), cellBytes, cudaMemcpyDeviceToDevice,
+                                      cudaStreamPerThread),
+                      "psi carried");
+        }
         cudaCheck(cudaMemsetAsync(psiA.data(), 0, psiA.size()*sizeof(scalar), cudaStreamPerThread), "psi = 0");
         DeviceSolverPerf p;
         deviceSymGaussSeidel(v, dbA, psiA, normOf(bA), 1e-30, 0.0, 12, &p, 0, 1, false);
@@ -426,10 +451,12 @@ bool gsArm(
     return true;
 }
 
-// (c): the colour sweep, a pair and a field, three rounds
+// (c): the colour sweep, a pair and a field, three rounds. fresh: every solve on a new colouring, the same greedy one, whose
+// operands no solve has handed back
 bool colourArm(
     const std::string& caseDir,
-    const std::string& out)
+    const std::string& out,
+    bool fresh)
 {
     const Problem P = problem(caseDir);
     const DeviceLduMatrix M = buildDeviceLdu(P.diag, P.upper, P.lower, P.owner, P.nei, P.nC);
@@ -437,7 +464,13 @@ bool colourArm(
     const DeviceBuffer<scalar> diag2(scaled(P.diag, 0.1, 0.05));
     DeviceLduView v2 = v;
     v2.diag = diag2.data();
-    const DeviceCellColouring col = buildDeviceCellColouring(P.owner, P.nei, P.nC);
+    // each made in place from the builder's result, so no colouring is moved
+    const int nCol = fresh ? 6 : 1;
+    std::vector<std::unique_ptr<const DeviceCellColouring>> cols;
+    for (int k = 0; k < nCol; ++k)
+    {
+        cols.emplace_back(new DeviceCellColouring(buildDeviceCellColouring(P.owner, P.nei, P.nC)));
+    }
     const std::vector<scalar> zero(P.nC, 0.0);
     DeviceBuffer<scalar> psiA(zero);
     DeviceBuffer<scalar> psiU0(zero);
@@ -462,7 +495,8 @@ bool colourArm(
         comps[1].psi = &psiU1;
         comps[1].normFactor = normOf(bU1);
         DeviceSolverPerf pf[2];
-        deviceColourGaussSeidelFused(2, comps, col, 1e-30, 0.0, 6, 0, 1, false, pf);
+        const DeviceCellColouring& colPair = *cols[fresh ? 2*static_cast<std::size_t>(s) : 0];
+        deviceColourGaussSeidelFused(2, comps, colPair, 1e-30, 0.0, 6, 0, 1, false, pf);
         rec.add(pf[0], psiU0);
         rec.add(pf[1], psiU1);
         GSFusedComponent one;
@@ -471,9 +505,12 @@ bool colourArm(
         one.psi = &psiA;
         one.normFactor = normOf(bA);
         DeviceSolverPerf p;
-        deviceColourGaussSeidelFused(1, &one, col, 1e-30, 0.0, 6, 0, 2, true, &p);
+        const DeviceCellColouring& colOne = *cols[fresh ? 2*static_cast<std::size_t>(s) + 1 : 0];
+        deviceColourGaussSeidelFused(1, &one, colOne, 1e-30, 0.0, 6, 0, 2, true, &p);
         rec.add(p, psiA);
     }
+    // on the colouring the last solve ran on
+    const DeviceCellColouring& col = *cols.back();
     std::size_t heldAfter = col.coeff.size() + col.partP.size() + col.dRes.size();
     for (int k = 0; k < COLOUR_GS_MAX_COMPONENTS; ++k)
     {
@@ -581,10 +618,9 @@ int main(int argc, char** argv)
     }
     const std::string dir(dirC);
     std::printf("Captured graphs over buffers handed back between solves (%s):\n", caseDir.c_str());
-    // the pool's switches for an arm, before its first device buffer
+    // the pool's stress for an arm, and the device loop, before its first device buffer
     auto pool = [](bool stress)
     {
-        setenv("BRAE_MEMX_ALLOC_SPLIT", "1", 1);
         setenv("BRAE_MEMX_ALLOC_SPLIT_STRESS", stress ? "1" : "0", 1);
         setenv("BRAE_GS_HOST_SMOOTHER", "0", 1);
     };
@@ -656,17 +692,18 @@ int main(int argc, char** argv)
         struct GsArm
         {
             const char* name;
-            bool release;
+            bool fresh;
             bool block;
             bool stress;
             bool skip;
         };
+        // the reference: every solve its own graph, so no rewrite stands in its bits, and no 0xff in a block given back
         const GsArm arms[] =
         {
-            {"ref", false, true, true, false},
-            {"release", true, true, true, false},
-            {"skip", true, true, true, true},
-            {"still", true, false, false, false},
+            {"ref", true, true, false, false},
+            {"release", false, true, true, false},
+            {"skip", false, true, true, true},
+            {"still", false, false, false, false},
         };
         int rc[4] = {};
         for (int a = 0; a < 4; ++a)
@@ -676,12 +713,11 @@ int main(int argc, char** argv)
             rc[a] = inChild([&, arm, out]()
             {
                 pool(arm.stress);
-                setenv("BRAE_MEMX_GS3_RELEASE", arm.release ? "1" : "0", 1);
                 if (arm.skip)
                 {
                     setenv("BRAE_CONTROL_GRAPH_RELOCATE_SKIP", "1", 1);
                 }
-                return gsArm(caseDir, out, arm.block);
+                return gsArm(caseDir, out, arm.block, arm.fresh);
             });
             std::printf("    arm %-8s exit %d: %s", arm.name, rc[a], readFile(out + ".txt").c_str());
         }
@@ -689,6 +725,8 @@ int main(int argc, char** argv)
         const std::string relTxt = readFile(dir + "/gs-release.txt");
         const std::string stillTxt = readFile(dir + "/gs-still.txt");
         check(rc[0] == 0 && rc[1] == 0 && rc[3] == 0 && !ref.empty(), "(b) the arms run");
+        check(countOf(readFile(dir + "/gs-ref.txt"), "relocations") == 0,
+              "(b) premise: the reference captures a graph for every solve and rewrites none");
         check(ref == readFile(dir + "/gs-release.bin"), "(b) handed back and taken elsewhere: every solve the reference's bits");
         check(countOf(relTxt, "relocations") > 0 && countOf(relTxt, "recaptures") == 0,
               "(b) ...the field's and the pair's graphs rewritten in place, never captured again");
@@ -707,21 +745,20 @@ int main(int argc, char** argv)
         int rc[2] = {};
         for (int a = 0; a < 2; ++a)
         {
+            // the reference: a new colouring for every solve, on a pool without the stress
             const bool release = a == 1;
             const std::string out = dir + (release ? "/colour-release" : "/colour-ref");
             rc[a] = inChild([&, release, out]()
             {
-                pool(true);
-                setenv("BRAE_MEMX_GS3_RELEASE", release ? "1" : "0", 1);
-                return colourArm(caseDir, out);
+                pool(release);
+                return colourArm(caseDir, out, !release);
             });
             std::printf("    arm %-8s exit %d: %s", release ? "release" : "ref", rc[a], readFile(out + ".txt").c_str());
         }
         const std::string ref = readFile(dir + "/colour-ref.bin");
         check(rc[0] == 0 && rc[1] == 0 && !ref.empty(), "(c) the arms run");
         check(ref == readFile(dir + "/colour-release.bin"), "(c) handed back after every solve: the reference's bits");
-        check(!has(readFile(dir + "/colour-ref.txt"), "held after 0\n"), "(c) premise: without the switch the operands stay");
-        check(has(readFile(dir + "/colour-release.txt"), "held after 0\n"), "(c) with it nothing of the solve is held after it");
+        check(has(readFile(dir + "/colour-release.txt"), "held after 0\n"), "(c) nothing of the solve is held after it");
     }
 
     std::printf("(e) the rewrite of a memset, a kernel and a copy\n");

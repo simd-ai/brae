@@ -44,7 +44,7 @@ enum class GraphMove
 };
 
 // `graphs`: the instantiated graph, then each conditional body. recapture where a size changed or a node naming a moved buffer
-// cannot be rewritten; BRAE_GRAPH_RELOCATE=0 recaptures every move
+// cannot be rewritten
 GraphMove graphRelocate(
     const std::vector<cudaGraph_t>& graphs,
     cudaGraphExec_t exec,
