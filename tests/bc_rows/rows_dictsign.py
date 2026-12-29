@@ -214,3 +214,14 @@ TYPES = {
     'solidBodyMotionDisplacement-tableSignApart': ('lam', b_six_dof_sign, 'interFoam', False),
     'solidBodyMotionDisplacement-fileNameExpand': ('lam', b_six_dof_file_expand, 'interFoam', False),
 }
+
+
+# the paddle rows run brae under the case's pressure solver, as rows_point's solidBodyMotionDisplacement row does: brae's
+# AMG-PCG and the case's PCG/DIC stop at different iterates of the same p_rgh and pcorr systems, and the free surface
+# over the moving wall carries the difference into Uf
+_SIX_DOF_WHY = ('default path 2.446e-08 (Uf top; the inlet 2.137e-11), the case\'s solver 7.910e-13 (U internal), '
+                'the table and its file name read alike')
+CASE_SOLVER = {
+    'interFoam/solidBodyMotionDisplacement-tableSignApart': ('BRAE_PRESSURE_CASE_SOLVER', _SIX_DOF_WHY),
+    'interFoam/solidBodyMotionDisplacement-fileNameExpand': ('BRAE_PRESSURE_CASE_SOLVER', _SIX_DOF_WHY),
+}
