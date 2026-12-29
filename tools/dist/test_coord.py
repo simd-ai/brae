@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 COORD = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'coord.py')
@@ -31,6 +33,61 @@ class Coord(unittest.TestCase):
     def test_depends_on_a_build_target_is_ignored_as_ctest_does(self):
         p = self.run_coord(frozen(('uses_binary', ['brae_rhoSimpleFoam'])))
         self.assertNotIn('cannot be distributed', p.stderr)
+
+
+class Drain(unittest.TestCase):
+    """--drain: a run ended early (low disk, an operator) keeps what finished and fails the rest by name."""
+
+    def test_no_batch_after_the_drain_and_the_rest_fails_with_its_reason(self):
+        names = ['t%02d' % i for i in range(8)]
+        with tempfile.TemporaryDirectory(prefix='dist-drain-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(*[(n, []) for n in names]), open(path, 'w'))
+            m = os.path.join(d, 'pool', 'm1')
+            os.makedirs(os.path.join(m, 'queue'))
+            os.makedirs(os.path.join(m, 'done'))
+            json.dump({'tests': names, 'slots': 1}, open(os.path.join(m, 'identity.json'), 'w'))
+            drain = os.path.join(d, 'drain')
+            stop = threading.Event()
+            served = []
+
+            def machine():      # one slot: each batch passes after 0.2 s; the drain comes with the first result
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    for q in sorted(os.listdir(os.path.join(m, 'queue'))):
+                        if not q.endswith('.json') or q in served:
+                            continue
+                        spec = json.load(open(os.path.join(m, 'queue', q)))
+                        time.sleep(0.2)
+                        res = {'id': spec['id'], 'wall': 0.2,
+                               'tests': {n: {'status': 'passed', 'secs': 0.2} for n in spec['tests']}}
+                        json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
+                        os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
+                        served.append(q)
+                        if not os.path.exists(drain):
+                            open(drain, 'w').write('free disk 31 GB, under 35\n')
+                        break
+                    time.sleep(0.02)
+            th = threading.Thread(target=machine, daemon=True)
+            th.start()
+            p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                                '--pool', os.path.join(d, 'pool') + ':x86', '--drain', drain, '--deadline', '60',
+                                '--poll', '0.05'], capture_output=True, text=True, timeout=90)
+            stop.set()
+            th.join(5)
+            summary = json.load(open(os.path.join(d, 'out', 'summary.json')))
+            queued = sorted(q for q in os.listdir(os.path.join(m, 'queue')) if q.endswith('.json'))
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        res = summary['tests']
+        passed = [n for n in names if res[n]['status'] == 'passed']
+        drained = [n for n in names if res[n]['status'] == 'failed']
+        self.assertEqual(sorted(passed + drained), names)
+        self.assertTrue(passed and drained, res)
+        for n in drained:
+            self.assertEqual(res[n]['why'], 'the run was drained: free disk 31 GB, under 35')
+        self.assertEqual(queued, sorted(served), 'every batch queued was served and taken; none after the drain')
+        ev = [e for e in summary['events'] if e.get('ev') == 'drain']
+        self.assertEqual(len(ev), 1, summary['events'])
 
 
 if __name__ == '__main__':

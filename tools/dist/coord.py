@@ -544,8 +544,15 @@ class Coordinator:
             for t in self.unplaceable():
                 if not self.pools and all(m.ident or m.lost for m in self.machines):
                     self.final(t, 'failed', None, why='no machine may run it')
-            self.fill()
+            drained = self.drained()
+            if not drained:
+                self.fill()
             if all(t.state == 'done' for t in self.tests.values()):
+                break
+            if drained and not any(m.inflight for m in self.machines if not m.lost):
+                for t in self.tests.values():
+                    if t.state != 'done':
+                        self.final(t, 'failed', None, why='the run was drained: %s' % drained)
                 break
             if self.machines and not self.pools and not any(not m.lost for m in self.machines):
                 for t in self.tests.values():
@@ -562,6 +569,19 @@ class Coordinator:
             for m in self.machines:
                 open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
         return self.report()
+
+    def drained(self):
+        """--drain FILE: once it exists, no new batch; what is in flight ends, the rest fails with the file's reason"""
+        if not self.a.drain or not os.path.exists(self.a.drain):
+            return ''
+        if not getattr(self, 'drain_why', ''):
+            try:
+                why = open(self.a.drain, errors='replace').read().strip().splitlines()
+            except OSError:
+                why = []
+            self.drain_why = (why[0][:200] if why else '') or 'no reason given'
+            self.log('drain', why=self.drain_why, inflight=sum(len(m.inflight) for m in self.machines if not m.lost))
+        return self.drain_why
 
     def report(self):
         a = self.a
@@ -704,6 +724,8 @@ def main():
                                            'gathered, per kind (DIR/<kind>/store), for ofrefs.py publish')
     ap.add_argument('--keep-machines', action='store_true',
                     help='leave the machines serving at the end (no STOP): a next run on the same pool follows')
+    ap.add_argument('--drain', help='a file whose appearance ends the run early: no new batch, what is in flight '
+                                    'finishes, the rest fails with the reason in its first line (low disk, an operator)')
     ap.add_argument('--lost', type=float, default=LOST_S, help='seconds without a heartbeat before a machine is lost')
     a = ap.parse_args()
     return Coordinator(a).run()
