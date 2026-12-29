@@ -5,8 +5,9 @@ A request on stdin is `<length in bytes>\n<code>`. The code runs as python3 -c r
 stdout and stderr, and its exit status from SystemExit or an uncaught exception. The answer on stdout is
 `rcpy <status> <stdout bytes> <stderr bytes>\n<stdout><stderr>`. Code that could leave something behind for the next
 snippet, read this process's input, or depends on the caller's directory, is not run: anything that imports more than
-sys, uses sys beyond exit, stdout and stderr (and those beyond write and flush), reaches a dunder attribute, or names a
-builtin in NAMES. It is answered `rcpy-no`, and py runs python3 -c instead.
+sys, uses sys but to call sys.exit or to write to, flush or print to sys.stdout and sys.stderr, assigns or deletes an
+attribute, names a dunder, or names a builtin in NAMES. It is answered `rcpy-no`, and py runs python3 -c instead. An
+answer holding a NUL byte, which a bash variable cannot, is sent escaped as printf %b reads it: `rcpy ... b`.
 
 A request `R<length>\n<fields>` (each field `<bytes>:<text>`: the caller's directory, a script, its arguments) runs one of
 the gates' field and log readers, RUN, as `python3 <script> <arguments>` does: in that directory, with that sys.argv,
@@ -26,32 +27,42 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 RUN = {'rho_central_fields.py', 'rho_central_steps.py'}
 
 
-SYS = {'exit', 'stdout', 'stderr'}
+NAMES = {'open', 'input', 'exec', 'eval', 'compile', 'globals', 'locals', 'vars', 'dir', 'getattr', 'setattr', 'delattr',
+         'breakpoint', 'help', 'exit', 'quit'}
 STREAM = {'write', 'flush'}
-NAMES = {'open', 'input', 'exec', 'eval', 'compile', '__import__', '__builtins__', 'globals', 'locals', 'vars', 'getattr',
-         'setattr', 'delattr', 'breakpoint', 'help', 'exit', 'quit'}
 
 
 def plain(code):
-    """True for code with nothing to leave behind: no import but sys, sys used for exit, stdout and stderr only."""
+    """True for code with nothing to leave behind: no import but sys, sys used to exit or to write out only."""
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return False
+    up = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+
+    def called(n):
+        return isinstance(up.get(n), ast.Call) and up[n].func is n
     for n in ast.walk(tree):
         if isinstance(n, ast.ImportFrom) or isinstance(n, ast.Import) and any(a.name != 'sys' or a.asname for a in n.names):
             return False
-        if isinstance(n, ast.Name) and n.id in NAMES:
-            return False
-        if isinstance(n, ast.Attribute):
-            v = n.value
-            if n.attr.startswith('__'):
-                return False
-            if isinstance(v, ast.Name) and v.id == 'sys' and n.attr not in SYS:
-                return False
-            if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == 'sys' and n.attr not in STREAM:
-                return False
         if isinstance(n, (ast.Global, ast.Nonlocal)):
+            return False
+        if isinstance(n, ast.Attribute) and (n.attr.startswith('__') or not isinstance(n.ctx, ast.Load)):
+            return False
+        if isinstance(n, ast.Name) and (n.id in NAMES or n.id.startswith('__')):
+            return False
+        if isinstance(n, ast.Name) and n.id == 'sys':
+            # sys.exit(...), sys.stdout.write(...), sys.stderr.flush(), print(..., file=sys.stderr): nothing else of sys,
+            # and sys itself never handed on
+            a = up.get(n)
+            if not isinstance(a, ast.Attribute) or a.value is not n:
+                return False
+            u = up.get(a)
+            if a.attr == 'exit' and called(a):
+                continue
+            if a.attr in ('stdout', 'stderr') and (isinstance(u, ast.Attribute) and u.attr in STREAM and called(u)
+                                                   or isinstance(u, ast.keyword) and u.arg == 'file'):
+                continue
             return False
     return True
 
@@ -133,6 +144,18 @@ def script(cwd, path, args):
     return rc, out.getvalue(), err.getvalue()
 
 
+def send(wr, b):
+    """all of b: under -u, stdout's buffer is the raw file, whose write may take only part of it"""
+    v = memoryview(b)
+    while v:
+        v = v[wr.write(v):]
+
+
+def esc(b):
+    """b as printf %b prints it back: every backslash doubled, a NUL byte \\0000"""
+    return b.replace(b'\\', b'\\\\').replace(b'\0', b'\\0000')
+
+
 def main():
     sys.argv = ['-c']
     rd, wr = sys.stdin.buffer, sys.stdout.buffer
@@ -147,13 +170,13 @@ def main():
             code = rd.read(int(n)).decode('utf-8', 'surrogateescape')
             got = run(code) if plain(code) else None
         if got is None:
-            wr.write(b'rcpy-no\n')
-            wr.flush()
+            send(wr, b'rcpy-no\n')
             continue
         rc, out, err = got
-        o, e = out.encode('utf-8', 'surrogateescape'), err.encode('utf-8', 'surrogateescape')
-        wr.write(b'rcpy %d %d %d\n' % (rc, len(o), len(e)) + o + e)
-        wr.flush()
+        o, e, how = out.encode('utf-8', 'surrogateescape'), err.encode('utf-8', 'surrogateescape'), b''
+        if b'\0' in o or b'\0' in e:
+            o, e, how = esc(o), esc(e), b' b'
+        send(wr, b'rcpy %d %d %d%s\n' % (rc, len(o), len(e), how) + o + e)
 
 
 if __name__ == '__main__':

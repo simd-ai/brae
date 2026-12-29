@@ -66,42 +66,41 @@ hist() { historical=$((historical + 1)); echo "hist $*"; }
 of() { bash -c "set +u; source '$OFBASHRC' > /dev/null 2>&1; export OMPI_MCA_mpi_yield_when_idle=1; export OMPI_MCA_hwloc_base_binding_policy=\${OMPI_MCA_hwloc_base_binding_policy:-none}; set -e; $*"; }
 # py <code>: runs a one-line snippet as python3 -c does, in one python kept for the gate (rho_central_py.py): a python3
 # start took ~0.1 s on the GB10 and a gate's judging made tens of thousands. Bash closes the coprocess in ( ) and & and
-# to programs it runs, so those, or a gate whose coprocess has gone, run python3 -c themselves.
+# to programs it runs, so those, or a gate whose coprocess has gone, run python3 -c themselves. A process substitution
+# keeps it open and runs beside the shell, so neither may hold py or pyrun (rho_central_py_selftest.sh checks the gates).
 coproc RCPY { exec python3 -u "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rho_central_py.py"; }
 disown "${RCPY_PID:-}" 2> /dev/null   # out of the job table: a gate's bare wait and throttle's jobs see only its runs
-py()
+# rcpy c <code> | rcpy r <script> <args...>: the gate's python's answer printed, its status in RCPY_RC; status 1, nothing
+# printed, when the caller runs python3 itself. An answer cut short turns the python off for this shell (RCPY_OFF): its
+# answers could no longer be matched to their requests. One under 4 KiB is one write, so only a reader's large output can
+# be cut, and its rerun repeats nothing.
+rcpy()
 {
-    local LC_ALL=C h rc ol el out="" err=""
-    if [ -n "${RCPY_PID:-}" ] && kill -0 "$RCPY_PID" 2> /dev/null \
-        && { printf '%d\n%s' "${#1}" "$1" >&"${RCPY[1]}"; } 2> /dev/null \
-        && read -r -u "${RCPY[0]}" h rc ol el 2> /dev/null && [ "$h" = rcpy ]
-    then
-        [ "$ol" = 0 ] || read -r -N "$ol" -u "${RCPY[0]}" out
-        [ "$el" = 0 ] || read -r -N "$el" -u "${RCPY[0]}" err
-        printf '%s' "$out"
-        printf '%s' "$err" >&2
-        return "$rc"
+    local LC_ALL=C k=$1 req="" a h rc ol el how out="" err=""
+    shift
+    if [ "$k" = c ]
+    then req="${#1}"$'\n'"$1"
+    else
+        for a in "$PWD" "$@"; do req="$req${#a}:$a"; done
+        req="R${#req}"$'\n'"$req"
     fi
-    python3 -c "$1"
+    [ -z "${RCPY_OFF:-}" ] && [ -n "${RCPY_PID:-}" ] && kill -0 "$RCPY_PID" 2> /dev/null \
+        && { printf '%s' "$req" >&"${RCPY[1]}"; } 2> /dev/null || return 1
+    read -r -u "${RCPY[0]}" h rc ol el how 2> /dev/null || { RCPY_OFF=1; return 1; }
+    [ "$h" = rcpy-no ] && return 1
+    [ "$h" = rcpy ] && { [ "$ol" = 0 ] || read -r -N "$ol" -u "${RCPY[0]}" out; } 2> /dev/null \
+        && { [ "$el" = 0 ] || read -r -N "$el" -u "${RCPY[0]}" err; } 2> /dev/null \
+        && [ "${#out}" = "$ol" ] && [ "${#err}" = "$el" ] || { RCPY_OFF=1; return 1; }
+    if [ "$how" = b ]   # it held a NUL byte, which a bash variable cannot: sent escaped as printf %b reads it
+    then printf '%b' "$out"; printf '%b' "$err" >&2
+    else printf '%s' "$out"; printf '%s' "$err" >&2
+    fi
+    RCPY_RC=$rc
 }
+py() { rcpy c "$1" && return "$RCPY_RC"; python3 -c "$1"; }
 # pyrun <script> <args...>: python3 <script> <args...>, for the field and log readers rho_central_py.py names (RUN), in
 # the gate's one python; anything else, or where the coprocess is closed, runs python3 itself
-pyrun()
-{
-    local LC_ALL=C h rc ol el out="" err="" req="" a
-    for a in "$PWD" "$@"; do req="$req${#a}:$a"; done
-    if [ -n "${RCPY_PID:-}" ] && kill -0 "$RCPY_PID" 2> /dev/null \
-        && { printf 'R%d\n%s' "${#req}" "$req" >&"${RCPY[1]}"; } 2> /dev/null \
-        && read -r -u "${RCPY[0]}" h rc ol el 2> /dev/null && [ "$h" = rcpy ]
-    then
-        [ "$ol" = 0 ] || read -r -N "$ol" -u "${RCPY[0]}" out
-        [ "$el" = 0 ] || read -r -N "$el" -u "${RCPY[0]}" err
-        printf '%s' "$out"
-        printf '%s' "$err" >&2
-        return "$rc"
-    fi
-    python3 "$@"
-}
+pyrun() { rcpy r "$@" && return "$RCPY_RC"; python3 "$@"; }
 le() { py "import sys; sys.exit(0 if float('${1:-nan}') <= float('$2') else 1)" 2> /dev/null; }
 mx() { py "print('%.3e' % max(float('$1'), float('$2')))"; }
 copy() { rm -rf "$2"; mkdir -p "$2"; cp -r "$1/system" "$1/constant" "$1/0" "$2/"; }
