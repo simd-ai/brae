@@ -15,7 +15,7 @@
 # repeat itself to the bit on any build: its p and phi are round-off of a zero field (p 2.5e-15 at most, two runs of one
 # binary 1e-22 apart; phi 4e-19, 8e-27 apart). It is held on U, U_0 and sigma to 1e-15 relative (two runs: 1e-23), with
 # default twice as the premise and nu nudged by one part in 1e6 as the CONTROL that must fail the bound (sigma moves 2.2e-07
-# in the three steps; a nudge of 1e-9 moved it only 6.4e-17, under the bound); p and phi are reported, not gated. A nu
+# in the three steps); p and phi are reported, not gated. A nu
 # released while the stress reads it reads the stress arm's 0xff, a NaN, which no bound passes.
 # Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
 # (reference arm on an older build).
