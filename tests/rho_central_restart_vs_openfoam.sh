@@ -275,7 +275,7 @@ do
     for t in $(times "$W/of_$r"); do
         v=$(python3 "$FIELDS" patchdiff "$W/b_$r/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)
         sp=0; for rr in $(spread "$r"); do sp=$(mx "$sp" "$(python3 "$FIELDS" patchdiff "$rr/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)"); done
-        bd=$(mx "$BOUND" "$(python3 -c "print(10*float('$sp'))")"); le "$v" "$bd" || over="$over $t"; worst=$(mx "$worst" "$v")
+        bd=$(mx "$BOUND" "$(py "print(10*float('$sp'))")"); le "$v" "$bd" || over="$over $t"; worst=$(mx "$worst" "$v")
     done
     if [ -z "$over" ]; then ok "restart $r (CUDA): $pa's written U, T, rho within ten times OpenFOAM's own spread at every write time (worst $worst)"
     else fail "restart $r: $pa's values above the bound at$over"; fi

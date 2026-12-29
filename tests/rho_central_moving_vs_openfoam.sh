@@ -148,10 +148,10 @@ for c in $ALL; do
                 rel() { python3 "$FIELDS" absdiff "$1/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}'; }
             fi
             vb=$(rel "$W/b_$c"); v2=$(rel "$W/of_${c}_np2"); v4=$(rel "$W/of_${c}_np4"); vu=$(rel "$W/of_${c}_ulp")
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
                 && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4; one ulp up, diagnostic, $vu)"; }
         done
     done

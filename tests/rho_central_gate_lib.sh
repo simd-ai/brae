@@ -64,8 +64,27 @@ hist() { historical=$((historical + 1)); echo "hist $*"; }
 # runs all landed on cores 0-1 (the GB10 after its reboot of 2026-12-12); unbound, they spread. Where it runs, not what
 # it computes. A caller's own setting is kept.
 of() { bash -c "set +u; source '$OFBASHRC' > /dev/null 2>&1; export OMPI_MCA_mpi_yield_when_idle=1; export OMPI_MCA_hwloc_base_binding_policy=\${OMPI_MCA_hwloc_base_binding_policy:-none}; set -e; $*"; }
-le() { python3 -c "import sys; sys.exit(0 if float('${1:-nan}') <= float('$2') else 1)" 2> /dev/null; }
-mx() { python3 -c "print('%.3e' % max(float('$1'), float('$2')))"; }
+# py <code>: runs a one-line snippet as python3 -c does, in one python kept for the gate (rho_central_py.py): a python3
+# start took ~0.1 s on the GB10 and a gate's judging made tens of thousands. Bash closes the coprocess in ( ) and & and
+# to programs it runs, so those, or a gate whose coprocess has gone, run python3 -c themselves.
+coproc RCPY { exec python3 -u "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rho_central_py.py"; }
+py()
+{
+    local LC_ALL=C h rc ol el out="" err=""
+    if [ -n "${RCPY_PID:-}" ] && kill -0 "$RCPY_PID" 2> /dev/null \
+        && { printf '%d\n%s' "${#1}" "$1" >&"${RCPY[1]}"; } 2> /dev/null \
+        && read -r -u "${RCPY[0]}" h rc ol el 2> /dev/null && [ "$h" = rcpy ]
+    then
+        [ "$ol" = 0 ] || read -r -N "$ol" -u "${RCPY[0]}" out
+        [ "$el" = 0 ] || read -r -N "$el" -u "${RCPY[0]}" err
+        printf '%s' "$out"
+        printf '%s' "$err" >&2
+        return "$rc"
+    fi
+    python3 -c "$1"
+}
+le() { py "import sys; sys.exit(0 if float('${1:-nan}') <= float('$2') else 1)" 2> /dev/null; }
+mx() { py "print('%.3e' % max(float('$1'), float('$2')))"; }
 copy() { rm -rf "$2"; mkdir -p "$2"; cp -r "$1/system" "$1/constant" "$1/0" "$2/"; }
 ofrun() { of "cd '$1' && rhoCentralFoam > log 2>&1" < /dev/null || fail "OpenFOAM rhoCentralFoam in $(basename "$1")"; }
 # ofnp <dir> <2|4>: in two by simple (2 1 1); in four by the FROZEN scotch partition of the case's mesh (OpenFOAM's
@@ -122,7 +141,7 @@ spreadat()
         [ -f "$k/$t.ref$i.abs" ] || absfile "$r/$t" "$o/$t" "$k/$t.ref$i.abs"
         v=$(relof "$f" "$k/$t.ref$i.abs")
         each="$each ${v:-nan}"
-        best=$(python3 -c "print('%.3e' % max(float('$best'), float('${v:-nan}')))")
+        best=$(py "print('%.3e' % max(float('$best'), float('${v:-nan}')))")
     done
     echo "$best$each"
 }
@@ -145,10 +164,10 @@ arm()
     do
         python3 "$STEPS" compare "$r/log" "$o/log" > "$k/ref.steps.cmp" 2>&1
         read -r v _ <<< "$(sed -n 's/^maxCo //p' "$k/ref.steps.cmp")"
-        rco=$(python3 -c "print('%.3e' % max(float('$rco'), float('${v:-nan}')))")
+        rco=$(py "print('%.3e' % max(float('$rco'), float('${v:-nan}')))")
     done
     local cobound
-    cobound=$(mx "$BOUND" "$(python3 -c "print(10*float('$rco'))")")
+    cobound=$(mx "$BOUND" "$(py "print(10*float('$rco'))")")
     local dtok=1 dtnote="every deltaT the same"
     case $dtmode in
         exact) [ "$same" = "$nb" ] || dtok=0 ;;
@@ -191,17 +210,17 @@ arm()
             v=$(relof "$f" "$k/$t.abs")
             spl=($(spreadat "$o" "$t" "$f" "$k" $refs))
             sp=${spl[0]}
-            bd=$(mx "$floor" "$(python3 -c "print(10*float('${sp:-nan}'))")")
+            bd=$(mx "$floor" "$(py "print(10*float('${sp:-nan}'))")")
             le "$v" "$bd" || over="$over $t:$f($v>$bd)"
-            if python3 -c "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"
+            if py "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"
             then
-                ratio=$(python3 -c "print('%.3f' % (float('$v')/float('$bd')))"); worst=$v; wt=$t; wf="$f (OpenFOAM's own $sp, bound $bd)"
+                ratio=$(py "print('%.3f' % (float('$v')/float('$bd')))"); worst=$v; wt=$t; wf="$f (OpenFOAM's own $sp, bound $bd)"
             fi
             for j in $(seq 1 "$nref")
             do
-                q=$(python3 -c "print('%.3f' % (float('${v:-nan}')/max(float('$floor'), 10*float('${spl[$j]:-nan}'))))")
-                python3 -c "import sys; sys.exit(0 if float('$q') > float('${wr[$j]}') else 1)" && wr[$j]=$q
-                python3 -c "import sys; sys.exit(0 if float('$q') > 1 else 1)" && ov[$j]="${ov[$j]} $t:$f"
+                q=$(py "print('%.3f' % (float('${v:-nan}')/max(float('$floor'), 10*float('${spl[$j]:-nan}'))))")
+                py "import sys; sys.exit(0 if float('$q') > float('${wr[$j]}') else 1)" && wr[$j]=$q
+                py "import sys; sys.exit(0 if float('$q') > 1 else 1)" && ov[$j]="${ov[$j]} $t:$f"
             done
         done
         last=$t
@@ -267,12 +286,12 @@ red()
             v=$(relof "$f" "$k/$t.abs")
             spl=($(spreadat "$o" "$t" "$f" "$k" $refs))
             sp=${spl[0]}
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*float('${sp:-nan}'))")")
-            q=$(python3 -c "print('%.3e' % (float('${v:-0}')/float('$bd')))")
-            if python3 -c "import sys; sys.exit(0 if float('$q') > float('$best') else 1)"; then best=$q; at="$f at $t: $v against a bound of $bd"; fi
+            bd=$(mx "$BOUND" "$(py "print(10*float('${sp:-nan}'))")")
+            q=$(py "print('%.3e' % (float('${v:-0}')/float('$bd')))")
+            if py "import sys; sys.exit(0 if float('$q') > float('$best') else 1)"; then best=$q; at="$f at $t: $v against a bound of $bd"; fi
         done
     done
-    if python3 -c "import sys; sys.exit(0 if float('$best') > 100 else 1)"
+    if py "import sys; sys.exit(0 if float('$best') > 100 else 1)"
     then
         ok "control $name red: $at ($best x the bound)${stopped:+; it then stopped on an unphysical state ($stopped) where OpenFOAM ran to its end}"
     elif [ -n "$stopped" ]
@@ -328,7 +347,7 @@ sys.exit(0 if len(b) == 5 and len(r) == 5 and all(x <= y for x, y in zip(b, r)) 
     for t in $(times "$W/$d")
     do
         read -r _ r0 p0 T0 nan _ <<< "$(python3 "$FIELDS" stats "$W/$d" "$t")"
-        python3 -c "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
+        py "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
     done
     if [ -z "$bad" ]; then ok "$d stable: rho, p, T positive and finite at all $(times "$W/$d" | wc -w) write times"; else fail "$d: non-positive or NaN at$bad"; fi
 }

@@ -155,10 +155,10 @@ for c in jet_lu jet_relax; do
             vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
             v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
             v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
                 && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
@@ -186,12 +186,12 @@ tred()
             v=$(python3 "$FIELDS" absdiff "$cdir/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
             v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
             v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
-            q=$(python3 -c "print('%.3e' % (float('${v:-0}')/float('$bd')))")
-            if python3 -c "import sys; sys.exit(0 if float('$q') > float('$best') else 1)"; then best=$q; at="$f at $t: $v against a bound of $bd"; fi
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            q=$(py "print('%.3e' % (float('${v:-0}')/float('$bd')))")
+            if py "import sys; sys.exit(0 if float('$q') > float('$best') else 1)"; then best=$q; at="$f at $t: $v against a bound of $bd"; fi
         done
     done
-    if python3 -c "import sys; sys.exit(0 if float('$best') > 100 else 1)"
+    if py "import sys; sys.exit(0 if float('$best') > 100 else 1)"
     then ok "control $name red on the turbulence fields: $at ($best x the bound)"
     else fail "control $name: the turbulence fields at most $best x the bound${at:+ ($at)}: not red"; fi
 }

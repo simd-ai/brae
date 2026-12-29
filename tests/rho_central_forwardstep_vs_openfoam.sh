@@ -181,8 +181,8 @@ if [ "$inl" = "3 0 0" ]; then ok "premise: OpenFOAM's fsIn17 inlet holds the inl
 # rev17: the left end is face 1 of `sides` (face 0 the right end), its cell 0
 l12=$(pv "$W/of_rev17/0.012" sides U 1 | cut -d' ' -f1); c12=$(cellU "$W/of_rev17/0.012" 0)
 l14=$(pv "$W/of_rev17/0.014" sides U 1 | cut -d' ' -f1); c14=$(cellU "$W/of_rev17/0.014" 0)
-if [ -n "$l12" ] && [ "$l12" = "$c12" ] && python3 -c "import sys; sys.exit(0 if float('$l12') < 0 else 1)" \
-   && [ "$l14" = 50 ] && python3 -c "import sys; sys.exit(0 if float('$c14') > 0 else 1)"
+if [ -n "$l12" ] && [ "$l12" = "$c12" ] && py "import sys; sys.exit(0 if float('$l12') < 0 else 1)" \
+   && [ "$l14" = 50 ] && py "import sys; sys.exit(0 if float('$c14') > 0 else 1)"
 then
     ok "premise: OpenFOAM's rev17 left end flows out at t = 0.012 (U_b = its cell's $l12) and in at 0.014 (U_b = the inletValue 50, its cell $c14): the switch changes branch between"
 else
@@ -191,7 +191,7 @@ fi
 for c in fs17 rev17 rsRev; do echo "     brae $c: $(sed -n 's/^diag inletOutlet //p' "$W/b_$c/log")"; done
 o=$(python3 "$FIELDS" shock "$W/of_fs17" 4 step 2> /dev/null); field() { sed -n "s/.* $2 \([^ ]*\).*/\1/p" <<< "$1"; }
 pit=$(field "$o" pitot); want=$(python3 "$FIELDS" theory step | sed -n 's/.* pitot \([^ ]*\).*/\1/p')
-if python3 -c "import sys; sys.exit(0 if abs(float('${pit:-nan}')/float('$want') - 1) <= 0.02 else 1)" 2> /dev/null
+if py "import sys; sys.exit(0 if abs(float('${pit:-nan}')/float('$want') - 1) <= 0.02 else 1)" 2> /dev/null
 then
     ok "premise: OpenFOAM's fs17 pitot pressure on the step's face $pit, Rayleigh's $want (within 2 %); bow-shock standoff $(field "$o" standoff_bottom)"
 else
@@ -250,10 +250,10 @@ patcharm()   # patcharm <name> <brae dir> <OF dir> <patch> "<refs>"
             v=$(sed -n "s/^patchdiff $f [^ ]* \([^ ]*\) .*/\1/p" "$k/$t.patch")
             sp=0
             for i in $(seq 1 $(echo $refs | wc -w)); do sp=$(mx "$sp" "$(sed -n "s/^patchdiff $f [^ ]* \([^ ]*\) .*/\1/p" "$k/$t.patch.ref$i")"); done
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*float('${sp:-nan}'))")")
+            bd=$(mx "$BOUND" "$(py "print(10*float('${sp:-nan}'))")")
             le "$v" "$bd" || over="$over $t:$f($v>$bd)"
-            if python3 -c "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"; then
-                ratio=$(python3 -c "print('%.3f' % (float('$v')/float('$bd')))"); worst="$v at t = $t, $f (OpenFOAM's own $sp)"
+            if py "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"; then
+                ratio=$(py "print('%.3f' % (float('$v')/float('$bd')))"); worst="$v at t = $t, $f (OpenFOAM's own $sp)"
             fi
         done
     done
@@ -284,11 +284,11 @@ do
         sp=0
         for r in $(spread fs17); do
             gr=$(field "$(shockline "$r" 4 step)" "$m")
-            sp=$(python3 -c "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
+            sp=$(py "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
         done
-        sb=$(python3 -c "print('%.3e' % max(1e-6, 10*float('$sp')))")
+        sb=$(py "print('%.3e' % max(1e-6, 10*float('$sp')))")
         arml=CUDA; [ "$a" = h ] && arml="host reference"
-        if python3 -c "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
+        if py "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
         then
             ok "shock $c $m ($arml): brae $gb, OpenFOAM $go (OpenFOAM's own spread $sp): within $sb"
         else

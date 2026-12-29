@@ -180,10 +180,10 @@ for c in $CASES; do
         for q in "p ${pb:-nan} ${p2:-nan} ${p4:-nan}" "T ${Tb:-nan} ${T2:-nan} ${T4:-nan}" "U ${Ub:-nan} ${U2:-nan} ${U4:-nan}"; do
             read -r nm vb v2 v4 <<< "$q"
             [ "$vb" = none ] && continue   # no patch of this case writes a value of the field
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('$v2'), float('$v4')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('$v2'), float('$v4')))")")
             le "$vb" "$bd" || over="$over $t:$nm($vb>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('$vb')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('$vb')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): the nozzle patches' values ($on) within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
@@ -225,10 +225,10 @@ inplane()   # inplane <case>
         vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
         v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
         v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
-        bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+        bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t(${vb:-nan}>$bd)"
-        r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-        python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+        r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+        py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
     done
     if [ -z "$over" ]; then ok "$c (CUDA): U's in-plane components (x, y) within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
     else fail "$c (CUDA): U's in-plane components above the bound at$over"; fi

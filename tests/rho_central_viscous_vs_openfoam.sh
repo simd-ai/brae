@@ -143,7 +143,7 @@ else fail "host reference arm with mu > 0: exit $(cat "$W/h_sod/rc")"; fi
 for c in shear conduction sod oblique; do
     tl=$(times "$W/of_$c" | awk '{print $NF}')
     v=$(python3 "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl" | awk '{print $2}')
-    if python3 -c "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
+    if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c with mu $(mupr "$c") differs from its mu = 0 run by $v at t = $tl (the viscous terms act)"
     else fail "premise: OpenFOAM's $c is $v from its mu = 0 run: the viscous terms change nothing"; fi
 done
@@ -177,10 +177,10 @@ for c in $CASES; do
         read -r _ _ s4 _ h4 <<< "$(python3 "$VISC" fluxes "$W/of_${c}_np4" "$W/of_$c" "$t" "$mu" "$pr")"
         for q in "stress $sb $s2 $s4" "heat $hb $h2 $h4"; do
             read -r nm vb v2 v4 <<< "$q"
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('$v2'), float('$v4')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('$v2'), float('$v4')))")")
             le "$vb" "$bd" || over="$over $t:$nm($vb>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('$vb')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('$vb')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): viscous stress and heat flux within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
