@@ -297,6 +297,17 @@ def kill_mps(env, names=(MPS_SERVER,), proc='/proc'):
     return killed
 
 
+def client_test(pid, proc='/proc'):
+    """the test a process belongs to (the BRAE_TEST_NAME its run set) and its program, or why not"""
+    try:
+        env = open(os.path.join(proc, str(pid), 'environ'), 'rb').read().split(b'\0')
+        argv0 = open(os.path.join(proc, str(pid), 'cmdline'), 'rb').read().split(b'\0')[0].decode(errors='replace')
+    except OSError as e:
+        return 'process %s: %s' % (pid, e.strerror)
+    name = next((v[15:].decode(errors='replace') for v in env if v.startswith(b'BRAE_TEST_NAME=')), '?')
+    return 'process %s is test %s (%s)' % (pid, name, os.path.basename(argv0))
+
+
 class MpsGuard:
     """After a fatal GPU error the MPS server tears its clients down and refuses new ones until all have gone, and a
     client that connects meanwhile can wait on it for good (an H200: 16 tests blocked on its socket, the GPU idle;
@@ -321,6 +332,9 @@ class MpsGuard:
             self.seen, self.busy = n, True
             old, self.env = self.env, {}
             self.events.append((round(time.time(), 1), 'fault: tests now start without MPS'))
+            for line in self.faults.lines[-3:]:      # whose client it was, while it may still be there
+                for pid in re.findall(r'PID: (\d+)', line)[:1]:
+                    self.events.append((round(time.time(), 1), 'fault: %s; %s' % (line, client_test(pid))))
         self.thread = threading.Thread(target=self._recover, args=(old,), daemon=True)
         self.thread.start()
 
@@ -371,6 +385,7 @@ class MpsFaults:
         self.path = os.path.join(log_dir, 'server.log')
         self.pos, self.n, self.part = 0, 0, b''
         self.lock = threading.Lock()
+        self.lines = []                 # the last fault lines: they name the client (PID) that had the error
 
     def bump(self):
         """the worker itself ended the server (MpsGuard): as a fault"""
@@ -388,7 +403,9 @@ class MpsFaults:
             self.pos += len(data)
             lines = (self.part + data).split(b'\n')
             self.part = lines.pop()             # a line still being written: counted once it is whole
-            self.n += sum(1 for line in lines if self.MARK in line)
+            hits = [line for line in lines if self.MARK in line]
+            self.n += len(hits)
+            self.lines = (self.lines + [h.decode(errors='replace')[:300] for h in hits])[-20:]
             return self.n
 
 

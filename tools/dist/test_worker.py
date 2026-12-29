@@ -556,6 +556,21 @@ class MpsFaultRerun(unittest.TestCase):
         self.assertEqual(open(self.runs).read().split('\n')[:-1],
                          ['stuck mps=/tmp/brae-mps.x', 'stuck mps=none', 'ok mps=/tmp/brae-mps.x'])
 
+    def test_a_fault_names_the_test_of_the_client_that_had_it(self):
+        """the server's fault line names a client PID: read while it lives, its BRAE_TEST_NAME says whose it was"""
+        import subprocess
+        p = subprocess.Popen([shutil.which('sleep'), '30'], env=dict(os.environ, BRAE_TEST_NAME='culprit_test'))
+        self.addCleanup(p.kill)
+        g, calls = self.guard()
+        with open(self.server_log, 'a') as f:
+            f.write('[t] Client {PID: %d, Context: 1} encountered a fatal GPU error.\n' % p.pid)
+        g.check()
+        g.thread.join(5)
+        named = [e for _, e in g.events if e.startswith('fault: [t] Client')]
+        self.assertEqual(len(named), 1, g.events)
+        self.assertIn('process %d is test culprit_test (sleep)' % p.pid, named[0])
+        self.assertIn('No such file', worker.client_test(2**22 + 12345))
+
     def test_kill_finds_the_server_by_its_whole_name(self):
         """the kernel keeps 15 characters of a program's name, so pkill -x never matches nvidia-cuda-mps-server: the
         server is found by its command line, and its control daemon is left alone unless named"""
