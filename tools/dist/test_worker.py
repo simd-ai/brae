@@ -516,6 +516,12 @@ class LockShare(unittest.TestCase):
         self.assertEqual(worker.lock_capacity(a), {}, 'MPS did not start: one at a time')
         a.mps_env, a.gpu_share = {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/x'}, 1
         self.assertEqual(worker.lock_capacity(a), {})
+        a.gpu_share, a.lock_share = 3, ['brae_bigmesh=2', 'path:/tmp/x=1']
+        self.assertEqual(worker.lock_capacity(a), {'brae_gpu': 3, 'brae_bigmesh': 2})
+        a.mps_env = {}
+        self.assertEqual(worker.lock_capacity(a), {}, 'no lock is shared without MPS')
+        a.mps_env, a.lock_share = {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/x'}, ['brae_bigmesh']
+        self.assertRaises(ValueError, worker.lock_capacity, a)
 
 
 if __name__ == '__main__':

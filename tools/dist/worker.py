@@ -610,6 +610,8 @@ def main():
     # under it, every verdict and GATE line the same
     ap.add_argument('--gpu-share', type=int, default=1,
                     help='with the MPS server running, this many batches may hold brae_gpu at once')
+    ap.add_argument('--lock-share', action='append', default=[], metavar='LOCK=N',
+                    help='with the MPS server running, N batches may hold LOCK at once (resources.json mps_share)')
     a = ap.parse_args()
     a.build = os.path.realpath(a.build)
     a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
@@ -633,8 +635,18 @@ def main():
 
 
 def lock_capacity(a):
-    """batches that may hold a lock at once here: brae_gpu --gpu-share times, only on a running MPS server"""
-    return {'brae_gpu': max(1, a.gpu_share)} if a.mps_env and a.gpu_share > 1 else {}
+    """batches that may hold a lock at once here, only on a running MPS server: brae_gpu --gpu-share times, and each
+    --lock-share LOCK=N"""
+    if not a.mps_env:
+        return {}
+    cap = {'brae_gpu': a.gpu_share} if a.gpu_share > 1 else {}
+    for x in getattr(a, 'lock_share', None) or []:
+        k, _, v = x.partition('=')
+        if not k or not v.isdigit():
+            raise ValueError('--lock-share %r: LOCK=N' % x)
+        if int(v) > 1:
+            cap[k] = int(v)
+    return cap
 
 
 def serve(a):

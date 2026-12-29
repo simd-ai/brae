@@ -1,7 +1,8 @@
 {
  "why": {
   "units": "CPUs a test keeps busy beyond its ctest PROCESSORS: its MPI ranks, and the OpenFOAM runs a gate starts at once (BRAE_GATE_JOBS defaults)",
-  "locks": "a fixed scratch path more than one test writes: those tests never run at once on one machine"
+  "locks": "a fixed scratch path more than one test writes: those tests never run at once on one machine",
+  "mps_share": "locks more than one batch may hold at once on a machine whose tests share one MPS server (worker.py --lock-share), each measured first"
  },
  "units": {
   "decompose_exchange_np2": 2,
@@ -61,5 +62,6 @@
   "total_bc_roundtrip_vs_openfoam": [
    "path:/tmp/brae_restart_vs_of"
   ]
- }
+ },
+ "mps_share": {}
 }
