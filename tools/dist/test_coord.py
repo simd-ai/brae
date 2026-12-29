@@ -115,7 +115,7 @@ class LockCapacity(unittest.TestCase):
                 while not stop.is_set():
                     open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
                     for q in os.listdir(os.path.join(m, 'queue')):
-                        if q.endswith('.json') and q not in started:
+                        if q.endswith('.json') and not q.startswith('.') and q not in started:   # not write_json's temporary
                             started[q] = time.time()
                     running = [q for q in started if not os.path.exists(os.path.join(m, 'done', q))]
                     peak[0] = max(peak[0], len(running))
