@@ -405,7 +405,9 @@ class GpuMps(unittest.TestCase):
 FAKE_CTEST_MPS = r'''#!/bin/bash
 # a ctest whose test hit_* logs a fatal GPU error on the MPS server while it runs under MPS. Under MPS, hit_pass
 # passes (a test meant to fail, on a torn-down brae) and hit_fail fails (another test's fault); without MPS each gives
-# its own verdict: hit_pass fails, hit_fail passes. ok always passes. Each run's MPS pipe is logged.
+# its own verdict: hit_pass fails, hit_fail passes. refused_* is refused by the server under MPS (CUDA's error 807, no
+# fault logged) and passes without it; says_mps prints a line about MPS that is no refusal. ok always passes. Each
+# run's MPS pipe is logged.
 for a; do [ "$prev" = --output-junit ] && j=$a; prev=$a; done
 echo "$BRAE_TEST_NAME mps=${CUDA_MPS_PIPE_DIRECTORY:-none}" >> "$FAKE_RUNS"
 case "$BRAE_TEST_NAME" in
@@ -415,6 +417,13 @@ case "$BRAE_TEST_NAME" in
            else
                [ "$BRAE_TEST_NAME" = hit_fail ] && ok=1 || ok=0
            fi;;
+    refused_*) if [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ]; then
+                   echo "CUDA wait mode: spin could not be set (MPS server is not ready to accept new MPS client requests)"
+                   ok=0
+               else
+                   ok=1
+               fi;;
+    says_mps) echo "CUDA MPS: this run shares the GPU (MPS server pipe ${CUDA_MPS_PIPE_DIRECTORY:-none})"; ok=0;;
     *) ok=1;;
 esac
 [ $ok = 1 ] && { r=""; rc=0; } || { r="<failure/>"; rc=8; }
@@ -467,6 +476,26 @@ class MpsFaultRerun(unittest.TestCase):
         self.assertIn('<failure/>', open(os.path.join(out, 't001.xml')).read(), "the coordinator reads the rerun's")
         self.assertNotIn('<failure/>', open(os.path.join(out, 't001.mpsfault.xml')).read())
         self.assertTrue(os.path.exists(os.path.join(out, 't001.mpsfault.log')))
+
+    def test_a_test_the_server_refused_runs_again_without_mps(self):
+        """while the server tears down after a fatal error it refuses new clients (807) and logs no fault of its own:
+        a refused test did not run; the run without MPS decides. A failure that only mentions MPS is the test's."""
+        res = self.batch(['refused_a', 'says_mps', 'ok'])
+        self.assertEqual({n: r['status'] for n, r in res.items()},
+                         {'refused_a': 'passed', 'says_mps': 'failed', 'ok': 'passed'})
+        self.assertEqual(res['refused_a']['mps_fault'], 'failed')
+        self.assertEqual(res['refused_a']['mps_refused'], 'MPS server is not ready to accept new MPS client requests')
+        self.assertNotIn('mps_fault', res['says_mps'])
+        self.assertEqual(open(self.runs).read().split('\n')[:-1],
+                         ['refused_a mps=/tmp/brae-mps.x', 'refused_a mps=none', 'says_mps mps=/tmp/brae-mps.x',
+                          'ok mps=/tmp/brae-mps.x'])
+
+    def test_without_mps_a_refusal_line_is_the_tests_own(self):
+        a = argparse.Namespace(dir=self.d, refs=None, lanes_bin=None)       # no MPS server: nothing to run again
+        os.makedirs(os.path.join(a.dir, 'done'), exist_ok=True)
+        res = worker.run_batch(a, os.path.join(self.d, 'slot'), 'b00002', {'tests': ['refused_b']})
+        self.assertNotIn('mps_fault', res['refused_b'])
+        self.assertEqual(open(self.runs).read().split('\n')[:-1], ['refused_b mps=/tmp/brae-mps.x'])
 
     def test_a_line_still_being_written_counts_once_whole(self):
         f = worker.MpsFaults(self.log_dir)

@@ -269,6 +269,25 @@ def stop_mps(env):
         mps_control(env, 'quit')
 
 
+# CUDA's own messages (cudaGetErrorString 805-810) for a client the MPS server refused or dropped: a test that printed
+# one did not run, whatever its verdict. The server refuses new clients (807) while it tears down after a fatal error.
+MPS_REFUSED = (b'MPS client failed to connect to the MPS control daemon or the MPS server',
+               b'the remote procedural call between the MPS server and the MPS client failed',
+               b'MPS server is not ready to accept new MPS client requests',
+               b'the hardware resources required to create MPS client have been exhausted',
+               b'the hardware resources required to support device connections have been exhausted',
+               b'the MPS client has been terminated by the server')
+
+
+def mps_refused(log):
+    """the first of CUDA's MPS client errors in a test's output, or ''"""
+    try:
+        data = open(log, 'rb').read()
+    except OSError:
+        return ''
+    return next((m.decode() for m in MPS_REFUSED if m in data), '')
+
+
 class MpsFaults:
     """How many fatal GPU errors the MPS server has logged so far. One client's fatal error tears down every client
     on the device (measured: the other client's context is torn down with a sticky error), so a test whose run spans
@@ -497,9 +516,11 @@ def run_batch(a, slot_dir, bid, spec):
         before = faults.count() if faults else 0
         st, secs, rc, raw = run_test(slot_dir, n, env, junit, log)
         shared_fault = ''
-        if faults and faults.count() > before:
-            # a fatal GPU error on the shared server while it ran, its own or another test's: this result is not the
-            # test's, whatever it says (a test meant to fail would pass on a torn-down brae). Its own context decides.
+        refused = mps_refused(log) if faults else ''
+        if faults and (faults.count() > before or refused):
+            # a fatal GPU error on the shared server while it ran, its own or another test's, or the server refused it:
+            # this result is not the test's, whatever it says (a test meant to fail would pass on a torn-down brae).
+            # Its own context decides.
             shared_fault = st
             for f in (junit, log):
                 if os.path.exists(f):
@@ -512,6 +533,8 @@ def run_batch(a, slot_dir, bid, spec):
                   'started': round(t0, 3), 'junit_status': raw}
         if shared_fault:
             res[n]['mps_fault'] = shared_fault          # the first run's status; the run without MPS gave the verdict
+            if refused:
+                res[n]['mps_refused'] = refused
         if getattr(a, 'lanes_bin', None):
             res[n]['gpu_runs'], res[n]['gpu_wait'], res[n]['gpu_nolane'] = gpu_waits(a.lanes_root, n)
     return res
