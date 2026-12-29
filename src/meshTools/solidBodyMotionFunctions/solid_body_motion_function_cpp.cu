@@ -1,4 +1,5 @@
 #include "solid_body_motion_function_cpp.cuh"
+#include "function1_new.cuh"   // expandFileName
 #include <cmath>
 #include <cstdio>
 #include <cctype>
@@ -432,19 +433,11 @@ public:
         {
             file = file.substr(1, file.size() - 2);
         }
-        const std::pair<std::string, std::string> tags[] = {
-            {"<constant>", caseDir + "/constant"},
-            {"<case>", caseDir},
-            {"$FOAM_CASE", caseDir},
-            {"${FOAM_CASE}", caseDir}};
-        for (const auto& tag : tags)
-        {
-            const std::size_t p = file.find(tag.first);
-            if (p != std::string::npos)
-            {
-                file.replace(p, tag.first.size(), tag.second);
-            }
-        }
+        // fileName::expand (tabulated6DoFMotion.C:151), as a Function1's file name is expanded
+        Function1Context fc;
+        fc.who = "solidBodyMotionFunction tabulated6DoFMotion: ";
+        fc.caseDir = caseDir;
+        file = function1Detail::expandFileName(file, fc);
         std::ifstream in(file);
         if (!in.good())
         {
