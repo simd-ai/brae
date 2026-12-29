@@ -105,7 +105,7 @@ python3 "$MOV" restart "$W/of_mc_tight" 1e-05 "$W/mc_restart" || fail "stage mc_
 copyr() { rm -rf "$2"; cp -r "$1" "$2"; }
 for r in "" _np2 _np4; do copyr "$W/mc_restart" "$W/of_mc_restart$r"; done
 copyr "$W/mc_restart" "$W/of_mc_restart_ulp"
-python3 "$FIELDS" nudge "$W/of_mc_restart_ulp/1e-05/p" > /dev/null
+pyrun "$FIELDS" nudge "$W/of_mc_restart_ulp/1e-05/p" > /dev/null
 throttle; ofrun "$W/of_mc_restart" &
 throttle; ofrun "$W/of_mc_restart_ulp" &
 wait
@@ -143,15 +143,15 @@ for c in $ALL; do
     for t in $(times "$W/of_$c"); do
         for f in points meshPhi cellMotionUx pointMotionUx; do
             if [ "$f" = points ]; then
-                rel() { python3 "$FIELDS" pointsdiff "$1/$t/polyMesh/points" "$W/of_$c/$t/polyMesh/points" | awk '{print $3}'; }
+                rel() { awk '{print $3}' <<< "$(pyrun "$FIELDS" pointsdiff "$1/$t/polyMesh/points" "$W/of_$c/$t/polyMesh/points")"; }
             else
-                rel() { python3 "$FIELDS" absdiff "$1/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}'; }
+                rel() { awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$1/$t" "$W/of_$c/$t" "$f")"; }
             fi
             vb=$(rel "$W/b_$c"); v2=$(rel "$W/of_${c}_np2"); v4=$(rel "$W/of_${c}_np4"); vu=$(rel "$W/of_${c}_ulp")
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
                 && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4; one ulp up, diagnostic, $vu)"; }
         done
     done
@@ -162,7 +162,7 @@ done
 # the solves
 for c in mc_tight mc_restart; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -175,7 +175,7 @@ for c in mc_tight mc_restart; do
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"

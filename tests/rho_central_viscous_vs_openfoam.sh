@@ -142,8 +142,8 @@ else fail "host reference arm with mu > 0: exit $(cat "$W/h_sod/rc")"; fi
 # ---- premises: the viscous terms change OpenFOAM's solution ------------------------------------------------------------
 for c in shear conduction sod oblique; do
     tl=$(times "$W/of_$c" | awk '{print $NF}')
-    v=$(python3 "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl" | awk '{print $2}')
-    if python3 -c "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
+    v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl")")
+    if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c with mu $(mupr "$c") differs from its mu = 0 run by $v at t = $tl (the viscous terms act)"
     else fail "premise: OpenFOAM's $c is $v from its mu = 0 run: the viscous terms change nothing"; fi
 done
@@ -154,7 +154,7 @@ for c in $CASES; do
     arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUND" exact
     # the solves
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -166,7 +166,7 @@ for c in $CASES; do
     else fail "$c (CUDA): iteration counts differ from solve ${ifirst:-?} (${iok:-?} of $nb the same)"; fi
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     for r in np2 np4 ulp; do
-        python3 "$STEPS" solves "$W/of_${c}_$r/log" "$W/of_$c/log" > "$k/solves.$r" 2>&1
+        pyrun "$STEPS" solves "$W/of_${c}_$r/log" "$W/of_$c/log" > "$k/solves.$r" 2>&1
         echo "     $c: OpenFOAM's own $r against serial: $(sed -n 's/^iterations \([0-9]*\) .*/\1/p' "$k/solves.$r") of $(sed -n 's/^solves \([0-9]*\) .*/\1/p' "$k/solves.$r") iteration counts the same, initial residuals median $(awk '/^initial/ {print $5}' "$k/solves.$r"), worst $(awk '/^initial/ {print $2}' "$k/solves.$r")"
     done
     # the viscous fluxes
@@ -177,10 +177,10 @@ for c in $CASES; do
         read -r _ _ s4 _ h4 <<< "$(python3 "$VISC" fluxes "$W/of_${c}_np4" "$W/of_$c" "$t" "$mu" "$pr")"
         for q in "stress $sb $s2 $s4" "heat $hb $h2 $h4"; do
             read -r nm vb v2 v4 <<< "$q"
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('$v2'), float('$v4')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('$v2'), float('$v4')))")")
             le "$vb" "$bd" || over="$over $t:$nm($vb>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('$vb')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('$vb')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): viscous stress and heat flux within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"

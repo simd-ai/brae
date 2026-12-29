@@ -125,7 +125,7 @@ for c in $CASES; do stage "$W/$c" "$c"; done
 
 # ---- OpenFOAM ---------------------------------------------------------------------------------------------------------
 # biconic's p is gzipped as shipped: the one-ulp run's copy is unpacked for the nudge (that run only)
-ulp() { copy "$1" "$2"; [ -f "$2/0/p.gz" ] && { gunzip -f "$2/0/p.gz" || return 1; }; python3 "$FIELDS" nudge "$2/0/p" > /dev/null && ofrun "$2"; }
+ulp() { copy "$1" "$2"; [ -f "$2/0/p.gz" ] && { gunzip -f "$2/0/p.gz" || return 1; }; pyrun "$FIELDS" nudge "$2/0/p" > /dev/null && ofrun "$2"; }
 for c in $CASES; do copy "$W/$c" "$W/of_$c"; copy "$W/$c" "$W/of_${c}_np2"; copy "$W/$c" "$W/of_${c}_np4"; done
 for c in $CASES; do throttle; ofrun "$W/of_$c" & done
 for c in $CASES; do throttle; ulp "$W/$c" "$W/of_${c}_ulp" & done
@@ -156,7 +156,7 @@ for c in $CASES; do arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUN
 # the solves of the viscous cases
 for c in $VCASES; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -169,7 +169,7 @@ for c in $VCASES; do
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"
@@ -180,19 +180,19 @@ for c in $LCASES; do
     read -r _ nb no wb wbs <<< "$(python3 "$LTS" flowcmp "$W/b_$c/log" "$W/of_$c/log")"
     read -r _ _ _ w2 _ <<< "$(python3 "$LTS" flowcmp "$W/of_${c}_np2/log" "$W/of_$c/log")"
     read -r _ _ _ w4 _ <<< "$(python3 "$LTS" flowcmp "$W/of_${c}_np4/log" "$W/of_$c/log")"
-    bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${w2:-nan}'), float('${w4:-nan}')))")")
+    bd=$(mx "$BOUND" "$(py "print(10*max(float('${w2:-nan}'), float('${w4:-nan}')))")")
     if [ -n "$nb" ] && [ "$nb" = "$no" ] && [ "$nb" -gt 0 ] && le "$wb" "$bd"
     then ok "$c (CUDA): the Flow time scale min/max of all $nb steps within $bd (worst $wb at step $wbs; OpenFOAM in two $w2, in four $w4)"
     else fail "$c (CUDA): flow time scales: ${nb:-?} lines against ${no:-?}, worst ${wb:-?} at step ${wbs:-?} against $bd"; fi
     over=""; worst=-1; wl=""
     for t in $(times "$W/of_$c"); do
-        vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
-        v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
-        v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
-        bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+        vb=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" rDeltaT)")
+        v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" rDeltaT)")
+        v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" rDeltaT)")
+        bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t(${vb:-nan}>$bd)"
-        r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-        python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+        r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+        py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
     done
     if [ -z "$over" ]; then ok "$c (CUDA): rDeltaT at every write time within ten times OpenFOAM's own spread; closest ($worst of the bound): $wl"
     else fail "$c (CUDA): rDeltaT above the bound at$over"; fi
@@ -220,10 +220,10 @@ o = np.asarray(rf.patch_value('$W/of_$c/$t/$f', '$pt'), float)
 s = np.abs(o).max()
 print(' '.join('%.3e' % (np.abs(np.asarray(rf.patch_value(d + '/$t/$f', '$pt'), float) - o).max()/s)
                for d in ('$W/b_$c', '$W/of_${c}_np2', '$W/of_${c}_np4')))")"
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): U and T on $pt within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
@@ -258,7 +258,7 @@ else fail "biconic: brae's t = $tl lacks the cone's$miss"; fi
 for who in of b; do
     d="$W/rb_${who}_biconic"
     rm -rf "$d"; mkdir -p "$d"; cp -r "$W/b_biconic/system" "$W/b_biconic/constant" "$W/b_biconic/$tl" "$d/"
-    sed -i -E "s/^(startFrom\s+)\S+;/\1latestTime;/; s/^(endTime\s+)\S+;/\1$(python3 -c "print(repr($tl + 5e-7))");/" "$d/system/controlDict"
+    sed -i -E "s/^(startFrom\s+)\S+;/\1latestTime;/; s/^(endTime\s+)\S+;/\1$(py "print(repr($tl + 5e-7))");/" "$d/system/controlDict"
     if [ "$who" = of ]
     then of "cd '$d' && rhoCentralFoam > log 2>&1" < /dev/null; grep -qx End "$d/log" && rc=0 || rc=1
     else (cd "$d" && timeout 900 "$BIN" -case . > log 2> err < /dev/null); rc=$?
@@ -272,8 +272,8 @@ for c in $ECASES; do balance "b_$c" raw; vbalance "b_$c"; identity "b_$c"; done
 for c in $LCASES; do
     bad=""
     for t in $(times "$W/b_$c"); do
-        read -r _ r0 p0 T0 nan _ <<< "$(python3 "$FIELDS" stats "$W/b_$c" "$t")"
-        python3 -c "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
+        read -r _ r0 p0 T0 nan _ <<< "$(pyrun "$FIELDS" stats "$W/b_$c" "$t")"
+        py "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
     done
     if [ -z "$bad" ]; then ok "b_$c stable: rho, p, T positive and finite at all $(times "$W/b_$c" | wc -w) write times"; else fail "b_$c: non-positive or NaN at$bad"; fi
 done
