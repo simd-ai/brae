@@ -89,13 +89,15 @@ ofnp()
     of "cd '$1' && decomposePar > log.decomposePar 2>&1 && mpirun -np $2 rhoCentralFoam -parallel > log 2>&1 \
         && reconstructPar > log.reconstructPar 2>&1" < /dev/null || fail "OpenFOAM decomposed in $2, $(basename "$1")"
 }
-braerun()   # braerun <dir> [env ...]
+braerun() { braego "$@"; braerc "$1"; }   # braerun <dir> [env ...]
+# braego <dir> [env ...]: brae in its own case, its exit in <dir>/rc; safe in the background, braerc judges it after
+braego()
 {
     local d=$1
     shift
     (cd "$d" && env "$@" timeout 900 "$BIN" -case . > log 2> err < /dev/null; echo $? > rc)
-    [ "$(cat "$d/rc")" = 0 ] || { fail "$(basename "$d") exited $(cat "$d/rc"): $(head -c 300 "$d/err")"; return 1; }
 }
+braerc() { [ "$(cat "$1/rc")" = 0 ] || { fail "$(basename "$1") exited $(cat "$1/rc"): $(head -c 300 "$1/err")"; return 1; }; }
 # the write times of a case: its time directories less 0 and the controlDict's startTime (a restart's)
 times()
 {

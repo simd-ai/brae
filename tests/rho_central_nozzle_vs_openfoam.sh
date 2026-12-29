@@ -117,8 +117,9 @@ wait
 for c in $CASES; do for r in "" _np2 _np4 _ulp; do grep -qx End "$W/of_$c$r/log" || fail "OpenFOAM${r:+ $r} did not finish $c"; done; done
 
 # ---- brae -------------------------------------------------------------------------------------------------------------
-for c in $CASES; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
-control() { copy "$W/$2" "$W/c$1_$2"; ctlrun "$W/c$1_$2" BRAE_CONTROL_RCF="$1"; }
+# J runs at a time, each in its own case; their exits are judged after all end, in this order
+for c in $CASES; do copy "$W/$c" "$W/b_$c"; throttle; braego "$W/b_$c" & done
+control() { copy "$W/$2" "$W/c$1_$2"; throttle; ctlrun "$W/c$1_$2" BRAE_CONTROL_RCF="$1" & }
 for c in reservoir reservoir_visc ladenburg; do control noDynamicHead "$c"; done
 for c in reservoir backflow ladenburg; do control nozzleFlowInverted "$c"; done
 for c in reservoir pulse ladenburg; do control waveNoRelax "$c"; control waveVolumeFlux "$c"; done
@@ -127,6 +128,8 @@ control residualUnfused reservoir_visc
 # the host reference arm refuses the nozzle boundaries
 copy "$W/reservoir" "$W/h_reservoir"
 (cd "$W/h_reservoir" && BRAE_RHOCENTRALFOAM_ARM=cpu "$BIN" -case . > log 2>&1 < /dev/null; echo $? > rc)
+wait
+for c in $CASES; do braerc "$W/b_$c"; done
 if [ "$(cat "$W/h_reservoir/rc")" != 0 ] && grep -q "host reference arm .* does not run totalPressure, totalTemperature or waveTransmissive" "$W/h_reservoir/log"
 then ok "the host reference arm refuses the nozzle boundaries by name: $(grep -o 'the host reference arm[^;]*' "$W/h_reservoir/log" | head -n 1)"
 else fail "host reference arm with nozzle boundaries: exit $(cat "$W/h_reservoir/rc")"; fi

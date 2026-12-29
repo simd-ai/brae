@@ -134,12 +134,17 @@ for c in $ULP; do grep -qx End "$W/of_${c}_ulp/log" || echo "     diagnostic: Op
 HOST="sod_vanLeer sod_vanAlbada sod_Minmod sod_MUSCL sod_SuperBee sod_limitedLinear_1 lax_Minmod_T ob_Minmod ob_SuperBee
       strong_vanLeer strong_vanAlbada strong_Minmod strong_MUSCL strong_SuperBee strong_limitedLinear_1 strong_vanAlbada_T
       $FIXED"
-for c in $DONE; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
-for c in $HOST; do case " $DONE " in *" $c "*) copy "$W/$c" "$W/h_$c"; braerun "$W/h_$c" BRAE_RHOCENTRALFOAM_ARM=cpu ;; esac; done
-for c in $STOPPED; do copy "$W/$c" "$W/b_$c"; ctlrun "$W/b_$c"; done
-copy "$W/sod_Minmod" "$W/cV_sod_Minmod"; ctlrun "$W/cV_sod_Minmod" BRAE_CONTROL_RCF=limiterVanLeer
-copy "$W/ob_SuperBee" "$W/cV_ob_SuperBee"; ctlrun "$W/cV_ob_SuperBee" BRAE_CONTROL_RCF=limiterVanLeer
-copy "$W/ob_Minmod" "$W/cS_ob_Minmod"; ctlrun "$W/cS_ob_Minmod" BRAE_CONTROL_RCF=limiterScalarOnV
+# J runs at a time, each in its own case; their exits are judged after all end, in this order
+HRUN=""
+for c in $DONE; do copy "$W/$c" "$W/b_$c"; throttle; braego "$W/b_$c" & done
+for c in $HOST; do case " $DONE " in *" $c "*) HRUN="$HRUN $c"; copy "$W/$c" "$W/h_$c"; throttle; braego "$W/h_$c" BRAE_RHOCENTRALFOAM_ARM=cpu & ;; esac; done
+for c in $STOPPED; do copy "$W/$c" "$W/b_$c"; throttle; ctlrun "$W/b_$c" & done
+copy "$W/sod_Minmod" "$W/cV_sod_Minmod"; throttle; ctlrun "$W/cV_sod_Minmod" BRAE_CONTROL_RCF=limiterVanLeer &
+copy "$W/ob_SuperBee" "$W/cV_ob_SuperBee"; throttle; ctlrun "$W/cV_ob_SuperBee" BRAE_CONTROL_RCF=limiterVanLeer &
+copy "$W/ob_Minmod" "$W/cS_ob_Minmod"; throttle; ctlrun "$W/cS_ob_Minmod" BRAE_CONTROL_RCF=limiterScalarOnV &
+wait
+for c in $DONE; do braerc "$W/b_$c"; done
+for c in $HRUN; do braerc "$W/h_$c"; done
 
 # ---- premises: each limiter changes the solution ---------------------------------------------------------------------
 for c in $DONE; do
