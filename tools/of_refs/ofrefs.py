@@ -510,6 +510,24 @@ class Store:
             raise Corrupt('record %s says it belongs at %s' % (rel, '/'.join(x[:12] for x in where)))
         return entry, eid
 
+    def input_hashes(self, prekey, psid, most=50):
+        """the input hashes kept by the records of a pathset (records made before they were kept have none): read
+        only to explain a miss, never to replay"""
+        d = os.path.join(self.prekey_dir(prekey), psid)
+        out = []
+        try:
+            names = sorted(os.listdir(d))[:most]
+        except OSError:
+            return out
+        for n in names:
+            try:
+                kept = json.load(open(os.path.join(d, n, 'entry.json'))).get('input_hashes')
+            except (OSError, ValueError):
+                continue
+            if isinstance(kept, dict):
+                out.append(kept)
+        return out
+
     def publish(self, prekey, psid, pathset, digest, entry):
         d = self.prekey_dir(prekey)
         ps_dir = os.path.join(d, psid)
@@ -623,6 +641,44 @@ def pathset_digest(places, pathset, env_extra):
     for k in pathset['env']:
         h.update(('$%s=%s\n' % (k, places.text(os.environ.get(k, '\0unset')))).encode())
     return h.hexdigest()
+
+
+def input_hashes(places, pathset):
+    """each input of a pathset as a digest sees it now, by name (short hashes): to say which input a miss differs in"""
+    out = {}
+    for name in pathset['files']:
+        try:
+            out[name] = file_hash(places.path(name))[:16]
+        except OSError:
+            out[name] = 'gone'
+    for name in pathset['listed']:
+        out[name + '/'] = listing(places.path(name))[:16]
+    for k in pathset['env']:
+        out['$' + k] = sha(places.text(os.environ.get(k, '\0unset')))[:16]
+    return out
+
+
+def miss_why(store, places, prekey, sets):
+    """why no record of this command matches: per recorded pathset, an input gone, a path it found missing now there,
+    or the inputs that differ from the nearest record that kept its input hashes"""
+    if not sets:
+        return 'no record of this command'
+    reasons = {}
+    for psid, ps in sets:
+        why = next(('gone ' + n for n in ps['files'] if not os.path.isfile(places.path(n))), None) \
+            or next(('there ' + n for n in ps['missing'] if os.path.lexists(places.path(n))), None)
+        if why is None:
+            now, best = input_hashes(places, ps), None
+            for kept in store.input_hashes(prekey, psid):
+                diff = sorted(k for k in set(now) | set(kept) if now.get(k) != kept.get(k))
+                if best is None or len(diff) < len(best):
+                    best = diff
+            why = 'inputs differ' + ('' if best is None else ' in ' + ', '.join(best[:3])
+                                     + (' (+%d)' % (len(best) - 3) if len(best) > 3 else ''))
+        reasons[why] = reasons.get(why, 0) + 1
+    top = sorted(reasons.items(), key=lambda x: -x[1])
+    return '%d recorded: ' % len(sets) + '; '.join(r + (' (x%d)' % n if n > 1 else '') for r, n in top[:3]) \
+        + ('; %d more reasons' % (len(top) - 3) if len(top) > 3 else '')
 
 
 # ------------------------------------------------------------------------------------------------------ running
@@ -820,9 +876,9 @@ def main_shim(argv):
         return 127
     cmd = [name] + argv[1:]
 
-    def passthrough(why=None):
+    def passthrough(why=None, **kw):
         if why:
-            log_event(result='fresh', why=why, app=name)
+            log_event(result='fresh', why=why, app=name, **kw)
         env = dict(os.environ)
         env['PATH'] = ':'.join(d for d in env.get('PATH', '').split(':') if os.path.realpath(d) != SHIMS)
         os.execve(real, cmd, env)
@@ -868,9 +924,11 @@ def main_shim(argv):
                         'same_stream': same}))
     t0 = time.time()
     found = None
+    sets = []
     if mode != 'verify':
         try:
-            for psid, ps in store.pathsets(prekey):
+            sets = store.pathsets(prekey)
+            for psid, ps in sets:
                 d = pathset_digest(places, ps, ())
                 if d is None:
                     continue
@@ -892,12 +950,13 @@ def main_shim(argv):
             say('CORRUPT reference for %s: %s' % (name, e))
             log_event(result='corrupt', app=name, why=repr(e))
             return EXIT_CORRUPT
+    miss = miss_why(store, places, prekey, sets) if mode != 'verify' else None
     if mode == 'strict':
         say('no reference for `%s` in %s (strict: OpenFOAM does not run)' % (' '.join(cmd), places.name(cwd)))
-        log_event(result='strict_miss', app=name, prekey=prekey)
+        log_event(result='strict_miss', app=name, prekey=prekey, miss=miss)
         return EXIT_STRICT_MISS
     if mode == 'replay':
-        passthrough('no reference')
+        passthrough('no reference', miss=miss)
     # generate or verify: run it under strace
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(s, on_signal)
@@ -964,10 +1023,13 @@ def main_shim(argv):
              'status': rc,
              'secs': round(secs, 3), 'changed': changed, 'removed': rec['removed'], 'new_dirs': rec['new_dirs'],
              'gone_dirs': rec['gone_dirs'], 'output': output, 'inputs': len(pathset['files']),
+             'input_hashes': dict([(n, rec['files'][n][:16]) for n in pathset['files']]
+                                  + [(n + '/', rec['listed'][n][:16]) for n in pathset['listed']]
+                                  + [('$' + k, sha(places.text(os.environ.get(k, '\0unset')))[:16]) for k in env_extra]),
              'recorded': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     eid = store.publish(prekey, psid, pathset, digest, entry)
     log_event(result='recorded' if eid else 'recorded_twice', app=name, entry=eid, secs=round(secs, 3),
-              bytes=total, at=[prekey, psid, digest])
+              bytes=total, at=[prekey, psid, digest], miss=miss)
     return rc
 
 

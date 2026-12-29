@@ -134,6 +134,32 @@ class Refs(unittest.TestCase):
             self.assertEqual(solution(c), self.fresh[c])
         self.assertNotEqual(self.fresh[self.right], self.fresh[self.wrong])
 
+    def test_a_miss_says_why(self):
+        """a replay that runs OpenFOAM fresh says why no record matched: the input that differs from the nearest
+        record, a path the record found missing that is there now, or no record of the command at all"""
+        log = os.path.join(self.tmp, 'replay.log')
+
+        def miss(case, *extra):
+            env = dict(self.e.base, BRAE_OF_REFS='replay', BRAE_OF_REFS_STORE=self.store,
+                       BRAE_OF_REFS_MANIFEST=self.manifest, BRAE_OF_REFS_LOG=log)
+            p = subprocess.run(['fakeFoam', '-case', case] + list(extra), env=env, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            e = [json.loads(line) for line in open(log)][-1]
+            self.assertEqual((e['result'], e['why']), ('fresh', 'no reference'))
+            return e['miss']
+        open(os.path.join(self.right, '0', 'U'), 'w').write('boundary { inlet { type fixedValue; value 3; } }\n')
+        self.assertEqual(miss(self.right), '1 recorded: inputs differ in @/0/U')
+        open(os.path.join(self.right, '0', 'U'), 'w').write('boundary { inlet { type fixedValue; value 1; } }\n')
+        self.reset()
+        ps = [json.load(open(os.path.join(r, 'pathset.json'))) for r, _, fs in os.walk(self.store)
+              if 'pathset.json' in fs]
+        absent = [n for n in ps[0]['missing'] if n.startswith(('@/', '~/'))]
+        self.assertTrue(absent, ps[0]['missing'])
+        os.makedirs(os.path.join(self.right if absent[0][0] == '@' else self.e.base['HOME'], absent[0][2:]))
+        self.assertEqual(miss(self.right), '1 recorded: there ' + absent[0])
+        self.assertEqual(miss(self.wrong, '-noFunctionObjects'), 'no record of this command')
+
     def test_replay_needs_a_manifest(self):
         rc, out, err = self.replay(self.right, manifest=False)
         self.assertEqual(rc, 2)
@@ -561,6 +587,27 @@ class Refs(unittest.TestCase):
         finally:
             del os.environ['FOAM_APPBIN']
         self.assertFalse(os.path.exists(os.path.join(self.e.shims, 'brae-like')))
+
+
+class MissWhy(unittest.TestCase):
+    def test_a_miss_names_the_inputs_of_the_nearest_record(self):
+        d = tempfile.mkdtemp(prefix='ofrefs-why-')
+        self.addCleanup(shutil.rmtree, d, True)
+        for n in 'abcde':
+            open(os.path.join(d, n), 'w').write(n)
+        places = ofrefs.Places(d)
+        ps = {'files': ['@/' + n for n in 'abcde'], 'missing': [], 'listed': [], 'env': []}
+        now = ofrefs.input_hashes(places, ps)
+        far = dict(now, **{'@/' + n: 'other' for n in 'abcde'})
+        near = dict(now, **{'@/b': 'other'})
+        store = mock.Mock()
+        store.input_hashes.return_value = [far, near]
+        self.assertEqual(ofrefs.miss_why(store, places, 'k', [('p', ps)]), '1 recorded: inputs differ in @/b')
+        store.input_hashes.return_value = [far]
+        self.assertEqual(ofrefs.miss_why(store, places, 'k', [('p', ps)]),
+                         '1 recorded: inputs differ in @/a, @/b, @/c (+2)')
+        store.input_hashes.return_value = []          # records made before input hashes were kept
+        self.assertEqual(ofrefs.miss_why(store, places, 'k', [('p', ps), ('q', ps)]), '2 recorded: inputs differ (x2)')
 
 
 if __name__ == '__main__':
