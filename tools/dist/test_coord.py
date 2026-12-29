@@ -163,5 +163,74 @@ class LockCapacity(unittest.TestCase):
         self.assertEqual(self.peak(0), 1)
 
 
+
+class ReleaseIdle(unittest.TestCase):
+    """Once every test has a machine, one with nothing left is told to stop while the last test runs elsewhere, so a
+    rented machine is not paid to wait; the last machine is never released while a test is out."""
+
+    def run_pool(self, keep=False):
+        names = ['long'] + ['s%d' % i for i in range(6)]
+        with tempfile.TemporaryDirectory(prefix='dist-release-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(*[(n, []) for n in names]), open(path, 'w'))
+            times = os.path.join(d, 'times.json')
+            json.dump(dict({'long': 100.0}, **{n: 1.0 for n in names[1:]}), open(times, 'w'))
+            dirs = {}
+            for k in ('m1', 'm2'):
+                m = dirs[k] = os.path.join(d, 'pool', k)
+                os.makedirs(os.path.join(m, 'queue'))
+                os.makedirs(os.path.join(m, 'done'))
+                json.dump({'tests': names, 'slots': 2}, open(os.path.join(m, 'identity.json'), 'w'))
+            stop = threading.Event()
+            seen = {'stop_at': {}, 'long_done': None}
+
+            def machine(k):     # two slots; long passes after 1.5 s, the others after 0.1 s
+                m, started = dirs[k], {}
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    if os.path.exists(os.path.join(m, 'queue', 'STOP')) and k not in seen['stop_at']:
+                        seen['stop_at'][k] = time.time()
+                    for q in os.listdir(os.path.join(m, 'queue')):
+                        if q.endswith('.json') and not q.startswith('.') and q not in started:
+                            started[q] = time.time()
+                    for q in [q for q in started if not os.path.exists(os.path.join(m, 'done', q))]:
+                        spec = json.load(open(os.path.join(m, 'queue', q)))
+                        if time.time() - started[q] > (1.5 if 'long' in spec['tests'] else 0.1):
+                            res = {'id': spec['id'], 'wall': 0.1,
+                                   'tests': {n: {'status': 'passed', 'secs': 0.1} for n in spec['tests']}}
+                            json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
+                            os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
+                            if 'long' in spec['tests']:
+                                seen['long_done'] = (k, time.time())
+                    time.sleep(0.02)
+            ths = [threading.Thread(target=machine, args=(k,), daemon=True) for k in dirs]
+            for th in ths:
+                th.start()
+            p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                                '--pool', os.path.join(d, 'pool') + ':x86', '--times', 'x86=' + times,
+                                '--deadline', '60', '--poll', '0.05'] + (['--keep-machines'] if keep else []),
+                               capture_output=True, text=True, timeout=90)
+            stop.set()
+            for th in ths:
+                th.join(5)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            summary = json.load(open(os.path.join(d, 'out', 'summary.json')))
+        return seen, {m['name']: m['released'] for m in summary['machines']}, summary
+
+    def test_the_machine_without_the_last_test_stops_first(self):
+        seen, released, summary = self.run_pool()
+        holder, done_at = seen['long_done']
+        other = 'm2' if holder == 'm1' else 'm1'
+        self.assertIsNotNone(released[other])
+        self.assertIsNone(released[holder], 'the last machine stays while a test is out')
+        self.assertLess(seen['stop_at'][other], done_at, 'told to stop while the last test still ran elsewhere')
+        self.assertTrue(all(r['status'] == 'passed' for r in summary['tests'].values()))
+
+    def test_keep_machines_releases_none(self):
+        seen, released, summary = self.run_pool(keep=True)
+        self.assertEqual(set(released.values()), {None})
+        self.assertEqual(seen['stop_at'], {})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -123,6 +123,7 @@ class Machine:
         self.pack_of = {}           # record path -> the batch whose pack carried it here
         self.pack_parts = {}        # batch id -> its pack's parts
         self.usage = []             # worker.py Usage samples, from the batches' results
+        self.released = None        # when it was told to stop: nothing left for it (Coordinator.release_idle)
 
     def slots(self):
         return int(self.ident.get('slots') or 1) if self.ident else 0
@@ -335,7 +336,7 @@ class Coordinator:
 
     def fill(self):
         for m in self.machines:
-            if m.ident is None or m.lost:
+            if m.ident is None or m.lost or m.released:
                 continue
             while len(m.inflight) < m.slots() + PREFETCH:
                 if self.make_batch(m) is None:
@@ -617,6 +618,7 @@ class Coordinator:
             drained = self.drained()
             if not drained:
                 self.fill()
+                self.release_idle()
             if all(t.state == 'done' for t in self.tests.values()):
                 break
             if drained and not any(m.inflight for m in self.machines if not m.lost):
@@ -639,6 +641,19 @@ class Coordinator:
             for m in self.machines:
                 open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
         return self.report()
+
+    def release_idle(self):
+        """Once every test has a machine or a verdict, a machine with nothing in flight is told to stop, so a rented one
+        ends instead of waiting, paid, for the last test elsewhere. One machine stays while a test is out, for a test
+        that must run again (a machine lost, a batch in error)."""
+        if self.a.keep_machines or any(t.state == 'pending' for t in self.tests.values()):
+            return
+        for m in self.machines:
+            live = [x for x in self.machines if x.ident and not x.lost and not x.released]
+            if m in live and not m.inflight and len(live) > 1:
+                m.released = round(now() - self.t0, 3)
+                open(os.path.join(m.dir, 'queue', 'STOP'), 'w').close()
+                self.log('released', machine=m.name)
 
     def drained(self):
         """--drain FILE: once it exists, no new batch; what is in flight ends, the rest fails with the file's reason"""
@@ -666,7 +681,7 @@ class Coordinator:
         machines = []
         for m in self.machines:
             machines.append({'name': m.name, 'kind': m.kind, 'up_at': round(m.up_at - self.t0, 3) if m.up_at else None,
-                             'lost': m.lost, 'busy_s': round(m.busy_s, 1), 'slots': m.slots(),
+                             'lost': m.lost, 'busy_s': round(m.busy_s, 1), 'slots': m.slots(), 'released': m.released,
                              'tests': sum(1 for r in tests.values() if r.get('machine') == m.name),
                              'gpu': (m.ident or {}).get('gpu'), 'arch': (m.ident or {}).get('arch'),
                              'usage': usage_summary(m.usage)})
