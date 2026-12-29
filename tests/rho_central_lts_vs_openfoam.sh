@@ -123,7 +123,7 @@ for c in $CASES; do stage "$W/$c" "$c"; done
 
 # ---- OpenFOAM ---------------------------------------------------------------------------------------------------------
 # biconic's p is gzipped as shipped: the one-ulp run's copy is unpacked for the nudge (that run only)
-ulp() { copy "$1" "$2"; [ -f "$2/0/p.gz" ] && { gunzip -f "$2/0/p.gz" || return 1; }; python3 "$FIELDS" nudge "$2/0/p" > /dev/null && ofrun "$2"; }
+ulp() { copy "$1" "$2"; [ -f "$2/0/p.gz" ] && { gunzip -f "$2/0/p.gz" || return 1; }; pyrun "$FIELDS" nudge "$2/0/p" > /dev/null && ofrun "$2"; }
 for c in $CASES; do copy "$W/$c" "$W/of_$c"; copy "$W/$c" "$W/of_${c}_np2"; copy "$W/$c" "$W/of_${c}_np4"; done
 for c in $CASES; do throttle; ofrun "$W/of_$c" & done
 for c in $CASES; do throttle; ulp "$W/$c" "$W/of_${c}_ulp" & done
@@ -154,7 +154,7 @@ for c in $CASES; do arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUN
 # the solves of the viscous cases
 for c in $VCASES; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -167,7 +167,7 @@ for c in $VCASES; do
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"
@@ -184,9 +184,9 @@ for c in $LCASES; do
     else fail "$c (CUDA): flow time scales: ${nb:-?} lines against ${no:-?}, worst ${wb:-?} at step ${wbs:-?} against $bd"; fi
     over=""; worst=-1; wl=""
     for t in $(times "$W/of_$c"); do
-        vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
-        v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
-        v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
+        vb=$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
+        v2=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
+        v4=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" rDeltaT | awk '/^absdiff/ {print $4}')
         bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t(${vb:-nan}>$bd)"
         r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
@@ -270,7 +270,7 @@ for c in $ECASES; do balance "b_$c" raw; vbalance "b_$c"; identity "b_$c"; done
 for c in $LCASES; do
     bad=""
     for t in $(times "$W/b_$c"); do
-        read -r _ r0 p0 T0 nan _ <<< "$(python3 "$FIELDS" stats "$W/b_$c" "$t")"
+        read -r _ r0 p0 T0 nan _ <<< "$(pyrun "$FIELDS" stats "$W/b_$c" "$t")"
         py "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
     done
     if [ -z "$bad" ]; then ok "b_$c stable: rho, p, T positive and finite at all $(times "$W/b_$c" | wc -w) write times"; else fail "b_$c: non-positive or NaN at$bad"; fi

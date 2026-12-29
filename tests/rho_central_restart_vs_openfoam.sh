@@ -186,7 +186,7 @@ ULP="wedge17_0.06o wedge17_0.06b fs17_2o"
 for r in $ULP; do
     rcopy "$W/$r" "$W/of_${r}_ulp"
     st=$(sed -n 's/^startTime[[:space:]]*\([^;]*\);.*/\1/p' "$W/$r/system/controlDict")
-    python3 "$FIELDS" nudge "$W/of_${r}_ulp/$st/p" > /dev/null && { throttle; ofrun "$W/of_${r}_ulp" & }
+    pyrun "$FIELDS" nudge "$W/of_${r}_ulp/$st/p" > /dev/null && { throttle; ofrun "$W/of_${r}_ulp" & }
 done
 wait
 # brae: CUDA on every restart, the host reference on fs17 at 2 and the rev17 ones
@@ -208,7 +208,7 @@ tstate()   # tstate <name> <brae dir> <OF dir> [exact|bound]
     # write times (exact), within BOUND where nothing does (timeStep writes: deltaT carries the Courant number's last
     # bits, and the time value accumulates them) -- the rule every arm already applies to deltaT
     local r n miss v wv nm ix dt wdt dt0 wdt0 mode=${4:-exact}
-    r=$(python3 "$FIELDS" timedict "$2" "$3" 2>&1)
+    r=$(pyrun "$FIELDS" timedict "$2" "$3" 2>&1)
     read -r _ n _ miss _ v wv _ nm _ ix _ dt wdt _ dt0 wdt0 <<< "$r"
     local okk=0
     if [ -n "$n" ] && [ "$n" -gt 0 ] && [ "$miss" = 0 ] && [ "$nm" = "$n" ] && [ "$ix" = "$n" ]
@@ -250,7 +250,7 @@ do
     then
         # ts17/offGrid: the write cadence's checks (directories, names, steps); fields at the shockTube gates' floor
         k=$(cmpdir "$W/b_$r")
-        python3 "$STEPS" compare "$W/b_$r/log" "$W/of_$r/log" > "$k/steps.cmp" 2>&1
+        pyrun "$STEPS" compare "$W/b_$r/log" "$W/of_$r/log" > "$k/steps.cmp" 2>&1
         read -r nb no <<< "$(sed -n 's/^steps //p' "$k/steps.cmp")"; read -r nm <<< "$(sed -n 's/^names //p' "$k/steps.cmp")"
         read -r _ wdt _ <<< "$(sed -n 's/^deltaT //p' "$k/steps.cmp")"
         if [ -n "$nb" ] && [ "$nb" = "$no" ] && [ "$nm" = "$nb" ] && le "$wdt" "$BOUND" && [ "$(times "$W/b_$r")" = "$(times "$W/of_$r")" ]
@@ -260,7 +260,7 @@ do
             fail "restart $r: steps ${nb:-?}/${no:-?}, names ${nm:-?}, deltaT ${wdt:-?}, wrote '$(times "$W/b_$r")' against '$(times "$W/of_$r")'"
         fi
         worst=0
-        for t in $(times "$W/of_$r"); do v=$(python3 "$FIELDS" maxrel "$W/b_$r/$t" "$W/of_$r/$t" | awk '{print $2}'); worst=$(mx "$worst" "$v"); done
+        for t in $(times "$W/of_$r"); do v=$(pyrun "$FIELDS" maxrel "$W/b_$r/$t" "$W/of_$r/$t" | awk '{print $2}'); worst=$(mx "$worst" "$v"); done
         if le "$worst" "$BOUND"; then ok "restart $r (CUDA): U p T rho within $BOUND at every write time (worst $worst)"; else fail "restart $r: fields $worst"; fi
         continue
     fi
@@ -273,8 +273,8 @@ do
     pa=sides; case $r in fs17*) pa=outlet ;; esac
     worst=0; over=""
     for t in $(times "$W/of_$r"); do
-        v=$(python3 "$FIELDS" patchdiff "$W/b_$r/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)
-        sp=0; for rr in $(spread "$r"); do sp=$(mx "$sp" "$(python3 "$FIELDS" patchdiff "$rr/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)"); done
+        v=$(pyrun "$FIELDS" patchdiff "$W/b_$r/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)
+        sp=0; for rr in $(spread "$r"); do sp=$(mx "$sp" "$(pyrun "$FIELDS" patchdiff "$rr/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)"); done
         bd=$(mx "$BOUND" "$(py "print(10*float('$sp'))")"); le "$v" "$bd" || over="$over $t"; worst=$(mx "$worst" "$v")
     done
     if [ -z "$over" ]; then ok "restart $r (CUDA): $pa's written U, T, rho within ten times OpenFOAM's own spread at every write time (worst $worst)"
@@ -298,8 +298,8 @@ do
     case $name in ts17_i40|offGrid) continue ;; esac
     tl=$(times "$W/of_${name}o" | awk '{print $NF}')
     [ -d "$W/of_$base/$tl" ] || continue
-    eo=$(python3 "$FIELDS" maxrel "$W/of_${name}o/$tl" "$W/of_$base/$tl" | awk '{print $2}')
-    eb=$(python3 "$FIELDS" maxrel "$W/b_${name}b/$tl" "$W/b_$base/$tl" | awk '{print $2}')
+    eo=$(pyrun "$FIELDS" maxrel "$W/of_${name}o/$tl" "$W/of_$base/$tl" | awk '{print $2}')
+    eb=$(pyrun "$FIELDS" maxrel "$W/b_${name}b/$tl" "$W/b_$base/$tl" | awk '{print $2}')
     d1o=$(awk '/^deltaT = /{print $3; exit}' "$W/of_${name}o/log"); d1c=$(awk -v t="$t" '$0 == "Time = " t {f = 1; next} f && /^deltaT = /{print $3; exit}' "$W/of_$base/log")
     echo "     restart against uninterrupted, $name: at t = $tl OpenFOAM's $eo, brae's $eb; the first deltaT after $t: restart ${d1o:-the fixed one}, uninterrupted ${d1c:-the fixed one}"
 done
@@ -310,8 +310,8 @@ done
 # above the envelope at t = 0.12; this shows what OpenFOAM itself does there.
 for r in $ULP; do
     for t in $(times "$W/of_$r"); do
-        read -r _ cu fu ru au <<< "$(python3 "$FIELDS" worst "$W/of_${r}_ulp/$t" "$W/of_$r/$t")"
-        read -r _ cb fb rb ab <<< "$(python3 "$FIELDS" worst "$W/b_$r/$t" "$W/of_$r/$t")"
+        read -r _ cu fu ru au <<< "$(pyrun "$FIELDS" worst "$W/of_${r}_ulp/$t" "$W/of_$r/$t")"
+        read -r _ cb fb rb ab <<< "$(pyrun "$FIELDS" worst "$W/b_$r/$t" "$W/of_$r/$t")"
         echo "     sensitivity, restart $r at t = $t: OpenFOAM with p one ulp up $ru ($fu, cell $cu); brae CUDA $rb ($fb, cell $cb)"
     done
 done
@@ -319,7 +319,7 @@ done
 # ---- CPU against GPU (reported) ----------------------------------------------------------------------------------------
 for r in fs17e_2o fs17e_2b rev17_0.013o; do
     t1=$(times "$W/b_$r" | awk '{print $1}'); tl=$(times "$W/b_$r" | awk '{print $NF}')
-    echo "     CPU against GPU, restart $r: at t = $t1 $(python3 "$FIELDS" maxrel "$W/h_$r/$t1" "$W/b_$r/$t1" | cut -d' ' -f2-), at t = $tl $(python3 "$FIELDS" maxrel "$W/h_$r/$tl" "$W/b_$r/$tl" | cut -d' ' -f2-)"
+    echo "     CPU against GPU, restart $r: at t = $t1 $(pyrun "$FIELDS" maxrel "$W/h_$r/$t1" "$W/b_$r/$t1" | cut -d' ' -f2-), at t = $tl $(pyrun "$FIELDS" maxrel "$W/h_$r/$tl" "$W/b_$r/$tl" | cut -d' ' -f2-)"
 done
 
 # ---- conservation and stability --------------------------------------------------------------------------------------
@@ -337,7 +337,7 @@ for spec in "restartIndexZero cI_ts17 ts17_i40o" "restartGridFromZero cG_offGrid
     fi
 done
 red "restartIoExtrapolate, rev17 from OpenFOAM's t = 0.013" "$W/cX_rev17" "$W/of_rev17_0.013o" "$(spread rev17_0.013o)"
-r=$(python3 "$FIELDS" timedict "$W/cU_fs17" "$W/of_fs17" 2>&1)   # its `missing` count
+r=$(pyrun "$FIELDS" timedict "$W/cU_fs17" "$W/of_fs17" 2>&1)   # its `missing` count
 if [ "$(echo "$r" | awk '{print $4}')" != 0 ]; then ok "control noUniformTime red: $(echo "$r" | awk '{print $4}') of $(echo "$r" | awk '{print $2}') write times without uniform/time"; else fail "control noUniformTime: $r"; fi
 red "noUniformTime, OpenFOAM restarted from it at t = 2 against OpenFOAM restarted from brae's full output" \
     "$W/of_cU_r" "$W/of_fs17_2b" "$(spread fs17_2b)"
