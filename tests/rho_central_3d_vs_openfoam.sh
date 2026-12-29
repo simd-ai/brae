@@ -154,7 +154,7 @@ for s in o b; do arm "restart rs_$s (CUDA)" "$W/b_rs_$s" "$W/of_rs_$s" "$(spread
 tstate()   # tstate <name> <brae dir> <OF dir>
 {
     local r n miss v nm ix dt dt0
-    r=$(python3 "$FIELDS" timedict "$2" "$3" 2>&1)
+    r=$(pyrun "$FIELDS" timedict "$2" "$3" 2>&1)
     read -r _ n _ miss _ v _ _ nm _ ix _ dt _ _ dt0 _ <<< "$r"
     if [ -n "$n" ] && [ "$n" -gt 0 ] && [ "$miss" = 0 ] && [ "$v" = "$n" ] && [ "$nm" = "$n" ] && [ "$ix" = "$n" ] \
         && [ "$dt" = "$n" ] && [ "$dt0" = "$n" ]
@@ -169,9 +169,9 @@ c=corner_sst
 over=""; worst=-1; wl=""
 for t in $(times "$W/of_$c"); do
     for f in k omega nut alphat; do
-        vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-        v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-        v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
+        vb=$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
+        v2=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
+        v4=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
         bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
         r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
@@ -217,7 +217,7 @@ pwall duct_tp outlet p
 # the solves of the viscous cases
 for c in $VCASES; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     if [ -n "$nb" ] && [ "$nb" = "$no" ] && [ "$same" = 1 ] && [ "$nb" -gt 0 ]
@@ -228,7 +228,7 @@ for c in $VCASES; do
     else fail "$c (CUDA): iteration counts differ from solve ${ifirst:-?} (${iok:-?} of $nb the same)"; fi
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"

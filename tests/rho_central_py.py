@@ -6,14 +6,24 @@ stdout and stderr, and its exit status from SystemExit or an uncaught exception.
 `rcpy <status> <stdout bytes> <stderr bytes>\n<stdout><stderr>`. Code that could leave something behind for the next
 snippet, read this process's input, or depends on the caller's directory, is not run: anything that imports more than
 sys, uses sys beyond exit, stdout and stderr (and those beyond write and flush), reaches a dunder attribute, or names a
-builtin in NAMES. It is answered `rcpy-no`, and py runs python3 -c instead. It ends at the end of its input.
+builtin in NAMES. It is answered `rcpy-no`, and py runs python3 -c instead.
+
+A request `R<length>\n<fields>` (each field `<bytes>:<text>`: the caller's directory, a script, its arguments) runs one of
+the gates' field and log readers, RUN, as `python3 <script> <arguments>` does: in that directory, with that sys.argv,
+sys.path[0] its directory, fresh module globals (runpy), and its siblings imported afresh; numpy and the standard
+library stay loaded. Any other script is answered `rcpy-no`. It ends at the end of its input.
 """
 import ast
 import builtins
 import io
 import linecache
+import os
+import runpy
 import sys
 import traceback
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUN = {'rho_central_fields.py', 'rho_central_steps.py'}
 
 
 SYS = {'exit', 'stdout', 'stderr'}
@@ -78,6 +88,51 @@ def run(code):
     return rc, out.getvalue(), err.getvalue()
 
 
+def fields(b):
+    """`<bytes>:<text>` fields, back to back"""
+    v, i = [], 0
+    while i < len(b):
+        j = b.index(b':', i)
+        n = int(b[i:j])
+        v.append(b[j + 1:j + 1 + n].decode('utf-8', 'surrogateescape'))
+        i = j + 1 + n
+    return v
+
+
+def script(cwd, path, args):
+    """python3 <path> <args> run in this process, in cwd; None when path is not one of RUN beside this file"""
+    full = os.path.join(cwd, path)
+    if os.path.basename(path) not in RUN or os.path.dirname(os.path.realpath(full)) != HERE:
+        return None
+    out, err = io.StringIO(), io.StringIO()
+    keep = sys.stdout, sys.stderr, sys.argv, list(sys.path), set(sys.modules), os.getcwd()
+    sys.stdout, sys.stderr = out, err
+    try:
+        os.chdir(cwd)
+        sys.argv = [path] + args
+        sys.path[0] = os.path.dirname(os.path.abspath(path))
+        runpy.run_path(path, run_name='__main__')
+        rc = 0
+    except SystemExit as e:
+        rc = status(e.code)
+    except BaseException as e:     # noqa: BLE001 - reported as python3 <script> reports it
+        tb = e.__traceback__
+        while tb is not None and tb.tb_frame.f_code.co_filename != path:
+            tb = tb.tb_next
+        traceback.print_exception(type(e), e, tb)
+        rc = 1
+    finally:
+        sys.stdout.flush()
+        sys.stdout, sys.stderr, sys.argv = keep[0], keep[1], keep[2]
+        sys.path[:] = keep[3]
+        for m in set(sys.modules) - keep[4]:
+            f = getattr(sys.modules[m], '__file__', None)
+            if f and os.path.dirname(os.path.realpath(f)) == HERE:
+                del sys.modules[m]
+        os.chdir(keep[5])
+    return rc, out.getvalue(), err.getvalue()
+
+
 def main():
     sys.argv = ['-c']
     rd, wr = sys.stdin.buffer, sys.stdout.buffer
@@ -85,12 +140,17 @@ def main():
         n = rd.readline()
         if not n:
             return
-        code = rd.read(int(n)).decode('utf-8', 'surrogateescape')
-        if not plain(code):
+        if n.startswith(b'R'):
+            v = fields(rd.read(int(n[1:])))
+            got = script(v[0], v[1], v[2:]) if len(v) >= 2 else None
+        else:
+            code = rd.read(int(n)).decode('utf-8', 'surrogateescape')
+            got = run(code) if plain(code) else None
+        if got is None:
             wr.write(b'rcpy-no\n')
             wr.flush()
             continue
-        rc, out, err = run(code)
+        rc, out, err = got
         o, e = out.encode('utf-8', 'surrogateescape'), err.encode('utf-8', 'surrogateescape')
         wr.write(b'rcpy %d %d %d\n' % (rc, len(o), len(e)) + o + e)
         wr.flush()

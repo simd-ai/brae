@@ -4,7 +4,9 @@
 #   2. in ( ) and &, where bash closes the coprocess and py runs python3 -c itself
 #   3. each snippet in fresh globals: a name one snippet sets is not seen by the next
 #   4. a snippet that imports more than sys, changes sys, reads input or depends on the directory goes to python3 -c
-#   5. once the gate's python has gone, py still answers, by python3 -c
+#   5. pyrun against python3 <script> for the field and log readers on small cases written here: absdiff, maxrel, worst,
+#      steps compare, an error, relative paths from another directory; any other script goes to python3 itself
+#   6. once the gate's python has gone, py and pyrun still answer, by python3
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 W=$(mktemp -d)
@@ -74,14 +76,57 @@ p=$(py "import sys; print(sys.stdin.isatty())" 2> "$W/py.err"); pr=$?
 c=$(python3 -c "import sys; print(sys.stdin.isatty())" 2> "$W/c.err"); cr=$?
 same "sys.stdin" isatty "$p" "$pr" "$c" "$cr"
 
+# ---- pyrun ----------------------------------------------------------------------------------------------------------
+FIELDS="$ROOT/tests/rho_central_fields.py"
+STEPS="$ROOT/tests/rho_central_steps.py"
+mkcase()   # mkcase <dir> <last p> <last U_z>
+{
+    mkdir -p "$1"
+    printf 'FoamFile\n{\n    format ascii;\n    object p;\n}\ninternalField nonuniform List<scalar> 3\n(\n1\n2.5\n%s\n)\n;\n' "$2" > "$1/p"
+    printf 'FoamFile\n{\n    format ascii;\n    object U;\n}\ninternalField nonuniform List<vector> 2\n(\n(1 0 0)\n(2 0.5 %s)\n)\n;\n' "$3" > "$1/U"
+}
+mkcase "$W/a/0.1" 3 0.25
+mkcase "$W/b/0.1" 3.000000000000001 0.2500000001
+printf 'deltaT = 0.001\nMean and max Courant Numbers = 0.1 0.2\nTime = 0.001\n\ndeltaT = 0.002\nMean and max Courant Numbers = 0.1 0.3\nTime = 0.003\n' > "$W/a.log"
+printf 'deltaT = 0.001\nMean and max Courant Numbers = 0.1 0.2\nTime = 0.001\n\ndeltaT = 0.0021\nMean and max Courant Numbers = 0.1 0.31\nTime = 0.0031\n' > "$W/b.log"
+runs=(
+    "$FIELDS|absdiff|$W/a/0.1|$W/b/0.1|p|U"
+    "$FIELDS|maxrel|$W/a/0.1|$W/b/0.1|p|U"
+    "$FIELDS|worst|$W/a/0.1|$W/b/0.1|p|U"
+    "$FIELDS|absdiff|$W/a/0.1|$W/missing|p"
+    "$FIELDS|nosuchcommand"
+    "$STEPS|compare|$W/a.log|$W/b.log"
+    "$STEPS|summary|$W/b.log"
+    "$ROOT/tests/rho_central_riemann.py|nosuchcommand"
+)
+for i in "${!runs[@]}"
+do
+    IFS='|' read -r -a r <<< "${runs[$i]}"
+    c=$(python3 "${r[@]}" 2> "$W/c.err"); cr=$?
+    p=$(pyrun "${r[@]}" 2> "$W/py.err"); pr=$?
+    same "pyrun $(basename "${r[0]}") ${r[1]}" "$i" "$p" "$pr" "$c" "$cr"
+done
+c=$(cd "$W" && python3 "$FIELDS" absdiff a/0.1 b/0.1 p U 2> "$W/c.err"); cr=$?
+p=$(cd "$W" && pyrun "$FIELDS" absdiff a/0.1 b/0.1 p U 2> "$W/py.err"); pr=$?
+same "pyrun with relative paths from another directory" absdiff "$p" "$pr" "$c" "$cr"
+c=$(cd "$ROOT/tests" && python3 rho_central_fields.py maxrel "$W/a/0.1" "$W/b/0.1" p 2> "$W/c.err"); cr=$?
+p=$(cd "$ROOT/tests" && pyrun rho_central_fields.py maxrel "$W/a/0.1" "$W/b/0.1" p 2> "$W/py.err"); pr=$?
+same "pyrun with the script named relatively" maxrel "$p" "$pr" "$c" "$cr"
+
 t0=$(date +%s%N); for _ in $(seq 100); do python3 -c "import sys; sys.exit(0 if float('7.9e-14') <= float('8e-14') else 1)"; done; t1=$(date +%s%N)
 for _ in $(seq 100); do py "import sys; sys.exit(0 if float('7.9e-14') <= float('8e-14') else 1)"; done; t2=$(date +%s%N)
 echo "  100 comparisons: python3 -c $(( (t1 - t0) / 1000000 )) ms, py $(( (t2 - t1) / 1000000 )) ms (reported, not a bound)"
+t0=$(date +%s%N); for _ in $(seq 20); do python3 "$FIELDS" absdiff "$W/a/0.1" "$W/b/0.1" p U > /dev/null; done; t1=$(date +%s%N)
+for _ in $(seq 20); do pyrun "$FIELDS" absdiff "$W/a/0.1" "$W/b/0.1" p U > /dev/null; done; t2=$(date +%s%N)
+echo "  20 absdiff: python3 $(( (t1 - t0) / 1000000 )) ms, pyrun $(( (t2 - t1) / 1000000 )) ms (reported, not a bound)"
 
 kill "$RCPY_PID" 2> /dev/null
 wait "$RCPY_PID" 2> /dev/null
 c=$(python3 -c "$s" 2> "$W/c.err")
 p=$(py "$s" 2> "$W/py.err"); pr=$?
 same "after the gate's python has gone" 0 "$p" "$pr" "$c" 0
+c=$(python3 "$FIELDS" maxrel "$W/a/0.1" "$W/b/0.1" p U 2> "$W/c.err"); cr=$?
+p=$(pyrun "$FIELDS" maxrel "$W/a/0.1" "$W/b/0.1" p U 2> "$W/py.err"); pr=$?
+same "pyrun after the gate's python has gone" maxrel "$p" "$pr" "$c" "$cr"
 [ "$fail" = 0 ] && echo "rho_central_py_selftest: passed" || echo "rho_central_py_selftest: FAILED"
 exit "$fail"

@@ -150,14 +150,14 @@ bcase oblique17 cL_oblique17; braerun "$W/cL_oblique17" BRAE_CONTROL_RCF=laggedR
 bcase cone17e cL_cone17e;    braerun "$W/cL_cone17e" BRAE_CONTROL_RCF=laggedRhoB
 
 # ---- premises: the shocks are there, OpenFOAM's own angles near theory -------------------------------------------------
-shockline() { python3 "$FIELDS" shock "$1" "$2" "$3" 2> /dev/null; }
+shockline() { pyrun "$FIELDS" shock "$1" "$2" "$3" 2> /dev/null; }
 field() { sed -n "s/.* $2 \([^ ]*\).*/\1/p" <<< "$1"; }
 for spec in "wedge17 0.2 wedge angle beta" "cone17 0.2 cone angle beta" "oblique17 10 oblique incident incident" \
             "oblique17 10 oblique reflected reflected"
 do
     read -r c t k m th <<< "$spec"
     o=$(shockline "$W/of_$c" "$t" "$k")
-    want=$(python3 "$FIELDS" theory "$k" | sed -n "s/.* $th \([^ ]*\).*/\1/p")
+    want=$(pyrun "$FIELDS" theory "$k" | sed -n "s/.* $th \([^ ]*\).*/\1/p")
     got=$(field "$o" "$m")
     if py "import sys; sys.exit(0 if abs(float('${got:-nan}') - float('${want:-nan}')) <= 1.0 else 1)" 2> /dev/null
     then
@@ -189,7 +189,7 @@ arm "rs7 obliqueShock from OpenFOAM's t = 7 (host reference, every step)" "$W/h_
 # ---- CPU against GPU (reported) ---------------------------------------------------------------------------------------
 for c in $EARLY rs7; do
     t1=$(times "$W/b_$c" | awk '{print $1}'); tl=$(times "$W/b_$c" | awk '{print $NF}')
-    a1=$(python3 "$FIELDS" maxrel "$W/h_$c/$t1" "$W/b_$c/$t1"); al=$(python3 "$FIELDS" maxrel "$W/h_$c/$tl" "$W/b_$c/$tl")
+    a1=$(pyrun "$FIELDS" maxrel "$W/h_$c/$t1" "$W/b_$c/$t1"); al=$(pyrun "$FIELDS" maxrel "$W/h_$c/$tl" "$W/b_$c/$tl")
     echo "     CPU against GPU, $c: after one step ${a1#maxrel }, at t = $tl ${al#maxrel }"
 done
 
@@ -222,7 +222,7 @@ done
 for d in b_wedge b_oblique $(for c in $FULL; do echo b_$c; done) h_wedge17 h_oblique17 h_cone17; do balance "$d"; done
 for c in wedge17 oblique17 cone17; do
     tl=$(times "$W/b_$c" | awk '{print $NF}'); tp=$(times "$W/b_$c" | awk '{print $(NF-1)}')
-    sb=$(python3 "$FIELDS" stats "$W/b_$c" "$tl" "$tp" | awk '{print $6}'); so=$(python3 "$FIELDS" stats "$W/of_$c" "$tl" "$tp" | awk '{print $6}')
+    sb=$(pyrun "$FIELDS" stats "$W/b_$c" "$tl" "$tp" | awk '{print $6}'); so=$(pyrun "$FIELDS" stats "$W/of_$c" "$tl" "$tp" | awk '{print $6}')
     echo "     steadiness, $c: max change of p from $tp to $tl, brae $sb, OpenFOAM $so"
 done
 

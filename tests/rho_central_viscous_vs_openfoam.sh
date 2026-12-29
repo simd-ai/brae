@@ -142,7 +142,7 @@ else fail "host reference arm with mu > 0: exit $(cat "$W/h_sod/rc")"; fi
 # ---- premises: the viscous terms change OpenFOAM's solution ------------------------------------------------------------
 for c in shear conduction sod oblique; do
     tl=$(times "$W/of_$c" | awk '{print $NF}')
-    v=$(python3 "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl" | awk '{print $2}')
+    v=$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl" | awk '{print $2}')
     if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c with mu $(mupr "$c") differs from its mu = 0 run by $v at t = $tl (the viscous terms act)"
     else fail "premise: OpenFOAM's $c is $v from its mu = 0 run: the viscous terms change nothing"; fi
@@ -154,7 +154,7 @@ for c in $CASES; do
     arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUND" exact
     # the solves
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -166,7 +166,7 @@ for c in $CASES; do
     else fail "$c (CUDA): iteration counts differ from solve ${ifirst:-?} (${iok:-?} of $nb the same)"; fi
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     for r in np2 np4 ulp; do
-        python3 "$STEPS" solves "$W/of_${c}_$r/log" "$W/of_$c/log" > "$k/solves.$r" 2>&1
+        pyrun "$STEPS" solves "$W/of_${c}_$r/log" "$W/of_$c/log" > "$k/solves.$r" 2>&1
         echo "     $c: OpenFOAM's own $r against serial: $(sed -n 's/^iterations \([0-9]*\) .*/\1/p' "$k/solves.$r") of $(sed -n 's/^solves \([0-9]*\) .*/\1/p' "$k/solves.$r") iteration counts the same, initial residuals median $(awk '/^initial/ {print $5}' "$k/solves.$r"), worst $(awk '/^initial/ {print $2}' "$k/solves.$r")"
     done
     # the viscous fluxes

@@ -50,7 +50,7 @@ fail()
 opensummary() { local k; for k in "${!opencount[@]}"; do echo "     open: ${opencount[$k]} FAIL(s), $k"; done; }
 # ofulp <case> <OF dir> <start time>: OpenFOAM serial started with p one ulp up (rho_central_fields.py nudge), a
 # DIAGNOSTIC reference beside serial, in two and in four: arm() reports brae's distance against it, never bounds by it
-ofulp() { copy "$1" "$2"; python3 "$FIELDS" nudge "$2/$3/p" > /dev/null && ofrun "$2"; }
+ofulp() { copy "$1" "$2"; pyrun "$FIELDS" nudge "$2/$3/p" > /dev/null && ofrun "$2"; }
 ok() { passes=$((passes + 1)); echo "ok   $*"; }
 # hist: a historical result, reported and counted apart, neither a pass nor a FAIL. Used for milestone G's five raw
 # conservation checks after the decision of 2026-11-18 (acceptance for an implicit solve is the residual-accounted
@@ -82,6 +82,24 @@ py()
         return "$rc"
     fi
     python3 -c "$1"
+}
+# pyrun <script> <args...>: python3 <script> <args...>, for the field and log readers rho_central_py.py names (RUN), in
+# the gate's one python; anything else, or where the coprocess is closed, runs python3 itself
+pyrun()
+{
+    local LC_ALL=C h rc ol el out="" err="" req="" a
+    for a in "$PWD" "$@"; do req="$req${#a}:$a"; done
+    if [ -n "${RCPY_PID:-}" ] && kill -0 "$RCPY_PID" 2> /dev/null \
+        && { printf 'R%d\n%s' "${#req}" "$req" >&"${RCPY[1]}"; } 2> /dev/null \
+        && read -r -u "${RCPY[0]}" h rc ol el 2> /dev/null && [ "$h" = rcpy ]
+    then
+        [ "$ol" = 0 ] || read -r -N "$ol" -u "${RCPY[0]}" out
+        [ "$el" = 0 ] || read -r -N "$el" -u "${RCPY[0]}" err
+        printf '%s' "$out"
+        printf '%s' "$err" >&2
+        return "$rc"
+    fi
+    python3 "$@"
 }
 le() { py "import sys; sys.exit(0 if float('${1:-nan}') <= float('$2') else 1)" 2> /dev/null; }
 mx() { py "print('%.3e' % max(float('$1'), float('$2')))"; }
@@ -127,7 +145,7 @@ alltimes() { (cd "$1" && ls -d [0-9]* 2> /dev/null | grep -v '0.orig' | sort -g 
 
 # cmpdir <brae dir>: where its comparison files go (never inside a case: a stray file there would read as a time)
 cmpdir() { local k="$W/cmp/$(basename "$1")"; mkdir -p "$k"; echo "$k"; }
-absfile() { python3 "$FIELDS" absdiff "$1" "$2" > "$3" 2>&1; }
+absfile() { pyrun "$FIELDS" absdiff "$1" "$2" > "$3" 2>&1; }
 relof() { sed -n "s/^absdiff $1 [^ ]* \([^ ]*\) .*/\1/p" "$2"; }
 # spreadat <OF serial dir> <t> <field> <cmp dir> <refs...>: OpenFOAM's own spread for the field at t, the larger over
 # its decompositions, then each one's: `<largest> <ref 1> <ref 2> ...`
@@ -154,7 +172,7 @@ arm()
 {
     local name=$1 b=$2 o=$3 refs=$4 floor=$5 dtmode=$6 k
     k=$(cmpdir "$b")
-    python3 "$STEPS" compare "$b/log" "$o/log" > "$k/steps.cmp" 2>&1
+    pyrun "$STEPS" compare "$b/log" "$o/log" > "$k/steps.cmp" 2>&1
     read -r nb no <<< "$(sed -n 's/^steps //p' "$k/steps.cmp")"
     read -r same wdt wdts <<< "$(sed -n 's/^deltaT //p' "$k/steps.cmp")"
     read -r names <<< "$(sed -n 's/^names //p' "$k/steps.cmp")"
@@ -162,7 +180,7 @@ arm()
     local rco=0 r v
     for r in $refs
     do
-        python3 "$STEPS" compare "$r/log" "$o/log" > "$k/ref.steps.cmp" 2>&1
+        pyrun "$STEPS" compare "$r/log" "$o/log" > "$k/ref.steps.cmp" 2>&1
         read -r v _ <<< "$(sed -n 's/^maxCo //p' "$k/ref.steps.cmp")"
         rco=$(py "print('%.3e' % max(float('$rco'), float('${v:-nan}')))")
     done
@@ -246,7 +264,7 @@ arm()
     if [ -d "${o}_ulp" ]
     then
         local ul tf n lo hi
-        ul=$(python3 "$FIELDS" ulpref "$b" "$o" "${o}_ulp" "$(echo $to | tr ' ' ',')" $(echo "$over" | grep -o '[^ ]*:[A-Za-z]*'))
+        ul=$(pyrun "$FIELDS" ulpref "$b" "$o" "${o}_ulp" "$(echo $to | tr ' ' ',')" $(echo "$over" | grep -o '[^ ]*:[A-Za-z]*'))
         read -r _ n lo hi tf <<< "$(echo "$ul" | head -n 1)"
         echo "     $name: diagnostic, OpenFOAM serial with p one ulp up (not a bound): brae's distance from serial is $lo to $hi x the one-ulp run's over $n field-times (largest at $tf)"
         echo "$ul" | sed -n 's/^at \(.*\)/     '"$name"': at \1/p' | head -n 8
@@ -346,7 +364,7 @@ sys.exit(0 if len(b) == 5 and len(r) == 5 and all(x <= y for x, y in zip(b, r)) 
     bad=""
     for t in $(times "$W/$d")
     do
-        read -r _ r0 p0 T0 nan _ <<< "$(python3 "$FIELDS" stats "$W/$d" "$t")"
+        read -r _ r0 p0 T0 nan _ <<< "$(pyrun "$FIELDS" stats "$W/$d" "$t")"
         py "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
     done
     if [ -z "$bad" ]; then ok "$d stable: rho, p, T positive and finite at all $(times "$W/$d" | wc -w) write times"; else fail "$d: non-positive or NaN at$bad"; fi

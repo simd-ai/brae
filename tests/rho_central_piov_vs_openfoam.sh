@@ -171,6 +171,6 @@ red "motionPiovStatic, piovBox (CUDA: the patch never updated)" "$W/cS" "$W/of" 
 balance bK
 balance bH
 tl=$(times "$W/bK" | awk '{print $NF}')
-echo "     CPU against GPU, piovBox at t = $tl: $(python3 "$FIELDS" maxrel "$W/bH/$tl" "$W/bK/$tl" | sed 's/^maxrel //')"
+echo "     CPU against GPU, piovBox at t = $tl: $(pyrun "$FIELDS" maxrel "$W/bH/$tl" "$W/bK/$tl" | sed 's/^maxrel //')"
 echo "rho_central_piov_vs_openfoam: $passes passed, $fails failed (work in $W)"
 [ "$fails" = 0 ] && [ "$passes" -ge 17 ]
