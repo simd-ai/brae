@@ -86,6 +86,16 @@ def records(store):
     return sorted(ofrefs.iter_entries(store))
 
 
+def corrupt_part(p):
+    """Flips a byte in the middle of the part's largest member: a tar ends in zero padding, which a change can hit
+    without touching a record, and how much padding there is depends on the paths the records hold."""
+    data = bytearray(open(p, 'rb').read())
+    with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode='r:') as tar:
+        m = max(tar.getmembers(), key=lambda m: m.size)
+    data[m.offset_data + m.size // 2] ^= 0xff
+    open(p, 'wb').write(bytes(data))
+
+
 @unittest.skipUnless(shutil.which('strace'), 'recording needs strace')
 class Refs(unittest.TestCase):
     def setUp(self):
@@ -368,9 +378,7 @@ class Refs(unittest.TestCase):
         t2 = types.SimpleNamespace(name='row_wrong')
         n2 = coord.Coordinator.ship_refs(c, m, 'b00003', [t2])
         p0 = os.path.join(mdir, 'queue', 'b00003.a000.tar')
-        data = bytearray(open(p0, 'rb').read())
-        data[len(data) // 2] ^= 0xff
-        open(p0, 'wb').write(bytes(data))
+        corrupt_part(p0)
         self.assertFalse(worker.take_refs(w, 'b00003', n2, wait=5))
         self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
         self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
@@ -414,9 +422,7 @@ class Refs(unittest.TestCase):
         shutil.copy(os.path.join(out, 't000.refs.jsonl'), os.path.join(mdir, 'done', 'b00008.d', 't000.refs.jsonl'))
         parts, n = worker.send_records(w, 'b00008', 1)
         p0 = os.path.join(mdir, 'done', 'b00008.d', 'refs.a000.tar')
-        data = bytearray(open(p0, 'rb').read())
-        data[len(data) // 2] ^= 0xff
-        open(p0, 'wb').write(bytes(data))
+        corrupt_part(p0)
         coord.Coordinator.collect_refs(c, m, 'b00008', {'refs_parts': parts, 'refs_records': n, 'tests': {'t': {}}})
         self.assertEqual([f['batch'] for f in c.refs_failed], ['b00008'])
         # a worker that sent nothing while asked to collect is named too
