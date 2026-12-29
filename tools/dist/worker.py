@@ -298,14 +298,32 @@ def kill_mps(env, names=(MPS_SERVER,), proc='/proc'):
 
 
 def client_test(pid, proc='/proc'):
-    """the test a process belongs to (the BRAE_TEST_NAME its run set) and its program, or why not"""
+    """the test a process belongs to and its program, or why not. The test is the BRAE_TEST_NAME its run set, read from
+    the process or else its nearest parent that shows it: a faulted MPS client's environ was refused (Permission
+    denied) on a rental while its command line, open to all, could still be read."""
+    def read(p, f):
+        return open(os.path.join(proc, str(p), f), 'rb').read()
     try:
-        env = open(os.path.join(proc, str(pid), 'environ'), 'rb').read().split(b'\0')
-        argv0 = open(os.path.join(proc, str(pid), 'cmdline'), 'rb').read().split(b'\0')[0].decode(errors='replace')
+        argv0 = os.path.basename(read(pid, 'cmdline').split(b'\0')[0].decode(errors='replace'))
     except OSError as e:
         return 'process %s: %s' % (pid, e.strerror)
-    name = next((v[15:].decode(errors='replace') for v in env if v.startswith(b'BRAE_TEST_NAME=')), '?')
-    return 'process %s is test %s (%s)' % (pid, name, os.path.basename(argv0))
+    p, why = str(pid), None
+    for _ in range(16):
+        try:
+            name = next((v[15:].decode(errors='replace') for v in read(p, 'environ').split(b'\0')
+                         if v.startswith(b'BRAE_TEST_NAME=')), None)
+            if name:
+                return 'process %s is test %s (%s)%s' % (pid, name, argv0, '' if p == str(pid) else ', from process %s' % p)
+        except OSError as e:
+            why = why or 'environ of %s: %s' % (p, e.strerror)
+        try:
+            p = next(x.split()[1] for x in read(p, 'status').decode(errors='replace').splitlines()
+                     if x.startswith('PPid:'))
+        except (OSError, StopIteration, IndexError):
+            break
+        if p in ('0', '1'):
+            break
+    return 'process %s (%s): no test name%s' % (pid, argv0, ' (%s)' % why if why else '')
 
 
 class MpsGuard:

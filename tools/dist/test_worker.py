@@ -571,6 +571,28 @@ class MpsFaultRerun(unittest.TestCase):
         self.assertIn('process %d is test culprit_test (sleep)' % p.pid, named[0])
         self.assertIn('No such file', worker.client_test(2**22 + 12345))
 
+    def test_a_client_whose_environment_is_refused_is_named_from_its_parent(self):
+        """environ can be refused where cmdline and status are not: the test name then comes from the nearest parent"""
+        proc = os.path.join(self.d, 'proc')
+
+        def fake(pid, ppid, env, argv0):
+            d = os.path.join(proc, str(pid))
+            os.makedirs(d)
+            open(os.path.join(d, 'cmdline'), 'wb').write(argv0.encode() + b'\0-case\0x\0')
+            open(os.path.join(d, 'status'), 'w').write('Name:\tx\nPid:\t%d\nPPid:\t%d\n' % (pid, ppid))
+            if env is None:
+                os.makedirs(os.path.join(d, 'environ'))        # reading it fails, as a refusal does
+            else:
+                open(os.path.join(d, 'environ'), 'wb').write(b'\0'.join(e.encode() for e in env) + b'\0')
+        fake(10, 1, ['HOME=/root'], '/usr/bin/ctest')
+        fake(20, 10, ['BRAE_TEST_NAME=culprit_test', 'PATH=/bin'], '/bin/bash')
+        fake(30, 20, ['PATH=/bin'], '/usr/bin/python3')
+        fake(40, 30, None, '/opt/brae/bin/gpuInterFoam')
+        got = worker.client_test(40, proc)
+        self.assertEqual(got, 'process 40 is test culprit_test (gpuInterFoam), from process 20')
+        fake(50, 10, None, '/opt/brae/bin/gpuPimpleFoam')
+        self.assertIn('process 50 (gpuPimpleFoam): no test name (environ of 50: ', worker.client_test(50, proc))
+
     def test_kill_finds_the_server_by_its_whole_name(self):
         """the kernel keeps 15 characters of a program's name, so pkill -x never matches nvidia-cuda-mps-server: the
         server is found by its command line, and its control daemon is left alone unless named"""
