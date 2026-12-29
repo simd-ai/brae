@@ -4136,7 +4136,7 @@ struct FieldEntryChecks
                     {
                         try
                         {
-                            hit = std::regex_match(std::string(k), compileFoamRegex(n.substr(1, n.size() - 2)));
+                            hit = compileFoamWordRe(n.substr(1, n.size() - 2)).match(std::string(k));   // #remove's wordRe
                         }
                         catch (...)
                         {

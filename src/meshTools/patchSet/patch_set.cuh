@@ -29,11 +29,12 @@ inline bool patchSetMatches(
     }
     try
     {
-        const std::regex re = compileFoamRegex(key);
-        if (std::regex_match(p.name, re)) return true;
+        // a wordRes entry: a pattern when it holds a meta character (wordRe.C:64-81, wordReI.H:127-129)
+        const FoamRegex re = compileFoamWordRe(key);
+        if (re.match(p.name)) return true;
         for (const std::string& grp : p.inGroups)
         {
-            if (std::regex_match(grp, re)) return true;
+            if (re.match(grp)) return true;
         }
     }
     catch (...)

@@ -730,20 +730,20 @@ const FoamDict* patchDict(
         {
             try
             {
-                const std::regex re = compileFoamRegex(s.first);
-                if (std::regex_match(p.name, re))
+                const FoamRegex re = compileFoamRegex(s.first);
+                if (re.match(p.name))
                 {
                     match = true;
                 }
                 for (const std::string& g : p.inGroups)
                 {
-                    if (std::regex_match(g, re))
+                    if (re.match(g))
                     {
                         match = true;
                     }
                 }
             }
-            catch (const std::regex_error&)
+            catch (const std::exception&)
             {
             }
         }

@@ -326,7 +326,7 @@ inline FvSchemeEntry fvSchemeEntryNamed(
         bool matches = false;
         try
         {
-            matches = std::regex_match(name, compileFoamRegex(s.first.substr(1, s.first.size() - 2)));
+            matches = compileFoamRegex(s.first.substr(1, s.first.size() - 2)).match(name);
         }
         catch (...)
         {
@@ -2015,7 +2015,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                             if (!quoted) continue;
                             try
                             {
-                                if (std::regex_match(n, compileFoamRegex(text))) return true;
+                                if (compileFoamRegex(text).match(n)) return true;
                             }
                             catch (...)
                             {

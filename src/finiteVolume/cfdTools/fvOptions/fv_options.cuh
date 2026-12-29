@@ -494,10 +494,11 @@ inline bool matchZoneNames(
             bool differs = false;
             try
             {
-                const std::regex re = compileFoamRegex(n);
+                // a quoted name is a pattern only when it holds a meta character (wordRe.C:64-81, wordReI.H:127-129)
+                const FoamRegex re = compileFoamWordRe(n);
                 for (const auto& z : zones)
                 {
-                    differs = differs || (z.first != n && std::regex_match(z.first, re));
+                    differs = differs || (z.first != n && re.match(z.first));
                 }
             }
             catch (const std::exception&)
@@ -522,10 +523,10 @@ inline bool matchZoneNames(
         bool hit = false;
         if (pattern)
         {
-            const std::regex re = compileFoamRegex(n);
+            const FoamRegex re = compileFoamWordRe(n);
             for (const auto& z : zones)
             {
-                if (std::regex_match(z.first, re))
+                if (re.match(z.first))
                 {
                     all.insert(z.second.begin(), z.second.end());
                     hit = true;

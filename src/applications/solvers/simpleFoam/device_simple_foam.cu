@@ -17747,9 +17747,9 @@ SimplecSnGrad simplecSnGrad(
         if (!residualControlIsPattern(name)) return name == field;
         try
         {
-            return std::regex_match(field, compileFoamRegex(name));
+            return compileFoamRegex(name).match(field);
         }
-        catch (const std::regex_error&)
+        catch (const std::exception&)
         {
             return name == field;
         }

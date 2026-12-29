@@ -56,9 +56,9 @@ public:
             if (key.find_first_of("()|*?[].^$") == std::string::npos) continue;   // a plain word, already tried
             try
             {
-                if (std::regex_match(field, compileFoamRegex(key))) hit = dict_->scalarOr(key, scalar(-1));
+                if (compileFoamRegex(key).match(field)) hit = dict_->scalarOr(key, scalar(-1));
             }
-            catch (const std::regex_error&) { /* not a usable regex -> not a match, as OF treats it */ }
+            catch (const std::exception&) { /* not a usable regex -> not a match, as OF treats it */ }
         }
         return hit;
     }

@@ -121,9 +121,9 @@ inline Entry entryFor(
         }
         try
         {
-            return std::regex_match(name, compileFoamRegex(k));
+            return compileFoamRegex(k).match(name);
         }
-        catch (const std::regex_error&)
+        catch (const std::exception&)
         {
             return false;
         }

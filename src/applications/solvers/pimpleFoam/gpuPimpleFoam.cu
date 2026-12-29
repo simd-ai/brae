@@ -1688,9 +1688,9 @@ try
                 {
                     try
                     {
-                        if (std::regex_match(fvp[pi].name, compileFoamRegex(b.name))) hit = &b.type;
+                        if (compileFoamRegex(b.name).match(fvp[pi].name)) hit = &b.type;
                     }
-                    catch (const std::regex_error&) {}                     // a name that is not a regex
+                    catch (const std::exception&) {}                     // a name that is not a regex
                 }
             if (hit && *hit == "movingWallVelocity") mwvPatch[pi] = 1;
         }
