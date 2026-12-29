@@ -837,7 +837,12 @@ struct FoamDict
     {
         if (sign && !switchStringsRead())
         {
-            throw std::runtime_error("Unknown switch " + std::string(1, sign) + " " + w + " for entry `" + name + "`: "
+            // the input as written: the sign, then the number it signs, which the tokenizer holds signed (joinSigns): a `+`
+            // holds it as written, a `-` negated (a zero's own sign is not kept)
+            const std::string number = sign == '+' || std::strtod(w.c_str(), nullptr) == 0.0
+                                     ? w : w[0] == '-' ? w.substr(1) : "-" + w;
+            const std::string written = std::getenv("BRAE_CONTROL_DICT_SWITCH_SIGN_QUOTED") ? w : number;
+            throw std::runtime_error("Unknown switch `" + std::string(1, sign) + " " + written + "` for entry `" + name + "`: "
                                      "OpenFOAM reads the `" + std::string(1, sign) + "` before the number as "
                                      "punctuation and stops, \"Wrong token - expected bool/switch, found ...: "
                                      "punctuation '" + std::string(1, sign) + "'\" (ISstream.C:586-593, :769-772, "
