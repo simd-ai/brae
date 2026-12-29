@@ -6,7 +6,8 @@
 #   4. a snippet that imports more than sys, changes sys, reads input or depends on the directory goes to python3 -c
 #   5. pyrun against python3 <script> for the field and log readers on small cases written here: absdiff, maxrel, worst,
 #      steps compare, an error, relative paths from another directory; any other script goes to python3 itself
-#   6. once the gate's python has gone, py and pyrun still answer, by python3
+#   6. a bare wait returns and jobs lists nothing once a gate's own background runs end (the python is not a job)
+#   7. once the gate's python has gone, py and pyrun still answer, by python3
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 W=$(mktemp -d)
@@ -112,6 +113,12 @@ same "pyrun with relative paths from another directory" absdiff "$p" "$pr" "$c" 
 c=$(cd "$ROOT/tests" && python3 rho_central_fields.py maxrel "$W/a/0.1" "$W/b/0.1" p 2> "$W/c.err"); cr=$?
 p=$(cd "$ROOT/tests" && pyrun rho_central_fields.py maxrel "$W/a/0.1" "$W/b/0.1" p 2> "$W/py.err"); pr=$?
 same "pyrun with the script named relatively" maxrel "$p" "$pr" "$c" "$cr"
+
+sleep 0.1 &
+wait
+if [ -z "$(jobs -rp)" ] && kill -0 "$RCPY_PID" 2> /dev/null
+then say "a bare wait returns, no job left, the gate's python still there" ok
+else say "after a bare wait: jobs '$(jobs -rp | tr '\n' ' ')', python $(kill -0 "$RCPY_PID" 2> /dev/null && echo alive || echo gone)" FAIL; fi
 
 t0=$(date +%s%N); for _ in $(seq 100); do python3 -c "import sys; sys.exit(0 if float('7.9e-14') <= float('8e-14') else 1)"; done; t1=$(date +%s%N)
 for _ in $(seq 100); do py "import sys; sys.exit(0 if float('7.9e-14') <= float('8e-14') else 1)"; done; t2=$(date +%s%N)
