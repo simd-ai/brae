@@ -58,7 +58,7 @@ label applyToField(const std::vector<std::pair<std::string, scalar>>& ctrl,
         try
         {
             // keyType::match with useRegEx: a quoted key like "(k|epsilon)" is a regex over field names.
-            if (std::regex_match(fieldName, compileFoamRegex(ctrl[i].first)))
+            if (compileFoamRegex(ctrl[i].first).match(fieldName))
                 return static_cast<label>(i);
         }
         catch (...) {}

@@ -2862,17 +2862,17 @@ inline void writeVolField(
                 {
                     try
                     {
-                        const std::regex re = compileFoamRegex(b.name);
-                        if (std::regex_match(p.name, re)) hit = true;
+                        const FoamRegex re = compileFoamRegex(b.name);
+                        if (re.match(p.name)) hit = true;
                         else
                             for (const auto& g : p.inGroups)
-                                if (std::regex_match(g, re))
+                                if (re.match(g))
                                 {
                                     hit = true;
                                     break;
                                 }
                     }
-                    catch (const std::regex_error&) {}
+                    catch (const std::exception&) {}
                 }
                 if (hit) d = &b;
             }

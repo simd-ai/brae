@@ -26,19 +26,199 @@
 
 namespace brae {
 
-// Compile an OpenFOAM keyType pattern to std::regex. OF patterns are POSIX-extended with an optional inline
-// case-insensitive prefix "(?i)" (e.g. "(?i).*walls"); std::regex (ECMAScript) does not honour inline flags, so
-// we strip the prefix and set std::regex::icase explicitly. Used everywhere a dict/boundary key may be a wildcard.
-inline std::regex compileFoamRegex(const std::string& pat)
+// OpenFOAM's regExp (regExpCxx, regExpCxx.H): a pattern compiled to std::regex under the POSIX extended grammar
+// (regExpCxxI.H:30-38, the regExpCxx switch 0), after its embedded prefix `(?` ... `)`, in which `i` ignores case and `!`
+// negates the match, every other character skipped (regExpCxx.C:124-154). A pattern empty after it is no expression and
+// matches nothing (regExpCxx.C:156, :180, regExpCxxI.H:289-300), as an empty text matches nothing (regExpCxxI.H:297).
+// LITERAL is a wordRe that is no pattern (wordReI.H:118-155): its text compared whole.
+struct FoamRegex
 {
-    auto flags = std::regex::ECMAScript;
-    std::string p = pat;
-    if (p.size() >= 4 && p.compare(0, 4, "(?i)") == 0)
+    enum Ctrl { NONE = 0, NORMAL = 1, NEGATED = 2, LITERAL = 3 };
+    std::regex re;
+    int ctrl = NONE;
+    std::string literal;
+    bool match(const std::string& text) const
     {
-        flags |= std::regex::icase;
-        p.erase(0, 4);
+        if (ctrl == LITERAL)
+        {
+            return text == literal;
+        }
+        if (ctrl == NONE)
+        {
+            return false;
+        }
+        const bool ok = !text.empty() && std::regex_match(text, re);
+        return ctrl == NEGATED ? !ok : ok;
     }
-    return std::regex(p, flags);
+};
+
+inline bool foamRegexMatch(const std::string& text, const FoamRegex& re)
+{
+    return re.match(text);
+}
+
+// CONTROL BRAE_CONTROL_DICT_REGEX_ECMASCRIPT=1: a pattern compiled as before, ECMAScript after a `(?i)` prefix only, and
+// every quoted #remove name a pattern
+inline bool dictRegexEcmascript()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_DICT_REGEX_ECMASCRIPT") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_DICT_REGEX_ECMASCRIPT INJECTED: a pattern is compiled as ECMAScript, and a "
+                        "quoted #remove name is always one; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// Whether the extended grammar's scanner, as OpenFOAM is built (-std=c++17, __STRICT_ANSI__), refuses an escape in
+// `p`: outside a bracket a backslash before a character that is not one of the grammar's own, `.[\()*+?{|^$`, or at the
+// end (libstdc++ regex_scanner.tcc _M_scan_normal, _M_eat_escape_posix: "POSIX says it is undefined to escape ordinary
+// characters"); in a bracket a backslash is a character of the set (_M_scan_in_bracket). A build without __STRICT_ANSI__
+// reads such an escape as the character, so brae checks it itself and reads alike either way
+inline bool foamRegexEscapeRefused(const char* p, std::size_t n)
+{
+    static const char spec[] = ".[\\()*+?{|^$";
+    for (std::size_t i = 0; i < n; )
+    {
+        const char c = p[i++];
+        if (c == '\\')
+        {
+            if (i == n || std::strchr(spec, p[i]) == nullptr || p[i] == '\0')
+            {
+                return true;
+            }
+            ++i;
+        }
+        else if (c == '[')
+        {
+            std::size_t j = i;
+            if (j < n && p[j] == '^') ++j;
+            if (j < n && p[j] == ']') ++j;
+            for (; j < n && p[j] != ']'; ++j)
+            {
+                if (p[j] == '[' && j + 1 < n && (p[j + 1] == ':' || p[j + 1] == '.' || p[j + 1] == '='))
+                {
+                    const char k = p[j + 1];
+                    std::size_t e = j + 2;
+                    while (e + 1 < n && !(p[e] == k && p[e + 1] == ']')) ++e;
+                    j = e + 1;
+                }
+            }
+            i = j < n ? j + 1 : n;
+        }
+    }
+    return false;
+}
+
+// A keyType pattern, as OpenFOAM compiles a quoted keyword (keyType.C:73-90, dictionary.C:663-666) or a wordRe that is
+// one: regExpCxx::set_pattern (regExpCxx.C:111-180). A pattern the grammar refuses stops OpenFOAM, "Failed to compile
+// regular expression '<pattern>'" (regExpCxx.C:170-176), and brae throws that message.
+inline FoamRegex compileFoamRegex(const std::string& pattern, bool ignoreCase = false)
+{
+    FoamRegex out;
+    if (dictRegexEcmascript())
+    {
+        auto flags = std::regex::ECMAScript;
+        std::string p = pattern;
+        if (p.size() >= 4 && p.compare(0, 4, "(?i)") == 0)
+        {
+            flags |= std::regex::icase;
+            p.erase(0, 4);
+        }
+        out.re = std::regex(p, flags);
+        out.ctrl = FoamRegex::NORMAL;
+        return out;
+    }
+    const char* pat = pattern.data();
+    std::size_t len = pattern.size();
+    bool negate = false;
+    if (len > 2 && pat[0] == '(' && pat[1] == '?')
+    {
+        pat += 2;
+        len -= 2;
+        for (bool done = false; !done && len; ++pat, --len)
+        {
+            switch (*pat)
+            {
+            case '!': negate = true; break;
+            case 'i': ignoreCase = true; break;
+            case ')': done = true; break;
+            }
+        }
+    }
+    if (len)
+    {
+        auto flags = std::regex::extended;
+        if (ignoreCase)
+        {
+            flags |= std::regex::icase;
+        }
+        try
+        {
+            if (foamRegexEscapeRefused(pat, len))
+            {
+                throw std::regex_error(std::regex_constants::error_escape);
+            }
+            out.re.assign(pat, len, flags);
+        }
+        catch (const std::regex_error& e)
+        {
+            throw std::runtime_error("brae: Failed to compile regular expression '" + pattern + "'\n" + e.what()
+                                     + " (OpenFOAM stops, regExpCxx.C:170-176)");
+        }
+        out.ctrl = negate ? FoamRegex::NEGATED : FoamRegex::NORMAL;
+    }
+    return out;
+}
+
+// A quoted string read as a wordRe, as #remove reads its names (removeEntry.C:59, wordRe.C:64-81): a pattern when it holds
+// a regex meta character not escaped by a backslash, or a character no word holds (wordReI.H:127-129, regExpCxxI.H:42-75,
+// wordI.H:59-71), else a literal; and a literal when no expression is left after its prefix (wordReI.H:141-147)
+inline FoamRegex compileFoamWordRe(const std::string& text)
+{
+    if (dictRegexEcmascript())
+    {
+        return compileFoamRegex(text);
+    }
+    bool meta = false;
+    bool escaped = false;
+    for (const char c : text)
+    {
+        if (c == '\\')
+        {
+            escaped = !escaped;
+        }
+        else if (escaped)
+        {
+            escaped = false;
+        }
+        else if (c == '.' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' || c == '|' || c == '[' || c == ']')
+        {
+            meta = true;
+            break;
+        }
+    }
+    bool word = true;
+    for (const char c : text)
+    {
+        word = word && !std::isspace(static_cast<unsigned char>(c)) && c != '"' && c != '\'' && c != '/' && c != ';'
+            && c != '{' && c != '}';
+    }
+    FoamRegex out;
+    if (meta || !word)
+    {
+        out = compileFoamRegex(text);
+    }
+    if (out.ctrl == FoamRegex::NONE)
+    {
+        out.ctrl = FoamRegex::LITERAL;
+        out.literal = text;
+    }
+    return out;
 }
 
 // Constraint patch types: their boundary field is determined by the mesh patch type itself (OF auto-selects the
@@ -131,7 +311,7 @@ struct FoamDict
         }
         try
         {
-            return std::regex_match(name, compileFoamRegex(key));
+            return foamRegexMatch(name, compileFoamRegex(key));
         }
         catch (...)
         {
@@ -469,7 +649,7 @@ struct FoamDict
             if (s.first == key) continue;
             try
             {
-                if (std::regex_match(key, compileFoamRegex(s.first)))
+                if (foamRegexMatch(key, compileFoamRegex(s.first)))
                 {
                     hit = &s.second;
                     hitKey = s.first;
@@ -514,7 +694,7 @@ struct FoamDict
             {
                 // A regex key that MATCHED counts as consumed -- `"(k|omega|e)" 1e-4` is one entry
                 // answering three questions, and reporting it unread would be noise, not a gap.
-                if (std::regex_match(name, compileFoamRegex(l.first)))
+                if (foamRegexMatch(name, compileFoamRegex(l.first)))
                 {
                     hit = &l.second;
                     hitKey = l.first;
@@ -896,20 +1076,9 @@ inline void removeEntries(FoamDict& d, TokenStream& ts)
                                      + "`: brae removes the entries of its own dictionary a word, a quoted pattern or a "
                                      "list of them names (removeEntry.C:53-90), not this. Refused.");
         }
-        std::regex re;
-        if (pattern)
-        {
-            try
-            {
-                re = compileFoamRegex(k);
-            }
-            catch (...)
-            {
-                throw std::runtime_error("brae: `#remove \"" + k + "\"`: a pattern brae cannot compile, where OpenFOAM "
-                                         "removes every entry it matches (removeEntry.C:74-86). Refused.");
-            }
-        }
-        const auto named = [&](const std::string& key) { return pattern ? std::regex_match(key, re) : key == k; };
+        // a pattern the grammar refuses stops OpenFOAM, and brae with its message (regExpCxx.C:170-176)
+        const FoamRegex re = pattern ? compileFoamWordRe(k) : FoamRegex();
+        const auto named = [&](const std::string& key) { return pattern ? foamRegexMatch(key, re) : key == k; };
         std::set<std::string> gone;
         for (const auto& l : d.leaves)
         {
@@ -980,6 +1149,13 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             ts.next();
             removeEntries(d, ts);
             continue;
+        }
+        // a quoted keyword is a pattern, compiled where the entry is added (keyType.C:73-90, dictionary.C:663-666, :691-694):
+        // one the grammar refuses stops OpenFOAM, "Failed to compile regular expression" (regExpCxx.C:170-176). One holding
+        // a `/` is a scoped name instead (entryIO.C:295-305)
+        if (ts.quotedAt(ts.position()) && ts.peek().find('/') == std::string::npos && !dictRegexEcmascript())
+        {
+            compileFoamRegex(ts.peek());
         }
         const std::string key = ts.next();
         if (ts.eof()) break;
@@ -2215,7 +2391,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 {
                     try
                     {
-                        if (pd.scope == scope && std::regex_match(name, compileFoamRegex(pd.pattern)))
+                        if (pd.scope == scope && foamRegexMatch(name, compileFoamRegex(pd.pattern)))
                         {
                             return true;
                         }
@@ -2436,7 +2612,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         {
                             const std::string key = isQuoted(last) ? last.substr(1, last.size() - 2) : last;
                             matched = compiled && here && isQuoted(r.key)
-                                   && std::regex_match(key, compileFoamRegex(r.key.substr(1, r.key.size() - 2)));
+                                   && foamRegexMatch(key, compileFoamWordRe(r.key.substr(1, r.key.size() - 2)));
                         }
                         catch (...)
                         {
@@ -2541,10 +2717,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         continue;
                     }
                     const bool quoted = isQuoted(n);
-                    std::regex re;
+                    FoamRegex re;
                     try
                     {
-                        re = quoted ? compileFoamRegex(n.substr(1, n.size() - 2)) : std::regex();
+                        re = quoted ? compileFoamWordRe(n.substr(1, n.size() - 2)) : FoamRegex();
                     }
                     catch (...)
                     {
@@ -2552,7 +2728,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     auto& ks = out.keys;
                     ks.erase(std::remove_if(ks.begin(), ks.end(), [&](const std::pair<std::string, bool>& e)
                                             {
-                                                return quoted ? std::regex_match(e.first, re) : e.first == n;
+                                                return quoted ? foamRegexMatch(e.first, re) : e.first == n;
                                             }),
                              ks.end());
                     seen[0].clear();
@@ -2603,7 +2779,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 {
                     try
                     {
-                        drops = std::regex_match(key, compileFoamRegex(r.key.substr(1, r.key.size() - 2)));
+                        drops = foamRegexMatch(key, compileFoamWordRe(r.key.substr(1, r.key.size() - 2)));
                     }
                     catch (...)
                     {
@@ -2682,10 +2858,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         continue;
                     }
                     const bool quoted = isQuoted(n);
-                    std::regex re;
+                    FoamRegex re;
                     try
                     {
-                        re = quoted ? compileFoamRegex(n.substr(1, n.size() - 2)) : std::regex();
+                        re = quoted ? compileFoamWordRe(n.substr(1, n.size() - 2)) : FoamRegex();
                     }
                     catch (...)
                     {
@@ -2694,7 +2870,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                              {
                                                  const std::string key = isQuoted(a.key)
                                                                        ? a.key.substr(1, a.key.size() - 2) : a.key;
-                                                 return quoted ? std::regex_match(key, re) : key == n;
+                                                 return quoted ? foamRegexMatch(key, re) : key == n;
                                              }),
                               out.end());
                 }
@@ -3656,7 +3832,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                 bool named = c == n;
                                 try
                                 {
-                                    named = named || (pattern && std::regex_match(c, compileFoamRegex(n.substr(1, n.size() - 2))));
+                                    named = named || (pattern && foamRegexMatch(c, compileFoamWordRe(n.substr(1, n.size() - 2))));
                                 }
                                 catch (...)
                                 {
@@ -3846,7 +4022,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         {
                             try
                             {
-                                if (pit->scope == sc && std::regex_match(name, compileFoamRegex(pit->pattern)))
+                                if (pit->scope == sc && foamRegexMatch(name, compileFoamRegex(pit->pattern)))
                                 {
                                     hit = &pit->value;
                                     hitPath = &pit->path;
@@ -3865,7 +4041,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             try
                             {
                                 // its path too, so the checks below hold for a pattern as for a literal key
-                                if (std::regex_match(name, compileFoamRegex(pit->pattern)))
+                                if (foamRegexMatch(name, compileFoamRegex(pit->pattern)))
                                 {
                                     hit = &pit->value;
                                     hitPath = &pit->path;
@@ -4260,7 +4436,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         {
                             try
                             {
-                                there = pit->scope == at && std::regex_match(part, compileFoamRegex(pit->pattern));
+                                there = pit->scope == at && foamRegexMatch(part, compileFoamRegex(pit->pattern));
                             }
                             catch (...)
                             {
@@ -5158,11 +5334,11 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
             for (const std::string& rm : removes && w == "#remove" ? named : std::vector<std::string>())
             {
                 const bool pattern = rm.size() >= 2 && rm.front() == '"' && rm.back() == '"';
-                std::regex re;
+                FoamRegex re;
                 bool compiled = !pattern;
                 try
                 {
-                    re = pattern ? compileFoamRegex(rm.substr(1, rm.size() - 2)) : std::regex();
+                    re = pattern ? compileFoamWordRe(rm.substr(1, rm.size() - 2)) : FoamRegex();
                     compiled = true;
                 }
                 catch (...)
@@ -5174,7 +5350,7 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
                     const std::string& k = h->first;
                     const std::string key = k.size() >= 2 && k.front() == '"' && k.back() == '"' ? k.substr(1, k.size() - 2)
                                                                                                : k;
-                    if (pattern ? std::regex_match(key, re) : key == rm)
+                    if (pattern ? foamRegexMatch(key, re) : key == rm)
                     {
                         f.keyAt.erase(k);
                         f.quoted.erase(std::remove(f.quoted.begin(), f.quoted.end(), k), f.quoted.end());
@@ -5237,7 +5413,7 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
         {
             try
             {
-                if (std::regex_match(name, compileFoamRegex(q->substr(1, q->size() - 2))))
+                if (foamRegexMatch(name, compileFoamRegex(q->substr(1, q->size() - 2))))
                 {
                     h = f.held.find(*q);
                 }
@@ -6340,22 +6516,12 @@ private:
                                          "`/` (wordI.H:66), removes that entry and stops at the `/` (entryIO.C:174-186). "
                                          "Refused.");
             }
-            std::regex re;
-            if (quoted)
-            {
-                try
-                {
-                    re = compileFoamRegex(k.substr(1, k.size() - 2));
-                }
-                catch (...)
-                {
-                    throw ParseError{"`#remove " + k + "`, a pattern brae cannot compile,"};
-                }
-            }
+            // a pattern the grammar refuses stops OpenFOAM, and brae with its message (regExpCxx.C:170-176)
+            const FoamRegex re = quoted ? compileFoamWordRe(k.substr(1, k.size() - 2)) : FoamRegex();
             auto& es = node.entries;
             es.erase(std::remove_if(es.begin(), es.end(), [&](const Entry& e)
                                     {
-                                        return !e.opaque && (quoted ? std::regex_match(e.key, re) : e.key == k);
+                                        return !e.opaque && (quoted ? foamRegexMatch(e.key, re) : e.key == k);
                                     }),
                      es.end());
         }
@@ -7318,12 +7484,12 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
                 continue;
             }
             const bool quoted = n.size() >= 2 && n.front() == '"' && n.back() == '"';
-            std::regex re;
+            FoamRegex re;
             if (quoted)
             {
                 try
                 {
-                    re = compileFoamRegex(n.substr(1, n.size() - 2));
+                    re = compileFoamWordRe(n.substr(1, n.size() - 2));
                 }
                 catch (...)
                 {
@@ -7332,7 +7498,7 @@ inline void refuseControlDictForms(const std::string& text, const std::string& p
             }
             for (const std::string& x : r.words)
             {
-                if (quoted ? std::regex_match(x, re) : x == n)
+                if (quoted ? foamRegexMatch(x, re) : x == n)
                 {
                     refuse("a `$` reference `" + r.text + "` after `#remove " + n + "`, which names it");
                 }

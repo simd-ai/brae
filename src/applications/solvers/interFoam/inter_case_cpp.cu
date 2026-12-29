@@ -665,7 +665,7 @@ NonOrthScheme readNonOrthScheme(
                 if (!quoted || ours) break;
                 try
                 {
-                    ours = std::regex_match(t, compileFoamRegex(key)) && fvSchemeEntryNamed(stmts, t).keyword == st.first;
+                    ours = compileFoamRegex(key).match(t) && fvSchemeEntryNamed(stmts, t).keyword == st.first;
                 }
                 catch (...)
                 {
