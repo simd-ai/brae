@@ -448,8 +448,8 @@ class Store:
     def __init__(self, root):
         self.root = root
         self.v = os.path.join(root, FORMAT)
-        man = os.environ.get('BRAE_OF_REFS_MANIFEST')
-        self.manifest = read_manifest(man) if man else None
+        self.manifest_path = os.environ.get('BRAE_OF_REFS_MANIFEST')
+        self.manifest = read_manifest(self.manifest_path) if self.manifest_path else None
 
     def blob_path(self, h):
         return os.path.join(self.root, 'blobs', h[:2], h + '.z')
@@ -498,6 +498,9 @@ class Store:
         raw = open(p, 'rb').read()
         eid = sha(raw)
         rel = os.path.relpath(p, self.root)
+        if self.manifest is not None and rel not in self.manifest and getattr(self, 'manifest_path', None):
+            # a pack unpacking beside this run lists its records before they appear (cmd_unpack): read it again
+            self.manifest = read_manifest(self.manifest_path)
         if self.manifest is not None and self.manifest.get(rel) != eid:
             raise Corrupt('record %s (%s) is not in the trusted manifest at that place%s' % (
                 rel, eid[:12], '' if rel not in self.manifest else '; it lists %s' % self.manifest[rel][:12]))
@@ -1020,15 +1023,16 @@ def cmd_manifest(root):
     return 0
 
 
-def record_problems(store, p):
-    """what is wrong with the record at path p of the store: a list of reasons, empty when it is sound"""
+def record_problems(store, p, raw=None):
+    """what is wrong with the record at path p of the store (its bytes raw, when it is not written yet): a list of
+    reasons, empty when it is sound"""
     rel = os.path.relpath(p, store.root)
     parts = rel.split(os.sep)                    # ofrefs-1/<pk2>/<prekey>/<psid>/<digest>/entry.json
     if len(parts) != 6 or parts[0] != FORMAT or parts[1] != parts[2][:2]:
         return ['not at a record path']
     prekey, psid, digest = parts[2:5]
     out = []
-    raw = open(p, 'rb').read()
+    raw = open(p, 'rb').read() if raw is None else raw
     if store.manifest is not None and store.manifest.get(rel) != sha(raw):
         out.append('not in the manifest at this place')
     try:
@@ -1212,13 +1216,21 @@ def pack_staging(staging, logs, out):
     return pack_records(staging, man, rels, out=out), len(rels)
 
 
+def write_file(dst, data):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = '%s.%d.tmp' % (dst, os.getpid())
+    with open(tmp, 'wb') as f:
+        f.write(data)
+    os.replace(tmp, dst)
+
+
 def cmd_unpack(root, manifest, src):
     """A pack (pack_records) into this machine's store. Only the store's own kinds of path, as regular files; a file
     already there must be the same bytes; the pack's manifest lines join the machine's manifest, and a line that names
     another record at a place the manifest holds is refused. Then every record the pack lists is checked as replay
     checks it. Nothing of a refused pack is listed in the manifest."""
     import tarfile
-    lines, wrote = {}, []
+    lines, wrote, entries = {}, [], {}
     with tarfile.open(src, mode='r|') as tar:
         for m in tar:
             if not m.isfile() or not PACK_MEMBER.fullmatch(m.name):
@@ -1240,11 +1252,10 @@ def cmd_unpack(root, manifest, src):
                     say('unpack: %s differs from the one this machine holds' % m.name)
                     return EXIT_CORRUPT
                 continue
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            tmp = '%s.%d.tmp' % (dst, os.getpid())
-            with open(tmp, 'wb') as f:
-                f.write(data)
-            os.replace(tmp, dst)
+            if m.name.endswith('/entry.json'):
+                entries[m.name] = data       # last, once the manifest lists it: a run beside sees whole records only
+                continue
+            write_file(dst, data)
             wrote.append(m.name)
     have = read_manifest(manifest) if os.path.exists(manifest) else {}
     for rel, eid in lines.items():
@@ -1255,16 +1266,23 @@ def cmd_unpack(root, manifest, src):
     store.manifest = dict(have, **lines)
     for rel in sorted(lines):
         p = os.path.join(root, rel)
-        why = record_problems(store, p) if os.path.exists(p) else ['missing from the pack']
+        why = record_problems(store, p, entries.get(rel)) if rel in entries or os.path.exists(p) \
+            else ['missing from the pack']
         if why:
             say('unpack: %s: %s' % (rel, '; '.join(why)))
             return EXIT_CORRUPT
+    if set(entries) - set(lines):
+        say('unpack: records the pack does not list: %s' % ', '.join(sorted(set(entries) - set(lines)))[:300])
+        return EXIT_CORRUPT
     new = {rel: eid for rel, eid in lines.items() if rel not in have}
     if new:
         tmp = '%s.%d.tmp' % (manifest, os.getpid())
         with open(tmp, 'w') as f:
             f.write(''.join('%s %s\n' % (eid, rel) for rel, eid in sorted(dict(have, **new).items())))
         os.replace(tmp, manifest)
+    for rel, data in sorted(entries.items()):
+        write_file(os.path.join(root, rel), data)
+        wrote.append(rel)
     say('unpack: %d records (%d new), %d files written' % (len(lines), len(new), len(wrote)))
     return 0
 

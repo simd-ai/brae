@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -302,6 +303,48 @@ class Refs(unittest.TestCase):
         rc, err = self.unpack(self.pack_of('row_right'), local, man)        # again: nothing changes
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(open(man).read().splitlines()), 1)
+
+    def test_a_run_beside_an_unpack_sees_whole_records(self):
+        """a machine unpacks one batch's pack while another batch's run looks records up: a run that read the manifest
+        before the pack came finds the pack's records sound, and no record is in the store before the manifest
+        lists it; a record no manifest lists is still refused"""
+        local, man = os.path.join(self.tmp, 'm7'), os.path.join(self.tmp, 'm7.manifest')
+        open(man, 'w').close()
+        os.makedirs(local)
+        old = os.environ.get('BRAE_OF_REFS_MANIFEST')
+        os.environ['BRAE_OF_REFS_MANIFEST'] = man
+        try:
+            early = ofrefs.Store(local)            # read the (empty) manifest before the pack arrived
+        finally:
+            if old is None:
+                os.environ.pop('BRAE_OF_REFS_MANIFEST')
+            else:
+                os.environ['BRAE_OF_REFS_MANIFEST'] = old
+        src = os.path.join(self.tmp, 'pack7.tar')
+        open(src, 'wb').write(self.pack_of('row_right'))
+        seen = []
+        real = ofrefs.write_file
+
+        def watch(dst, data):
+            if dst.endswith('/entry.json'):
+                rel = os.path.relpath(dst, local)
+                seen.append((rel, rel in ofrefs.read_manifest(man)))
+            real(dst, data)
+        with mock.patch.object(ofrefs, 'write_file', watch), mock.patch.object(ofrefs, 'say', lambda *a: None):
+            self.assertEqual(ofrefs.cmd_unpack(local, man, src), 0)
+        self.assertTrue(seen and all(listed for _, listed in seen), seen)
+        for rel, _ in seen:
+            prekey, psid, digest = rel.split('/')[2:5]
+            entry, eid = early.entry(prekey, psid, digest)
+            self.assertEqual(eid, ofrefs.read_manifest(man)[rel])
+        # a record planted beside them, listed nowhere: refused, the manifest read again or not
+        rel = seen[0][0]
+        prekey, psid, _ = rel.split('/')[2:5]
+        planted = os.path.join(local, *rel.split('/')[:5])[:-64] + 'f' * 64
+        os.makedirs(planted)
+        shutil.copy(os.path.join(local, rel), os.path.join(planted, 'entry.json'))
+        with self.assertRaises(ofrefs.Corrupt):
+            early.entry(prekey, psid, 'f' * 64)
 
     def test_unpack_refuses_a_path_outside_the_store(self):
         local, man = os.path.join(self.tmp, 'm2'), os.path.join(self.tmp, 'm2.manifest')
