@@ -150,6 +150,9 @@ class Coordinator:
         self.next_batch = 0
         # --refs-store/--refs-manifest/--refs-index KIND=...: the trusted records shipped to that kind's machines
         self.refs, self.refs_failed, self.refs_bytes, self.batch_rels, self.refs_collected = {}, [], 0, {}, 0
+        self.costs, self.unshipped = {}, {}     # record -> (seconds, bytes); (machine, record) -> (seconds, bytes)
+        if getattr(a, 'refs_min_gain', 0) and a.refs != 'replay':
+            raise SystemExit('--refs-min-gain needs --refs replay: a record not sent runs OpenFOAM there')
         for opt in ('refs_store', 'refs_manifest', 'refs_index'):
             for spec in getattr(a, opt) or []:
                 kind, path = spec.split('=', 1)
@@ -479,6 +482,16 @@ class Coordinator:
         if not refs or self.a.refs not in ('replay', 'strict'):
             return 0
         rels = sorted({r for t in batch for r in refs['index'].get(t.name, [])} - m.shipped)
+        gain = getattr(self.a, 'refs_min_gain', 0)
+        if gain:
+            keep = []
+            for r in rels:
+                secs, size = self.record_cost(refs['store'], r)
+                if secs * 2**30 >= gain * size:
+                    keep.append(r)
+                else:
+                    self.unshipped[(m.name, r)] = (secs, size)
+            rels = keep
         if not rels:
             return 0
         buf = io.BytesIO()
@@ -505,6 +518,22 @@ class Coordinator:
         self.refs_bytes += len(data)
         self.log('refs_shipped', batch=bid, machine=m.name, records=len(rels), bytes=len(data), parts=n)
         return n
+
+    def record_cost(self, root, rel):
+        """(the seconds its OpenFOAM run took when it was recorded, the bytes of its files in the store): a record
+        that cannot be read costs nothing to send, so pack_records names what is wrong with it"""
+        c = self.costs.get(rel)
+        if c is None:
+            p = os.path.join(root, rel)
+            try:
+                e = json.loads(open(p, 'rb').read())
+                files = {p, os.path.join(root, *rel.split('/')[:4], 'pathset.json')}
+                files |= {os.path.join(root, 'blobs', h[:2], h + '.z') for h in ofrefs.record_blobs(e)}
+                c = (float(e['secs']), sum(os.path.getsize(f) for f in files))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                c = (float('inf'), 0)
+            self.costs[rel] = c
+        return c
 
     def refs_after(self, m, bid, batch):
         """{batch: parts} of the packs still in flight to this machine that carry records the batch's tests need: two
@@ -653,7 +682,10 @@ class Coordinator:
                'unconfirmed_skips': unconfirmed, 'machines': machines, 'batches': self.batches, 'tests': tests,
                'events': self.events, 't0': self.t0,
                'refs': {'mode': a.refs or 'off', 'bytes': self.refs_bytes, 'collected': self.refs_collected,
-                        'failed': self.refs_failed}}
+                        'failed': self.refs_failed, 'min_gain': getattr(a, 'refs_min_gain', 0),
+                        'unshipped': {'records': len(self.unshipped),
+                                      'bytes': sum(b for _, b in self.unshipped.values()),
+                                      'secs': round(sum(t for t, _ in self.unshipped.values()), 1)}}}
         write_json(os.path.join(a.out, 'summary.json'), doc)
         self.junit(tests)
         self.keep_logs(tests)
@@ -674,6 +706,11 @@ class Coordinator:
         if waits:
             lines.append('batch wait for a slot on its machine: median %.1f s, max %.1f s' % (
                 statistics.median(waits), max(waits)))
+        if doc['refs']['mode'] in ('replay', 'strict'):
+            un = doc['refs']['unshipped']
+            lines.append('records sent: %.2f GiB%s' % (doc['refs']['bytes'] / 2**30, (
+                '; not sent (under %g s of OpenFOAM per GiB): %d, %.2f GiB, %.0f s of OpenFOAM run on the machines' % (
+                    doc['refs']['min_gain'], un['records'], un['bytes'] / 2**30, un['secs'])) if un['records'] else ''))
         for n, r in sorted(tests.items()):
             if r.get('status') not in ('passed', 'skipped') or n in unconfirmed:
                 lines.append('  %s %s on %s %s%s' % (r.get('status'), n, r.get('machine'), r.get('why') or '',
@@ -767,6 +804,9 @@ def main():
                                                           'that kind\'s machines are sent, batch by batch')
     ap.add_argument('--refs-manifest', action='append', help='KIND=FILE: its trusted manifest')
     ap.add_argument('--refs-index', action='append', help='KIND=FILE: ofrefs.py index output, the records per test')
+    ap.add_argument('--refs-min-gain', type=float, default=0,
+                    help='with --refs replay: send a record only when its OpenFOAM run took at least this many seconds '
+                         'per GiB it carries; the others run OpenFOAM on the machine, as with --refs off')
     ap.add_argument('--refs-collect', help='with --refs generate: DIR where the records the machines made are '
                                            'gathered, per kind (DIR/<kind>/store), for ofrefs.py publish')
     ap.add_argument('--keep-machines', action='store_true',

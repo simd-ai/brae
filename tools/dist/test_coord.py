@@ -35,6 +35,18 @@ class Coord(unittest.TestCase):
         self.assertNotIn('cannot be distributed', p.stderr)
 
 
+    def test_records_left_behind_need_replay_not_strict(self):
+        """--refs-min-gain leaves records behind to run OpenFOAM there: strict would fail those tests instead"""
+        with tempfile.TemporaryDirectory(prefix='dist-coord-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(('a', [])), open(path, 'w'))
+            for mode, refused in (('strict', True), ('replay', False)):
+                p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out-' + mode),
+                                    '--deadline', '1', '--poll', '0.05', '--refs', mode, '--refs-min-gain', '500'],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual('--refs-min-gain needs --refs replay' in p.stderr, refused, p.stderr)
+
+
 class Drain(unittest.TestCase):
     """--drain: a run ended early (low disk, an operator) keeps what finished and fails the rest by name."""
 

@@ -435,6 +435,47 @@ class Refs(unittest.TestCase):
         self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
         self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
 
+    def test_a_record_worth_less_than_its_bytes_stays_behind(self):
+        """tools/dist --refs-min-gain: a record goes only when its OpenFOAM run took at least that many seconds per GiB
+        it carries; one that stays behind runs OpenFOAM on the machine, as with records off, and the summary counts it"""
+        import argparse
+        import types
+        sys.path.insert(0, os.path.join(HERE, '..', 'dist'))
+        import coord
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        index = json.loads(out)
+        rel = index['row_right'][0]
+        e = json.load(open(os.path.join(self.store, rel)))
+        size = sum(os.path.getsize(f) for f in [os.path.join(self.store, rel),
+                                                 os.path.join(self.store, *rel.split('/')[:4], 'pathset.json')]
+                   + [os.path.join(self.store, 'blobs', h[:2], h + '.z') for h in set(ofrefs.record_blobs(e))])
+        worth = e['secs'] * 2**30 / size          # its seconds per GiB
+        t = types.SimpleNamespace(name='row_right')
+        for gain, sent in ((worth * 1.01, False), (worth * 0.99, True)):
+            mdir = os.path.join(self.tmp, 'gain%d' % sent)
+            os.makedirs(os.path.join(mdir, 'queue'))
+            c = types.SimpleNamespace(a=argparse.Namespace(refs='replay', refs_min_gain=gain), refs_failed=[],
+                                      refs_bytes=0, batch_rels={}, costs={}, unshipped={}, log=lambda *x, **k: None,
+                                      refs={'x86': {'store': self.store, 'manifest': self.manifest, 'index': index}})
+            c.record_cost = lambda root, r, c=c: coord.Coordinator.record_cost(c, root, r)
+            m = coord.Machine('m', mdir, 'x86')
+            n = coord.Coordinator.ship_refs(c, m, 'b00001', [t])
+            self.assertEqual(n > 0, sent, gain)
+            self.assertEqual(c.costs[rel], (e['secs'], size))
+            self.assertEqual(c.unshipped, {} if sent else {('m', rel): (e['secs'], size)})
+            self.assertEqual(rel in m.shipped, sent)
+        # the machine that was not sent it replays nothing and runs OpenFOAM: the same solution as fresh
+        local, man = os.path.join(self.tmp, 'm9'), os.path.join(self.tmp, 'm9.manifest')
+        os.makedirs(local)
+        open(man, 'w').close()
+        rc, out_, err = self.e.run(self.right, 'replay', local, man)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        # a record that cannot be read is sent, so that its pack names what is wrong with it
+        c.costs.clear()
+        self.assertEqual(coord.Coordinator.record_cost(c, self.store, 'ofrefs-1/00/nothing/here/entry.json'),
+                         (float('inf'), 0))
+
     def test_records_a_generate_batch_made_come_back_and_publish(self):
         """tools/dist the other way: a machine's generate batch packs what it recorded beside its logs, the coordinator
         unpacks it into a collection store, publish puts it in a trusted store, and a strict run elsewhere replays it.
