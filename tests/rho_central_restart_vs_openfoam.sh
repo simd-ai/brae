@@ -260,7 +260,7 @@ do
             fail "restart $r: steps ${nb:-?}/${no:-?}, names ${nm:-?}, deltaT ${wdt:-?}, wrote '$(times "$W/b_$r")' against '$(times "$W/of_$r")'"
         fi
         worst=0
-        for t in $(times "$W/of_$r"); do v=$(pyrun "$FIELDS" maxrel "$W/b_$r/$t" "$W/of_$r/$t" | awk '{print $2}'); worst=$(mx "$worst" "$v"); done
+        for t in $(times "$W/of_$r"); do v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/b_$r/$t" "$W/of_$r/$t")"); worst=$(mx "$worst" "$v"); done
         if le "$worst" "$BOUND"; then ok "restart $r (CUDA): U p T rho within $BOUND at every write time (worst $worst)"; else fail "restart $r: fields $worst"; fi
         continue
     fi
@@ -273,8 +273,8 @@ do
     pa=sides; case $r in fs17*) pa=outlet ;; esac
     worst=0; over=""
     for t in $(times "$W/of_$r"); do
-        v=$(pyrun "$FIELDS" patchdiff "$W/b_$r/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)
-        sp=0; for rr in $(spread "$r"); do sp=$(mx "$sp" "$(pyrun "$FIELDS" patchdiff "$rr/$t" "$W/of_$r/$t" "$pa" | awk '{print $4}' | sort -g | tail -n 1)"); done
+        v=$(awk '{print $4}' <<< "$(pyrun "$FIELDS" patchdiff "$W/b_$r/$t" "$W/of_$r/$t" "$pa")" | sort -g | tail -n 1)
+        sp=0; for rr in $(spread "$r"); do sp=$(mx "$sp" "$(awk '{print $4}' <<< "$(pyrun "$FIELDS" patchdiff "$rr/$t" "$W/of_$r/$t" "$pa")" | sort -g | tail -n 1)"); done
         bd=$(mx "$BOUND" "$(py "print(10*float('$sp'))")"); le "$v" "$bd" || over="$over $t"; worst=$(mx "$worst" "$v")
     done
     if [ -z "$over" ]; then ok "restart $r (CUDA): $pa's written U, T, rho within ten times OpenFOAM's own spread at every write time (worst $worst)"
@@ -298,8 +298,8 @@ do
     case $name in ts17_i40|offGrid) continue ;; esac
     tl=$(times "$W/of_${name}o" | awk '{print $NF}')
     [ -d "$W/of_$base/$tl" ] || continue
-    eo=$(pyrun "$FIELDS" maxrel "$W/of_${name}o/$tl" "$W/of_$base/$tl" | awk '{print $2}')
-    eb=$(pyrun "$FIELDS" maxrel "$W/b_${name}b/$tl" "$W/b_$base/$tl" | awk '{print $2}')
+    eo=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_${name}o/$tl" "$W/of_$base/$tl")")
+    eb=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/b_${name}b/$tl" "$W/b_$base/$tl")")
     d1o=$(awk '/^deltaT = /{print $3; exit}' "$W/of_${name}o/log"); d1c=$(awk -v t="$t" '$0 == "Time = " t {f = 1; next} f && /^deltaT = /{print $3; exit}' "$W/of_$base/log")
     echo "     restart against uninterrupted, $name: at t = $tl OpenFOAM's $eo, brae's $eb; the first deltaT after $t: restart ${d1o:-the fixed one}, uninterrupted ${d1c:-the fixed one}"
 done
@@ -319,7 +319,7 @@ done
 # ---- CPU against GPU (reported) ----------------------------------------------------------------------------------------
 for r in fs17e_2o fs17e_2b rev17_0.013o; do
     t1=$(times "$W/b_$r" | awk '{print $1}'); tl=$(times "$W/b_$r" | awk '{print $NF}')
-    echo "     CPU against GPU, restart $r: at t = $t1 $(pyrun "$FIELDS" maxrel "$W/h_$r/$t1" "$W/b_$r/$t1" | cut -d' ' -f2-), at t = $tl $(pyrun "$FIELDS" maxrel "$W/h_$r/$tl" "$W/b_$r/$tl" | cut -d' ' -f2-)"
+    echo "     CPU against GPU, restart $r: at t = $t1 $(cut -d' ' -f2- <<< "$(pyrun "$FIELDS" maxrel "$W/h_$r/$t1" "$W/b_$r/$t1")"), at t = $tl $(cut -d' ' -f2- <<< "$(pyrun "$FIELDS" maxrel "$W/h_$r/$tl" "$W/b_$r/$tl")")"
 done
 
 # ---- conservation and stability --------------------------------------------------------------------------------------

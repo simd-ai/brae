@@ -148,7 +148,7 @@ for c in $DONE; do
     case $c in *_fixed) continue ;; esac
     case " $DONE " in *" $ref "*) ;; *) continue ;; esac
     tl=$(times "$W/of_$c" | awk '{print $NF}')
-    v=$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/of_$ref/$tl" | awk '{print $2}')
+    v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/of_$ref/$tl")")
     if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c differs from its $ref by $v at t = $tl (the limiter is exercised)"
     else fail "premise: OpenFOAM's $c is $v from its $ref: the limiter changes nothing here"; fi
@@ -176,16 +176,16 @@ done
 # part, OpenFOAM's own runs part too. (2) OpenFOAM serial started with p one unit in the last place up (a fixed,
 # reproducible perturbation: OpenFOAM's response to the last bit of its own state), against serial, beside brae.
 for c in $DONE; do
-    sb=$(pyrun "$STEPS" compare "$W/b_$c/log" "$W/of_$c/log" | sed -n 's/^deltaT \([0-9]*\).*/\1/p')
-    s2=$(pyrun "$STEPS" compare "$W/of_${c}_np2/log" "$W/of_$c/log" | sed -n 's/^deltaT \([0-9]*\).*/\1/p')
-    s4=$(pyrun "$STEPS" compare "$W/of_${c}_np4/log" "$W/of_$c/log" | sed -n 's/^deltaT \([0-9]*\).*/\1/p')
+    sb=$(sed -n 's/^deltaT \([0-9]*\).*/\1/p' <<< "$(pyrun "$STEPS" compare "$W/b_$c/log" "$W/of_$c/log")")
+    s2=$(sed -n 's/^deltaT \([0-9]*\).*/\1/p' <<< "$(pyrun "$STEPS" compare "$W/of_${c}_np2/log" "$W/of_$c/log")")
+    s4=$(sed -n 's/^deltaT \([0-9]*\).*/\1/p' <<< "$(pyrun "$STEPS" compare "$W/of_${c}_np4/log" "$W/of_$c/log")")
     ns=$(grep -c "^Time = " "$W/of_$c/log")
     [ "$sb" = "$ns" ] && [ "$s2" = "$ns" ] && [ "$s4" = "$ns" ] && continue
     echo "     reproducibility, $c ($ns steps): OpenFOAM serial's deltaT kept by OpenFOAM in two for $s2 steps, in four for $s4, by brae CUDA for $sb"
 done
 for c in $ULP; do
     case $c in *_fixed) continue ;; esac
-    case $c in ob_*|lax_*) echo "     reproducibility, $c: OpenFOAM serial with p one ulp up keeps serial's deltaT for $(pyrun "$STEPS" compare "$W/of_${c}_ulp/log" "$W/of_$c/log" | sed -n 's/^deltaT \([0-9]*\).*/\1/p') steps of $(grep -c "^Time = " "$W/of_$c/log")" ;; esac
+    case $c in ob_*|lax_*) echo "     reproducibility, $c: OpenFOAM serial with p one ulp up keeps serial's deltaT for $(sed -n 's/^deltaT \([0-9]*\).*/\1/p' <<< "$(pyrun "$STEPS" compare "$W/of_${c}_ulp/log" "$W/of_$c/log")") steps of $(grep -c "^Time = " "$W/of_$c/log")" ;; esac
     for t in $(times "$W/of_$c" | cut -d' ' -f1-2); do
         if [ -f "$W/of_${c}_ulp/$t/U" ]; then
             read -r _ cu fu ru _ <<< "$(pyrun "$FIELDS" worst "$W/of_${c}_ulp/$t" "$W/of_$c/$t")"
@@ -193,8 +193,8 @@ for c in $ULP; do
             ru="NOT RUN"; fu="no $t/U in of_${c}_ulp"; cu="-"
         fi
         read -r _ cb fb rb _ <<< "$(pyrun "$FIELDS" worst "$W/b_$c/$t" "$W/of_$c/$t")"
-        hh=""; [ -d "$W/h_$c" ] && hh=", host $(pyrun "$FIELDS" worst "$W/h_$c/$t" "$W/of_$c/$t" | awk '{print $4}')"
-        echo "     sensitivity, $c at t = $t: OpenFOAM with p one ulp up $ru ($fu, cell $cu); brae CUDA $rb ($fb, cell $cb)$hh; OpenFOAM in two $(pyrun "$FIELDS" maxrel "$W/of_${c}_np2/$t" "$W/of_$c/$t" | awk '{print $2}'), in four $(pyrun "$FIELDS" maxrel "$W/of_${c}_np4/$t" "$W/of_$c/$t" | awk '{print $2}')"
+        hh=""; [ -d "$W/h_$c" ] && hh=", host $(awk '{print $4}' <<< "$(pyrun "$FIELDS" worst "$W/h_$c/$t" "$W/of_$c/$t")")"
+        echo "     sensitivity, $c at t = $t: OpenFOAM with p one ulp up $ru ($fu, cell $cu); brae CUDA $rb ($fb, cell $cb)$hh; OpenFOAM in two $(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_${c}_np2/$t" "$W/of_$c/$t")"), in four $(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_${c}_np4/$t" "$W/of_$c/$t")")"
     done
 done
 
@@ -207,7 +207,7 @@ for c in lax_SuperBee ob_MUSCL ob_SuperBee; do
     line=""
     for r in "brae CUDA=b_$c" "brae host=h_$c" "OpenFOAM in two=of_${c}_np2" "OpenFOAM in four=of_${c}_np4" "OpenFOAM, p one ulp up=of_${c}_ulp"; do
         [ -f "$W/${r#*=}/log" ] || continue
-        read -r _ k tk <<< "$(pyrun "$STEPS" compare "$W/${r#*=}/log" "$W/of_$c/log" | grep '^firstdiff')"
+        read -r _ k tk <<< "$(grep '^firstdiff' <<< "$(pyrun "$STEPS" compare "$W/${r#*=}/log" "$W/of_$c/log")")"
         line="$line; ${r%%=*} at step $k (after t = $tk)"
     done
     echo "     divergence, $c, adaptive: the first step parting from OpenFOAM serial's${line#;}"

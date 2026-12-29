@@ -143,9 +143,9 @@ for c in $ALL; do
     for t in $(times "$W/of_$c"); do
         for f in points meshPhi cellMotionUx pointMotionUx; do
             if [ "$f" = points ]; then
-                rel() { pyrun "$FIELDS" pointsdiff "$1/$t/polyMesh/points" "$W/of_$c/$t/polyMesh/points" | awk '{print $3}'; }
+                rel() { awk '{print $3}' <<< "$(pyrun "$FIELDS" pointsdiff "$1/$t/polyMesh/points" "$W/of_$c/$t/polyMesh/points")"; }
             else
-                rel() { pyrun "$FIELDS" absdiff "$1/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}'; }
+                rel() { awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$1/$t" "$W/of_$c/$t" "$f")"; }
             fi
             vb=$(rel "$W/b_$c"); v2=$(rel "$W/of_${c}_np2"); v4=$(rel "$W/of_${c}_np4"); vu=$(rel "$W/of_${c}_ulp")
             bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
@@ -175,7 +175,7 @@ for c in mc_tight mc_restart; do
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"

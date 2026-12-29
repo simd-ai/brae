@@ -142,7 +142,7 @@ else fail "host reference arm with mu > 0: exit $(cat "$W/h_sod/rc")"; fi
 # ---- premises: the viscous terms change OpenFOAM's solution ------------------------------------------------------------
 for c in shear conduction sod oblique; do
     tl=$(times "$W/of_$c" | awk '{print $NF}')
-    v=$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl" | awk '{print $2}')
+    v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/of_$c/$tl" "$W/inv_$c/$tl")")
     if py "import sys; sys.exit(0 if float('${v:-0}') > 1e-6 else 1)"
     then ok "premise: OpenFOAM's $c with mu $(mupr "$c") differs from its mu = 0 run by $v at t = $tl (the viscous terms act)"
     else fail "premise: OpenFOAM's $c is $v from its mu = 0 run: the viscous terms change nothing"; fi
