@@ -59,6 +59,10 @@
 #ifndef BRAE_CUDA_ARCHS_STRING
 #define BRAE_CUDA_ARCHS_STRING "unknown"
 #endif
+// The commit in a section of its own, at a fixed size: a build at another commit with the same code loads the same bytes
+// everywhere else, and tools/ctest_cached.py leaves .brae_commit out of a binary's fingerprint
+__attribute__((section(".brae_commit"), used)) static const char kBraeCommit[64] = BRAE_GIT_COMMIT;
+__attribute__((section(".brae_commit"), used)) static const char kBraeCommitOrigin[16] = BRAE_COMMIT_ORIGIN;
 
 namespace brae {
 namespace cli {
@@ -163,13 +167,13 @@ inline int version()
     cudaDriverGetVersion(&drv);
     // where the commit came from (CMakeLists.txt): git at configure, the packer's BRAE_SOURCE_COMMIT in a source tarball, or
     // neither
-    const std::string origin = BRAE_COMMIT_ORIGIN;
+    const std::string origin = kBraeCommitOrigin;
     if (origin == "stamp")
-        std::printf("brae %s (commit %s, stamped in the source tree's BRAE_SOURCE_COMMIT)\n", BRAE_VERSION_STRING, BRAE_GIT_COMMIT);
+        std::printf("brae %s (commit %s, stamped in the source tree's BRAE_SOURCE_COMMIT)\n", BRAE_VERSION_STRING, kBraeCommit);
     else if (origin == "none")
         std::printf("brae %s (commit unknown: no git and no BRAE_SOURCE_COMMIT at configure)\n", BRAE_VERSION_STRING);
     else
-        std::printf("brae %s (commit %s at configure)\n", BRAE_VERSION_STRING, BRAE_GIT_COMMIT);
+        std::printf("brae %s (commit %s at configure)\n", BRAE_VERSION_STRING, kBraeCommit);
     std::printf("  CUDA runtime %d.%d, built for CUDA %d.%d, device code for architectures %s\n", rt / 1000, (rt % 1000) / 10,
                 CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10, BRAE_CUDA_ARCHS_STRING);
     if (drv > 0)
@@ -519,7 +523,7 @@ inline int capabilitiesCommand(int argc, char** argv)
     const std::vector<Capability> v = capabilities();
     if (hasFlag(argc, argv, 2, "--json"))
     {
-        std::printf("{\n  \"brae\": \"%s\",\n  \"commit\": \"%s\",\n  \"capabilities\": [\n", BRAE_VERSION_STRING, BRAE_GIT_COMMIT);
+        std::printf("{\n  \"brae\": \"%s\",\n  \"commit\": \"%s\",\n  \"capabilities\": [\n", BRAE_VERSION_STRING, kBraeCommit);
         for (std::size_t i = 0; i < v.size(); ++i)
             std::printf("    {\"category\": \"%s\", \"name\": \"%s\", \"status\": \"%s\", \"solvers\": \"%s\", \"mode\": \"%s\", "
                         "\"note\": \"%s\", \"gate\": \"%s\"}%s\n",

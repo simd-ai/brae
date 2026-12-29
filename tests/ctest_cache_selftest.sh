@@ -11,7 +11,7 @@
 # remembered in file-memo.json; (8) --no-cache
 # runs all four; (9) another BRAE_TEST_CACHE_SALT holds none; (10) an ENVIRONMENT_MODIFICATION given to alpha (the
 # default-path label's form, `NAME=unset:`): alpha runs, the others are held; (11) and is then held; (12) its unset
-# list grown by one: alpha runs again. No GPU, no solver.
+# list grown by one: alpha runs again; (13) an executable's commit section is not in its fingerprint. No GPU, no solver.
 set -u
 TOOL="${1:?tools/ctest_cached.py}"
 WORK="${2:?work directory}"
@@ -127,5 +127,20 @@ arm salted 0 4 0 BRAE_TEST_CACHE_SALT=another
 python3 "$TOOL" --test-dir "$P/build" --store "$WORK/store" --list > "$WORK/list.log" 2>&1
 [ "$(grep -c '^held ' "$WORK/list.log")" = 3 ] && grep -q '^run  delta$' "$WORK/list.log" \
     && echo "ok:   list (three held, delta to run)" || { echo "FAIL: list"; sed -n '1,8p' "$WORK/list.log"; fail=1; }
+# (13) an executable's fingerprint leaves out its .brae_commit section (the commit `brae --version` names) and keeps
+# the rest of what it loads
+elf() {   # elf <name> <section attribute or nothing> <string>
+    printf 'static const char s[64] %s = "%s";\nint main(void) { return s[0] == 0; }\n' "$2" "$3" > "$WORK/$1.c"
+    cc -O2 -o "$WORK/$1" "$WORK/$1.c" || { echo "FAIL: cc did not build $1"; exit 1; }
+}
+elf commit_a '__attribute__((section(".brae_commit"), used))' 0123456789ab
+elf commit_b '__attribute__((section(".brae_commit"), used))' ba9876543210
+elf rodata_a '__attribute__((used))' 0123456789ab
+elf rodata_b '__attribute__((used))' ba9876543210
+fp() { python3 -c 'import importlib.util as u, sys; s = u.spec_from_file_location("c", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m); print(m.loadedBytesHash(sys.argv[2]))' "$TOOL" "$WORK/$1"; }
+[ "$(fp commit_a)" = "$(fp commit_b)" ] && [[ "$(fp commit_a)" == loaded:* ]] \
+    && echo "ok:   commit_section (two commits, one fingerprint)" || { echo "FAIL: commit_section -- $(fp commit_a) $(fp commit_b)"; fail=1; }
+[ "$(fp rodata_a)" != "$(fp rodata_b)" ] && [[ "$(fp rodata_a)" == loaded:* ]] \
+    && echo "ok:   rodata (a string changed elsewhere changes the fingerprint)" || { echo "FAIL: rodata -- one fingerprint"; fail=1; }
 [ "$fail" -eq 0 ] && echo "PASS: a passed test is held while its inputs stand, and runs when one changes"
 exit "$fail"
