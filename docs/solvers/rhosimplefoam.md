@@ -52,8 +52,9 @@ Without `BRAE_RHOSIMPLEFOAM_MIRROR`, `brae -case` runs the earlier driver, which
 ## Known limitation
 
 The default driver is not held to OpenFOAM on a turbulent case. Run as shipped to a tight convergence
-(residualControl 1e-9, 6,000 iterations), angledDuctExplicitFixedCoeff settles 2.3e-02 from OpenFOAM's nut, 6.2e-03
-from its epsilon and 2.6e-04 from its U; the CUDA arm is within 7.4e-07 on every field. The cause is not localised.
+(linear-solver tolerances 1e-12, 40,000 iterations), angledDuctExplicitFixedCoeff settles 2.3e-02 from OpenFOAM's
+nut, 6.2e-03 from its epsilon and 2.5e-04 from its U; the CUDA arm is within 1e-11 on every field. The cause is not
+localised.
 On aerofoilNACA0012 both drivers sit about 1e-05 (U) from OpenFOAM, which does not converge further itself.
 
 ## Linear solvers
