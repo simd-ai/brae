@@ -385,8 +385,9 @@ private:
         }
         std::stringstream buffer;
         buffer << in.rdbuf();
-        const std::vector<std::string> t =
+        std::vector<std::string> t =
             interpolationTableDetail::tokens(interpolationTableDetail::withoutComments(buffer.str()));
+        joinSignApart(t);
         std::size_t k = 0;
         auto fail = [&](const std::string& what)
         {

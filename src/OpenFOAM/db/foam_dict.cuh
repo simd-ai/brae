@@ -1122,6 +1122,41 @@ inline bool dictControl(const char* name, const char* what)
     return on;
 }
 
+// a data file's `-` or `+` token before a number token, and a `+` glued to one, as its List read takes them: one
+// number, 0 - value for `-` (ISstream.C:586-593, :769-772, Scalar.C:145-163). CONTROL BRAE_CONTROL_DICT_SIGN_APART=1
+inline void joinSignApart(std::vector<std::string>& t)
+{
+    if (dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is read as a token of its own"))
+    {
+        return;
+    }
+    std::vector<std::string> out;
+    out.reserve(t.size());
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i];
+        std::string num;
+        if ((w == "-" || w == "+") && i + 1 < t.size() && isFoamNumberToken(t[i + 1]))
+        {
+            num = t[++i];
+        }
+        else if (w.size() > 1 && w[0] == '+' && isFoamNumberToken(w.substr(1)))
+        {
+            num = w.substr(1);
+        }
+        else
+        {
+            out.push_back(w);
+            continue;
+        }
+        const bool negative = num[0] == '-';
+        const std::string mag = negative ? num.substr(1) : num;
+        const bool zero = std::strtod(mag.c_str(), nullptr) == 0.0;
+        out.push_back(zero || negative == (w[0] == '-') ? mag : "-" + mag);
+    }
+    t.swap(out);
+}
+
 // CONTROL BRAE_CONTROL_DICT_COMMENT_IN_STRING=1: a `//` or `/*` inside a quoted string starts a comment, as before
 inline bool dictCommentInString()
 {

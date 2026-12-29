@@ -1,6 +1,7 @@
 #include "solid_body_motion_function_cpp.cuh"
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <regex>
@@ -464,9 +465,24 @@ public:
         const bool countless = first != std::string::npos && text[first] == '(';
         static const std::regex number(R"([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> values;
+        const bool signApart = dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is "
+                                           "read as a token of its own");
         for (std::sregex_iterator it(text.begin(), text.end(), number), end; it != end; ++it)
         {
-            values.push_back(std::stod(it->str()));
+            scalar v = std::stod(it->str());
+            // a sign apart from its number is one number to the List read, 0 - value (Scalar.C:145-163, joinSignApart)
+            std::size_t q = static_cast<std::size_t>(it->position());
+            while (q > 0 && std::isspace(static_cast<unsigned char>(text[q - 1])))
+            {
+                --q;
+            }
+            if (!signApart && q > 0 && q < static_cast<std::size_t>(it->position())
+                && (text[q - 1] == '-' || text[q - 1] == '+')
+                && (q == 1 || std::isspace(static_cast<unsigned char>(text[q - 2])) || text[q - 2] == '('))
+            {
+                v = text[q - 1] == '-' ? 0.0 - v : v;
+            }
+            values.push_back(v);
         }
         const std::size_t head = countless ? 0 : 1;
         bool listed = values.size() > head && (values.size() - head)%7 == 0;

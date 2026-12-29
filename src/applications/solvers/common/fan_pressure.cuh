@@ -47,7 +47,13 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTable(const std::string& t
         cleaned += (c == std::string::npos ? line : line.substr(0, c));
         cleaned += '\n';
     }
-    std::istringstream is(cleaned);
+    std::istringstream ws(cleaned);
+    std::vector<std::string> words;
+    for (std::string w; ws >> w; ) words.push_back(w);
+    joinSignApart(words);
+    std::string joined;
+    for (const std::string& w : words) joined += w + ' ';
+    std::istringstream is(joined);
     scalar v;
     while (is >> v) nums.push_back(v);
     std::vector<std::pair<scalar, scalar>> out;
