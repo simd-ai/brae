@@ -57,6 +57,10 @@ passes=0
 . "$ROOT/tests/rho_central_gate_lib.sh"
 J=${BRAE_GATE_JOBS:-10}
 throttle() { while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do sleep 1; done; }
+# brae's runs go J at a time only on a shared CUDA MPS server: separate processes take turns on a GPU (a GPU round
+# trip 5 us alone, 251 us beside one other on a GH200), so without one they run one at a time
+BJ=1; [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ] && BJ=$J
+bthrottle() { if [ "$BJ" = 1 ]; then wait; else while [ "$(jobs -rp | wc -l)" -ge "$BJ" ]; do sleep 0.2; done; fi; }
 LIMS="vanLeer vanAlbada Minmod MUSCL SuperBee limitedLinear_1"
 PROBS="sod lax 123 strong"
 schemes()   # schemes <dir> <limiter, _ for a space> [Tadmor]
@@ -134,12 +138,17 @@ for c in $ULP; do grep -qx End "$W/of_${c}_ulp/log" || echo "     diagnostic: Op
 HOST="sod_vanLeer sod_vanAlbada sod_Minmod sod_MUSCL sod_SuperBee sod_limitedLinear_1 lax_Minmod_T ob_Minmod ob_SuperBee
       strong_vanLeer strong_vanAlbada strong_Minmod strong_MUSCL strong_SuperBee strong_limitedLinear_1 strong_vanAlbada_T
       $FIXED"
-for c in $DONE; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
-for c in $HOST; do case " $DONE " in *" $c "*) copy "$W/$c" "$W/h_$c"; braerun "$W/h_$c" BRAE_RHOCENTRALFOAM_ARM=cpu ;; esac; done
-for c in $STOPPED; do copy "$W/$c" "$W/b_$c"; ctlrun "$W/b_$c"; done
-copy "$W/sod_Minmod" "$W/cV_sod_Minmod"; ctlrun "$W/cV_sod_Minmod" BRAE_CONTROL_RCF=limiterVanLeer
-copy "$W/ob_SuperBee" "$W/cV_ob_SuperBee"; ctlrun "$W/cV_ob_SuperBee" BRAE_CONTROL_RCF=limiterVanLeer
-copy "$W/ob_Minmod" "$W/cS_ob_Minmod"; ctlrun "$W/cS_ob_Minmod" BRAE_CONTROL_RCF=limiterScalarOnV
+# each in its own case, BJ at a time; their exits are judged after all end, in this order
+HRUN=""
+for c in $DONE; do copy "$W/$c" "$W/b_$c"; bthrottle; braego "$W/b_$c" & done
+for c in $HOST; do case " $DONE " in *" $c "*) HRUN="$HRUN $c"; copy "$W/$c" "$W/h_$c"; bthrottle; braego "$W/h_$c" BRAE_RHOCENTRALFOAM_ARM=cpu & ;; esac; done
+for c in $STOPPED; do copy "$W/$c" "$W/b_$c"; bthrottle; ctlrun "$W/b_$c" & done
+copy "$W/sod_Minmod" "$W/cV_sod_Minmod"; bthrottle; ctlrun "$W/cV_sod_Minmod" BRAE_CONTROL_RCF=limiterVanLeer &
+copy "$W/ob_SuperBee" "$W/cV_ob_SuperBee"; bthrottle; ctlrun "$W/cV_ob_SuperBee" BRAE_CONTROL_RCF=limiterVanLeer &
+copy "$W/ob_Minmod" "$W/cS_ob_Minmod"; bthrottle; ctlrun "$W/cS_ob_Minmod" BRAE_CONTROL_RCF=limiterScalarOnV &
+wait
+for c in $DONE; do braerc "$W/b_$c"; done
+for c in $HRUN; do braerc "$W/h_$c"; done
 
 # ---- premises: each limiter changes the solution ---------------------------------------------------------------------
 for c in $DONE; do
