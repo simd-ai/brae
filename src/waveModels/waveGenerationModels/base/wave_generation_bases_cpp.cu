@@ -26,7 +26,7 @@ scalar requiredWaveScalar(
 }
 
 
-// OpenFOAM's Switch: the words it accepts as true or false, and a FatalIOError on anything else
+// readEntry of a bool, through Switch (waveGenerationModel.C:94, bool.C:53-57)
 bool requiredWaveSwitch(
     const FoamDict& d,
     const std::string& key,
@@ -36,6 +36,10 @@ bool requiredWaveSwitch(
         throw std::runtime_error(
             std::string(WHO) + "waveProperties entry for patch `" + patchName + "` has no `" + key
             + "`. OpenFOAM reads it with readEntry and stops without it.");
+    if (!FoamDict::switchWordsByHand())
+    {
+        return d.switchOr(key, false);
+    }
     const std::string w = d.wordOr(key, "");
     if (w == "yes" || w == "true" || w == "on" || w == "y" || w == "t" || w == "1") return true;
     if (w == "no" || w == "false" || w == "off" || w == "n" || w == "f" || w == "0") return false;

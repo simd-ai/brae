@@ -111,9 +111,9 @@ inline const Entry* findPatchEntry(const std::vector<Entry>& entries, const Patc
         if (!isPatternKeyword(b.name)) continue;
         try
         {
-            if (std::regex_match(p.name, compileFoamRegex(b.name))) hit = &b;
+            if (compileFoamRegex(b.name).match(p.name)) hit = &b;
         }
-        catch (const std::regex_error&) {}
+        catch (const std::exception&) {}
     }
     return hit;
 }

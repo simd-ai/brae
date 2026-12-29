@@ -688,6 +688,7 @@ inline int checkCommand(int argc, char** argv)
         return 3;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, as the solver will have it (argList.C:891-893)
+    setExecutableFromControlDict(caseDir + "/system/controlDict");   // FOAM_EXECUTABLE, as the dispatch sets it (argList.C:895-896)
     CheckReport r;
     FoamDict controlDict;
     const BraeSolver* solver = nullptr;
@@ -950,10 +951,14 @@ inline int checkCommand(int argc, char** argv)
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
             std::vector<std::string> refused = fo.unsupported;
-            if ((app == "simpleFoam" || app == "rhoSimpleFoam") && !fo.windows.empty())   // refuseSteadyTimeWindows'
+            // the forms the driver is not gated on, and the steady drivers' windows they do not switch (fvOptionsNotGated)
+            if (app == "simpleFoam" || app == "rhoSimpleFoam" || app == "pimpleFoam")
             {
+                const char* v2 = std::getenv("BRAE_SIMPLEFOAM_V2");
+                const std::string driver = app == "simpleFoam" && v2 && v2[0] == '1' ? "simpleFoamV2" : app;
                 const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
-                for (const std::string& w : steadyWindowsNotCovering(fo, start, controlDict.scalarOr("endTime", 1000)))
+                for (const std::string& w : fvOptionsNotGated(fo, driver, app != "pimpleFoam", start,
+                                                              controlDict.scalarOr("endTime", 1000)))
                     refused.push_back(w);
             }
             if (app == "rhoSimpleFoam")   // the rhoSimpleFoam drivers' refusal of a rotorDisk they do not apply

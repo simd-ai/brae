@@ -5306,6 +5306,14 @@ SimplecSnGrad simplecSnGrad(
                && !lag;
     }
 
+    // `turbulence off` on a compressible model: correctNut, which alone sets alphat (EddyDiffusivity.C:34-40), runs at
+    // validate() only. CONTROL BRAE_CONTROL_FROZEN_ALPHAT_UPDATED=1: alphat and the patch nut updated every iteration.
+    bool DeviceSimpleSolver::alphatFrozen() const
+    {
+        static const bool updated = std::getenv("BRAE_CONTROL_FROZEN_ALPHAT_UPDATED") != nullptr;
+        return compressible_ && ctl_.turbulent && !ctl_.turbulenceOn && !updated;
+    }
+
     void DeviceSimpleSolver::refreshNutBoundary()
     {
         // made already in this correction (kOmegaSSTLM's, before its transition scalars): once per correctNut
@@ -5322,6 +5330,11 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED=1: evaluated again, as before.
         static const bool frozenRefreshed = std::getenv("BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED") != nullptr;
         if (!ctl_.turbulenceOn && nuEffBndHeldValid_ && !frozenRefreshed)
+        {
+            return;
+        }
+        // ...and rhoSimpleStep's, held from its first assembly (rhoNutBndHeld_)
+        if (alphatFrozen() && holdRhoNutBnd() && rhoNutBndHeldValid_)
         {
             return;
         }
@@ -7037,7 +7050,7 @@ SimplecSnGrad simplecSnGrad(
         // velocity stayed exact and only the interface-adjacent columns moved).
         if (hasCyclic_) deviceCopy(cycIfCoeffMom_, cyc_.ifCoeff);
         if (hasAMI_)    deviceCopy(amiIfCoeffMom_, ami_.ifCoeff);
-        if (fvoMomSp_.size()) deviceAxpy(-1.0, fvoMomSp_, mDiag);   // fvOptions implicit momentum Sp: diag -= Sp*V (== fvm::Sp)
+        if (fvoMomSp_.size()) deviceAxpy(-1.0, fvoMomSp_, mDiag);   // Sp*V/VDash where positive (fvm::SuSp, fvmSup.C:268)
         // explicitPorositySource (DarcyForchheimer): isotropic resistance into the diagonal (mDiag += V*tr(Cd)); the
         // anisotropic remainder is added to relaxSrc per component below. Uses the LAMINAR nu (OF mu/rho, not nuEff).
         if (por_.active) deviceFvoPorosityDiag(por_, ctl_.nu, dm.V, Uk_[0], Uk_[1], Uk_[2], mDiag);
@@ -17317,9 +17330,14 @@ SimplecSnGrad simplecSnGrad(
         static const bool rhoThermoBoundary = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
         const DeviceBuffer<scalar>& alphatRho =
             (ofUpdatePoints_ && !rhoThermoBoundary && rhoBndP_.size() == rhoBnd_.size()) ? rhoBndP_ : rhoBnd_;
+        // `turbulence off`: alphat's patch values keep validate()'s rho_b, the one the first energy equation reads
+        if (alphatFrozen() && alphatRhoBndHeld_.size() != alphatRho.size())
+        {
+            deviceCopy(alphatRhoBndHeld_, alphatRho);
+        }
         DeviceBuffer<scalar> alphaEffBnd;
         if (compressible_)
-            deviceAlphaEffBoundary(muBnd_, alphatRho,
+            deviceAlphaEffBoundary(muBnd_, alphatFrozen() ? alphatRhoBndHeld_ : alphatRho,
                                    ctl_.turbulent ? &nutBndAll_ : nullptr,
                                    prtBnd_.size() ? &prtBnd_ : nullptr,
                                    TBnd_, tc_, alphaEffBnd);
@@ -17688,7 +17706,10 @@ SimplecSnGrad simplecSnGrad(
         // alphat = mut/Prt, for the NEXT iteration's energy equation. Must follow correctTurbulence(),
         // which is what makes nut valid. No-op while laminar (nut empty -> alphat stays zero), so the
         // energy equation is unaffected until phase 4.1 gives the SST a compressible nut.
-        deviceAlphat(th_, dnut_, tc_);
+        if (!alphatFrozen())
+        {
+            deviceAlphat(th_, dnut_, tc_);
+        }
 
         // Continuity. NOTE: with a mass flux this is a MASS residual, not a volumetric one -- the number
         // means something different from the incompressible report even though the code is identical.
@@ -17726,9 +17747,9 @@ SimplecSnGrad simplecSnGrad(
         if (!residualControlIsPattern(name)) return name == field;
         try
         {
-            return std::regex_match(field, compileFoamRegex(name));
+            return compileFoamRegex(name).match(field);
         }
-        catch (const std::regex_error&)
+        catch (const std::exception&)
         {
             return name == field;
         }
@@ -19155,6 +19176,40 @@ SimplecSnGrad simplecSnGrad(
         for (int k = 0; k < 3; ++k)
         {
             mrfUFrame_[k].copyFrom(fr[k]);
+        }
+    }
+
+    void DeviceSimpleSolver::resetFvOptions(const FvOptionsData& fo)
+    {
+        const bool mvfWasOn = mvfActive_;
+        const scalar gradP0 = mvfGradP0_;
+        const scalar dGradP = mvfDGradP_;
+        hasFvoMom_ = false;
+        for (int c = 0; c < 3; ++c)
+        {
+            fvoMomSu_[c].resize(0);
+        }
+        fvoMomSp_.resize(0);
+        fvoMomSpLagged_.resize(0);
+        fvoScaSu_.clear();
+        fvoScaSp_.clear();
+        por_.active = false;
+        mvfActive_ = false;
+        fixScaK_ = false;
+        fixScaE_ = false;
+        fixTActive_ = false;
+        limTActive_ = false;
+        limUActive_ = false;
+        vdcActive_ = false;
+        adActive_ = false;
+        adDisks_.clear();
+        rotor_ = DeviceRotorDisk();
+        fvoCount_ = 0;
+        setFvOptions(fo);
+        if (mvfWasOn && mvfActive_)
+        {
+            mvfGradP0_ = gradP0;
+            mvfDGradP_ = dGradP;
         }
     }
 

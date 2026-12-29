@@ -1074,7 +1074,11 @@ int main(int argc, char** argv)
         }
         // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
-        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam", tStart, controlDict.scalarOr("endTime", 1000));
+        // the fvOptions forms this driver is not gated on against OpenFOAM, and the time windows it does not switch
+        for (const std::string& w : fvOptionsNotGated(fvo, "rhoSimpleFoam", true, tStart, controlDict.scalarOr("endTime", 1000)))
+            fvo.unsupported.push_back(w);
+        // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+        std::string fvoWindowState;
         // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
         if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
             fvo.unsupported.push_back(why);
@@ -1121,7 +1125,7 @@ int main(int argc, char** argv)
                 "with the wrong physics.");
 
         const std::string second = ctl.sst ? "omega" : "epsilon";
-        readRelaxationFactors(fvSolution, ctl);   // shared; adds the alpha<=0 guard this copy lacked
+        readRelaxationFactors(fvSolution, ctl, false);   // shared; adds the alpha<=0 guard this copy lacked
 
         // fvSolution -> ctl, through the SHARED reader. This driver previously read only tolP/tolU/tolKE
         // by hand and silently dropped relTol{P,U,KE}, consistent (SIMPLEC), nNonOrthogonalCorrectors,
@@ -2316,6 +2320,28 @@ int main(int argc, char** argv)
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
+            // ...and by which each fvOptions source with a time window is on or off: cellSetOption::isActive asks
+            // inTimeLimits of the time's value each time a source is requested (cellSetOption.C:385, cellSetOptionI.H:
+            // 43-52), steady or not. The set-up applied every source; where a window opens or closes the sources are read
+            // again without the ones it holds off. CONTROL BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at
+            // every iteration, as before
+            if (!fvo.windows.empty() && !fvoptions_detail::steadyWindowIgnored())
+            {
+                std::string state;
+                const std::set<std::string> off = fvOptionsWindowOff(fvo.windows, time.timeValue(), state);
+                if (fvoWindowState.empty())
+                {
+                    fvoWindowState.assign(fvo.windows.size(), '1');
+                }
+                if (state != fvoWindowState)
+                {
+                    const FvOptionsData now = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true, &off);
+                    solver.resetFvOptions(now);
+                    std::printf("  fvOptions at time %g: %d source(s) on, %zu held off by their time window\n",
+                                static_cast<double>(time.timeValue()), now.count, off.size());
+                    fvoWindowState = state;
+                }
+            }
             // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
             solver.setRadiationTimeIndex(startIndex + static_cast<long>(iter));
             const DeviceSimpleResidual r = [&]()

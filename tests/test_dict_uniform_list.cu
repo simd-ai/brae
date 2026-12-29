@@ -254,18 +254,35 @@ void dictionaryLegs()
         return o && o->uniformLists.count("a") == 1 && o->uniformLists.count("w") == 1
             && o->uniformLists.count("s") == 0 && o->uniformLists.count("b") == 0;
     });
-    // a $variable that names a uniform list, and a definition after it in a block
+    // a $variable that names a uniform list, and a definition after it in a block; `$x` at the top level then names an
+    // entry only blk holds: OpenFOAM stops, "Illegal dictionary entry or environment variable name x"
+    // (primitiveEntry.C:127-167)
     const std::string m = writeFile("dictM",
                                     "h       3{1.5};\n"
                                     "blk\n{\n    x       2;\n}\n"
-                                    "use     $h;\n"
-                                    "y       $x;\n");
-    guarded("dict: `$h` of a uniform list expands to the list", [&]
+                                    "use     $h;\n");
+    const std::string mx = writeFile("dictMx",
+                                     "h       3{1.5};\n"
+                                     "blk\n{\n    x       2;\n}\n"
+                                     "use     $h;\n"
+                                     "y       $x;\n");
+    guarded("dict: `$h` of a uniform list expands to the list; `$x` of an entry only a block holds stops", [&]
     {
         TokenStream ts(m, /*expandVars=*/true);
         const FoamDict top = parseDictBody(ts, true);
+        bool stops = false;
+        try
+        {
+            TokenStream tx(mx, /*expandVars=*/true);
+            parseDictBody(tx, true);
+        }
+        catch (const std::exception& e)
+        {
+            stops = std::string(e.what()).find("Illegal dictionary entry or environment variable name x")
+                    != std::string::npos;
+        }
         return same(top.scalarListOr("use", {}), {1.5, 1.5, 1.5}) && top.subDict("blk")
-            && top.subDict("blk")->scalarOr("x", -1) == 2;
+            && top.subDict("blk")->scalarOr("x", -1) == 2 && stops;
     });
     // shapes List::readList stops on: refused by name, not split
     for (const char* bad : {"bad 3{};\nnext 7;\n", "bad 0{1};\nnext 7;\n", "bad 3{1 2};\nnext 7;\n"})

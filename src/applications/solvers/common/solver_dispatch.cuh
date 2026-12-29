@@ -24,6 +24,9 @@
 #include <cstdlib>   // getenv/setenv: the one-hand-over-per-run guard
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,25 +77,26 @@ inline std::string selfExecutableName()
     return ec ? std::string() : self.filename().string();
 }
 
-// ddtSchemes.default as written in system/fvSchemes, "" if the case has no readable ddtSchemes block.
-// fvSchemes is not a plain key/value dict (multi-token values, $-vars), so scan the text, bounded by the
-// block's own braces -- an empty ddtSchemes must not pick up the next block's `default`.
+// ddtSchemes.default in system/fvSchemes, its repeated blocks merged; "" if the case has no readable ddtSchemes block.
+// Read from the text's top-level block, so a sub-dictionary's ddtSchemes or `default` is not the file's.
 inline std::string readDdtSchemeWord(const std::string& fvSchemesPath)
 {
     std::string text;
-    try { text = readFileExpanded(fvSchemesPath); } catch (...) { return ""; }
-    const std::size_t blk = text.find("ddtSchemes");
-    if (blk == std::string::npos) return "";
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return "";
-    const std::size_t close = text.find('}', open);
-    std::size_t d = text.find("default", open);
-    if (d == std::string::npos || (close != std::string::npos && d > close)) return "";
-    d += 7;
-    while (d < text.size() && std::isspace(static_cast<unsigned char>(text[d]))) ++d;
-    std::string w;
-    while (d < text.size() && !std::isspace(static_cast<unsigned char>(text[d])) && text[d] != ';') w += text[d++];
-    return w;
+    try { text = readFvSchemesMerged(fvSchemesPath); } catch (...) { return ""; }
+    const std::vector<std::string> blk = topLevelBlocks(text, "ddtSchemes");
+    if (blk.empty()) return "";
+    for (const auto& st : topLevelStatements(blk.front()))
+    {
+        if (st.first == "default" || st.first == "\"default\"")
+        {
+            if (statementIsDictionary(st.second))
+            {
+                throw schemeDictionaryRefusal("ddtSchemes", st.first);
+            }
+            return st.second.substr(0, st.second.find(' '));
+        }
+    }
+    return "";
 }
 
 // The solvers brae has, formatted for an error message.
@@ -184,16 +188,57 @@ struct SolverDecision
     std::string why;
 };
 
+// the solver's name, which a dictionary's `${_${FOAM_EXECUTABLE}}` reads: OpenFOAM's argList sets it unless the
+// environment has one (argList.C:895-896)
+inline void setExecutableEnvironment(const std::string& application)
+{
+    if (!application.empty())
+    {
+        setenv("FOAM_EXECUTABLE", application.c_str(), 0);
+    }
+}
+
+// controlDict's `application` word, taken from its text before its entries are read, which may name
+// `${FOAM_EXECUTABLE}`. CONTROL BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE=1: left unset for that read, as before
+inline void setExecutableFromControlDict(const std::string& path)
+{
+    if (dictControl("BRAE_CONTROL_DISPATCH_EXECUTABLE_LATE", "FOAM_EXECUTABLE is unset for controlDict's first read"))
+    {
+        return;
+    }
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    static const std::regex re("(^|[\\n;{}])[ \\t]*application[ \\t]+([A-Za-z0-9_.+-]+)[ \\t]*;");
+    const std::string t = stripFoamComments(ss.str());
+    std::smatch m;
+    if (std::regex_search(t, m, re))
+    {
+        setExecutableEnvironment(m[2].str());
+    }
+}
+
 // A top-level `select <name>` in fvSchemes or fvSolution: OpenFOAM then reads that sub-dictionary in place of the top
-// level (schemesLookup.C:105-112, solution.C:149-158); every brae reader reads the top level. Refused, for every solver
+// level (schemesLookup.C:105-112, solution.C:149-158); every brae reader reads the top level. Refused, for every solver.
+// CONTROL BRAE_CONTROL_SELECT_UNREAD=1 (refuseSelectedDictionary's): the top level read, as before
 inline void refuseSelectedDictionaries(const std::string& caseDir)
 {
+    if (dictControl("BRAE_CONTROL_SELECT_UNREAD", "fvSchemes' and fvSolution's `select` is not read"))
+    {
+        return;
+    }
     for (const char* f : {"fvSchemes", "fvSolution"})
     {
         const std::string path = caseDir + "/system/" + f;
         if (!std::filesystem::exists(path)) continue;
         FoamDict d;
-        try { d = readDict(path); } catch (...) { continue; }   // unreadable: the solver's own reader reports it
+        try { d = readDict(path); }
+        catch (const std::exception& e)
+        {
+            // the reader's own refusal of the top level's `select` (refuseSelectedDictionary) is this one, said now
+            if (std::string(e.what()).find("the top level's `select` names") != std::string::npos) throw;
+            continue;   // unreadable: the solver's own reader reports it
+        }
         for (const auto& lv : d.leaves)
         {
             if (lv.first != "select") continue;
@@ -212,6 +257,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
     refuseSelectedDictionaries(caseDir);
     SolverDecision out;
     const std::string application = controlDict.wordOr("application", "");
+    setExecutableEnvironment(application);
     const std::string ddt = readDdtSchemeWord(caseDir + "/system/fvSchemes");
     const bool transientCase = !ddt.empty() && ddt != "steadyState";
 
@@ -264,6 +310,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
         why = "no controlDict application, ddtSchemes.default = " + (ddt.empty() ? std::string("(none)") : ddt);
     }
 
+    setExecutableEnvironment(chosen->application);
     out.row = chosen;
     return out;
 }
@@ -272,6 +319,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
 // already exec'd the right one, or thrown because brae does not have it.
 inline void dispatchSolver(const std::string& caseDir, int argc, char** argv)
 {
+    setExecutableFromControlDict(caseDir + "/system/controlDict");
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
     // OF: Time::readDict -> IOstream::defaultPrecision(writePrecision) -> Sout, which is what Info
     // writes through (TimeIO.C:375-383). Set here because every driver reaches the case through this

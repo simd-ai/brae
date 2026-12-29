@@ -109,7 +109,7 @@ inline ForceResult wallForces(
             }
             try   // regex
             {
-                if (std::regex_match(wp.name, compileFoamRegex(nm)))
+                if (compileFoamWordRe(nm).match(wp.name))   // a wordRes entry (patchSet, wordRe.C:64-81)
                 {
                     isWall = true;
                     break;

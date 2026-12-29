@@ -805,8 +805,15 @@ GamgControls readGamgControls(
     int maxIter,
     const std::string& who)
 {
+    // bools read through Switch (GAMGSolver.C:361, :378, bool.C:53-57)
     auto switchOr = [&](const std::string& key, bool def)
     {
+        if (!FoamDict::switchWordsByHand())
+        {
+            try { return d.switchOr(key, def); }
+            catch (const std::exception& e)
+            { throw std::runtime_error(who + "has `" + key + "`, which is not a Switch. " + e.what()); }
+        }
         if (!d.found(key)) return def;
         const std::string w = d.wordOr(key, "");
         if (w == "yes" || w == "true" || w == "on" || w == "y" || w == "t" || w == "1") return true;

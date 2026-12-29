@@ -821,8 +821,12 @@ MotionSpec readMotionSpec(const std::string& dictPath)
         }
         if (key == "report")
         {
+            // getOrDefault<Switch> (rigidBodyMotion.C:80)
+            const bool quoted = ts.quotedAt(ts.position());
+            const char sign = ts.signAt(ts.position());
             const std::string v = ts.next();
-            spec.report = (v == "on" || v == "yes" || v == "true" || v == "1");
+            spec.report = FoamDict::switchWordsByHand() ? (v == "on" || v == "yes" || v == "true" || v == "1")
+                                                        : FoamDict::switchAt(v, "report", quoted, sign);
             if (ts.peek() == ";") ts.next();
             continue;
         }

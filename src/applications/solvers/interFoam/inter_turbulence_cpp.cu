@@ -13,6 +13,7 @@
 #include "nut_wall_function.cuh"
 #include "patch_entry_lookup.cuh"
 #include "scheme_parse.cuh"
+#include "solution_relaxation.cuh"
 #include "turbulence_setup.cuh"
 #include <cstdlib>
 #include <filesystem>
@@ -28,19 +29,10 @@ EquationRelax EquationRelax::read(
 {
     EquationRelax r;
     if (!equations) return r;
-    // FoamDict resolves a name the way OpenFOAM's dictionary does -- a literal key, else the last
-    // regex key that matches -- so `".*" 1` answers for kFinal and `k 0.7` does not.
-    if (equations->found(name))
-    {
-        r.on = true;
-        r.factor = equations->scalarOr(name, scalar(1));
-        return r;
-    }
-    if (equations->found("default"))
-    {
-        r.on = true;
-        r.factor = equations->scalarOr("default", scalar(1));
-    }
+    // a literal key, else the last regex key that matches, values and Function1 blocks alike (solution_relaxation.cuh),
+    // so `".*" 1` answers for kFinal and `k 0.7` does not; else `default`
+    r.on = relaxation::factorFor(equations, name, r.factor)
+        || relaxation::factorFor(equations, "default", r.factor, false);
     return r;
 }
 

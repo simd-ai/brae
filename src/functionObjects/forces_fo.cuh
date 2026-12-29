@@ -327,15 +327,15 @@ inline std::string systemFrom(
 struct PatchMatcher
 {
     std::vector<std::string> literals;
-    std::vector<std::regex> patterns;
+    std::vector<FoamRegex> patterns;
     std::vector<std::string> written;
 
     bool matchOne(const std::string& s) const
     {
         for (const std::string& l : literals)
             if (s == l) return true;
-        for (const std::regex& r : patterns)
-            if (std::regex_match(s, r)) return true;
+        for (const FoamRegex& r : patterns)
+            if (r.match(s)) return true;
         return false;
     }
 
@@ -354,21 +354,23 @@ inline std::string patchMatcherFrom(
 {
     const std::vector<std::string>* t = d.find("patches");
     if (!t) return "patches is mandatory (forces.C read)";
-    static const std::string special = ".*+?|()[]{}^$\\";
     for (const std::string& tok : *t)
     {
         if (tok == "(" || tok == ")") continue;
-        if (tok.find_first_of(special) != std::string::npos)
+        // a quoted entry is a pattern when it holds a meta character or a character no word holds, else a literal
+        // (wordRe.C:64-81, wordReI.H:127-129); one the grammar refuses stops OpenFOAM (regExpCxx.C:170-176)
+        FoamRegex re;
+        try
         {
-            const std::string body = tok;
-            try
-            {
-                m.patterns.push_back(compileFoamRegex(body));
-            }
-            catch (const std::exception&)
-            {
-                return "patches: '" + body + "' is not a regular expression";
-            }
+            re = compileFoamWordRe(tok);
+        }
+        catch (const std::exception& e)
+        {
+            return std::string("patches: ") + e.what();
+        }
+        if (re.ctrl != FoamRegex::LITERAL)
+        {
+            m.patterns.push_back(re);
             m.written.push_back(tok);
             continue;
         }

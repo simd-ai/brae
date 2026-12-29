@@ -363,8 +363,10 @@ bool leafBool(
     const FoamDict& d,
     const std::string& k)
 {
+    // as the reader took it, through Switch (bool.C:53-57)
     const std::string w = leafWord(d, k, "false");
-    return w == "true" || w == "on" || w == "yes" || w == "y" || w == "t";
+    if (FoamDict::switchWordsByHand()) return w == "true" || w == "on" || w == "yes" || w == "y" || w == "t";
+    return FoamDict::switchAt(w, k, d.leafQuoted(leaf(d, k)), d.leafSign(leaf(d, k)));
 }
 
 // `uniform (x y z)` as the tokenizer leaves it -- `(`, three values, `)` or `(x`, `y`, `z)` depending on
@@ -728,20 +730,20 @@ const FoamDict* patchDict(
         {
             try
             {
-                const std::regex re = compileFoamRegex(s.first);
-                if (std::regex_match(p.name, re))
+                const FoamRegex re = compileFoamRegex(s.first);
+                if (re.match(p.name))
                 {
                     match = true;
                 }
                 for (const std::string& g : p.inGroups)
                 {
-                    if (std::regex_match(g, re))
+                    if (re.match(g))
                     {
                         match = true;
                     }
                 }
             }
-            catch (const std::regex_error&)
+            catch (const std::exception&)
             {
             }
         }
@@ -3390,8 +3392,11 @@ void volPatch(
                 if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
                     || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField")
                 {
+                    // as the reader took it, through Switch (mappedPatchFieldBase.C:357-358)
                     const std::string on = literalIn(*pd, "setAverage");
-                    if (on == "true" || on == "yes" || on == "on")
+                    if (FoamDict::switchWordsByHand() ? (on == "true" || on == "yes" || on == "on")
+                                                      : (!on.empty() && FoamDict::switchAt(on, "setAverage",
+                                                                                           pd->keyQuoted("setAverage"))))
                     {
                         echo("setAverage", "true");
                         echo("average", literalIn(*pd, "average"));
@@ -3668,8 +3673,29 @@ InterWriter::InterWriter(
     }
     purge_ = std::max(0, cd.intOr("purgeWrite", 0));
     precision_ = cd.intOr("writePrecision", 6);
+    // IOstreamOption::compressionEnum: Switch::find of the word, anything else warned and left off (IOstreamOption.C:
+    // 165-195, TimeIO.C:392-398)
     const std::string comp = cd.wordOr("writeCompression", "off");
-    compress_ = (comp == "on" || comp == "true" || comp == "yes" || comp == "compressed");
+    if (FoamDict::switchWordsByHand())
+    {
+        compress_ = (comp == "on" || comp == "true" || comp == "yes" || comp == "compressed");
+    }
+    else
+    {
+        // get<word> (TimeIO.C:395-396): a number is not a word, and OpenFOAM stops (wordIO.C:66-80)
+        if (FoamDict::notWordToken(comp))
+        {
+            throw std::runtime_error("brae interFoam: controlDict's `writeCompression " + comp + "` is a number. OpenFOAM "
+                                     "reads the entry as a word and stops: \"Wrong token type - expected word, found\"");
+        }
+        const int sw = ofSwitchToken(comp);
+        compress_ = sw == 1;
+        if (sw < 0)
+        {
+            std::printf("  writeCompression '%s' is not a switch: OpenFOAM warns \"Unknown compression specifier\" "
+                        "and writes uncompressed, as here\n", comp.c_str());
+        }
+    }
     // `writeFormat binary`: every field's scalar and vector lists, and the points, are written as their own
     // bytes (binaryLists, binaryFile). brae wrote ascii at writePrecision whatever the entry said until
     // 2026-10-07 -- readable, since OpenFOAM takes a file's format from its own header

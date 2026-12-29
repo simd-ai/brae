@@ -110,13 +110,11 @@ LocalEulerControls readLocalEulerControls(const FoamDict& pimple)
     c.maxCo = pimple.scalarOr("maxCo", c.maxCo);
     c.maxAlphaCo = pimple.scalarOr("maxAlphaCo", c.maxAlphaCo);
     c.rDeltaTSmoothingCoeff = pimple.scalarOr("rDeltaTSmoothingCoeff", c.rDeltaTSmoothingCoeff);
-    c.nAlphaSpreadIter = static_cast<label>(pimple.scalarOr("nAlphaSpreadIter",
-                                                            static_cast<scalar>(c.nAlphaSpreadIter)));
+    c.nAlphaSpreadIter = pimple.intOr("nAlphaSpreadIter", static_cast<int>(c.nAlphaSpreadIter));
     c.alphaSpreadDiff = pimple.scalarOr("alphaSpreadDiff", c.alphaSpreadDiff);
     c.alphaSpreadMax = pimple.scalarOr("alphaSpreadMax", c.alphaSpreadMax);
     c.alphaSpreadMin = pimple.scalarOr("alphaSpreadMin", c.alphaSpreadMin);
-    c.nAlphaSweepIter = static_cast<label>(pimple.scalarOr("nAlphaSweepIter",
-                                                           static_cast<scalar>(c.nAlphaSweepIter)));
+    c.nAlphaSweepIter = pimple.intOr("nAlphaSweepIter", static_cast<int>(c.nAlphaSweepIter));
     c.rDeltaTDampingCoeff = pimple.scalarOr("rDeltaTDampingCoeff", c.rDeltaTDampingCoeff);
     c.maxDeltaT = pimple.scalarOr("maxDeltaT", c.maxDeltaT);
     return c;

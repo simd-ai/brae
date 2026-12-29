@@ -295,12 +295,80 @@ std::string expandEnvVars(const std::string& s)
 //   resolveFile: expand $vars/env; if the (expanded) name is absolute use it as-is, else <includingDir>/name.
 //   resolveEtcFile (#includeEtc): findEtcFile over the OF etc tree.
 //   #include / #includeEtc are MANDATORY, a missing file is a hard error (OF FatalIOError). Only the optional
-//   forms #sinclude / #includeIfPresent skip a missing file silently. Bounded recursion.
+//   forms #sinclude / #includeIfPresent / #sincludeEtc skip a missing file silently. Bounded recursion.
+// A leading `<case>/`, `<constant>/`, `<system>/` or `<etc>/` tag of an #include path, as stringOps::inplaceExpand
+// gives it (stringOps.C:67-120): FOAM_CASE, which every driver sets before it reads a dictionary, else the nearest
+// directory above `baseDir` holding system/controlDict
+static std::string expandIncludeTag(const std::string& s, const std::string& baseDir)
+{
+    if (s.empty() || s[0] != '<')
+    {
+        return s;
+    }
+    const std::size_t e = s.find('>');
+    if (e == std::string::npos || (e + 1 < s.size() && s[e + 1] != '/'))
+    {
+        return s;
+    }
+    const std::string tag = s.substr(1, e - 1);
+    const std::string file = e + 2 <= s.size() ? s.substr(std::min(e + 2, s.size())) : std::string();
+    if (tag == "etc")
+    {
+        const std::string found = resolveEtc(file);
+        return found.empty() ? s : found;   // not found: the name as written, which no file holds
+    }
+    if (tag.compare(0, 4, "etc:") == 0)
+    {
+        // <etc:[ugoa]+>: the user, group or other etc entry findEtcEntry picks (stringOps.C:118-123)
+        throw std::runtime_error("brae: the #include path \"" + s + "\" starts with the tag <" + tag + ">, which "
+                                 "OpenFOAM expands to its user, group or other etc directory (stringOps.C:118-123); "
+                                 "brae does not expand this tag. Refused.");
+    }
+    if (tag != "case" && tag != "constant" && tag != "system")
+    {
+        return s;
+    }
+    std::string root;
+    if (const char* c = std::getenv("FOAM_CASE"))
+    {
+        root = c;
+    }
+    for (std::filesystem::path d = std::filesystem::absolute(baseDir); root.empty() && !d.empty();
+         d = d.parent_path())
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(d / "system" / "controlDict", ec))
+        {
+            root = d.string();
+        }
+        if (d == d.root_path())
+        {
+            break;
+        }
+    }
+    if (root.empty())
+    {
+        return s;
+    }
+    return root + (tag == "case" ? std::string() : "/" + tag) + (file.empty() ? std::string() : "/" + file);
+}
+
 std::string expandIncludes(const std::string& text, const std::string& baseDir, int depth)
 {
     if (depth > 20 || text.find('#') == std::string::npos) return text;
     std::string out;
     out.reserve(text.size());
+    // the one-entry mode words in a row with only space and comments after them, where in `out`, and their lengths: an
+    // #include after them runs under the file's mode, each word spent on the next (entryIO.C:193-212, inputMode.C:140-187)
+    std::vector<std::pair<std::size_t, std::size_t>> oneEntries;
+    const auto spend = [&]()
+    {
+        for (const auto& w : oneEntries)
+        {
+            out.replace(w.first, w.second, w.second, ' ');
+        }
+        oneEntries.clear();
+    };
     std::size_t i = 0;
     while (i < text.size())
     {
@@ -337,11 +405,13 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             const std::size_t end = (close == std::string::npos) ? text.size() : close + 2;
             out += text.substr(i, end - i);
             i = end;
+            oneEntries.clear();
             continue;
         }
         // ...and neither is one inside a string, nor is a "//" there a comment (`"http://..."`)
         if (text[i] == '"')
         {
+            oneEntries.clear();
             out += text[i++];
             while (i < text.size() && text[i] != '"' && text[i] != '\n')
             {
@@ -362,6 +432,19 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
             std::size_t j = i + 1;
             while (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j]))) ++j;
             const std::string dir = text.substr(i + 1, j - i - 1);
+            if ((dir == "default" || dir == "merge" || dir == "overwrite" || dir == "warn" || dir == "error")
+                && !dictOneEntryDirective())
+            {
+                oneEntries.emplace_back(out.size(), j - i);
+                out.append(text, i, j - i);
+                i = j;
+                continue;
+            }
+            if (dir != "includeFunc" && dir != "include" && dir != "sinclude" && dir != "includeIfPresent"
+                && dir != "includeEtc" && dir != "sincludeEtc")
+            {
+                oneEntries.clear();
+            }
             // brae does not evaluate #calc/#eval/#codeStream: the raw expression string flows into stod/stoi and is
             // silently mis-parsed (e.g. endTime #calc "1000*2" -> 1000). Fail loud rather than run a wrong control value.
             // #eval / #calc are handled in a LATER pass (expandEvalDirectives), after $macro
@@ -389,6 +472,7 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 const std::string name = text.substr(k, e - k);
                 std::size_t adv = e;
                 while (adv < text.size() && text[adv] != '\n') ++adv;   // consume the rest of the line
+                spend();
                 if (!name.empty())
                 {
                     if (isSteadyForceFO(name))
@@ -409,7 +493,8 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 i = adv;
                 continue;
             }
-            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc")
+            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc"
+                || dir == "sincludeEtc")
             {
                 std::size_t k = j;
                 while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) ++k;
@@ -418,18 +503,38 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     const std::size_t e = text.find('"', k + 1);
                     if (e != std::string::npos)
                     {
-                        const std::string rel = expandEnvVars(text.substr(k + 1, e - k - 1));
-                        const bool isEtc    = (dir == "includeEtc");
-                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent");
+                        spend();
+                        // CONTROL BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED=1: `<constant>/` and the other tags left
+                        // as written, as before
+                        const std::string raw = expandEnvVars(text.substr(k + 1, e - k - 1));
+                        const std::string rel = dictControl("BRAE_CONTROL_DICT_INCLUDE_TAG_UNEXPANDED",
+                                                            "an #include path's leading <case>, <constant>, <system> "
+                                                            "or <etc> tag is left as written")
+                                              ? raw : expandIncludeTag(raw, baseDir);
+                        // #sincludeEtc: #includeEtc's optional form (includeEtcEntry.C:66-80)
+                        const bool isEtc    = (dir == "includeEtc" || dir == "sincludeEtc");
+                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent" || dir == "sincludeEtc");
                         std::string path = isEtc ? resolveEtc(rel)
                                          : (!rel.empty() && rel[0] == '/') ? rel        // absolute (fName.isAbsolute())
                                          : (baseDir + "/" + rel);                       // relative -> dir/fName
                         std::ifstream f(path);
-                        if (f.good())
+                        // a directory opens as an empty stream here, where OpenFOAM's IFstream fails on it
+                        std::error_code dirEc;
+                        if (f.good() && !std::filesystem::is_directory(path, dirEc))
                         {
                             std::ostringstream ss;
                             ss << f.rdbuf();
                             out += expandIncludes(stripFoamHeader(ss.str()), dirOf(path), depth + 1);
+                        }
+                        else if (!optional && !isEtc
+                                 && !dictControl("BRAE_CONTROL_DICT_INCLUDE_MISSING_SKIPPED", "a missing #include file "
+                                                 "is skipped with a warning, or a force template read in its place"))
+                        {
+                            // OpenFOAM stops on a missing mandatory include (includeEntry.C:179-183)
+                            throw std::runtime_error("brae: Cannot open include file " + path + " (#" + dir + " \""
+                                                     + text.substr(k + 1, e - k - 1) + "\"): OpenFOAM stops, \"Cannot "
+                                                     "open include file " + path + " while reading dictionary ...\" "
+                                                     "(includeEntry.C:179-183)");
                         }
                         else if (!optional)
                         {
@@ -463,7 +568,20 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 }
             }
         }
+        // the keyword after a one-entry word is read past any `;` (entryIO.C:40-54)
+        if (!std::isspace(static_cast<unsigned char>(text[i]))
+            && (text[i] != ';' || dictControl("BRAE_CONTROL_DICT_INCLUDE_SEMICOLON_SPENDS",
+                                              "a `;` between a one-entry mode and an #include spends the mode")))
+        {
+            oneEntries.clear();
+        }
         out += text[i++];
+    }
+    // one left at the end of an included text reads nothing there (entryIO.C:162-170), the including file's next entry
+    // read under the file's mode
+    if (depth > 0)
+    {
+        spend();
     }
     return out;
 }
@@ -474,11 +592,19 @@ std::string stripComments(const std::string& s)
     std::string out;
     out.reserve(s.size());
     enum { CODE, LINE, BLOCK } st = CODE;
+    // a `//` in a string is no comment (ISstream.C:909-990)
+    const bool stringsStripped = s.find('"') == std::string::npos || dictCommentInString();
     for (std::size_t i = 0; i < s.size(); ++i)
     {
         const char c = s[i];
         const char d = (i + 1 < s.size()) ? s[i + 1] : '\0';
-        if (st == CODE)
+        if (st == CODE && c == '"' && !stringsStripped)
+        {
+            const std::size_t e = quotedStringEnd(s, i);
+            out.append(s, i, e - i);
+            i = e - 1;
+        }
+        else if (st == CODE)
         {
             if (c == '/' && d == '/') { st = LINE;  ++i; }
             else if (c == '/' && d == '*') { st = BLOCK; ++i; }
@@ -537,7 +663,10 @@ void expandUniformLists(
     std::size_t begin,
     std::size_t end,
     std::vector<std::string>& out,
-    std::vector<std::size_t>* opened)
+    std::vector<std::size_t>* opened,
+    std::vector<char>* outQuoted = nullptr,
+    const std::vector<char>* signs = nullptr,
+    std::vector<char>* outSigns = nullptr)
 {
     for (std::size_t i = begin; i < end; )
     {
@@ -551,13 +680,99 @@ void expandUniformLists(
                 {
                     opened->push_back(at);
                 }
+                if (outQuoted)
+                {
+                    outQuoted->resize(out.size(), 0);
+                }
+                if (outSigns)
+                {
+                    outSigns->resize(out.size(), 0);
+                }
                 i = past;
                 continue;
             }
         }
         out.push_back(in[i]);
+        if (outQuoted)
+        {
+            outQuoted->push_back(quoted[i]);
+        }
+        if (outSigns)
+        {
+            outSigns->push_back(signs ? (*signs)[i] : 0);
+        }
         ++i;
     }
+}
+
+// A sign apart from its number: OpenFOAM reads a lone `-` (ISstream.C:769-772) and any `+` (:586-593) as punctuation,
+// and a scalar or label read takes it with the next number, 0 - value for `-` (Scalar.C:145-163, int32IO.C:103-122).
+// Joined here into one token; `signs` keeps the sign for Switch, which stops on it (Switch.C:74-77). `--3` and `-+3`
+// stop OpenFOAM, "ill defined primitiveEntry" (primitiveEntryIO.C:235-243). CONTROL BRAE_CONTROL_DICT_SIGN_APART=1
+void joinSigns(
+    std::vector<std::string>& t,
+    std::vector<char>& quoted,
+    std::vector<char>& signs)
+{
+    signs.assign(t.size(), 0);
+    bool any = false;
+    for (std::size_t i = 0; i < t.size() && !any; ++i)
+    {
+        any = !quoted[i] && !t[i].empty() && (t[i][0] == '+' || t[i] == "-"
+                                              || (t[i][0] == '-' && t[i].size() > 1 && (t[i][1] == '-' || t[i][1] == '+')));
+    }
+    if (!any || dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is read as a token "
+                            "of its own"))
+    {
+        return;
+    }
+    std::vector<std::string> out;
+    std::vector<char> q;
+    std::vector<char> sg;
+    out.reserve(t.size());
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i];
+        if (!quoted[i] && w.size() > 2 && w[0] == '-' && (w[1] == '-' || w[1] == '+')
+            && (std::isdigit(static_cast<unsigned char>(w[2])) || w[2] == '.'))
+        {
+            throw std::runtime_error("brae: `" + w + "` is a run of signs OpenFOAM's tokenizer reads as one number it "
+                                     "cannot read (ISstream.C:712-790), and it stops, \"ill defined primitiveEntry\" "
+                                     "(primitiveEntryIO.C:235-243). Refused.");
+        }
+        char sign = 0;
+        std::string num;
+        if (!quoted[i] && (w == "-" || w == "+") && i + 1 < t.size() && !quoted[i + 1] && isFoamNumberToken(t[i + 1]))
+        {
+            sign = w[0];
+            num = t[i + 1];
+        }
+        else if (!quoted[i] && w.size() > 1 && w[0] == '+' && isFoamNumberToken(w.substr(1)))
+        {
+            sign = '+';
+            num = w.substr(1);
+        }
+        if (!sign)
+        {
+            out.push_back(w);
+            q.push_back(quoted[i]);
+            sg.push_back(0);
+            continue;
+        }
+        if (w.size() == 1)
+        {
+            ++i;
+        }
+        const bool negative = num[0] == '-';
+        const std::string mag = negative ? num.substr(1) : num;
+        const bool zero = std::strtod(mag.c_str(), nullptr) == 0.0;
+        out.push_back(zero || negative == (sign == '-') ? mag : "-" + mag);
+        q.push_back(0);
+        sg.push_back(sign);
+    }
+    t.swap(out);
+    quoted.swap(q);
+    signs.swap(sg);
 }
 
 // OpenFOAM's uniform list `N{v}`: UList::writeList writes a list of a contiguous type with two or more entries, all
@@ -699,7 +914,9 @@ std::size_t expandUniformList(
 // position of each one's `(`.
 std::vector<std::string> tokenize(
     const std::string& s,
-    std::vector<std::size_t>& uniformOpen)
+    std::vector<std::size_t>& uniformOpen,
+    std::vector<char>* quotedOut,
+    std::vector<char>* signsOut = nullptr)
 {
     std::vector<std::string> t;
     std::vector<char> quoted;
@@ -757,14 +974,33 @@ std::vector<std::string> tokenize(
         }
     }
     flush();
+    // a sign apart from its number first: `2{- 3}` is a uniform list of -3 (ListIO.C:268-283 reads its one value so)
+    std::vector<char> signs;
+    joinSigns(t, quoted, signs);
     uniformOpen.clear();
     if (!braceAfterLabel || std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT"))
     {
+        if (quotedOut)
+        {
+            *quotedOut = quoted;
+        }
+        if (signsOut)
+        {
+            *signsOut = signs;
+        }
         return t;
     }
     std::vector<std::string> out;
     out.reserve(t.size());
-    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen);
+    if (quotedOut)
+    {
+        quotedOut->clear();
+    }
+    if (signsOut)
+    {
+        signsOut->clear();
+    }
+    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen, quotedOut, &signs, signsOut);
     return out;
 }
 
@@ -836,6 +1072,210 @@ std::string captureVerbatim(const std::string& text, std::vector<std::string>& s
 
 } // namespace
 
+// OpenFOAM's tokenizer (ISstream::read(token&), ISstream.C:540-830) over `text`, as far as its numbers: a token that
+// starts with a digit, `.` or `-` takes every digit, `+`, `-`, `.`, `e` and `E` after it (:712-745), a lone `-` is
+// punctuation (:769-772), and the rest must read whole as a label or a scalar within +-VGREAT (:776-791, Scalar.C:
+// 100-118), else the token is bad and the entry holding it stops, "ill defined primitiveEntry" (primitiveEntryIO.C:
+// 235-243). brae's tokenizer splits on blanks and brackets only, and its readers took a number's longest prefix
+// (strtod, std::stoi): `1-3` read as 1, `1--3` as 1, `3abc` as 3. Words are skipped as ISstream::read(word&) reads
+// them (:829-890: word::valid characters, `(` `)` balanced), so a scheme's `grad(U).T()` is one word, not a number
+// `.T`; strings, `#{ #}`, `#eval { }` bodies (evalEntry.C:205-227) and `$` names (ISstream.C:246-420) likewise.
+// Returns the first bad number token, or the first number with a word glued after it (`glued`, which OpenFOAM reads
+// as two tokens, the number then the word), or "" when there is none.
+std::string foamIllDefinedNumber(const std::string& s, bool& glued)
+{
+    glued = false;
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    const auto blank = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    // word::valid (wordI.H:59-71)
+    const auto wordChar = [&](char c) { return !blank(c) && c != '"' && c != '\'' && c != '/' && c != ';' && c != '{'
+                                               && c != '}'; };
+    // the punctuation tokens (ISstream.C:560-575)
+    const auto punct = [](char c) { return c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{'
+                                           || c == '}' || c == ':' || c == ',' || c == '=' || c == '+' || c == '*'
+                                           || c == '/'; };
+    const auto numberChar = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) || c == '+' || c == '-'
+                                                || c == '.' || c == 'e' || c == 'E'; };
+    const auto skipWord = [&](bool variable)
+    {
+        const std::size_t from = i;
+        unsigned depth = 0;
+        while (i < n && (wordChar(s[i]) || (variable && s[i] == '/')))
+        {
+            if (s[i] == '(')
+            {
+                ++depth;
+            }
+            else if (s[i] == ')')
+            {
+                if (!depth)
+                {
+                    break;
+                }
+                --depth;
+            }
+            ++i;
+        }
+        if (i == from)
+        {
+            ++i;   // a character no token starts with: OpenFOAM stops on it, which is not this scan's to say
+        }
+    };
+    const auto skipBalanced = [&](char open, char close)
+    {
+        int depth = 0;
+        for (; i < n; ++i)
+        {
+            if (s[i] == open)
+            {
+                ++depth;
+            }
+            else if (s[i] == close && --depth == 0)
+            {
+                ++i;
+                return;
+            }
+        }
+    };
+    const auto skipBlank = [&]()
+    {
+        while (i < n)
+        {
+            if (blank(s[i]))
+            {
+                ++i;
+            }
+            else if (s[i] == '/' && i + 1 < n && s[i + 1] == '/')
+            {
+                while (i < n && s[i] != '\n') ++i;
+            }
+            else if (s[i] == '/' && i + 1 < n && s[i + 1] == '*')
+            {
+                const std::size_t e = s.find("*/", i + 2);
+                i = e == std::string::npos ? n : e + 2;
+            }
+            else
+            {
+                return;
+            }
+        }
+    };
+    while (true)
+    {
+        skipBlank();
+        if (i >= n)
+        {
+            return std::string();
+        }
+        const char c = s[i];
+        if (punct(c))
+        {
+            ++i;
+        }
+        else if (c == '"')
+        {
+            for (++i; i < n && s[i] != '"'; ++i)
+            {
+                if (s[i] == '\\')
+                {
+                    ++i;
+                }
+            }
+            ++i;
+        }
+        else if (c == '#' && i + 1 < n && s[i + 1] == '{')
+        {
+            const std::size_t e = s.find("#}", i + 2);
+            i = e == std::string::npos ? n : e + 2;
+        }
+        else if (c == '#')
+        {
+            ++i;
+            const std::size_t from = i;
+            skipWord(false);
+            if (s.compare(from, i - from, "eval") == 0)
+            {
+                // `#eval [width] { ... }`: the body is read up to its closing brace, not as tokens (evalEntry.C:
+                // 192-227)
+                skipBlank();
+                while (i < n && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+                skipBlank();
+                if (i < n && s[i] == '{')
+                {
+                    skipBalanced('{', '}');
+                }
+            }
+        }
+        else if (c == '$')
+        {
+            ++i;
+            if (i < n && s[i] == '{')
+            {
+                skipBalanced('{', '}');
+            }
+            else if (i < n && s[i] == '[')
+            {
+                skipBalanced('[', ']');
+            }
+            else
+            {
+                skipWord(true);
+            }
+        }
+        else if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-')
+        {
+            const std::size_t from = i;
+            for (++i; i < n && numberChar(s[i]); ++i) {}
+            const std::string num = s.substr(from, i - from);
+            if (num == "-")
+            {
+                continue;
+            }
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(num.c_str(), &end);
+            // the scan's buffer holds 128 characters (ISstream.C:542, :745-756)
+            if (num.size() >= 128 || end != num.c_str() + num.size() || v > 1.0e+300 || v < -1.0e+300)
+            {
+                return num;
+            }
+            if (i < n && wordChar(s[i]) && !punct(s[i]) && s[i] != '#' && s[i] != '$')
+            {
+                glued = true;
+                skipWord(false);
+                return s.substr(from, i - from);
+            }
+        }
+        else
+        {
+            skipWord(false);
+        }
+    }
+}
+
+// The first number token OpenFOAM's tokenizer cannot read stops brae as it stops OpenFOAM; a number with a word glued
+// after it, which OpenFOAM reads as two tokens and brae as one, is refused by name (foamIllDefinedNumber). CONTROL
+// BRAE_CONTROL_DICT_NUMBER_PREFIX=1: neither, a number read through its longest prefix as before
+void refuseIllDefinedNumbers(const std::string& text, const std::string& path)
+{
+    bool glued = false;
+    const std::string bad = foamIllDefinedNumber(text, glued);
+    if (bad.empty() || foamNumberPrefixKept())
+    {
+        return;
+    }
+    if (glued)
+    {
+        throw std::runtime_error("brae: `" + bad + "` in " + path + ": OpenFOAM's tokenizer reads a number and the "
+                                 "word glued after it as two tokens (ISstream.C:712-791, :797-819), where brae reads "
+                                 "one token and its number. Refused.");
+    }
+    throw std::runtime_error("brae: `" + bad + "` in " + path + " is a number OpenFOAM's tokenizer cannot read "
+                             "(ISstream.C:712-791, Scalar.C:100-118): it stops, \"ill defined primitiveEntry\" "
+                             "(primitiveEntryIO.C:235-243). Refused.");
+}
+
 // stripComments for a reader outside this file: `brae check`'s scan of the boundary file, where a comment holding
 // a "(" before the patch list was taken for the list
 std::string stripFoamComments(const std::string& s)
@@ -843,10 +1283,16 @@ std::string stripFoamComments(const std::string& s)
     return stripComments(s);
 }
 
+std::string expandDictIncludes(const std::string& text, const std::string& path)
+{
+    return expandIncludes(text, dirOf(path), 0);
+}
+
 // #eval{...} / #calc "..." -- OF src/OpenFOAM/expressions. Run AFTER $macro expansion, because the
 // bodies reference macros. An expression that cannot be evaluated exactly THROWS from evalExpression;
-// it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value.
-std::string expandEvalDirectives(const std::string& text)
+// it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value. `body`: an #eval's own
+// body, its text an expression's
+std::string expandEvalDirectives(const std::string& text, bool body = false)
 {
     if (text.find('#') == std::string::npos) return text;
     std::string out;
@@ -900,10 +1346,25 @@ std::string expandEvalDirectives(const std::string& text)
                 // `#eval{ $kref/$nutref }` sees numbers; here $macros expand before any #eval, and the body arrived holding
                 // the inner directives' text (occDrivAerStaticMesh's 0/omega: "unexpected character '#'"). Evaluated
                 // innermost first and written at %.17g, which reads back as the same double the entry holds in OpenFOAM.
+                double value = static_cast<double>(evalExpression(
+                    expandEvalDirectives(text.substr(bodyStart, bodyEnd - bodyStart), true)));
+                // A SIGN GLUED TO THE DIRECTIVE is a token of its own: `-#eval{ -1 }` is OpenFOAM's `-` and `-1`
+                // (ISstream.C:712-775, a lone `-` punctuation, `+` always one, :586-593), which a scalar or label read
+                // takes as one number, 0 - value for `-` (Scalar.C:145-163, int32IO.C:103-120): 1. Written as text it
+                // was `--1`, which strtod reads as 0. Inside a body the text is an expression's, `2 --1` its 3.
+                // CONTROL BRAE_CONTROL_DICT_EVAL_SIGN_GLUED=1: glued, as before
+                const std::size_t n = out.size();
+                if (!body && n > 0 && (out[n - 1] == '-' || out[n - 1] == '+')
+                    && (n == 1 || std::isspace(static_cast<unsigned char>(out[n - 2])) || out[n - 2] == '('
+                        || out[n - 2] == '[' || out[n - 2] == '{' || out[n - 2] == '}' || out[n - 2] == ';')
+                    && !dictControl("BRAE_CONTROL_DICT_EVAL_SIGN_GLUED", "a sign before an #eval is glued to its "
+                                    "result as text"))
+                {
+                    value = out[n - 1] == '-' ? 0.0 - value : value;
+                    out.pop_back();
+                }
                 char buf[64];
-                std::snprintf(buf, sizeof(buf), "%.17g",
-                              static_cast<double>(evalExpression(
-                                  expandEvalDirectives(text.substr(bodyStart, bodyEnd - bodyStart)))));
+                std::snprintf(buf, sizeof(buf), "%.17g", value);
                 out += buf;
                 i = next;
                 continue;
@@ -915,20 +1376,150 @@ std::string expandEvalDirectives(const std::string& text)
     return out;
 }
 
+// An #eval written inside another #eval's expression. OpenFOAM reads the outer one's body whole (`{ }` to its balancing
+// `}`, a string, or `#{ #}`; evalEntry.C:194-225), expands its `$` names and hands it to the expression scanner
+// (evalEntry.C:105, :150-155), which has no `#`: it stops, "Parse error while scanning in expression"
+// (fieldExprScanner.rl:592, genericRagelLemonDriver.C:155-170). Checked on the text as written, before any `$` name is
+// expanded: an #eval a `$` name brings into a body is the number that entry's #eval gave, which expandEvalDirectives
+// evaluates first. CONTROL BRAE_CONTROL_DICT_EVAL_NESTED=1: the inner #eval evaluated, as before
+static void refuseNestedEval(const std::string& text)
+{
+    if (text.find("#eval") == std::string::npos
+        || dictControl("BRAE_CONTROL_DICT_EVAL_NESTED", "an #eval inside an #eval's expression is evaluated"))
+    {
+        return;
+    }
+    // the text without its comments, its strings kept whole
+    const auto uncommented = [](const std::string& t)
+    {
+        std::string out;
+        for (std::size_t i = 0; i < t.size(); ++i)
+        {
+            if (t[i] == '"')
+            {
+                const std::size_t e = t.find('"', i + 1);
+                const std::size_t end = e == std::string::npos ? t.size() : e + 1;
+                out += t.substr(i, end - i);
+                i = end - 1;
+            }
+            else if (t.compare(i, 2, "//") == 0)
+            {
+                const std::size_t e = t.find('\n', i);
+                i = e == std::string::npos ? t.size() : e - 1;
+            }
+            else if (t.compare(i, 2, "/*") == 0)
+            {
+                const std::size_t e = t.find("*/", i + 2);
+                i = e == std::string::npos ? t.size() : e + 1;
+                out += ' ';
+            }
+            else
+            {
+                out += t[i];
+            }
+        }
+        return out;
+    };
+    const std::string t = uncommented(text);
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        if (t[i] == '"')
+        {
+            const std::size_t e = t.find('"', i + 1);
+            i = e == std::string::npos ? t.size() : e;
+            continue;
+        }
+        if (t.compare(i, 5, "#eval") != 0 || (i + 5 < t.size() && std::isalnum(static_cast<unsigned char>(t[i + 5]))))
+        {
+            continue;
+        }
+        std::size_t k = i + 5;
+        while (k < t.size() && std::isspace(static_cast<unsigned char>(t[k]))) ++k;
+        // `#eval INT ...`: the field width (evalEntry.C:194-203)
+        if (k < t.size() && std::isdigit(static_cast<unsigned char>(t[k])))
+        {
+            while (k < t.size() && std::isdigit(static_cast<unsigned char>(t[k]))) ++k;
+            while (k < t.size() && std::isspace(static_cast<unsigned char>(t[k]))) ++k;
+        }
+        std::size_t b = std::string::npos, e = std::string::npos, next = k;
+        if (t.compare(k, 2, "#{") == 0)
+        {
+            b = k + 2;
+            e = t.find("#}", b);
+            next = e == std::string::npos ? t.size() : e + 1;
+        }
+        else if (k < t.size() && t[k] == '"')
+        {
+            b = k + 1;
+            e = t.find('"', b);
+            next = e == std::string::npos ? t.size() : e;
+        }
+        else if (k < t.size() && t[k] == '{')
+        {
+            b = k + 1;
+            int depth = 1;
+            for (std::size_t q = b; q < t.size(); ++q)
+            {
+                depth += t[q] == '{' ? 1 : t[q] == '}' ? -1 : 0;
+                if (depth == 0)
+                {
+                    e = q;
+                    break;
+                }
+            }
+            next = e == std::string::npos ? t.size() : e;
+        }
+        if (e == std::string::npos)
+        {
+            i = next;
+            continue;
+        }
+        const std::string body = t.substr(b, e - b);
+        const std::size_t inner = body.find("#eval");
+        if (inner != std::string::npos)
+        {
+            std::string shown = t.substr(i, next + 1 - i);
+            for (char& c : shown)
+            {
+                c = c == '\n' ? ' ' : c;
+            }
+            throw std::runtime_error("brae: `" + shown + "` holds an #eval in its expression, which OpenFOAM's expression "
+                                     "scanner does not read: it stops, \"Parse error while scanning in expression\" "
+                                     "(evalEntry.C:105, :150-155, fieldExprScanner.rl:592). Refused.");
+        }
+        i = next;
+    }
+}
+
 TokenStream::TokenStream(const std::string& path, bool expandVars)
 {
     // Verbatim blocks first -- see captureVerbatim -- and once more after the includes, for a block that
     // arrives inside an included fragment.
     std::string txt = captureVerbatim(readWhole(path), verbatim_);
+    const bool fv = isFvDictionaryFile(path);
+    const bool control = !fv && expandVars && isControlDictFile(path);
+    const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    // every token as written, before a `$` expansion or a directive drops one (ISstream.C:712-791)
+    refuseIllDefinedNumbers(txt, path);
+    refuseNestedEval(txt);
+    if (control) txt = controlInlineExpressions(txt);
+    if (control) refuseControlDictForms(txt, path);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
-    if (expandVars) txt = expandDictVariables(txt);
+    // every other dictionary (fields, transportProperties, ...) named for its `$name` values' scoped reading
+    if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string(), control,
+                                              !fv && !control ? path : std::string());
+    // one entry per keyword, as OpenFOAM's dictionary holds them
+    if (fv) txt = resolveDictEntries(txt, path, included);
+    if (control) txt = resolveControlDictEntries(txt, path, included);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
-    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);
+    std::vector<char> quoted;
+    std::vector<char> signs;
+    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen, &quoted, &signs);
 
     // Skip the leading "FoamFile { ... }" header dict, if present.
     std::size_t i = 0;
@@ -948,6 +1539,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
         i = 0; // no header, payload starts at the top
     }
     toks_.assign(all.begin() + i, all.end());
+    quoted_.assign(quoted.begin() + static_cast<std::ptrdiff_t>(std::min(i, quoted.size())), quoted.end());
+    signs_.assign(signs.begin() + static_cast<std::ptrdiff_t>(std::min(i, signs.size())), signs.end());
     for (const std::size_t at : uniformOpen)
     {
         if (at >= i)
@@ -955,6 +1548,16 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
             uniformOpen_.push_back(at - i);
         }
     }
+}
+
+bool TokenStream::quotedAt(std::size_t i) const
+{
+    return i < quoted_.size() && quoted_[i] != 0;
+}
+
+char TokenStream::signAt(std::size_t i) const
+{
+    return i < signs_.size() ? signs_[i] : 0;
 }
 
 bool TokenStream::uniformListAt() const

@@ -180,7 +180,8 @@ inline PointPatchEntry vectorEntry(
 }
 
 // a dictionary's entries as text, leaves then sub-dictionaries (FoamDict keeps the two apart), each leaf's tokens
-// joined by one space
+// joined by one space. A quoted string stays quoted: unquoted, `"$FOAM_CASE/a.dat"` reads back as a scoped `$` name,
+// which stops (ISstream.C:53-57, primitiveEntry.C:156-166)
 inline std::string dictText(
     const FoamDict& d,
     int indent)
@@ -190,9 +191,18 @@ inline std::string dictText(
     for (const auto& leaf : d.leaves)
     {
         os << pad << leaf.first;
+        bool first = true;
         for (const std::string& t : leaf.second)
         {
-            os << ' ' << t;
+            if (first && d.keyQuoted(leaf.first))
+            {
+                os << " \"" << t << '"';
+            }
+            else
+            {
+                os << ' ' << t;
+            }
+            first = false;
         }
         os << ";\n";
     }

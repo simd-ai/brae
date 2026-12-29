@@ -96,6 +96,15 @@ bool fileExists(const std::string& p)
 // conservative. The rebuilt UEqn does not implement it.
 bool divUBounded(const std::string& caseDir);
 
+// The value a block's entry for `key` resolves to (fvSchemeEntryNamed: the keyword's text, quoted or not, then the
+// patterns), else the block's `default`, `none` kept; empty when neither is written.
+std::string blockEntryResolved(const std::string& blockText, const std::string& key)
+{
+    const auto stmts = fvSchemesStatementsOf(blockText);
+    const FvSchemeEntry e = fvSchemeEntryNamed(stmts, key);
+    return e.found ? e.value : fvSchemeEntryNamed(stmts, "default").value;
+}
+
 // The div(phi,U) ENTRY, as OpenFOAM's schemesLookup resolves it: the explicit entry when the dictionary
 // has one, else `default` (schemesLookupDetail.C:76-88). Shared by the scheme lookup and the gradient
 // lookup below so the two cannot drift apart -- the gradient lookup used to search the WHOLE divSchemes
@@ -104,18 +113,9 @@ bool divUBounded(const std::string& caseDir);
 // grad(U)` was measured reporting grad(k)'s coefficient for div(phi,U).
 std::string divUEntry(const std::string& text)
 {
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return "";
-    const std::size_t open = text.find('{', blk);
-    const std::size_t close = text.find('}', open == std::string::npos ? blk : open);
-    if (open == std::string::npos) return "";
-    const std::string blkText = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    if (std::regex_search(blkText, mm, re)) return mm[1].str();
-    static const std::regex rd(R"(default\s+([^;]*);)");
-    if (std::regex_search(blkText, mm, rd)) return mm[1].str();
-    return "";
+    const std::string blkText = fvSchemesBlock(text, "divSchemes");
+    if (blkText.empty()) return "";
+    return blockEntryResolved(blkText, "div(phi,U)");
 }
 
 
@@ -157,23 +157,10 @@ TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
     TurbDivScheme out;
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return out; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return out;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return out;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return out;
 
-    std::string esc;
-    for (char c : key)
-    {
-        if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-        esc += c;
-    }
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, std::regex(esc + R"(\s*([^;]*);)"))) entry = mm[1].str();
-    else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
+    const std::string entry = blockEntryResolved(b, key);
     if (entry.empty()) return out;
 
     out.found = true;
@@ -271,27 +258,10 @@ std::string linearUpwindGradUnsupported(const std::string& caseDir, scalar* limi
 std::string gradSchemeUnsupported(const std::string& text, const std::string& gradName, scalar* limitK)
 {
     if (limitK) *limitK = 0.0;
-    const std::size_t gblk = text.find("gradSchemes");
-    if (gblk == std::string::npos) return "";          // no block -> OpenFOAM's default is Gauss linear
-    const std::size_t open = text.find('{', gblk);
-    if (open == std::string::npos) return "";
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
+    const std::string b = fvSchemesBlock(text, "gradSchemes");
+    if (b.empty()) return "";          // no block -> OpenFOAM's default is Gauss linear
 
-    std::string entry;
-    {
-        // The name contains parentheses (`grad(U)`), so every regex metacharacter in it is escaped rather
-        // than pasted in raw -- `grad(U)` as a pattern would match the bare word `gradU`.
-        std::string esc;
-        for (char c : gradName)
-        {
-            if (std::strchr("().[]{}*+?^$|\\", c)) esc += '\\';
-            esc += c;
-        }
-        std::smatch mm;
-        if (std::regex_search(b, mm, std::regex(esc + R"(\s+([^;]*);)"))) entry = mm[1].str();
-        else if (std::regex_search(b, mm, std::regex(R"(default\s+([^;]*);)"))) entry = mm[1].str();
-    }
+    const std::string entry = blockEntryResolved(b, gradName);
     if (entry.empty()) return "";
 
     // 3. accept `Gauss linear` and `cellLimited Gauss linear <k>`; anything else is named and refused.
@@ -348,21 +318,9 @@ scalar divUSchemeCoeff(const std::string& caseDir, scalar def)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return def; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return def;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return def;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return def;
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     static const std::regex num(R"([-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?)");
     std::smatch nm;
     if (std::regex_search(entry, nm, num)) return std::atof(nm[0].str().c_str());
@@ -373,21 +331,9 @@ bool divUBounded(const std::string& caseDir)
 {
     std::string text;
     try { text = readFvSchemesText(caseDir); } catch (...) { return false; }
-    const std::size_t blk = text.find("divSchemes");
-    if (blk == std::string::npos) return false;
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return false;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-    static const std::regex re(R"(div\(phi,U\)\s*([^;]*);)");
-    std::smatch mm;
-    std::string entry;
-    if (std::regex_search(b, mm, re)) entry = mm[1].str();
-    else
-    {
-        static const std::regex rd(R"(default\s+([^;]*);)");
-        if (std::regex_search(b, mm, rd)) entry = mm[1].str();
-    }
+    const std::string b = fvSchemesBlock(text, "divSchemes");
+    if (b.empty()) return false;
+    const std::string entry = blockEntryResolved(b, "div(phi,U)");
     return entry.find("bounded") != std::string::npos;
 }
 
@@ -415,18 +361,12 @@ bool divUBounded(const std::string& caseDir)
 // fvm::laplacianCorrFlux and gated by tests/limitedsngrad_vs_openfoam.sh; the coefficient is read out
 // here rather than refused, because running the UNCAPPED correction under a capped name applies a larger
 // correction than the case asked for and does not vanish at convergence.
-LaplacianScheme laplacianScheme(const std::string& caseDir)
+namespace {
+
+// one laplacianSchemes value (`Gauss linear corrected`, `Gauss linear limited corrected 0.33`, ...) as this driver runs it
+LaplacianScheme laplacianSchemeOf(const std::string& b)
 {
     LaplacianScheme r;
-    std::string text;
-    try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
-    const std::size_t blk = text.find("laplacianSchemes");
-    if (blk == std::string::npos) return r;                 // absent -> OpenFOAM default is `corrected`
-    const std::size_t open = text.find('{', blk);
-    if (open == std::string::npos) return r;
-    const std::size_t close = text.find('}', open);
-    const std::string b = text.substr(open, (close == std::string::npos ? text.size() : close) - open);
-
     if (b.find("limited") != std::string::npos)
     {
         // OpenFOAM writes it BOTH ways: `limited <k>` and `limited <scheme> <k>` -- turbineSiting has
@@ -470,10 +410,72 @@ LaplacianScheme laplacianScheme(const std::string& caseDir)
     return r;   // `corrected` or unspecified
 }
 
+} // namespace
+
+LaplacianScheme laplacianScheme(const std::string& caseDir)
+{
+    LaplacianScheme r;
+    std::string text;
+    try { text = readFvSchemesText(caseDir); } catch (...) { r.corrected = false; return r; }
+    // CONTROL BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1 (see simpleFoamV2Envelope): the words searched for in the whole block's
+    // text, its sub-dictionaries and every named entry included, as before
+    if (std::getenv("BRAE_CONTROL_V2_SCHEMES_AS_TEXT"))
+    {
+        const std::string b = fvSchemesBlock(text, "laplacianSchemes");
+        return b.empty() ? r : laplacianSchemeOf(b);   // absent -> OpenFOAM default is `corrected`
+    }
+    // Each laplacian looks its own name up, else `default` (schemesLookupDetail.C:76-89): an entry no term of this driver
+    // names, a sub-dictionary or a statement, is ignored, as OpenFOAM ignores it. The driver's terms: the momentum
+    // laplacian(nuEff,U) (turbulenceModel divDevSigma), the pressure laplacian((1|A(U)),p) (pEqn.H) and the transport
+    // models' laplacian(D<f>Eff,<f>) for the fields this case holds; they share one non-orthogonal setting here, so
+    // statements that differ among them are refused by name
+    const auto stmts = fvSchemesStatementsOf(fvSchemesBlocksMerged(text, "laplacianSchemes"));
+    if (stmts.empty()) return r;                 // absent -> OpenFOAM default is `corrected`
+    std::vector<std::string> names = {"laplacian(nuEff,U)", "laplacian((1|A(U)),p)"};
+    const std::set<std::string> fields = schemeCaseFields(caseDir);
+    for (const char* f : {"k", "omega", "epsilon", "nuTilda", "ReThetat", "gammaInt"})
+    {
+        if (fields.count(f) && std::filesystem::exists(caseDir + "/0/" + f))
+            names.push_back(std::string("laplacian(D") + f + "Eff," + f + ")");
+    }
+    bool first = true;
+    std::string firstName;
+    std::string firstValue;
+    for (const std::string& n : names)
+    {
+        FvSchemeEntry e = fvSchemeEntryNamed(stmts, n, true, "laplacianSchemes");
+        if (!e.found)
+        {
+            e = fvSchemeEntryNamed(stmts, "default", false, "laplacianSchemes");
+        }
+        if (!e.found)
+        {
+            continue;   // as before: nothing to read, the `corrected` default
+        }
+        const LaplacianScheme one = laplacianSchemeOf(e.value);
+        if (first)
+        {
+            r = one;
+            first = false;
+            firstName = n;
+            firstValue = e.value;
+            continue;
+        }
+        if (one.corrected != r.corrected || one.limitCoeff != r.limitCoeff || one.unsupported != r.unsupported)
+        {
+            r.mixed = firstName + " is `" + firstValue + "` and " + n + " is `" + e.value + "`";
+            return r;
+        }
+    }
+    return r;
+}
+
 namespace {   // reopened
 
+// a Switch (bool.C:53-57)
 bool switchOn(const FoamDict& d, const std::string& key, bool def)
 {
+    if (!FoamDict::switchWordsByHand()) return d.switchOr(key, def);
     const auto* v = d.find(key);
     if (!v || v->empty()) return def;
     const std::string& s = v->back();
@@ -491,13 +493,13 @@ std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, boo
     if (!s)
         return "Entry '" + f + "' not found in dictionary system/fvSolution/solvers (solution.C:474-478)";
     out.stop = ScalarStopRule{s->scalarOr("tolerance", 1e-6), s->scalarOr("relTol", 0.0),
-                              static_cast<int>(s->scalarOr("maxIter", 1000)), static_cast<int>(s->scalarOr("minIter", 0))};
+                              s->intOr("maxIter", 1000), s->intOr("minIter", 0)};
     const std::string solver = s->wordOr("solver", "");
     const std::string smoother = s->wordOr("smoother", "");
     const std::string prec = s->wordOr("preconditioner", "");
     out.gs = solver == "smoothSolver" && (smoother == "symGaussSeidel" || smoother == "GaussSeidel");
     out.gsSymmetric = smoother != "GaussSeidel";
-    out.nSweeps = out.gs ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+    out.nSweeps = out.gs ? s->intOr("nSweeps", 1) : 1;
     if (out.gs)
         return out.nSweeps >= 1 ? "" : "solvers/" + f + " nSweeps " + std::to_string(out.nSweeps) + ": this driver's "
                                       "smoothSolver evaluates the residual between sweeps (smoothSolver.C:95-119, :202-209)";
@@ -549,8 +551,8 @@ namespace {   // reopened
 
 // What this driver's text reads of fvSchemes cannot tell apart: a sub-dictionary in a block schemesLookup populates
 // (schemesLookupDetail.C:92-122), which OpenFOAM stops on where a term looks it up ("Attempt to return stream of primitives
-// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89), and a named laplacianSchemes
-// entry, which a laplacian looks up ahead of `default` (:76-89) and this driver never does. The blockers, by name
+// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89). laplacianSchemes is read by
+// statement, each term by its own name (laplacianScheme), and is not refused here. The blockers, by name
 std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
 {
     std::vector<std::string> out;
@@ -585,7 +587,7 @@ std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
         if (c == '{')
         {
             const std::string key = trimmed(buf);
-            if (stack.size() == 1 && populated.count(stack.front()))
+            if (stack.size() == 1 && populated.count(stack.front()) && stack.front() != "laplacianSchemes")
             {
                 out.push_back("fvSchemes " + stack.front() + " `" + key + " { ... }` is a sub-dictionary. OpenFOAM stops "
                               "on one a term looks up (Attempt to return stream of primitives from a dictionary entry, "
@@ -602,14 +604,6 @@ std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
         }
         else if (c == ';')
         {
-            const std::string st = trimmed(buf);
-            const std::string key = st.substr(0, st.find_first_of(" \t\r\n"));
-            if (stack.size() == 1 && stack.front() == "laplacianSchemes" && !key.empty() && key != "default")
-            {
-                out.push_back("laplacianSchemes names `" + key + "`, which a laplacian looks up ahead of `default` "
-                              "(schemesLookupDetail.C:76-89); this driver runs every laplacian on `default`. Refused "
-                              "rather than run a named scheme under another's.");
-            }
             buf.clear();
         }
         else
@@ -625,6 +619,35 @@ std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
 EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
 {
     EnvelopeReport r;
+
+    // fvSchemes' refusals and stops (resolveDictEntries) are raised here: the scheme helpers below fall back on any
+    // exception. CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1: not read here, as before
+    if (std::getenv("BRAE_CONTROL_V2_FVSCHEMES_UNREAD"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD INJECTED: fvSchemes' refusals fall to the scheme helpers' "
+                    "fallbacks; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    else
+    {
+        (void)readFvSchemesText(caseDir);
+        // ...and the sub-dictionaries OpenFOAM stops on as it reads fvSchemes and looks its terms' schemes up, which the
+        // default driver refuses in parseFvSchemesControls: a `default` sub-dictionary in a block schemesLookup populates
+        // (schemesLookupDetail.C:100-122) and one a term of this case may look up (dictionaryEntry.C:70-79). CONTROL
+        // BRAE_CONTROL_V2_SCHEMES_AS_TEXT=1: neither refused here, and laplacianSchemes searched as text, as before
+        if (std::getenv("BRAE_CONTROL_V2_SCHEMES_AS_TEXT"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_SCHEMES_AS_TEXT INJECTED: fvSchemes sub-dictionaries are not refused and "
+                        "laplacianSchemes is searched as text; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            const std::string merged = readFvSchemesMerged(caseDir + "/system/fvSchemes");
+            refuseSchemeSubDictionaries(merged);
+            refuseSchemeTermDictionaries(caseDir, merged);
+        }
+    }
 
     const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
     const FoamDict turbProps  = readDict(caseDir + "/constant/turbulenceProperties");
@@ -716,6 +739,9 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         // cannot see it -- which is precisely why the guard has to.
         for (const std::string& b : v2SchemeEntriesRefused(caseDir)) r.blockers.push_back(b);
         const LaplacianScheme lap = laplacianScheme(caseDir);
+        if (!lap.mixed.empty())
+            r.blockers.push_back("laplacianSchemes: " + lap.mixed + ". This driver runs every laplacian with one "
+                                 "non-orthogonal setting; refused rather than run one of them under the other's name.");
         if (!lap.unsupported.empty())
             r.blockers.push_back("laplacianSchemes asks for `" + lap.unsupported + "`, which caps the "
                                  "non-orthogonal correction against the orthogonal part (limitedSnGrad). "
@@ -1107,11 +1133,18 @@ int runSimpleFoamV2(const std::string& caseDir)
     scalar relaxU = 1.0, relaxP = 1.0;
     if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
     {
-        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it.
-        if (const FoamDict* eq = rf->subDict("equations"))
-            relaxU = eq->scalarOr("U", eq->scalarOr("default", relaxU));
-        if (const FoamDict* fl = rf->subDict("fields"))
-            relaxP = fl->scalarOr("p", fl->scalarOr("default", relaxP));
+        // `default` is part of the same lookup in OpenFOAM, so a case that names only a default gets it; a factor
+        // may be a value or a Function1 block (solution_relaxation.cuh)
+        const FoamDict* eq = rf->subDict("equations");
+        const FoamDict* fl = rf->subDict("fields");
+        if (!relaxation::factorFor(eq, "U", relaxU))
+        {
+            relaxation::factorFor(eq, "default", relaxU, false);
+        }
+        if (!relaxation::factorFor(fl, "p", relaxP))
+        {
+            relaxation::factorFor(fl, "default", relaxP, false);
+        }
     }
     // SAID, not assumed. The other drivers print their relaxation and this one printed nothing, so the
     // 0.3 it was applying to a case that names no field factor was invisible in the log.
@@ -1689,7 +1722,9 @@ int runSimpleFoamV2(const std::string& caseDir)
         // the turbulence anyway, so the notice asserted the opposite of what ran.
         {
             const std::string sw = rasDict ? rasDict->wordOr("turbulence", "true") : "true";
-            turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+            // getOrDefault<Switch>("turbulence", true) (RASModel.C:70)
+            turbulenceOn = FoamDict::switchWordsByHand() ? !(sw == "off" || sw == "no" || sw == "false" || sw == "0")
+                                                         : (!rasDict || rasDict->switchOr("turbulence", true));
             if (!turbulenceOn)
                 std::printf("  RAS turbulence %s: the model is FROZEN -- correct() is not run, so k, "
                             "epsilon|omega|nuTilda keep their initial values and momentum uses the nut "
@@ -2006,8 +2041,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         if (const FoamDict* rf = fvSolution.subDict("relaxationFactors"))
             if (const FoamDict* eq = rf->subDict("equations"))
             {
-                relaxK   = eq->scalarOr("k", relaxK);
-                relaxEps = eq->scalarOr(secondField, relaxEps);   // `omega` under kOmegaSST
+                relaxation::factorFor(eq, "k", relaxK);
+                relaxation::factorFor(eq, secondField, relaxEps);   // `omega` under kOmegaSST
             }
         // The factors above against the lookup OpenFOAM's fvMatrix::relax() makes (fvMatrix.C:1250-1263 with
         // solution.C:379-418): the field's name, by regex, in equations{} (or in a flat relaxationFactors with neither
@@ -2028,11 +2063,11 @@ int runSimpleFoamV2(const std::string& caseDir)
             }
             for (const auto& sl : slots)
             {
-                const std::string key = !src ? std::string()
-                                             : (src->find(sl.first) ? sl.first
-                                                                    : (src->find("default") ? std::string("default")
-                                                                                            : std::string()));
-                const scalar of = key.empty() ? scalar(0) : src->scalarOr(key, 0);
+                scalar of = 0;
+                const std::string key = relaxation::factorFor(src, sl.first, of)
+                                            ? sl.first
+                                            : (relaxation::factorFor(src, "default", of, false) ? std::string("default")
+                                                                                                 : std::string());
                 if (!key.empty() && of > 0 && of == sl.second)
                 {
                     continue;
@@ -2502,8 +2537,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             in.tolP     = sp->scalarOr("tolerance", in.tolP);
             in.relTolP  = sp->scalarOr("relTol", 0.0);
-            in.maxIterP = static_cast<int>(sp->scalarOr("maxIter", 1000));
-            in.minIterP = static_cast<int>(sp->scalarOr("minIter", 0));
+            in.maxIterP = sp->intOr("maxIter", 1000);
+            in.minIterP = sp->intOr("minIter", 0);
         }
         // k and epsilon take their own entry, which in most tutorials is the same regex key as U's.
         // The TRANSPORTED field's own entry, not the literal "k". SpalartAllmaras has no k, so this
@@ -2536,11 +2571,12 @@ int runSimpleFoamV2(const std::string& caseDir)
             // and the two copies of the policy had already drifted apart in three ways. One function,
             // two callers.
             {
-                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE);
+                // SIMPLE never asks for <field>Final (fvMatrix.C:1250-1263); BRAE_CONTROL_RELAX_FINAL_SIMPLE=1 does
+                const TurbPreconChoice ch = turbPreconFor(solvers, fvSolution, firstFld, gsKE, false);
                 diluKE = ch.dilu;
                 polyDegKE = ch.polyDeg;
             }
-            nSweepsKE = static_cast<int>(sk->scalarOr("nSweeps", 1));
+            nSweepsKE = sk->intOr("nSweeps", 1);
             if (nSweepsKE < 0)
                 throw std::runtime_error(
                     "system/fvSolution asks for `nSweeps " + std::to_string(nSweepsKE) + "` on "
@@ -2559,7 +2595,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                               "only, symGaussSeidelSmoother.C also sweeps back -- and this driver "
                               "carries one smoother for the transported pair, so running would apply "
                               "one field's setting under the other's name.");
-                    const int n2 = static_cast<int>(ss->scalarOr("nSweeps", 1));
+                    const int n2 = ss->intOr("nSweeps", 1);
                     if (n2 != nSweepsKE)
                         throw std::runtime_error(
                             "system/fvSolution sets `nSweeps` to " + std::to_string(nSweepsKE) + " on "
@@ -2606,15 +2642,15 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             in.tolU     = su->scalarOr("tolerance", in.tolU);
             in.relTolU  = su->scalarOr("relTol", 0.0);
-            in.maxIterU = static_cast<int>(su->scalarOr("maxIter", 1000));
-            in.minIterU = static_cast<int>(su->scalarOr("minIter", 0));
+            in.maxIterU = su->intOr("maxIter", 1000);
+            in.minIterU = su->intOr("minIter", 0);
             // nSweeps (smoothSolver.C:78, default 1). A NEGATIVE value is a different solver, not a
             // tuning of this one: smoothSolver.C:96-119 smooths -nSweeps times with no normFactor, no
             // residual and no convergence test, and reports a residual of ZERO -- which residualControl
             // then reads as converged (measured on validation/airFoil2D: "SIMPLE solution converged in
             // 1 iterations"). Substituting a convergence-tested loop there would change how many outer
             // iterations the whole run takes, i.e. the answer, so it is refused rather than approximated.
-            const int nSweepsU = static_cast<int>(su->scalarOr("nSweeps", 1));
+            const int nSweepsU = su->intOr("nSweeps", 1);
             if (nSweepsU < 0)
                 throw std::runtime_error(
                     "system/fvSolution asks for `nSweeps " + std::to_string(nSweepsU) + "` on U. A "
@@ -2676,77 +2712,93 @@ int runSimpleFoamV2(const std::string& caseDir)
     // ROTATED coordinate system has to be refused rather than silently flattened -- dropping the
     // off-diagonals of a rotated D would apply the resistance along the wrong axes.
     DevicePorosity porosity;
-    {
-        const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, m);
-        for (const auto& o : ol.options)
-        {
-            if (!o.active || !o.unsupported.empty()) continue;
-            if (o.rotorDisk || o.actuationDisk) continue;   // built below, from readFvOptions + the mesh
-            const scalar offD = std::fabs(o.D.xy) + std::fabs(o.D.xz) + std::fabs(o.D.yz)
-                              + std::fabs(o.D.yx) + std::fabs(o.D.zx) + std::fabs(o.D.zy);
-            const scalar offF = std::fabs(o.F.xy) + std::fabs(o.F.xz) + std::fabs(o.F.yz)
-                              + std::fabs(o.F.yx) + std::fabs(o.F.zx) + std::fabs(o.F.zy);
-            const scalar sc = std::fabs(o.D.xx) + std::fabs(o.D.yy) + std::fabs(o.D.zz) + 1.0;
-            if (offD + offF > 1e-10*sc)
-                throw std::runtime_error(
-                    "fvOptions `" + o.name + "`: the DarcyForchheimer coordinateSystem is rotated, so D "
-                    "and F have off-diagonal entries. The device porosity kernel takes diagonal "
-                    "coefficients only; refusing rather than dropping them.");
-            porosity.active = true;
-            porosity.cells.copyFrom(o.cells);
-            porosity.d = vector{o.D.xx, o.D.yy, o.D.zz};
-            // F already carries the 0.5 (calcTransformModelData); the kernel applies it again, so the
-            // RAW f is what it wants back.
-            porosity.f = vector{2.0*o.F.xx, 2.0*o.F.yy, 2.0*o.F.zz};
-            std::printf("  fvOptions `%s`: explicitPorositySource/DarcyForchheimer on %d cells, "
-                        "d=(%.4g %.4g %.4g)\n", o.name.c_str(), (int)o.cells.size(),
-                        porosity.d.x, porosity.d.y, porosity.d.z);
-        }
-    }
-    in.porosity  = porosity.active ? &porosity : nullptr;
-
     // rotorDiskSource. The parameters come from readFvOptions (the same reader the shipped solver uses)
     // and the per-cell geometry from the mesh. The force itself is the blade-element calculation gated
     // against OpenFOAM's own reported drag/lift/AOA in tests/rotordisk_vs_openfoam.sh.
     DeviceRotorDisk     rotor;
     DeviceActuationDisk actuationDisk;
+    // the sources' time windows (fvOptionsWindowOff): the loop reads the sources again without those a window holds off
+    std::vector<FvOptionsData::TimeWindow> fvoWindows;
+    // the porous zone, the rotor and the actuation disks, as the set-up reads them (`off` null) or without the sources a
+    // time window holds off where one opens or closes (cellSetOption::isActive, cellSetOption.C:385)
+    const auto readSources = [&](const std::set<std::string>* off)
     {
-        std::map<std::string, std::vector<label>> rzones;
+        porosity = DevicePorosity();
+        rotor = DeviceRotorDisk();
+        actuationDisk = DeviceActuationDisk();
         {
-            std::ifstream a(caseDir + "/constant/polyMesh/cellZones");
-            std::ifstream b(caseDir + "/constant/polyMesh/cellZones.gz");
-            if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
-        }
-        const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C());
-        refuseSteadyTimeWindows(fvo, "simpleFoam (BRAE_SIMPLEFOAM_V2)", startTimeVal, endTimeVal);
-        // A source brae recognises by name but cannot apply here would otherwise run as if it were not
-        // in the case at all -- a turbine site with no turbines converges perfectly well.
-        if (!fvo.unsupported.empty())
-        {
-            std::string msg = "brae: fvOptions this driver cannot apply:";
-            for (const std::string& u : fvo.unsupported) msg += "\n  - " + u;
-            throw std::runtime_error(msg);
-        }
-        if (fvo.rotor.active)
-        {
-            rotor = buildDeviceRotorDisk(fvo.rotor, g.C(), g.Sf(), m.owner(), m.neighbour(),
-                                         m.nInternalFaces());
-            std::printf("  fvOptions rotorDisk: %d cells, rMax %.4g, omega %.4g rad/s, %d blades\n",
-                        rotor.n, rotor.rMax, rotor.omega, (int)rotor.nBlades);
-        }
-        if (fvo.adActive)
-        {
-            actuationDisk = buildDeviceActuationDisk(fvo, dm.V, nC);
-            for (std::size_t di = 0; di < actuationDisk.disks.size(); ++di)
+            const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, m);
+            for (const auto& o : ol.options)
             {
-                const auto& d = actuationDisk.disks[di];
-                std::printf("  fvOptions actuationDisk %zu: area %.4g, a %.6g, disk volume %.6g, "
-                            "%d monitor cell(s)\n", di + 1, d.area, d.a, d.vtot, (int)d.nmon);
+                if (!o.active || !o.unsupported.empty() || (off && off->count(o.name))) continue;
+                if (o.rotorDisk || o.actuationDisk) continue;   // built below, from readFvOptions + the mesh
+                const scalar offD = std::fabs(o.D.xy) + std::fabs(o.D.xz) + std::fabs(o.D.yz)
+                                  + std::fabs(o.D.yx) + std::fabs(o.D.zx) + std::fabs(o.D.zy);
+                const scalar offF = std::fabs(o.F.xy) + std::fabs(o.F.xz) + std::fabs(o.F.yz)
+                                  + std::fabs(o.F.yx) + std::fabs(o.F.zx) + std::fabs(o.F.zy);
+                const scalar sc = std::fabs(o.D.xx) + std::fabs(o.D.yy) + std::fabs(o.D.zz) + 1.0;
+                if (offD + offF > 1e-10*sc)
+                    throw std::runtime_error(
+                        "fvOptions `" + o.name + "`: the DarcyForchheimer coordinateSystem is rotated, so D "
+                        "and F have off-diagonal entries. The device porosity kernel takes diagonal "
+                        "coefficients only; refusing rather than dropping them.");
+                porosity.active = true;
+                porosity.cells.copyFrom(o.cells);
+                porosity.d = vector{o.D.xx, o.D.yy, o.D.zz};
+                // F already carries the 0.5 (calcTransformModelData); the kernel applies it again, so the
+                // RAW f is what it wants back.
+                porosity.f = vector{2.0*o.F.xx, 2.0*o.F.yy, 2.0*o.F.zz};
+                std::printf("  fvOptions `%s`: explicitPorositySource/DarcyForchheimer on %d cells, "
+                            "d=(%.4g %.4g %.4g)\n", o.name.c_str(), (int)o.cells.size(),
+                            porosity.d.x, porosity.d.y, porosity.d.z);
             }
         }
-    }
-    in.rotor         = rotor.active ? &rotor : nullptr;
-    in.actuationDisk = actuationDisk.active ? &actuationDisk : nullptr;
+        {
+            std::map<std::string, std::vector<label>> rzones;
+            {
+                std::ifstream a(caseDir + "/constant/polyMesh/cellZones");
+                std::ifstream b(caseDir + "/constant/polyMesh/cellZones.gz");
+                if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
+            }
+            FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C(), false, off);
+            if (!off)
+            {
+                fvoWindows = fvo.windows;
+                // the fvOptions forms this driver is not gated on against OpenFOAM, and the time windows it does not switch
+                for (const std::string& w : fvOptionsNotGated(fvo, "simpleFoamV2", true, startTimeVal, endTimeVal))
+                    fvo.unsupported.push_back(w);
+            }
+            // A source brae recognises by name but cannot apply here would otherwise run as if it were not
+            // in the case at all -- a turbine site with no turbines converges perfectly well.
+            if (!fvo.unsupported.empty())
+            {
+                std::string msg = "brae: fvOptions this driver cannot apply:";
+                for (const std::string& u : fvo.unsupported) msg += "\n  - " + u;
+                throw std::runtime_error(msg);
+            }
+            if (fvo.rotor.active)
+            {
+                rotor = buildDeviceRotorDisk(fvo.rotor, g.C(), g.Sf(), m.owner(), m.neighbour(),
+                                             m.nInternalFaces());
+                std::printf("  fvOptions rotorDisk: %d cells, rMax %.4g, omega %.4g rad/s, %d blades\n",
+                            rotor.n, rotor.rMax, rotor.omega, (int)rotor.nBlades);
+            }
+            if (fvo.adActive)
+            {
+                actuationDisk = buildDeviceActuationDisk(fvo, dm.V, nC);
+                for (std::size_t di = 0; di < actuationDisk.disks.size(); ++di)
+                {
+                    const auto& d = actuationDisk.disks[di];
+                    std::printf("  fvOptions actuationDisk %zu: area %.4g, a %.6g, disk volume %.6g, "
+                                "%d monitor cell(s)\n", di + 1, d.area, d.a, d.vtot, (int)d.nmon);
+                }
+            }
+        }
+        in.porosity      = porosity.active ? &porosity : nullptr;
+        in.rotor         = rotor.active ? &rotor : nullptr;
+        in.actuationDisk = actuationDisk.active ? &actuationDisk : nullptr;
+    };
+    readSources(nullptr);
 
     in.nuLaminar = nu;
     // The gradSchemes `grad(U)` entry, a SEPARATE lookup from linearUpwind's named gradient above. It is
@@ -2985,6 +3037,8 @@ int runSimpleFoamV2(const std::string& caseDir)
     std::map<std::string, scalar> residuals;
     label iter = 0;
     scalar timeValue = startTimeVal;
+    // the windows' state the sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+    std::string fvoWindowState;
     // BRAE_MEMORY_PROBE: the memory the run holds at fixed iterations (solvers/common/memory_probe.cuh)
     MemoryProbe memProbe;
     memProbe.startUp();
@@ -2992,6 +3046,25 @@ int runSimpleFoamV2(const std::string& caseDir)
     {
         ++iter;
         timeValue += deltaT;   // Time::operator++ ACCUMULATES the value, it does not multiply (Time.C:1067)
+        // each fvOptions source with a time window on or off at this time, as cellSetOption::isActive asks inTimeLimits
+        // whenever a source is requested (cellSetOption.C:385, cellSetOptionI.H:43-52). CONTROL
+        // BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at every iteration, as before
+        if (!fvoWindows.empty() && !fvoptions_detail::steadyWindowIgnored())
+        {
+            std::string state;
+            const std::set<std::string> off = fvOptionsWindowOff(fvoWindows, timeValue, state);
+            if (fvoWindowState.empty())
+            {
+                fvoWindowState.assign(fvoWindows.size(), '1');
+            }
+            if (state != fvoWindowState)
+            {
+                readSources(&off);
+                std::printf("  fvOptions at time %g: %zu source(s) held off by their time window\n",
+                            static_cast<double>(timeValue), off.size());
+                fvoWindowState = state;
+            }
+        }
         // MRF.correctBoundaryVelocity(U), UEqn.H:3: the included faces take Omega x (Cf - origin), forced
         // (MRFZone.C:524), before the boundary updates below and the UEqn read U's patches
         const int nMrfU = static_cast<int>(dMrfUFaces.size());

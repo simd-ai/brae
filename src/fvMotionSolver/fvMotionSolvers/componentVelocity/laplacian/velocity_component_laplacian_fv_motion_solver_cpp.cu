@@ -174,8 +174,8 @@ std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLapla
             e.norm = readSolverNorm(d, name);
             e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
             e.relTol = d->scalarOr("relTol", scalar(0));
-            e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
-            e.minIter = static_cast<int>(d->scalarOr("minIter", scalar(0)));
+            e.maxIter = d->intOr("maxIter", 1000);
+            e.minIter = d->intOr("minIter", 0);
             return std::string();
         };
         const std::string name = "cellMotionU" + s->cmptName_;

@@ -347,6 +347,19 @@ int main(int argc, char** argv)
         {
             refuseSimpleFoamMeshMotion(caseDir);
         }
+        // -partition skips the dispatch, which names the solver: the caches are the case's solver's, read as it reads
+        // its files. CONTROL BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET=1: left unnamed, as before
+        else if (std::getenv("BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET INJECTED: -partition reads the case without the "
+                        "solver's name; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            setExecutableFromControlDict(caseDir + "/system/controlDict");
+            setExecutableEnvironment(readDict(caseDir + "/system/controlDict").wordOr("application", ""));
+        }
 
         // The REBUILT simpleFoam (UEqn.cu + pEqn.cu + simpleFoam.cu), selected with BRAE_SIMPLEFOAM_V2=1.
         // It covers a strict subset of what the code below runs, so it is opt-in -- but once selected it
@@ -469,7 +482,11 @@ int main(int argc, char** argv)
                 return WallShearStressFO::make(foName, fd, wssCtx);
             });
         time.readFunctionObjects(controlDict, foTypes);
-        const int   endTime   = controlDict.intOr("endTime", 1000);
+        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: this driver counts iterations from its integer
+        // prefix, as it always has
+        controlDict.refuseBlockValue("endTime");
+        const auto* endEntry  = controlDict.find("endTime");
+        const int   endTime   = endEntry && !endEntry->empty() ? std::stoi(endEntry->back()) : 1000;
         // Steady simpleFoam's endTime is an INTEGER iteration count. A fractional endTime (e.g. 0.3, copy-pasted from
         // a transient case) truncates to 0 -> the loop runs 0 iterations and would write the initial field as "the
         // solution". Refuse endTime < 1.
@@ -558,7 +575,7 @@ int main(int argc, char** argv)
             ctl.luEps = false;
         }
 
-        readRelaxationFactors(fvSolution, ctl);   // shared: solvers/common/linear_solver_setup.cuh
+        readRelaxationFactors(fvSolution, ctl, false);   // shared: solvers/common/linear_solver_setup.cuh
 
         // fvSolution -> ctl, through the SHARED reader in solvers/common/linear_solver_setup.cuh.
         // This used to be an inline copy here; the compressible driver was ported from it and silently
@@ -1019,7 +1036,12 @@ int main(int argc, char** argv)
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
-        refuseSteadyTimeWindows(fvo, "simpleFoam", startTimeValue, controlDict.scalarOr("endTime", 1000));
+        // the fvOptions forms this driver is not gated on against OpenFOAM, and the time windows it does not switch
+        for (const std::string& w : fvOptionsNotGated(fvo, "simpleFoam", true, startTimeValue,
+                                                      controlDict.scalarOr("endTime", 1000)))
+            fvo.unsupported.push_back(w);
+        // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+        std::string fvoWindowState;
         // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
         // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
         // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and
@@ -1110,13 +1132,10 @@ int main(int argc, char** argv)
             std::string block;
             try
             {
-                const std::string text = readFileExpanded(fvs);
-                const std::size_t b = text.find("ddtSchemes");
-                const std::size_t o = (b == std::string::npos) ? b : text.find('{', b);
-                const std::size_t c = (o == std::string::npos) ? o : text.find('}', o);
-                if (c != std::string::npos)
+                const std::string b = fvSchemesBlock(readFvSchemesMerged(fvs), "ddtSchemes");
+                if (!b.empty())
                 {
-                    block = text.substr(o + 1, c - o - 1);
+                    block = b.substr(1);
                 }
             }
             catch (...)
@@ -1422,6 +1441,37 @@ int main(int argc, char** argv)
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
+            // ...and by which each fvOptions source with a time window is on or off: cellSetOption::isActive asks
+            // inTimeLimits of the time's value each time a source is requested (cellSetOption.C:385, cellSetOptionI.H:
+            // 43-52), steady or not. The set-up applied every source; where a window opens or closes the sources are read
+            // again without the ones it holds off. CONTROL BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at
+            // every iteration, as before
+            if (!fvo.windows.empty() && !fvoptions_detail::steadyWindowIgnored())
+            {
+                std::string state;
+                const std::set<std::string> off = fvOptionsWindowOff(fvo.windows, time.timeValue(), state);
+                if (fvoWindowState.empty())
+                {
+                    fvoWindowState.assign(fvo.windows.size(), '1');
+                }
+                if (state != fvoWindowState)
+                {
+                    FvOptionsData now = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), false, &off);
+                    if (!mvfGradientUnread)
+                    {
+                        readMeanVelocityForceGradient(fieldDir, now);
+                    }
+                    solver.resetFvOptions(now);
+                    if (now.rotor.active)
+                    {
+                        solver.setRotorDisk(buildDeviceRotorDisk(now.rotor, g.C(), g.Sf(), m.owner(), m.neighbour(),
+                                                                 m.nInternalFaces()));
+                    }
+                    std::printf("  fvOptions at time %g: %d source(s) on, %zu held off by their time window\n",
+                                static_cast<double>(time.timeValue()), now.count, off.size());
+                    fvoWindowState = state;
+                }
+            }
             const DeviceSimpleResidual r = solver.step();
             detail::devicePool().phase("output");
             if (iter <= 3 || iter == 5 || iter == 10 || iter % 25 == 0)

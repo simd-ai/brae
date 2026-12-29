@@ -348,6 +348,11 @@ private:
         // FOAM_CASE is the case's cleaned absolute path (argList.C:870-893), and <case> is FOAM_CASE
         // (stringOps::expand): a relative `-case` must not be prefixed a second time below
         const std::string root = std::filesystem::absolute(caseDir).lexically_normal().string();
+        // the `$` names first, then a <case>, <constant> or <system> tag at the start only, before a `/` or the name's
+        // end (stringOps.C:75-126, :186-219, :685); a tag anywhere else stays as written
+        // CONTROL BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1: a tag anywhere, as before
+        const bool anywhere = dictControl("BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE", "a file name's <case>, <constant> and "
+                                          "<system> are expanded wherever they stand, before its `$` names");
         const std::pair<std::string, std::string> tags[] = {
             {"${FOAM_CASE}", root},
             {"$FOAM_CASE", root},
@@ -357,9 +362,18 @@ private:
         for (const auto& tag : tags)
         {
             const std::size_t p = file.find(tag.first);
-            if (p != std::string::npos)
+            if (p != std::string::npos && (anywhere || tag.first[0] == '$'))
             {
                 file.replace(p, tag.first.size(), tag.second);
+            }
+        }
+        for (std::size_t t = 2; t < 5 && !anywhere; ++t)
+        {
+            const std::string& tag = tags[t].first;
+            if (file.compare(0, tag.size(), tag) == 0 && (file.size() == tag.size() || file[tag.size()] == '/'))
+            {
+                file.replace(0, tag.size(), tags[t].second);
+                break;
             }
         }
         if (file.find('$') != std::string::npos || file.find('<') != std::string::npos
@@ -385,8 +399,9 @@ private:
         }
         std::stringstream buffer;
         buffer << in.rdbuf();
-        const std::vector<std::string> t =
+        std::vector<std::string> t =
             interpolationTableDetail::tokens(interpolationTableDetail::withoutComments(buffer.str()));
+        joinSignApart(t);
         std::size_t k = 0;
         auto fail = [&](const std::string& what)
         {

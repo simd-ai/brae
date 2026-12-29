@@ -3,10 +3,16 @@ on record here. rows.py reads TYPES and UNDER here.
 
   fvOptions-semiImplicitRead  vectorSemiImplicitSource
       dictForm    `sources { U { explicit (Su 0 0); implicit Sp; } }`, the Function1 form (SemiImplicitSource.C:91-166):
-                  OpenFOAM applies it; brae read no numbers and applied a zero source. Refused by name
+                  OpenFOAM applies it; brae read no numbers and applied a zero source. simpleFoam and pimpleFoam apply
+                  it as OpenFOAM does (fvOptions-function1Dicts): against OpenFOAM, wrong: the source dropped.
+                  rhoSimpleFoam refuses it by name
       cellZones   `selectionMode cellZone; cellZones (half);`, which OpenFOAM reads before `cellZone`
-                  (cellSetOption.C:115-126) and applies; brae found no cells and dropped the source. Refused by name
-      cellSet, points  OpenFOAM applies the source on the set or the points' cells; brae dropped it. Refused by name
+                  (cellSetOption.C:115-126) and applies; brae found no cells and dropped the source. simpleFoam and
+                  pimpleFoam apply it (fvOptions-semiSelection): against OpenFOAM, wrong: the source dropped.
+                  rhoSimpleFoam refuses it by name
+      cellSet     OpenFOAM applies the source on the set; brae dropped it. simpleFoam and pimpleFoam apply it
+                  (fvOptions-semiSelection): against OpenFOAM, wrong: the source dropped. rhoSimpleFoam refuses it
+      points      OpenFOAM applies the source on the points' cells; brae dropped it. Refused by name
       noSelectionMode  OpenFOAM stops: Entry 'selectionMode' not found in dictionary (cellSetOption.C:362); brae took
                   every cell. brae stops with its message
       zoneMissing `cellZone nowhere`: OpenFOAM stops: No matching cellZones (cellSetOption.C:288-297); brae dropped the
@@ -20,21 +26,25 @@ on record here. rows.py reads TYPES and UNDER here.
                   its message
   fvOptions-timeWindow  a source with `timeStart 5; duration 5;` in a 20-step run, which OpenFOAM applies inside the
                   window only, steady iterations included (cellSetOption.C:385, cellSetOptionI.H:43-52); the steady drivers
-                  applied it at every step. Refused by name (pimpleFoam refused it already). A window covering the run
+                  applied it at every step. simpleFoam and rhoSimpleFoam now switch it by its window
+                  (fvOptions-steadyWindow): against OpenFOAM, wrong: the source at every step. pimpleFoam refuses it by
+                  name. A window covering the run
                   (`timeStart 0; duration 1e6;`), which OpenFOAM applies at every step: brae runs it (wrong: the source
                   dropped). A timeStart with no duration: OpenFOAM stops (cellSetOption.C:438-440); brae stops with its
                   message
   fvOptions-rotorProfiles  rotorDisk blade sections naming two profiles, which OpenFOAM maps each to its own
-                  (profileModelList.C:79-111); brae ran every section on the first. Refused by name. A section naming a
+                  (profileModelList.C:79-111); brae ran every section on the first. simpleFoam now maps them
+                  (fvOptions-rotorDiskProfiles): against OpenFOAM, wrong: every section on the first. A section naming a
                   profile the list does not have: OpenFOAM stops; brae stops with its message
   fvOptions-rotorDisk  (rhoSimpleFoam) a rotorDisk, which OpenFOAM adds to the momentum equation; the rhoSimpleFoam
                   driver read it and handed its solver none, and converged without it. Refused by name
   fvSchemes-select, fvSolution-select  a top-level `select alt;`: OpenFOAM reads the `alt` sub-dictionary in place of
-                  the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name
+                  the top level (schemesLookup.C:105-112, solution.C:149-158); brae read the top level. Refused by name.
+                  The arms are built here and run in rows_dictfix's rows of these names, as their `selectAlt` arm
   fvSchemes-v2Entries  (simpleFoam, also under BRAE_SIMPLEFOAM_V2) an unused `laplacian(DT,T) { ... }` sub-dictionary,
-                  which OpenFOAM ignores (the default path refuses its `a 1` as a laplacian scheme), and a named
-                  `laplacian(nuEff,U)` beside `default`, which the default path runs as OpenFOAM does (skew mesh; wrong:
-                  uncorrected): the opt-in driver searched the block's text, and refuses both by name
+                  which OpenFOAM ignores, and a named `laplacian(nuEff,U)` beside `default` (skew mesh; wrong:
+                  uncorrected): both drivers read laplacianSchemes by statement and run both as OpenFOAM does
+                  (fvSchemes-v2Dictionaries, fvSchemes-unusedLaplacian)
 
 The refused arms' wrong forms are what brae ran before: the source dropped, the limit on every cell, the top level's
 settings. OpenFOAM's runs of them against the arm's input are on record in green.txt's line for the row.
@@ -62,6 +72,12 @@ def refused_arm(name, field, system, wrong_system, pattern):
     a['system'] = system
     a['wrong_system'] = wrong_system
     a['refused'] = pattern
+    return a
+
+
+def ran(a):
+    """a refused arm run instead, against OpenFOAM, its wrong form kept"""
+    a.pop('refused')
     return a
 
 
@@ -99,6 +115,8 @@ def b_semi_read(fx, base):
                      r"Entry 'selectionMode' not found in dictionary", 'vectorSemiImplicitSource with no selectionMode'),
             stop_arm('zoneMissing', 'U', options(SEMI % ('selectionMode cellZone; cellZone nowhere;', 'specific', tup)),
                      r"No matching cellZones", 'vectorSemiImplicitSource on a zone the mesh does not have')]
+    if fx['app'] in ('simpleFoam', 'pimpleFoam'):
+        arms = [ran(a) if a['name'] in ('dictForm', 'cellZones', 'cellSet') else a for a in arms]
     return arms, dict(ZONES)
 
 
@@ -157,8 +175,9 @@ def b_time_window(fx, base):
     full = rows.arm('fullWindow', 'U', None, [], [])
     full['system'] = options(src % ('timeStart 0; duration 1e6;', rate))
     full['wrong_system'] = options('')
-    return [refused_arm('window', 'U', options(src % ('timeStart 5; duration 5;', rate)), always,
-                        r"only for t in \[5\.000000, 10\.000000\]"),
+    window = refused_arm('window', 'U', options(src % ('timeStart 5; duration 5;', rate)), always,
+                         r"only for t in \[5\.000000, 10\.000000\]")
+    return [window if fx['app'] == 'pimpleFoam' else ran(window),
             full,
             stop_arm('noDuration', 'U', options(src % ('timeStart 5;', rate)),
                      r"Entry 'duration' not found in dictionary", 'a timeStart with no duration')]
@@ -179,8 +198,8 @@ def b_rotor_profiles(fx, base):
     at = (u, L / 4, H / 2, D / 2, rpm)
     two = options(disk % (at + ('profile2', H / 2, lift, 'profile2 { type lookup; data %s; }' % lift2)))
     first = options(disk % (at + ('profile1', H / 2, lift, '')))
-    arms = [refused_arm('twoProfiles', 'U', two, first,
-                        r"has 2 profiles; OpenFOAM maps each blade section to the profile it names"),
+    arms = [ran(refused_arm('twoProfiles', 'U', two, first,
+                            r"has 2 profiles; OpenFOAM maps each blade section to the profile it names")),
             stop_arm('profileMissing', 'U', options(disk % (at + ('profileX', H / 2, lift, ''))),
                      r"could not be found in profile list", 'a blade section naming a profile the list does not have')]
     # frontAndBack a symmetry patch: OpenFOAM's rotorDisk indexes an empty patch's face areas, which it has none of, and
@@ -235,24 +254,18 @@ V2 = 'BRAE_SIMPLEFOAM_V2'
 
 def b_v2_entries(fx, base):
     """(skew mesh) an unused `laplacian(DT,T) { ... }` sub-dictionary, and `laplacian(nuEff,U)` named beside `default`,
-    refused by name under BRAE_SIMPLEFOAM_V2. Wrong: uncorrected"""
+    run on both drivers. Wrong: uncorrected"""
     s = fixtures.schemes(fx, None)
     lap = 'laplacianSchemes { default Gauss linear corrected; }'
     assert lap in s
     wrong = {'fvSchemes': s.replace(lap, 'laplacianSchemes { default Gauss linear uncorrected; }')}
     arms = []
-    for name, inner, pattern in (
-            ('subDictionary', 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }',
-             r"fvSchemes laplacianSchemes `laplacian\(DT,T\) \{ \.\.\. \}` is a sub-dictionary"),
-            ('named', 'laplacian(nuEff,U) Gauss linear corrected;',
-             r"laplacianSchemes names `laplacian\(nuEff,U\)`")):
+    for name, inner in (('subDictionary', 'laplacian(DT,T) { a 1; default Gauss linear uncorrected; }'),
+                        ('named', 'laplacian(nuEff,U) Gauss linear corrected;')):
         a = rows.arm(name, 'U', None, [], [])
         a['system'] = {'fvSchemes': s.replace(lap, 'laplacianSchemes { default Gauss linear corrected; %s }' % inner)}
         a['wrong_system'] = wrong
-        a['refused_under'] = (V2, pattern)
         arms.append(a)
-    # the default path reads the sub-dictionary's `a 1` as a laplacian scheme and refuses its snGrad by name
-    arms[0]['refused'] = r"fvSchemes ` a 1`: its snGrad scheme is none of corrected, uncorrected, orthogonal and limited"
     return arms, {'geometry': 'skew'}
 
 
@@ -266,8 +279,6 @@ TYPES = {
     'fvOptions-timeWindow': ('any', b_time_window, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fvOptions-rotorProfiles': ('any', b_rotor_profiles, 'simpleFoam', False),
     'fvOptions-rotorDisk': ('any', b_rotor_rho, 'rhoSimpleFoam', False),
-    'fvSchemes-select': ('any', b_schemes_select, ALL, False),
-    'fvSolution-select': ('any', b_solution_select, ALL, False),
     'fvSchemes-v2Entries': ('any', b_v2_entries, 'simpleFoam', False),
 }
 

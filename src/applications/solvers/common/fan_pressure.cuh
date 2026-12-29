@@ -17,6 +17,7 @@
 #include "function1_new.cuh"   // rpm and dm in every Function1 form (function1New)
 #include "fv_patch.cuh"
 #include "device_simple_foam.cuh"
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -46,7 +47,13 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTable(const std::string& t
         cleaned += (c == std::string::npos ? line : line.substr(0, c));
         cleaned += '\n';
     }
-    std::istringstream is(cleaned);
+    std::istringstream ws(cleaned);
+    std::vector<std::string> words;
+    for (std::string w; ws >> w; ) words.push_back(w);
+    joinSignApart(words);
+    std::string joined;
+    for (const std::string& w : words) joined += w + ' ';
+    std::istringstream is(joined);
     scalar v;
     while (is >> v) nums.push_back(v);
     std::vector<std::pair<scalar, scalar>> out;
@@ -205,7 +212,9 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
             bool nonDimensional = false;
             try
             {
-                nonDimensional = ofSwitchToken(b->wordOr("nonDimensional", "false"), "nonDimensional");
+                const std::vector<std::string>* nd = b->find("nonDimensional");
+                nonDimensional = FoamDict::switchAt(b->wordOr("nonDimensional", "false"), "nonDimensional",
+                                                    nd && b->leafQuoted(nd), nd ? b->leafSign(nd) : 0);
             }
             catch (const std::exception& x)
             {
@@ -275,8 +284,31 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 const std::size_t a = file.find_first_not_of(" \t");
                 const std::size_t z = file.find_last_not_of(" \t");
                 file = (a == std::string::npos) ? "" : file.substr(a, z - a + 1);
+                // a quoted name reaches here as written, its `$` names unexpanded, and the table expands them where it
+                // opens the file (Table.C:59-64, TableFile.C:45-49, fileName::expand): $FOAM_CASE the case's absolute
+                // path, another name the environment's
+                // CONTROL BRAE_CONTROL_FAN_FILE_UNEXPANDED=1: the name opened as written, as before
+                // ...and a name without one its leading <case>, <constant> or <system> only (stringOps.C:75-126, :186-219)
+                // CONTROL BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1: a `<constant>` anywhere in it, as before
+                const bool dollar = file.find('$') != std::string::npos;
+                bool expanded = false;
+                if (dollar
+                    && !dictControl("BRAE_CONTROL_FAN_FILE_UNEXPANDED", "fanPressure opens its file name as written"))
+                {
+                    Function1Context fc;
+                    fc.who = "fanPressure on patch " + fp.name + ": ";
+                    fc.caseDir = std::filesystem::absolute(caseDir).lexically_normal().string();
+                    file = function1Detail::expandFileName(file, fc);
+                    expanded = true;
+                }
+                else if (!dollar && !function1Detail::fileNameTagsAnywhere())
+                {
+                    file = function1Detail::expandLeadingFileTag(
+                        file, std::filesystem::absolute(caseDir).lexically_normal().string());
+                    expanded = true;
+                }
                 const std::string tag = "<constant>";
-                const std::size_t k = file.find(tag);
+                const std::size_t k = expanded ? std::string::npos : file.find(tag);
                 if (k != std::string::npos) file.replace(k, tag.size(), caseDir + "/constant");
                 else if (!file.empty() && file[0] != '/') file = caseDir + "/" + file;
                 std::ifstream tf(file);
