@@ -497,6 +497,85 @@ class MpsFaultRerun(unittest.TestCase):
         self.assertNotIn('mps_fault', res['refused_b'])
         self.assertEqual(open(self.runs).read().split('\n')[:-1], ['refused_b mps=/tmp/brae-mps.x'])
 
+    def guard(self, restarts=2):
+        calls = []
+        g = worker.MpsGuard({'CUDA_MPS_PIPE_DIRECTORY': '/tmp/brae-mps.x'}, worker.MpsFaults(self.log_dir),
+                            grace=0, restarts=restarts, stop=lambda e: calls.append('stop'),
+                            kill=lambda e, names=(worker.MPS_SERVER,): calls.append('kill ' + ' '.join(names)),
+                            sleep=lambda s: None)
+        return g, calls
+
+    def fault(self):
+        with open(self.server_log, 'a') as f:
+            f.write('[t] Client {PID: 9, Context: 1} encountered a fatal GPU error.\n')
+
+    def test_a_fault_sends_new_tests_without_mps_until_a_fresh_server_serves(self):
+        g, calls = self.guard(restarts=2)
+        g.check()
+        self.assertIsNone(g.thread, 'no fault: nothing to do')
+        during = []
+        g.sleep = lambda s: during.append(dict(g.env))
+        self.fault()
+        g.check()
+        g.thread.join(5)
+        self.assertEqual(during, [{}], 'tests start without MPS while it recovers')
+        self.assertEqual(calls, ['kill nvidia-cuda-mps-server'], 'the server alone: its daemon starts a fresh one')
+        self.assertEqual(g.env, {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/brae-mps.x'})
+        self.assertEqual(g.faults.count(), 2, 'the kill counts as a fault: what spans it runs again')
+        first = g.thread
+        g.check()
+        self.assertIs(g.thread, first, 'a fault is handled once')
+        self.fault()
+        g.check()
+        g.thread.join(5)
+        self.assertEqual(g.env, {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/brae-mps.x'})
+        self.fault()
+        g.check()
+        g.thread.join(5)
+        self.assertEqual(g.env, {}, 'two restarts, then no MPS')
+        self.assertEqual(calls[-3:], ['kill nvidia-cuda-mps-server', 'stop',
+                                      'kill nvidia-cuda-mps-server nvidia-cuda-mps-control'])
+        self.assertEqual([e for _, e in g.events][-1], 'MPS off: no restarts left')
+
+    def test_a_test_spanning_the_kill_runs_again_and_later_ones_use_the_fresh_daemon(self):
+        g, calls = self.guard(restarts=1)
+        a = argparse.Namespace(dir=self.d, refs=None, lanes_bin=None, mps_faults=g.faults, mps_guard=g)
+        os.makedirs(os.path.join(a.dir, 'done'), exist_ok=True)
+        real = worker.run_test
+
+        def run(slot_dir, n, env, junit, log):          # the first test hangs on the server until the guard ends it
+            out = real(slot_dir, n, env, junit, log)
+            if n == 'stuck' and env.get('CUDA_MPS_PIPE_DIRECTORY'):
+                self.fault()
+                g.check()
+                g.thread.join(5)
+            return out
+        with mock.patch.object(worker, 'run_test', run):
+            res = worker.run_batch(a, os.path.join(self.d, 'slot'), 'b00003', {'tests': ['stuck', 'ok']})
+        self.assertEqual(res['stuck']['mps_fault'], 'passed')
+        self.assertEqual(open(self.runs).read().split('\n')[:-1],
+                         ['stuck mps=/tmp/brae-mps.x', 'stuck mps=none', 'ok mps=/tmp/brae-mps.x'])
+
+    def test_kill_finds_the_server_by_its_whole_name(self):
+        """the kernel keeps 15 characters of a program's name, so pkill -x never matches nvidia-cuda-mps-server: the
+        server is found by its command line, and its control daemon is left alone unless named"""
+        import signal as sig
+        import subprocess
+        sleep = shutil.which('sleep')
+        procs = {}
+        for name in (worker.MPS_SERVER, worker.MPS_CONTROL, 'other'):
+            exe = os.path.join(self.d, name)
+            os.symlink(sleep, exe)
+            procs[name] = subprocess.Popen([exe, '60'])
+        self.addCleanup(lambda: [p.kill() for p in procs.values()])
+        self.assertEqual(worker.kill_mps({}), [], 'no MPS: nothing')
+        self.assertEqual(worker.kill_mps({'CUDA_MPS_PIPE_DIRECTORY': 'x'}), [procs[worker.MPS_SERVER].pid])
+        self.assertEqual(procs[worker.MPS_SERVER].wait(5), -sig.SIGKILL)
+        self.assertIsNone(procs[worker.MPS_CONTROL].poll())
+        self.assertEqual(worker.kill_mps({'CUDA_MPS_PIPE_DIRECTORY': 'x'}, names=(worker.MPS_SERVER, worker.MPS_CONTROL)),
+                         [procs[worker.MPS_CONTROL].pid])
+        self.assertIsNone(procs['other'].poll())
+
     def test_a_line_still_being_written_counts_once_whole(self):
         f = worker.MpsFaults(self.log_dir)
         with open(self.server_log, 'ab') as g:

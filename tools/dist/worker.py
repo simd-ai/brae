@@ -269,6 +269,79 @@ def stop_mps(env):
         mps_control(env, 'quit')
 
 
+MPS_SERVER = 'nvidia-cuda-mps-server'
+
+
+def kill_mps(env, names=(MPS_SERVER,), proc='/proc'):
+    """SIGKILL this user's processes whose program is one of names (the container holds only this worker's MPS
+    daemon); by default its server alone, whose control daemon starts a fresh one for the next client. pkill -x cannot
+    match these names: the kernel keeps 15 characters of them."""
+    if not env:
+        return []
+    me, killed = os.getuid(), []
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(os.path.join(proc, pid)).st_uid != me:
+                continue
+            argv0 = open(os.path.join(proc, pid, 'cmdline'), 'rb').read().split(b'\0')[0].decode(errors='replace')
+        except OSError:
+            continue
+        if os.path.basename(argv0) in names:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+                killed.append(int(pid))
+            except OSError:
+                pass
+    return killed
+
+
+class MpsGuard:
+    """After a fatal GPU error the MPS server tears its clients down and refuses new ones until all have gone, and a
+    client that connects meanwhile can wait on it for good (an H200: 16 tests blocked on its socket, the GPU idle;
+    killing the server freed them, and the control daemon started a fresh server for the next client). So at a fault
+    new tests run without MPS; after `grace` s the server is killed, which counts as a fault (MpsFaults.bump): a test
+    whose run spans it runs again without MPS. New tests then use MPS again, through a fresh server, at most
+    `restarts` times; after that the daemon is stopped and the tests run without it."""
+
+    def __init__(self, env, faults, grace=30, restarts=2, stop=None, kill=None, sleep=time.sleep):
+        self.env = env                  # what a test started now runs under: {} while the server recovers
+        self.faults, self.grace, self.left = faults, grace, restarts
+        self.stop, self.kill, self.sleep = stop or stop_mps, kill or kill_mps, sleep
+        self.seen, self.busy, self.lock, self.thread = 0, False, threading.Lock(), None
+        self.events = []
+
+    def check(self):
+        """often (the heartbeat loop): a fault not handled yet starts the recovery"""
+        n = self.faults.count()
+        with self.lock:
+            if n <= self.seen or self.busy:
+                return
+            self.seen, self.busy = n, True
+            old, self.env = self.env, {}
+            self.events.append((round(time.time(), 1), 'fault: tests now start without MPS'))
+        self.thread = threading.Thread(target=self._recover, args=(old,), daemon=True)
+        self.thread.start()
+
+    def _recover(self, old):
+        self.sleep(self.grace)
+        self.kill(old)
+        self.faults.bump()
+        env = {}
+        if self.left > 0:
+            self.left -= 1
+            env = old
+        else:
+            self.stop(old)
+            self.kill(old, names=(MPS_SERVER, MPS_CONTROL))
+        with self.lock:
+            self.env = env
+            self.seen = self.faults.count()
+            self.busy = False
+            self.events.append((round(time.time(), 1), 'MPS server restarted' if env else 'MPS off: no restarts left'))
+
+
 # CUDA's own messages (cudaGetErrorString 805-810) for a client the MPS server refused or dropped: a test that printed
 # one did not run, whatever its verdict. The server refuses new clients (807) while it tears down after a fatal error.
 MPS_REFUSED = (b'MPS client failed to connect to the MPS control daemon or the MPS server',
@@ -298,6 +371,11 @@ class MpsFaults:
         self.path = os.path.join(log_dir, 'server.log')
         self.pos, self.n, self.part = 0, 0, b''
         self.lock = threading.Lock()
+
+    def bump(self):
+        """the worker itself ended the server (MpsGuard): as a fault"""
+        with self.lock:
+            self.n += 1
 
     def count(self):
         with self.lock:
@@ -505,8 +583,11 @@ def run_batch(a, slot_dir, bid, spec):
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ, **refs_env(a, spec.get('refs')))
     faults = getattr(a, 'mps_faults', None)
+    guard = getattr(a, 'mps_guard', None)
     res = {}
     for k, n in enumerate(spec['tests']):
+        if guard:                       # the daemon of the moment, or none while it recovers
+            env = dict({e: v for e, v in env.items() if not e.startswith('CUDA_MPS_')}, **guard.env)
         junit, log = os.path.join(out, 't%03d.xml' % k), os.path.join(out, 't%03d.log' % k)
         t0 = time.time()
         if env.get('BRAE_OF_REFS'):
@@ -626,6 +707,8 @@ def slot_loop(a, k, machine):
         except Exception as e:      # noqa: BLE001 - the batch is reported, so the coordinator runs it again
             doc = {'id': bid, 'worker': a.name, 'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
         doc['usage'] = USAGE.take()
+        if getattr(a, 'mps_guard', None) and a.mps_guard.events:
+            doc['mps_events'] = list(a.mps_guard.events)
         tmp = os.path.join(a.dir, 'done', '.%s.json' % bid)
         with open(tmp, 'w') as f:
             json.dump(doc, f)
@@ -721,11 +804,12 @@ def main():
         print('worker: running without MPS: ' + a.mps_why, flush=True)
     os.environ.update(a.mps_env)            # every ctest a slot starts inherits it
     a.mps_faults = MpsFaults(a.mps_env['CUDA_MPS_LOG_DIRECTORY']) if a.mps_env else None
+    a.mps_guard = MpsGuard(a.mps_env, a.mps_faults) if a.mps_env else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # through the finally below: the daemon is stopped
     try:
         return serve(a)
     finally:
-        stop_mps(a.mps_env)
+        stop_mps(a.mps_guard.env if a.mps_guard else a.mps_env)
 
 
 def lock_capacity(a):
@@ -767,13 +851,15 @@ def serve(a):
             f.write('%.0f\n' % time.time())
         os.rename(hb + '.tmp', hb)
         USAGE.sample()
+        if getattr(a, 'mps_guard', None):
+            a.mps_guard.check()
         time.sleep(2)
     if machine.lost:
         # no heartbeat from now: the coordinator loses this machine and runs what it holds elsewhere; the tests still
         # running here end with the container (or the job)
         sys.stdout.flush()
         rc = failed(a, 'the GPU became unusable: ' + machine.lost, 3)
-        stop_mps(a.mps_env)
+        stop_mps(a.mps_guard.env if getattr(a, 'mps_guard', None) else a.mps_env)
         os._exit(rc)
     with open(os.path.join(a.dir, 'finished'), 'w') as f:
         f.write('%.0f\n' % time.time())
