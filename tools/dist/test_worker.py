@@ -2,6 +2,7 @@
 """tools/dist/worker.py: a slot survives a batch another slot claimed under it, and a batch that raises comes back as
 an error the coordinator runs again, never as a slot that silently stops. A failure on a machine whose GPU no longer
 answers is never a verdict."""
+import argparse
 import json
 import os
 import shutil
@@ -394,6 +395,82 @@ class GpuMps(unittest.TestCase):
                                              os.path.exists(os.path.join(p, worker.MPS_CONTROL)))
         self.assertEqual(self.start(self.client), ({}, 'no ' + worker.MPS_CONTROL))
         self.assertEqual(self.calls_made(), [])
+
+
+FAKE_CTEST_MPS = r'''#!/bin/bash
+# a ctest whose test hit_* logs a fatal GPU error on the MPS server while it runs under MPS. Under MPS, hit_pass
+# passes (a test meant to fail, on a torn-down brae) and hit_fail fails (another test's fault); without MPS each gives
+# its own verdict: hit_pass fails, hit_fail passes. ok always passes. Each run's MPS pipe is logged.
+for a; do [ "$prev" = --output-junit ] && j=$a; prev=$a; done
+echo "$BRAE_TEST_NAME mps=${CUDA_MPS_PIPE_DIRECTORY:-none}" >> "$FAKE_RUNS"
+case "$BRAE_TEST_NAME" in
+    hit_*) if [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ]; then
+               printf '[t] Client {PID: 1, Context: 1} encountered a fatal GPU error.\n' >> "$FAKE_SERVER_LOG"
+               [ "$BRAE_TEST_NAME" = hit_pass ] && ok=1 || ok=0
+           else
+               [ "$BRAE_TEST_NAME" = hit_fail ] && ok=1 || ok=0
+           fi;;
+    *) ok=1;;
+esac
+[ $ok = 1 ] && { r=""; rc=0; } || { r="<failure/>"; rc=8; }
+echo "<testsuite><testcase name=\"$BRAE_TEST_NAME\" time=\"0.1\">$r</testcase></testsuite>" > "$j"
+exit $rc
+'''
+
+
+class MpsFaultRerun(unittest.TestCase):
+    """under MPS a fatal GPU error tears down every client: a test whose run spans one is run again without MPS, and
+    that run's verdict is the test's, pass or fail"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='dist-mpsfault-test-')
+        bin_ = os.path.join(self.d, 'bin')
+        os.makedirs(bin_)
+        with open(os.path.join(bin_, 'ctest'), 'w') as f:
+            f.write(FAKE_CTEST_MPS)
+        os.chmod(os.path.join(bin_, 'ctest'), 0o755)
+        self.log_dir = os.path.join(self.d, 'mps-log')
+        os.makedirs(self.log_dir)
+        self.server_log = os.path.join(self.log_dir, 'server.log')
+        open(self.server_log, 'w').close()
+        self.runs = os.path.join(self.d, 'runs')
+        self.saved = dict(os.environ)
+        os.environ.update(PATH=bin_ + os.pathsep + os.environ['PATH'], FAKE_RUNS=self.runs,
+                          FAKE_SERVER_LOG=self.server_log, CUDA_MPS_PIPE_DIRECTORY='/tmp/brae-mps.x',
+                          CUDA_MPS_LOG_DIRECTORY=self.log_dir)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def batch(self, tests):
+        a = argparse.Namespace(dir=self.d, refs=None, lanes_bin=None, mps_faults=worker.MpsFaults(self.log_dir))
+        os.makedirs(os.path.join(a.dir, 'done'), exist_ok=True)
+        return worker.run_batch(a, os.path.join(self.d, 'slot'), 'b00001', {'tests': tests})
+
+    def test_the_run_without_mps_decides(self):
+        res = self.batch(['ok', 'hit_pass', 'hit_fail', 'ok2'])
+        self.assertEqual({n: r['status'] for n, r in res.items()},
+                         {'ok': 'passed', 'hit_pass': 'failed', 'hit_fail': 'passed', 'ok2': 'passed'})
+        self.assertEqual({n: r.get('mps_fault') for n, r in res.items()},
+                         {'ok': None, 'hit_pass': 'passed', 'hit_fail': 'failed', 'ok2': None})
+        self.assertEqual(open(self.runs).read().split('\n')[:-1],
+                         ['ok mps=/tmp/brae-mps.x', 'hit_pass mps=/tmp/brae-mps.x', 'hit_pass mps=none',
+                          'hit_fail mps=/tmp/brae-mps.x', 'hit_fail mps=none', 'ok2 mps=/tmp/brae-mps.x'])
+        out = os.path.join(self.d, 'done', 'b00001.d')
+        self.assertIn('<failure/>', open(os.path.join(out, 't001.xml')).read(), "the coordinator reads the rerun's")
+        self.assertNotIn('<failure/>', open(os.path.join(out, 't001.mpsfault.xml')).read())
+        self.assertTrue(os.path.exists(os.path.join(out, 't001.mpsfault.log')))
+
+    def test_a_line_still_being_written_counts_once_whole(self):
+        f = worker.MpsFaults(self.log_dir)
+        with open(self.server_log, 'ab') as g:
+            g.write(b'[t] Client {PID: 1} encountered a fatal ')
+        self.assertEqual(f.count(), 0)
+        with open(self.server_log, 'ab') as g:
+            g.write(b'GPU error.\n[t] Client 2 connected\n[t] Client {PID: 3} encountered a fatal GPU error.\n')
+        self.assertEqual((f.count(), f.count()), (2, 2))
 
 
 if __name__ == '__main__':

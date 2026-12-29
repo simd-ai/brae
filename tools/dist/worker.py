@@ -256,6 +256,32 @@ def stop_mps(env):
         mps_control(env, 'quit')
 
 
+class MpsFaults:
+    """How many fatal GPU errors the MPS server has logged so far. One client's fatal error tears down every client
+    on the device (measured: the other client's context is torn down with a sticky error), so a test whose run spans
+    one is run again without MPS, and that run decides."""
+    MARK = b'encountered a fatal GPU error'
+
+    def __init__(self, log_dir):
+        self.path = os.path.join(log_dir, 'server.log')
+        self.pos, self.n, self.part = 0, 0, b''
+        self.lock = threading.Lock()
+
+    def count(self):
+        with self.lock:
+            try:
+                with open(self.path, 'rb') as f:
+                    f.seek(self.pos)
+                    data = f.read()
+            except OSError:
+                return self.n
+            self.pos += len(data)
+            lines = (self.part + data).split(b'\n')
+            self.part = lines.pop()             # a line still being written: counted once it is whole
+            self.n += sum(1 for line in lines if self.MARK in line)
+            return self.n
+
+
 def junit_case(path, name):
     """(status, seconds, ctest's own status) of the test in ctest's JUnit file: passed, failed, skipped or missing"""
     try:
@@ -410,27 +436,49 @@ def take_refs(a, bid, n, wait=900):
     return rc == 0
 
 
+def run_test(slot_dir, n, env, junit, log):
+    """one ctest run of test n: (status, seconds, ctest's exit status, ctest's own status)"""
+    with open(log, 'wb') as f:
+        rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
+                             '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, env=dict(env, BRAE_TEST_NAME=n)).returncode
+    st, secs, raw = junit_case(junit, n)
+    if st != 'missing' and (rc == 0) != (st in ('passed', 'skipped')):
+        st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
+    return st, secs, rc, raw
+
+
 def run_batch(a, slot_dir, bid, spec):
     out = os.path.join(a.dir, 'done', bid + '.d')
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ, **refs_env(a, spec.get('refs')))
+    faults = getattr(a, 'mps_faults', None)
     res = {}
     for k, n in enumerate(spec['tests']):
-        junit = os.path.join(out, 't%03d.xml' % k)
+        junit, log = os.path.join(out, 't%03d.xml' % k), os.path.join(out, 't%03d.log' % k)
         t0 = time.time()
         if env.get('BRAE_OF_REFS'):
             env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.refs.jsonl' % k)
         if getattr(a, 'lanes_bin', None) and os.path.exists(os.path.join(a.lanes_root, 'waits', n + '.log')):
             os.unlink(os.path.join(a.lanes_root, 'waits', n + '.log'))     # a test run here before: this run's only
-        with open(os.path.join(out, 't%03d.log' % k), 'wb') as f:
-            rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
-                                 '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, env=dict(env, BRAE_TEST_NAME=n)).returncode
-        st, secs, raw = junit_case(junit, n)
-        if st != 'missing' and (rc == 0) != (st in ('passed', 'skipped')):
-            st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
+        before = faults.count() if faults else 0
+        st, secs, rc, raw = run_test(slot_dir, n, env, junit, log)
+        shared_fault = ''
+        if faults and faults.count() > before:
+            # a fatal GPU error on the shared server while it ran, its own or another test's: this result is not the
+            # test's, whatever it says (a test meant to fail would pass on a torn-down brae). Its own context decides.
+            shared_fault = st
+            for f in (junit, log):
+                if os.path.exists(f):
+                    os.rename(f, f[:-4] + '.mpsfault' + f[-4:])
+            if env.get('BRAE_OF_REFS'):
+                env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.rerun.refs.jsonl' % k)
+            st, secs, rc, raw = run_test(slot_dir, n, {e: v for e, v in env.items() if not e.startswith('CUDA_MPS_')},
+                                         junit, log)
         res[n] = {'status': st, 'secs': secs, 'ctest_rc': rc, 'wall': round(time.time() - t0, 3),
                   'started': round(t0, 3), 'junit_status': raw}
+        if shared_fault:
+            res[n]['mps_fault'] = shared_fault          # the first run's status; the run without MPS gave the verdict
         if getattr(a, 'lanes_bin', None):
             res[n]['gpu_runs'], res[n]['gpu_wait'], res[n]['gpu_nolane'] = gpu_waits(a.lanes_root, n)
     return res
@@ -554,6 +602,7 @@ def main():
     if a.mps_why:
         print('worker: running without MPS: ' + a.mps_why, flush=True)
     os.environ.update(a.mps_env)            # every ctest a slot starts inherits it
+    a.mps_faults = MpsFaults(a.mps_env['CUDA_MPS_LOG_DIRECTORY']) if a.mps_env else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # through the finally below: the daemon is stopped
     try:
         return serve(a)

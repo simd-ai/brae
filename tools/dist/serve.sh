@@ -4,8 +4,8 @@
 #   BRAE_DIST_DIR    the directory the relay mirrors to the coordinator (required)
 #   BRAE_DIST_SLOTS  tests at once (default 16)
 #   BRAE_DIST_GPU_LANES  brae runs on the GPU at once (default 0: no limit; worker.py --gpu-lanes)
-#   BRAE_DIST_MPS    0 (default) or 1: the tests share one CUDA MPS server (worker.py --gpu-mps); a fatal GPU error
-#                    may then end every process on it, so tests could share faults
+#   BRAE_DIST_MPS    0 (default) or 1: the tests share one CUDA MPS server (worker.py --gpu-mps); a test whose run
+#                    spans a fatal GPU error on it runs again without MPS
 #   BRAE_DIST_NAME   the machine's name in the results
 set -euo pipefail
 cd "$(dirname "$0")/../.."
