@@ -169,9 +169,9 @@ c=corner_sst
 over=""; worst=-1; wl=""
 for t in $(times "$W/of_$c"); do
     for f in k omega nut alphat; do
-        vb=$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-        v2=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-        v4=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
+        vb=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f")")
+        v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f")")
+        v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f")")
         bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
         r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
@@ -228,7 +228,7 @@ for c in $VCASES; do
     else fail "$c (CUDA): iteration counts differ from solve ${ifirst:-?} (${iok:-?} of $nb the same)"; fi
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"

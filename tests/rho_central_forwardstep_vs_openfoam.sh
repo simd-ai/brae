@@ -152,7 +152,7 @@ rcopy "$W/rsRev" "$W/cL_rsRev"; ctlrun "$W/cL_rsRev" BRAE_CONTROL_RCF=laggedPhi
 bcase fs cP_fs;       braerun "$W/cP_fs" BRAE_CONTROL_RCF=noPurge
 
 # ---- premises: what the cases exercise, read off OpenFOAM's own output -------------------------------------------------
-pv() { pyrun "$FIELDS" patchvalue "$1" "$2" "$3" "$4" 2> /dev/null | cut -d' ' -f2-; }
+pv() { cut -d' ' -f2- <<< "$(pyrun "$FIELDS" patchvalue "$1" "$2" "$3" "$4" 2> /dev/null)"; }
 cellU() { python3 -c "
 import sys; sys.path.insert(0, '$ROOT/tests'); import rho_central_fields as f
 print('%.17g' % f.internal('$1/U')[$2][0])" 2> /dev/null; }
@@ -190,7 +190,7 @@ else
 fi
 for c in fs17 rev17 rsRev; do echo "     brae $c: $(sed -n 's/^diag inletOutlet //p' "$W/b_$c/log")"; done
 o=$(pyrun "$FIELDS" shock "$W/of_fs17" 4 step 2> /dev/null); field() { sed -n "s/.* $2 \([^ ]*\).*/\1/p" <<< "$1"; }
-pit=$(field "$o" pitot); want=$(pyrun "$FIELDS" theory step | sed -n 's/.* pitot \([^ ]*\).*/\1/p')
+pit=$(field "$o" pitot); want=$(sed -n 's/.* pitot \([^ ]*\).*/\1/p' <<< "$(pyrun "$FIELDS" theory step)")
 if py "import sys; sys.exit(0 if abs(float('${pit:-nan}')/float('$want') - 1) <= 0.02 else 1)" 2> /dev/null
 then
     ok "premise: OpenFOAM's fs17 pitot pressure on the step's face $pit, Rayleigh's $want (within 2 %); bow-shock standoff $(field "$o" standoff_bottom)"
@@ -230,7 +230,7 @@ arm "rsRev from OpenFOAM's t = 0.013 (host reference, every step)" "$W/h_rsRev" 
 for c in sodP sodPr; do
     dm=exact; [ "$c" = sodP ] && dm=bound
     for t in $(times "$W/of_$c"); do
-        v=$(pyrun "$FIELDS" maxrel "$W/b_$c/$t" "$W/of_$c/$t" | awk '{print $2}')
+        v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/b_$c/$t" "$W/of_$c/$t")")
         if le "$v" 1e-6; then ok "$c (CUDA): U p T rho at the kept t = $t within 1e-6, the files' 6 digits ($v)"; else fail "$c: t = $t $v"; fi
     done
 done
@@ -300,7 +300,7 @@ done
 # ---- conservation and stability ---------------------------------------------------------------------------------------
 for d in b_fs b_fs17 h_fs17 b_fsIn17 b_rev17 h_rev17 b_rsRev; do balance "$d"; done
 tl=$(times "$W/b_fs17" | awk '{print $NF}'); tp=$(times "$W/b_fs17" | awk '{print $(NF-1)}')
-echo "     steadiness, fs17: max change of p from $tp to $tl, brae $(pyrun "$FIELDS" stats "$W/b_fs17" "$tl" "$tp" | awk '{print $6}'), OpenFOAM $(pyrun "$FIELDS" stats "$W/of_fs17" "$tl" "$tp" | awk '{print $6}')"
+echo "     steadiness, fs17: max change of p from $tp to $tl, brae $(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/b_fs17" "$tl" "$tp")"), OpenFOAM $(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/of_fs17" "$tl" "$tp")")"
 
 # ---- controls --------------------------------------------------------------------------------------------------------
 red "inletOutletInverted, fs17" "$W/cI_fs17" "$W/of_fs17" "$(spread fs17)"

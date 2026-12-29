@@ -157,7 +157,7 @@ for spec in "wedge17 0.2 wedge angle beta" "cone17 0.2 cone angle beta" "oblique
 do
     read -r c t k m th <<< "$spec"
     o=$(shockline "$W/of_$c" "$t" "$k")
-    want=$(pyrun "$FIELDS" theory "$k" | sed -n "s/.* $th \([^ ]*\).*/\1/p")
+    want=$(sed -n "s/.* $th \([^ ]*\).*/\1/p" <<< "$(pyrun "$FIELDS" theory "$k")")
     got=$(field "$o" "$m")
     if py "import sys; sys.exit(0 if abs(float('${got:-nan}') - float('${want:-nan}')) <= 1.0 else 1)" 2> /dev/null
     then
@@ -222,7 +222,7 @@ done
 for d in b_wedge b_oblique $(for c in $FULL; do echo b_$c; done) h_wedge17 h_oblique17 h_cone17; do balance "$d"; done
 for c in wedge17 oblique17 cone17; do
     tl=$(times "$W/b_$c" | awk '{print $NF}'); tp=$(times "$W/b_$c" | awk '{print $(NF-1)}')
-    sb=$(pyrun "$FIELDS" stats "$W/b_$c" "$tl" "$tp" | awk '{print $6}'); so=$(pyrun "$FIELDS" stats "$W/of_$c" "$tl" "$tp" | awk '{print $6}')
+    sb=$(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/b_$c" "$tl" "$tp")"); so=$(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/of_$c" "$tl" "$tp")")
     echo "     steadiness, $c: max change of p from $tp to $tl, brae $sb, OpenFOAM $so"
 done
 

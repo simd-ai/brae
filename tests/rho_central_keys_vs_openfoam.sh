@@ -143,7 +143,7 @@ spread() { echo "$W/of_${1}_np2 $W/of_${1}_np4"; }
 for c in $CASES; do arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUND" exact; done
 if [ "$(cat "$W/h_shock_linear/rc")" = 0 ]
 then
-    v=$(pyrun "$FIELDS" absdiff "$W/h_shock_linear/0.0006" "$W/of_shock_linear/0.0006" U | awk '/^absdiff/ {print $4}')
+    v=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/h_shock_linear/0.0006" "$W/of_shock_linear/0.0006" U)")
     echo "     shock_linear (host reference, reported): U at 0.0006 ${v:-?} from OpenFOAM serial"
 fi
 
@@ -152,9 +152,9 @@ for c in jet_lu jet_relax; do
     over=""; worst=-1; wl=""
     for t in $(times "$W/of_$c"); do
         for f in k omega nut alphat; do
-            vb=$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v2=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v4=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
+            vb=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f")")
+            v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f")")
+            v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f")")
             bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
             r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
@@ -183,9 +183,9 @@ tred()
     local name=$1 cdir=$2 o=$3 c=$4 best=0 at="" t f v v2 v4 bd q
     for t in $(times "$o"); do
         for f in k omega nut alphat; do
-            v=$(pyrun "$FIELDS" absdiff "$cdir/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v2=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v4=$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$o/$t" "$f" | awk '/^absdiff/ {print $4}')
+            v=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$cdir/$t" "$o/$t" "$f")")
+            v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$o/$t" "$f")")
+            v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$o/$t" "$f")")
             bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             q=$(py "print('%.3e' % (float('${v:-0}')/float('$bd')))")
             if py "import sys; sys.exit(0 if float('$q') > float('$best') else 1)"; then best=$q; at="$f at $t: $v against a bound of $bd"; fi
