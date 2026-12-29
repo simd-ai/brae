@@ -28,6 +28,9 @@ FAKE_SOLVER = r'''#!/usr/bin/env python3
 import os, sys, time
 case = sys.argv[sys.argv.index('-case') + 1] if '-case' in sys.argv else '.'
 v = float(open(os.path.join(case, '0', 'U')).read().split('value')[1].split(';')[0])
+opt = os.path.join(case, 'system', 'fvOptions')   # optional, as OpenFOAM's: absent here
+if os.path.exists(opt):
+    v += 0.5
 os.makedirs(os.path.join(case, '1'), exist_ok=True)
 open(os.path.join(case, '1', 'U'), 'w').write('internalField uniform %.17g;\n' % (v * 2.5))
 print('Time = %.6f (banner)' % time.time())
@@ -176,10 +179,10 @@ class Refs(unittest.TestCase):
         self.reset()
         ps = [json.load(open(os.path.join(r, 'pathset.json'))) for r, _, fs in os.walk(self.store)
               if 'pathset.json' in fs]
-        absent = [n for n in ps[0]['missing'] if n.startswith(('@/', '~/'))]
-        self.assertTrue(absent, ps[0]['missing'])
-        os.makedirs(os.path.join(self.right if absent[0][0] == '@' else self.e.base['HOME'], absent[0][2:]))
-        self.assertEqual(miss(self.right), '1 recorded: there ' + absent[0])
+        self.assertIn('@/system/fvOptions', ps[0]['missing'])
+        os.makedirs(os.path.join(self.right, 'system'), exist_ok=True)
+        open(os.path.join(self.right, 'system', 'fvOptions'), 'w').write('{}\n')
+        self.assertEqual(miss(self.right), '1 recorded: there @/system/fvOptions')
         self.assertEqual(miss(self.wrong, '-noFunctionObjects'), 'no record of this command')
 
     def test_a_run_that_removes_what_it_later_looks_for_matches_again(self):
