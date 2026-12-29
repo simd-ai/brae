@@ -1391,6 +1391,12 @@ inline bool dictDirectiveSwallows()
 
 // CONTROL BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS=1: in controlDict, a directive's argument and the entry after it
 // are read as one entry when brae records the file's `$` targets, as before
+inline bool dictClimbSpliceUnseen()
+{
+    return dictControl("BRAE_CONTROL_DICT_CLIMB_SPLICE_UNSEEN", "a climbed name's dictionary's `$name;` keywords are not "
+                       "looked at");
+}
+
 inline bool dictControlDirectiveSwallows()
 {
     return dictControl("BRAE_CONTROL_DICT_CONTROL_DIRECTIVE_SWALLOWS",
@@ -3649,6 +3655,16 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             }
                             at.pop_back();
                         }
+                        // a `$name;` keyword in that dictionary before it may add or replace the entry
+                        // (entryIO.C:215-274), which brae's record of writes does not see
+                        // CONTROL BRAE_CONTROL_DICT_CLIMB_SPLICE_UNSEEN=1: the keyword not looked at, as before
+                        const auto lv = dictEntries::inForce(scanned(), i, nm.substr(dots), false);
+                        if (!dictClimbSpliceUnseen()
+                            && (dots - 1 >= lv.levels.size() || !lv.levels[dots - 1].keywords.empty()))
+                        {
+                            throw refuse("names an entry of a dictionary holding a `$name;` keyword before it, which "
+                                         "may add or replace the entry (entryIO.C:215-274)");
+                        }
                         at.push_back(nm.substr(dots));
                         const std::string full = scopeOf(at, at.size());
                         if (writesAt.empty())
@@ -3747,6 +3763,18 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             else
                             {
                                 at.pop_back();
+                            }
+                        }
+                        // a `$name;` keyword in that dictionary before it may add or replace the entry
+                        // (entryIO.C:215-274), which brae's record of writes does not see
+                        // CONTROL BRAE_CONTROL_DICT_CLIMB_SPLICE_UNSEEN=1: the keyword not looked at, as before
+                        if (why.empty() && !dictClimbSpliceUnseen())
+                        {
+                            const auto lv = dictEntries::inForce(scanned(), i, name.substr(dots), false);
+                            if (dots - 1 >= lv.levels.size() || !lv.levels[dots - 1].keywords.empty())
+                            {
+                                why = "climbs to a dictionary holding a `$name;` keyword before it, which may add or "
+                                      "replace the entry (entryIO.C:215-274)";
                             }
                         }
                         if (why.empty())
