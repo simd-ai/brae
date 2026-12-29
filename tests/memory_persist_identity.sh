@@ -13,9 +13,10 @@
 # orthogonal laplacian (pitzDaily). CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1 releases the deltaCoeffs on the orthogonal case,
 # whose laplacian must stop by name: the premise that an uncovered case keeps what it reads. planarPoiseuille does not
 # repeat itself to the bit on any build: its p and phi are round-off of a zero field (p 2.5e-15 at most, two runs of one
-# binary 1e-22 apart; phi 4e-19, 8e-27 apart). It is held on U, U_0 and sigma to 1e-15 relative (two runs: 3e-24), with
-# default twice as the premise and nu nudged by one part in 1e9 as the CONTROL that must fail the bound; p and phi are
-# reported, not gated.
+# binary 1e-22 apart; phi 4e-19, 8e-27 apart). It is held on U, U_0 and sigma to 1e-15 relative (two runs: 1e-23), with
+# default twice as the premise and nu nudged by one part in 1e6 as the CONTROL that must fail the bound (sigma moves about
+# 6e-14 in the three steps; a nudge of 1e-9 moved it 6e-17, under the bound); p and phi are reported, not gated. A nu
+# released while the stress reads it reads the stress arm's 0xff, a NaN, which no bound passes.
 # Not claimed: that the bytes equal the path these savings replaced: that was checked when they became the only path
 # (reference arm on an older build).
 set -u
@@ -244,8 +245,8 @@ then
     C=$W/stage-maxwell-control
     rm -rf "$C"
     cp -r "$S" "$C"
-    sed -i -E 's/^(nu[[:space:]]+)0\.1;/\10.1000000001;/' "$C/constant/transportProperties"
-    grep -Eq '^nu[[:space:]]+0\.1000000001;' "$C/constant/transportProperties" \
+    sed -i -E 's/^(nu[[:space:]]+)0\.1;/\10.1000001;/' "$C/constant/transportProperties"
+    grep -Eq '^nu[[:space:]]+0\.1000001;' "$C/constant/transportProperties" \
         || { echo "FAIL: staging the Maxwell control (nu 0.1 not found)"; exit 1; }
     arm "$C" maxwell-control
     ran maxwell && say "$what: the default arm runs" ok \
@@ -268,8 +269,8 @@ then
             || say "$what: the reference against default, exit $(cat "$W/maxwell-ref/exit.txt"), U U_0 sigma ($fig)" FAIL
     fi
     read -r rc fig <<< "$(near maxwell maxwell-control)"
-    ran maxwell-control && [ "$rc" != 0 ] && say "CONTROL  $what: nu nudged by 1e-9 fails the bound ($fig)" ok \
-        || say "CONTROL  $what: nu nudged by 1e-9 fails the bound ($fig)" FAIL
+    ran maxwell-control && [ "$rc" != 0 ] && say "CONTROL  $what: nu nudged by 1e-6 fails the bound ($fig)" ok \
+        || say "CONTROL  $what: nu nudged by 1e-6 fails the bound ($fig)" FAIL
 
     S=$W/stage-orth
     stage_pitz "$S" "$TUT/incompressible/simpleFoam/pitzDaily" 1
