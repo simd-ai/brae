@@ -77,7 +77,7 @@ StepInput buildStepInput(
     // exactly once whatever the case named here, which on a corrected non-orthogonal case is a different
     // trajectory than OpenFOAM's (tests/rho_nonorth_corrector_vs_openfoam.sh).
     in.nNonOrthogonalCorrectors =
-        simpleDict ? (label)simpleDict->scalarOr("nNonOrthogonalCorrectors", 0) : 0;
+        simpleDict ? simpleDict->intOr("nNonOrthogonalCorrectors", 0) : 0;
 
     // The schemes, PARSED from the case. Stating a fixture's own schemes was safe while there was one
     // fixture and became a silent substitution the moment a second case appeared: aerofoilNACA0012 asks

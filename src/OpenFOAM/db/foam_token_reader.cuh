@@ -11,6 +11,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
 
 namespace brae {
 
@@ -27,26 +30,6 @@ inline double foamRoundUnderflow(double parsed)
         return 0.0;
     }
     return parsed;
-}
-
-// One token as OpenFOAM's readScalar reads it, for the paths that called std::stod: the same std::invalid_argument when the
-// token starts with no number and std::out_of_range on an overflow, but no throw on an underflow. glibc's strtod flags a
-// result below the smallest normal double with ERANGE too, so std::stod("1e-310") threw where OpenFOAM reads 0.
-inline double foamReadScalar(const std::string& token)
-{
-    const char* begin = token.c_str();
-    char* end = nullptr;
-    errno = 0;
-    const double parsed = std::strtod(begin, &end);
-    if (end == begin)
-    {
-        throw std::invalid_argument("stod");
-    }
-    if (errno == ERANGE && (parsed > 1.0 || parsed < -1.0))
-    {
-        throw std::out_of_range("stod");
-    }
-    return foamRoundUnderflow(parsed);
 }
 
 // One token OpenFOAM's tokenizer reads as a number: it starts with a digit, `.` or `-`, every character is one its number
@@ -70,6 +53,97 @@ inline bool isFoamNumberToken(const std::string& s)
     return end != s.c_str() && *end == '\0';
 }
 
+// CONTROL BRAE_CONTROL_DICT_NUMBER_PREFIX=1: a number token read through its longest number prefix, as strtod and
+// std::stoi read it, and no token refused for what follows its number, as before (foamReadScalar, foamReadLabel,
+// refuseIllDefinedNumbers)
+inline bool foamNumberPrefixKept()
+{
+    static const bool on = [] {
+        const bool c = std::getenv("BRAE_CONTROL_DICT_NUMBER_PREFIX") != nullptr;
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_DICT_NUMBER_PREFIX INJECTED: a number token is read through its longest "
+                        "number prefix; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    return on;
+}
+
+// A token that starts as a number does (a digit, `.` or `-`, ISstream.C:712-715) and is not one number whole: OpenFOAM's
+// tokenizer reads the number and then the rest as tokens of their own (`1/2` the number 1, `/` and 2, ISstream.C:
+// 560-575), where brae's reader would take the prefix alone. Refused by name: `what` is the value being read. A `]` after
+// the number is a dimension set's close (`0]`, the END_SQR punctuation after the number), which brae's tokenizer keeps
+// glued and its readers take apart.
+inline void refuseNumberPrefix(const std::string& token, const char* what)
+{
+    const std::size_t close = token.find_last_not_of(']');
+    const std::string num = close == std::string::npos ? std::string() : token.substr(0, close + 1);
+    if (!num.empty() && num != "-" && (std::isdigit(static_cast<unsigned char>(num[0])) || num[0] == '.'
+                                       || num[0] == '-')
+        && !isFoamNumberToken(num) && !foamNumberPrefixKept())
+    {
+        throw std::runtime_error("brae: `" + token + "` where " + what + " is read is not one number: OpenFOAM's "
+                                 "tokenizer reads the number it starts with and the rest as tokens of their own "
+                                 "(ISstream.C:560-575, :712-791), where brae would read the number alone. Refused.");
+    }
+}
+
+// One token as OpenFOAM's readScalar reads it, for the paths that called std::stod: the same std::invalid_argument when the
+// token starts with no number and std::out_of_range on an overflow, but no throw on an underflow. glibc's strtod flags a
+// result below the smallest normal double with ERANGE too, so std::stod("1e-310") threw where OpenFOAM reads 0.
+// A token that starts as a number and is not one number whole is refused (refuseNumberPrefix): strtod's prefix read
+// took `1-3` as 1.
+inline double foamReadScalar(const std::string& token)
+{
+    refuseNumberPrefix(token, "a scalar");
+    const char* begin = token.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin)
+    {
+        throw std::invalid_argument("stod");
+    }
+    if (errno == ERANGE && (parsed > 1.0 || parsed < -1.0))
+    {
+        throw std::out_of_range("stod");
+    }
+    return foamRoundUnderflow(parsed);
+}
+
+// One token as OpenFOAM's int32 read takes it (int32IO.C:74-149): a label token as it is, a scalar token rounded when it
+// is integral within 1e-4 (`2.0`, `20e-1`: 2), else OpenFOAM stops, "Expected integral (int32), found non-integral
+// value" (:122-140), or "value out-of-range" past 32 bits (:126-131); any other token stops it, "Wrong token type -
+// expected label (int32), found ..." (:134-145). std::stoi read `20e-1` as 20 and `2.5` as 2.
+inline int foamReadLabel(const std::string& token)
+{
+    if (foamNumberPrefixKept())
+    {
+        return std::stoi(token);
+    }
+    refuseNumberPrefix(token, "a label");
+    if (!isFoamNumberToken(token))
+    {
+        throw std::runtime_error("brae: `" + token + "` where a label is read: OpenFOAM stops, \"Wrong token type - "
+                                 "expected label (int32), found ...\" (int32IO.C:134-145). Refused.");
+    }
+    const double sval = std::strtod(token.c_str(), nullptr);
+    const double parsed = std::round(sval);
+    if (parsed < -2147483648.0 || parsed > 2147483647.0)
+    {
+        throw std::runtime_error("brae: `" + token + "` where a label is read: OpenFOAM stops, \"Expected integral "
+                                 "(int32), value out-of-range\" (int32IO.C:126-131). Refused.");
+    }
+    if (std::abs(sval - parsed) > 1e-4)
+    {
+        throw std::runtime_error("brae: `" + token + "` where a label is read: OpenFOAM stops, \"Expected integral "
+                                 "(int32), found non-integral value\" (int32IO.C:132-140). Refused.");
+    }
+    return static_cast<int>(parsed);
+}
+
 // Slurp a whole file, transparently handling gzip and resolving <base> -> <base>.gz when <base> is absent
 // (OF writeCompression). maxBytes>0 stops early (header sniffing). Throws "cannot open" if neither exists.
 std::vector<char> gzSlurp(const std::string& base, std::size_t maxBytes = 0);
@@ -82,6 +156,10 @@ std::string foamClass(const std::string& path);
 std::string stripFoamComments(const std::string& s);
 // `text`, the dictionary file `path`'s, with its #include, #includeEtc and #sinclude expanded where they stand
 std::string expandDictIncludes(const std::string& text, const std::string& path);
+// OpenFOAM's tokenizer's numbers over `text`: the first it cannot read, or with `glued` the first with a word glued after
+// it, or "" (foam_token_reader.cu); refuseIllDefinedNumbers stops on either, naming `path`
+std::string foamIllDefinedNumber(const std::string& text, bool& glued);
+void refuseIllDefinedNumbers(const std::string& text, const std::string& path);
 
 // Binary polyMesh list readers (used when foamFormat(path) == "binary"). The boundary file
 // is always an ASCII dictionary, so it uses TokenStream regardless of format.

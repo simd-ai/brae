@@ -755,9 +755,9 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
         refuseSolverNormNone(sd, fld, "rhoCentralFoam's viscous corrector");
         c.tolerance = sd->scalarOr("tolerance", 1e-6);   // lduMatrixSolver.C readControls
         c.relTol = sd->scalarOr("relTol", 0);
-        c.maxIter = static_cast<int>(sd->scalarOr("maxIter", 1000));
-        c.minIter = static_cast<int>(sd->scalarOr("minIter", 0));
-        c.nSweeps = static_cast<int>(sd->scalarOr("nSweeps", 1));   // smoothSolver.C readControls
+        c.maxIter = sd->intOr("maxIter", 1000);
+        c.minIter = sd->intOr("minIter", 0);
+        c.nSweeps = sd->intOr("nSweeps", 1);   // smoothSolver.C readControls
         if (c.nSweeps < 1)
             refuse(std::string("fvSolution nSweeps ") + std::to_string(c.nSweeps) + " for " + fld + "; the fixed "
                    "sweep count without a residual (nSweeps < 0) is not ported.");

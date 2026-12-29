@@ -781,7 +781,7 @@ struct FoamDict
     {
         refuseBlockValue(name);
         const auto* v = find(name);
-        return (v && !v->empty()) ? std::stoi(v->back()) : def;
+        return (v && !v->empty()) ? foamReadLabel(v->back()) : def;
     }
     std::string wordOr(const std::string& name, const std::string& def) const
     {
@@ -1009,7 +1009,11 @@ struct FoamDict
         const auto* t = find(name);
         if (!t) return def;
         std::string joined;
-        for (const auto& s : listBody(*t)) joined += " " + s;
+        for (const auto& s : listBody(*t))
+        {
+            refuseNumberPrefix(s, "a list's scalar");   // `(1 2/3)`: 1, 2, `/`, 3 to OpenFOAM's tokenizer
+            joined += " " + s;
+        }
         static const std::regex re(R"([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> v;
         for (std::sregex_iterator it(joined.begin(), joined.end(), re), e; it != e; ++it) v.push_back(foamReadScalar(it->str()));

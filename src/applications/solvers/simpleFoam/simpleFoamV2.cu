@@ -493,13 +493,13 @@ std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, boo
     if (!s)
         return "Entry '" + f + "' not found in dictionary system/fvSolution/solvers (solution.C:474-478)";
     out.stop = ScalarStopRule{s->scalarOr("tolerance", 1e-6), s->scalarOr("relTol", 0.0),
-                              static_cast<int>(s->scalarOr("maxIter", 1000)), static_cast<int>(s->scalarOr("minIter", 0))};
+                              s->intOr("maxIter", 1000), s->intOr("minIter", 0)};
     const std::string solver = s->wordOr("solver", "");
     const std::string smoother = s->wordOr("smoother", "");
     const std::string prec = s->wordOr("preconditioner", "");
     out.gs = solver == "smoothSolver" && (smoother == "symGaussSeidel" || smoother == "GaussSeidel");
     out.gsSymmetric = smoother != "GaussSeidel";
-    out.nSweeps = out.gs ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+    out.nSweeps = out.gs ? s->intOr("nSweeps", 1) : 1;
     if (out.gs)
         return out.nSweeps >= 1 ? "" : "solvers/" + f + " nSweeps " + std::to_string(out.nSweeps) + ": this driver's "
                                       "smoothSolver evaluates the residual between sweeps (smoothSolver.C:95-119, :202-209)";
@@ -2537,8 +2537,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             in.tolP     = sp->scalarOr("tolerance", in.tolP);
             in.relTolP  = sp->scalarOr("relTol", 0.0);
-            in.maxIterP = static_cast<int>(sp->scalarOr("maxIter", 1000));
-            in.minIterP = static_cast<int>(sp->scalarOr("minIter", 0));
+            in.maxIterP = sp->intOr("maxIter", 1000);
+            in.minIterP = sp->intOr("minIter", 0);
         }
         // k and epsilon take their own entry, which in most tutorials is the same regex key as U's.
         // The TRANSPORTED field's own entry, not the literal "k". SpalartAllmaras has no k, so this
@@ -2576,7 +2576,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                 diluKE = ch.dilu;
                 polyDegKE = ch.polyDeg;
             }
-            nSweepsKE = static_cast<int>(sk->scalarOr("nSweeps", 1));
+            nSweepsKE = sk->intOr("nSweeps", 1);
             if (nSweepsKE < 0)
                 throw std::runtime_error(
                     "system/fvSolution asks for `nSweeps " + std::to_string(nSweepsKE) + "` on "
@@ -2595,7 +2595,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                               "only, symGaussSeidelSmoother.C also sweeps back -- and this driver "
                               "carries one smoother for the transported pair, so running would apply "
                               "one field's setting under the other's name.");
-                    const int n2 = static_cast<int>(ss->scalarOr("nSweeps", 1));
+                    const int n2 = ss->intOr("nSweeps", 1);
                     if (n2 != nSweepsKE)
                         throw std::runtime_error(
                             "system/fvSolution sets `nSweeps` to " + std::to_string(nSweepsKE) + " on "
@@ -2642,15 +2642,15 @@ int runSimpleFoamV2(const std::string& caseDir)
         {
             in.tolU     = su->scalarOr("tolerance", in.tolU);
             in.relTolU  = su->scalarOr("relTol", 0.0);
-            in.maxIterU = static_cast<int>(su->scalarOr("maxIter", 1000));
-            in.minIterU = static_cast<int>(su->scalarOr("minIter", 0));
+            in.maxIterU = su->intOr("maxIter", 1000);
+            in.minIterU = su->intOr("minIter", 0);
             // nSweeps (smoothSolver.C:78, default 1). A NEGATIVE value is a different solver, not a
             // tuning of this one: smoothSolver.C:96-119 smooths -nSweeps times with no normFactor, no
             // residual and no convergence test, and reports a residual of ZERO -- which residualControl
             // then reads as converged (measured on validation/airFoil2D: "SIMPLE solution converged in
             // 1 iterations"). Substituting a convergence-tested loop there would change how many outer
             // iterations the whole run takes, i.e. the answer, so it is refused rather than approximated.
-            const int nSweepsU = static_cast<int>(su->scalarOr("nSweeps", 1));
+            const int nSweepsU = su->intOr("nSweeps", 1);
             if (nSweepsU < 0)
                 throw std::runtime_error(
                     "system/fvSolution asks for `nSweeps " + std::to_string(nSweepsU) + "` on U. A "

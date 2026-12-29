@@ -160,7 +160,7 @@ GamgControls readSolverEntry(
         *d,
         d->scalarOr("tolerance", scalar(1e-6)),
         d->scalarOr("relTol", scalar(0)),
-        static_cast<int>(d->scalarOr("maxIter", scalar(1000))),
+        d->intOr("maxIter", 1000),
         std::string(WHO) + "system/fvSolution's GAMG entry for " + name + " ");
 }
 

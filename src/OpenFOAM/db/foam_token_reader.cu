@@ -1072,6 +1072,210 @@ std::string captureVerbatim(const std::string& text, std::vector<std::string>& s
 
 } // namespace
 
+// OpenFOAM's tokenizer (ISstream::read(token&), ISstream.C:540-830) over `text`, as far as its numbers: a token that
+// starts with a digit, `.` or `-` takes every digit, `+`, `-`, `.`, `e` and `E` after it (:712-745), a lone `-` is
+// punctuation (:769-772), and the rest must read whole as a label or a scalar within +-VGREAT (:776-791, Scalar.C:
+// 100-118), else the token is bad and the entry holding it stops, "ill defined primitiveEntry" (primitiveEntryIO.C:
+// 235-243). brae's tokenizer splits on blanks and brackets only, and its readers took a number's longest prefix
+// (strtod, std::stoi): `1-3` read as 1, `1--3` as 1, `3abc` as 3. Words are skipped as ISstream::read(word&) reads
+// them (:829-890: word::valid characters, `(` `)` balanced), so a scheme's `grad(U).T()` is one word, not a number
+// `.T`; strings, `#{ #}`, `#eval { }` bodies (evalEntry.C:205-227) and `$` names (ISstream.C:246-420) likewise.
+// Returns the first bad number token, or the first number with a word glued after it (`glued`, which OpenFOAM reads
+// as two tokens, the number then the word), or "" when there is none.
+std::string foamIllDefinedNumber(const std::string& s, bool& glued)
+{
+    glued = false;
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    const auto blank = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    // word::valid (wordI.H:59-71)
+    const auto wordChar = [&](char c) { return !blank(c) && c != '"' && c != '\'' && c != '/' && c != ';' && c != '{'
+                                               && c != '}'; };
+    // the punctuation tokens (ISstream.C:560-575)
+    const auto punct = [](char c) { return c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{'
+                                           || c == '}' || c == ':' || c == ',' || c == '=' || c == '+' || c == '*'
+                                           || c == '/'; };
+    const auto numberChar = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) || c == '+' || c == '-'
+                                                || c == '.' || c == 'e' || c == 'E'; };
+    const auto skipWord = [&](bool variable)
+    {
+        const std::size_t from = i;
+        unsigned depth = 0;
+        while (i < n && (wordChar(s[i]) || (variable && s[i] == '/')))
+        {
+            if (s[i] == '(')
+            {
+                ++depth;
+            }
+            else if (s[i] == ')')
+            {
+                if (!depth)
+                {
+                    break;
+                }
+                --depth;
+            }
+            ++i;
+        }
+        if (i == from)
+        {
+            ++i;   // a character no token starts with: OpenFOAM stops on it, which is not this scan's to say
+        }
+    };
+    const auto skipBalanced = [&](char open, char close)
+    {
+        int depth = 0;
+        for (; i < n; ++i)
+        {
+            if (s[i] == open)
+            {
+                ++depth;
+            }
+            else if (s[i] == close && --depth == 0)
+            {
+                ++i;
+                return;
+            }
+        }
+    };
+    const auto skipBlank = [&]()
+    {
+        while (i < n)
+        {
+            if (blank(s[i]))
+            {
+                ++i;
+            }
+            else if (s[i] == '/' && i + 1 < n && s[i + 1] == '/')
+            {
+                while (i < n && s[i] != '\n') ++i;
+            }
+            else if (s[i] == '/' && i + 1 < n && s[i + 1] == '*')
+            {
+                const std::size_t e = s.find("*/", i + 2);
+                i = e == std::string::npos ? n : e + 2;
+            }
+            else
+            {
+                return;
+            }
+        }
+    };
+    while (true)
+    {
+        skipBlank();
+        if (i >= n)
+        {
+            return std::string();
+        }
+        const char c = s[i];
+        if (punct(c))
+        {
+            ++i;
+        }
+        else if (c == '"')
+        {
+            for (++i; i < n && s[i] != '"'; ++i)
+            {
+                if (s[i] == '\\')
+                {
+                    ++i;
+                }
+            }
+            ++i;
+        }
+        else if (c == '#' && i + 1 < n && s[i + 1] == '{')
+        {
+            const std::size_t e = s.find("#}", i + 2);
+            i = e == std::string::npos ? n : e + 2;
+        }
+        else if (c == '#')
+        {
+            ++i;
+            const std::size_t from = i;
+            skipWord(false);
+            if (s.compare(from, i - from, "eval") == 0)
+            {
+                // `#eval [width] { ... }`: the body is read up to its closing brace, not as tokens (evalEntry.C:
+                // 192-227)
+                skipBlank();
+                while (i < n && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+                skipBlank();
+                if (i < n && s[i] == '{')
+                {
+                    skipBalanced('{', '}');
+                }
+            }
+        }
+        else if (c == '$')
+        {
+            ++i;
+            if (i < n && s[i] == '{')
+            {
+                skipBalanced('{', '}');
+            }
+            else if (i < n && s[i] == '[')
+            {
+                skipBalanced('[', ']');
+            }
+            else
+            {
+                skipWord(true);
+            }
+        }
+        else if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-')
+        {
+            const std::size_t from = i;
+            for (++i; i < n && numberChar(s[i]); ++i) {}
+            const std::string num = s.substr(from, i - from);
+            if (num == "-")
+            {
+                continue;
+            }
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(num.c_str(), &end);
+            // the scan's buffer holds 128 characters (ISstream.C:542, :745-756)
+            if (num.size() >= 128 || end != num.c_str() + num.size() || v > 1.0e+300 || v < -1.0e+300)
+            {
+                return num;
+            }
+            if (i < n && wordChar(s[i]) && !punct(s[i]) && s[i] != '#' && s[i] != '$')
+            {
+                glued = true;
+                skipWord(false);
+                return s.substr(from, i - from);
+            }
+        }
+        else
+        {
+            skipWord(false);
+        }
+    }
+}
+
+// The first number token OpenFOAM's tokenizer cannot read stops brae as it stops OpenFOAM; a number with a word glued
+// after it, which OpenFOAM reads as two tokens and brae as one, is refused by name (foamIllDefinedNumber). CONTROL
+// BRAE_CONTROL_DICT_NUMBER_PREFIX=1: neither, a number read through its longest prefix as before
+void refuseIllDefinedNumbers(const std::string& text, const std::string& path)
+{
+    bool glued = false;
+    const std::string bad = foamIllDefinedNumber(text, glued);
+    if (bad.empty() || foamNumberPrefixKept())
+    {
+        return;
+    }
+    if (glued)
+    {
+        throw std::runtime_error("brae: `" + bad + "` in " + path + ": OpenFOAM's tokenizer reads a number and the "
+                                 "word glued after it as two tokens (ISstream.C:712-791, :797-819), where brae reads "
+                                 "one token and its number. Refused.");
+    }
+    throw std::runtime_error("brae: `" + bad + "` in " + path + " is a number OpenFOAM's tokenizer cannot read "
+                             "(ISstream.C:712-791, Scalar.C:100-118): it stops, \"ill defined primitiveEntry\" "
+                             "(primitiveEntryIO.C:235-243). Refused.");
+}
+
 // stripComments for a reader outside this file: `brae check`'s scan of the boundary file, where a comment holding
 // a "(" before the patch list was taken for the list
 std::string stripFoamComments(const std::string& s)
@@ -1297,6 +1501,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     const bool included = (fv || control) && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
+    // every token as written, before a `$` expansion or a directive drops one (ISstream.C:712-791)
+    refuseIllDefinedNumbers(txt, path);
     refuseNestedEval(txt);
     if (control) txt = controlInlineExpressions(txt);
     if (control) refuseControlDictForms(txt, path);

@@ -13114,7 +13114,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             spec.Lref = checked("Lref", 1, 1.0e-15);
             spec.scale = checked("scale", 1, 0);
             spec.m = checked("m", 0.5, 0);
-            spec.nCellPerEddy = static_cast<label>(e->scalarOr("nCellPerEddy", 5));
+            spec.nCellPerEddy = e->intOr("nCellPerEddy", 5);
             if (e->switchOr("writeEddies", false))
             {
                 std::printf("  NOTICE turbulentDFSEMInlet patch '%s': writeEddies is output only (the eddies' OBJ files); "

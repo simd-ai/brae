@@ -72,9 +72,9 @@ inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution,
                                  " entry; OpenFOAM's sEqn.solve(\"" + field + "\") would refuse the case too.");
     c.tol     = s->scalarOr("tolerance", c.tol);
     c.relTol  = s->scalarOr("relTol", c.relTol);
-    c.maxIter = static_cast<int>(s->scalarOr("maxIter", static_cast<scalar>(c.maxIter)));
-    c.minIter = static_cast<int>(s->scalarOr("minIter", static_cast<scalar>(c.minIter)));
-    c.nSweeps = static_cast<int>(s->scalarOr("nSweeps", static_cast<scalar>(c.nSweeps)));
+    c.maxIter = s->intOr("maxIter", static_cast<int>(c.maxIter));
+    c.minIter = s->intOr("minIter", static_cast<int>(c.minIter));
+    c.nSweeps = s->intOr("nSweeps", static_cast<int>(c.nSweeps));
     c.norm    = readSolverNorm(s, field);
     const std::string solver = s->wordOr("solver", "");
     c.solver = solver;
@@ -217,7 +217,7 @@ inline bool parseTracerSpec(const std::string& foName, const FoamDict& fd, const
     out.field        = fd.wordOr("field", foName);
     out.schemesField = fd.wordOr("schemesField", out.field);
     out.D            = fd.scalarOr("D", 0.0);
-    out.nCorr        = static_cast<int>(fd.scalarOr("nCorr", 0.0));
+    out.nCorr        = fd.intOr("nCorr", 0);
     if (out.nCorr < 0)
     {
         throw std::runtime_error("brae: scalarTransport '" + out.field + "' asks nCorr " + std::to_string(out.nCorr) +

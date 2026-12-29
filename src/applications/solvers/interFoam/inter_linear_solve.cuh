@@ -49,9 +49,9 @@ struct SmoothLinearSolve
         s.preconditioner = d.wordOr("preconditioner", "");
         s.tol = d.scalarOr("tolerance", scalar(1e-6));
         s.relTol = d.scalarOr("relTol", scalar(0));
-        s.maxIter = static_cast<int>(d.scalarOr("maxIter", scalar(1000)));
-        s.minIter = static_cast<int>(d.scalarOr("minIter", scalar(0)));
-        s.nSweeps = static_cast<int>(d.scalarOr("nSweeps", scalar(1)));
+        s.maxIter = d.intOr("maxIter", 1000);
+        s.minIter = d.intOr("minIter", 0);
+        s.nSweeps = d.intOr("nSweeps", 1);
         return s;
     }
 };

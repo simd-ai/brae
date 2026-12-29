@@ -864,7 +864,7 @@ InterFields::PressureReference readPressureReference(
     }
     if (pim->found("pRefCell"))
     {
-        r.pRefCell = static_cast<label>(pim->scalarOr("pRefCell", scalar(-1)));
+        r.pRefCell = pim->intOr("pRefCell", -1);
         if (r.pRefCell < 0 || r.pRefCell >= m.nCells())
         {
             throw std::runtime_error(
@@ -1467,10 +1467,10 @@ InterFields buildInterFields(const std::string&          caseDir,
             throw std::runtime_error(
                 "brae interFoam: fvSolution has no PIMPLE block. interFoam is a PIMPLE solver and every "
                 "shipped tutorial carries one; there is no default to fall back to.");
-        f.pimple.nOuterCorrectors = static_cast<label>(pim->scalarOr("nOuterCorrectors", scalar(1)));
-        f.pimple.nCorrectors      = static_cast<label>(pim->scalarOr("nCorrectors", scalar(1)));
+        f.pimple.nOuterCorrectors = pim->intOr("nOuterCorrectors", 1);
+        f.pimple.nCorrectors      = pim->intOr("nCorrectors", 1);
         f.nNonOrthogonalCorrectors =
-            static_cast<label>(pim->scalarOr("nNonOrthogonalCorrectors", scalar(0)));
+            pim->intOr("nNonOrthogonalCorrectors", 0);
         // EVERY SWITCH HERE GOES THROUGH FoamDict::switchOr, which is Foam::Switch transcribed
         // (Switch.C:92-137). The hand-rolled tests these replaced accepted {no,false,off,0} and read
         // `none`, `f` and `n` -- all three of them false to OpenFOAM -- as TRUE, and read an unknown
@@ -1753,7 +1753,7 @@ InterFields buildInterFields(const std::string&          caseDir,
             s.preconditioner = d.wordOr("preconditioner", "");
             s.tol = d.scalarOr("tolerance", scalar(1e-6));
             s.relTol = d.scalarOr("relTol", scalar(0));
-            s.maxIter = static_cast<int>(d.scalarOr("maxIter", scalar(1000)));
+            s.maxIter = d.intOr("maxIter", 1000);
             // a `preconditioner { preconditioner <name>; ... }` sub-dictionary: lduMatrix::
             // preconditioner::New reads the name from inside it and hands the preconditioner THAT
             // dictionary as its controls (lduMatrixPreconditioner.C). A GAMG one is a GAMGSolver
@@ -1777,7 +1777,7 @@ InterFields buildInterFields(const std::string&          caseDir,
                             *pd,
                             pd->scalarOr("tolerance", scalar(1e-6)),
                             pd->scalarOr("relTol", scalar(0)),
-                            static_cast<int>(pd->scalarOr("maxIter", scalar(1000))),
+                            pd->intOr("maxIter", 1000),
                             "brae interFoam: fvSolution's GAMG preconditioner for " + field + " ");
                         s.gamgPrecond.nVcycles = pd->intOr("nVcycles", 2);
                     }

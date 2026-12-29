@@ -334,12 +334,12 @@ inline void readLinearSolverControls(
     auto solverMaxIter = [&](const std::string& f, int def)
     {
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
-        return s ? static_cast<int>(s->scalarOr("maxIter", def)) : def;
+        return s ? s->intOr("maxIter", static_cast<int>(def)) : def;
     };
     auto solverMinIter = [&](const std::string& f, int def)
     {
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
-        return s ? static_cast<int>(s->scalarOr("minIter", def)) : def;
+        return s ? s->intOr("minIter", static_cast<int>(def)) : def;
     };
     // Does this driver precondition field f with DILU? Not a property of the dictionary -- see
     // SolverRunsAs -- and the BRAE_DILU / BRAE_DILU_KE hatches move it again, so the notices consult the
@@ -497,7 +497,7 @@ inline void readLinearSolverControls(
         // PBiCGStab or GAMG entry the key is dead and OpenFOAM runs as if it were absent, so the
         // default is what runs there -- refusing it would abort a case OpenFOAM accepts.
         if (s->wordOr("solver", "") != "smoothSolver") return dflt;
-        const int n = static_cast<int>(s->scalarOr("nSweeps", (scalar)dflt));
+        const int n = s->intOr("nSweeps", static_cast<int>((scalar)dflt));
         if (n == 0)
         {
             throw std::runtime_error("solvers/" + f + " nSweeps 0: OpenFOAM's smoothSolver never advances "
@@ -888,7 +888,7 @@ inline void readLinearSolverControls(
                 const bool krylov = solver == "PBiCGStab" && prec == (ctl.diluKE ? "DILU" : "diagonal");
                 if (t.gs)
                 {
-                    t.nSweeps = s->found("nSweeps") ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+                    t.nSweeps = s->found("nSweeps") ? s->intOr("nSweeps", 1) : 1;
                     if (t.nSweeps < 1)
                         t.refused = "solvers/" + f + " nSweeps " + std::to_string(t.nSweeps) + ": this driver's smoothSolver "
                                     "evaluates the residual between sweeps; OpenFOAM's fixed-count or endless branch "
