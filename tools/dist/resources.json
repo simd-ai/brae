@@ -63,5 +63,7 @@
    "path:/tmp/brae_restart_vs_of"
   ]
  },
- "mps_share": {}
+ "mps_share": {
+  "brae_bigmesh": 3
+ }
 }
