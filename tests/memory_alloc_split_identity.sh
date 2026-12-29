@@ -53,6 +53,9 @@ import re, sys
 c = sys.argv[1]; s = open(c).read()
 s = re.sub(r'functions\s*\{.*\n\}', 'functions\n{\n}', s, flags=re.S)
 kv = sys.argv[2:]
+# 17 digits, the round trip of a double: at a tutorial's 6 a byte comparison hides any difference under 1e-06
+if c.endswith('controlDict') and 'writePrecision' not in kv[::2]:
+    kv += ['writePrecision', '17']
 for key, value in zip(kv[::2], kv[1::2]):
     s, n = re.subn(r'(?m)^%s\s+[^;]*;' % key, '%-15s %s;' % (key, value), s)
     if n == 0:
