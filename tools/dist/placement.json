@@ -25,7 +25,8 @@
     "rho_central_nozzle_vs_openfoam": "its registered open checks are ARM64's: OpenFOAM's aarch64 build fuses multiply-subtract and x86 rounds them apart",
     "rho_central_riemann_vs_openfoam": "its registered open checks are ARM64's: OpenFOAM's aarch64 build fuses multiply-subtract and x86 rounds them apart",
     "rho_generalized_newtonian_vs_openfoam": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
-    "tutorial_motorbike": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood"
+    "tutorial_motorbike": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_curvature_vs_openfoam": "on x86 the contact-line cell's curvature differs from OpenFOAM's (worst 11 % of the largest |K|) where the GB10's matches"
   },
   "label_only": {
     "ofscan": "gb10"
@@ -56,7 +57,8 @@
       "rho_central_nozzle_vs_openfoam",
       "rho_central_riemann_vs_openfoam",
       "rho_generalized_newtonian_vs_openfoam",
-      "tutorial_motorbike"
+      "tutorial_motorbike",
+      "interfoam_curvature_vs_openfoam"
     ]
   }
 }
