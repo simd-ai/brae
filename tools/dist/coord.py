@@ -56,6 +56,18 @@ def now():
     return time.time()
 
 
+def usage_summary(samples):
+    """mean CPU busy %, GPU %, GPU memory-controller % and GPU W over a machine's samples (worker.py Usage), and the
+    share of samples with the GPU busy at all"""
+    out = {'samples': len(samples)}
+    for i, k in ((1, 'cpu_pct'), (2, 'gpu_pct'), (3, 'gpu_mem_pct'), (5, 'gpu_w')):
+        v = [x[i] for x in samples if x[i] is not None]
+        out[k] = round(sum(v) / len(v), 1) if v else None
+    g = [x[2] for x in samples if x[2] is not None]
+    out['gpu_busy_share'] = round(sum(1 for v in g if v > 0) / len(g), 3) if g else None
+    return out
+
+
 def write_json(path, doc):
     tmp = os.path.join(os.path.dirname(path), '.' + os.path.basename(path))
     with open(tmp, 'w') as f:
@@ -110,6 +122,7 @@ class Machine:
         self.shipped = set()        # record paths sent to this machine
         self.pack_of = {}           # record path -> the batch whose pack carried it here
         self.pack_parts = {}        # batch id -> its pack's parts
+        self.usage = []             # worker.py Usage samples, from the batches' results
 
     def slots(self):
         return int(self.ident.get('slots') or 1) if self.ident else 0
@@ -397,6 +410,10 @@ class Coordinator:
         b['wall'] = doc.get('wall')
         b['waited'] = doc.get('waited')
         m.busy_s += doc.get('wall') or 0
+        u = doc.get('usage')
+        if isinstance(u, list):
+            m.usage += [x for x in u[:10000] if isinstance(x, list) and len(x) == 6
+                        and all(v is None or isinstance(v, (int, float)) for v in x)]
         if doc.get('error') or not isinstance(doc.get('tests'), dict):
             b['error'] = doc.get('error') or 'no tests in the result'
             m.shipped -= set(self.batch_rels.get(bid, ()))     # it may not hold them: a retry sends them again
@@ -622,7 +639,9 @@ class Coordinator:
             machines.append({'name': m.name, 'kind': m.kind, 'up_at': round(m.up_at - self.t0, 3) if m.up_at else None,
                              'lost': m.lost, 'busy_s': round(m.busy_s, 1), 'slots': m.slots(),
                              'tests': sum(1 for r in tests.values() if r.get('machine') == m.name),
-                             'gpu': (m.ident or {}).get('gpu'), 'arch': (m.ident or {}).get('arch')})
+                             'gpu': (m.ident or {}).get('gpu'), 'arch': (m.ident or {}).get('arch'),
+                             'usage': usage_summary(m.usage)})
+        write_json(os.path.join(a.out, 'usage.json'), {m.name: m.usage for m in self.machines})
         done = [b for b in self.batches.values() if 'done' in b]
         slowest = max(done, key=lambda b: b.get('wall') or 0) if done else None
         elsewhere = self.elsewhere
@@ -647,6 +666,10 @@ class Coordinator:
         for m in machines:
             lines.append('  %-14s %-9s up at %6s s, %4d tests, busy %7.0f s over %d slots%s' % (
                 m['name'], m['kind'], m['up_at'], m['tests'], m['busy_s'], m['slots'], ' LOST' if m['lost'] else ''))
+            u = m['usage']
+            if u['samples']:
+                lines.append('    use: CPU %s %%, GPU %s %% (busy in %s of samples), GPU memory %s %%, %s W, %d samples' % (
+                    u['cpu_pct'], u['gpu_pct'], u['gpu_busy_share'], u['gpu_mem_pct'], u['gpu_w'], u['samples']))
         waits = [b['waited'] for b in done if b.get('waited') is not None]
         if waits:
             lines.append('batch wait for a slot on its machine: median %.1f s, max %.1f s' % (

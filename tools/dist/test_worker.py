@@ -563,5 +563,34 @@ class RefsAfter(unittest.TestCase):
             self.assertEqual(calls, [], after)
 
 
+
+class UsageSamples(unittest.TestCase):
+    def test_cpu_from_proc_stat_deltas_and_gpu_from_nvidia_smi(self):
+        u = worker.Usage(every=10)
+        stats = iter([(1000, 900), (2000, 1150), (3000, 2150)])     # 75 % busy, then idle
+        smi = subprocess.CompletedProcess([], 0, stdout='97, 41, 30123, 412.50\n')
+        with mock.patch.object(worker.Usage, 'cpu_times', staticmethod(lambda: next(stats))), \
+                mock.patch.object(worker.subprocess, 'run', return_value=smi):
+            u.sample(100.0)
+            u.sample(105.0)                     # under `every` since the last: no sample
+            u.sample(110.0)
+            u.sample(120.0)
+        self.assertEqual(u.take(), [[100.0, None, 97.0, 41.0, 30123.0, 412.5],
+                                    [110.0, 75.0, 97.0, 41.0, 30123.0, 412.5],
+                                    [120.0, 0.0, 97.0, 41.0, 30123.0, 412.5]])
+        self.assertEqual(u.take(), [], 'each sample goes to one batch')
+
+    def test_no_gpu_reading_is_none(self):
+        u = worker.Usage(every=0)
+        with mock.patch.object(worker.Usage, 'cpu_times', staticmethod(lambda: (10, 5))), \
+                mock.patch.object(worker.subprocess, 'run', side_effect=OSError('no nvidia-smi')):
+            u.sample(1.0)
+        with mock.patch.object(worker.Usage, 'cpu_times', staticmethod(lambda: (10, 5))), \
+                mock.patch.object(worker.subprocess, 'run',
+                                  return_value=subprocess.CompletedProcess([], 0, stdout='[N/A], 3, 10, [N/A]\n')):
+            u.sample(2.0)
+        self.assertEqual(u.take(), [[1.0, None, None, None, None, None], [2.0, None, None, 3.0, 10.0, None]])
+
+
 if __name__ == '__main__':
     unittest.main()

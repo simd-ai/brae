@@ -540,6 +540,53 @@ def send_records(a, bid, n_tests):
     return k, n
 
 
+class Usage:
+    """The machine's CPU and GPU use every `every` seconds: [time, CPU busy %, GPU %, GPU memory-controller %, GPU
+    memory MiB, GPU W] (None where nvidia-smi gave nothing). Each batch's result takes the samples since the last."""
+    QUERY = 'utilization.gpu,utilization.memory,memory.used,power.draw'
+
+    def __init__(self, every=10.0):
+        self.every, self.last, self.samples, self.lock, self.cpu = every, 0.0, [], threading.Lock(), None
+
+    @staticmethod
+    def cpu_times():
+        with open('/proc/stat') as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        return sum(v[:8]), v[3] + (v[4] if len(v) > 4 else 0)     # all (guest is inside user), idle + iowait
+
+    def sample(self, t=None):
+        t = time.time() if t is None else t
+        if t - self.last < self.every:
+            return
+        self.last = t
+        try:
+            tot, idle = self.cpu_times()
+        except (OSError, ValueError, IndexError):
+            tot = idle = None
+        busy = None
+        if self.cpu and tot is not None and tot > self.cpu[0]:
+            busy = round(100.0 * (1 - (idle - self.cpu[1]) / (tot - self.cpu[0])), 1)
+        self.cpu = (tot, idle) if tot is not None else None
+        gpu = [None] * 4
+        try:
+            out = subprocess.run(['nvidia-smi', '--query-gpu=' + self.QUERY, '--format=csv,noheader,nounits'],
+                                 capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+            line = out.splitlines()[0].split(',')
+            gpu = [float(x) if x.strip().replace('.', '', 1).isdigit() else None for x in line[:4]]
+        except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+            pass
+        with self.lock:
+            self.samples.append([round(t, 1), busy] + gpu)
+
+    def take(self):
+        with self.lock:
+            out, self.samples = self.samples, []
+        return out
+
+
+USAGE = Usage()
+
+
 def slot_loop(a, k, machine):
     slot_dir = os.path.join(a.dir, 'slots', str(k))
     mirror_testfiles(a.build, slot_dir, getattr(a, 'lanes_bin', None))
@@ -555,6 +602,7 @@ def slot_loop(a, k, machine):
             doc = serve_batch(a, k, machine, slot_dir, bid, spec)
         except Exception as e:      # noqa: BLE001 - the batch is reported, so the coordinator runs it again
             doc = {'id': bid, 'worker': a.name, 'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
+        doc['usage'] = USAGE.take()
         tmp = os.path.join(a.dir, 'done', '.%s.json' % bid)
         with open(tmp, 'w') as f:
             json.dump(doc, f)
@@ -695,6 +743,7 @@ def serve(a):
         with open(hb + '.tmp', 'w') as f:
             f.write('%.0f\n' % time.time())
         os.rename(hb + '.tmp', hb)
+        USAGE.sample()
         time.sleep(2)
     if machine.lost:
         # no heartbeat from now: the coordinator loses this machine and runs what it holds elsewhere; the tests still

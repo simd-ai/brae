@@ -123,7 +123,8 @@ class LockCapacity(unittest.TestCase):
                         if time.time() - started[q] > 0.4:
                             spec = json.load(open(os.path.join(m, 'queue', q)))
                             res = {'id': spec['id'], 'wall': 0.4,
-                                   'tests': {n: {'status': 'passed', 'secs': 0.4} for n in spec['tests']}}
+                                   'tests': {n: {'status': 'passed', 'secs': 0.4} for n in spec['tests']},
+                                   'usage': [[time.time(), 50.0, 80.0, 10.0, 1000.0, None], ['not a sample']]}
                             json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
                             os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
                     time.sleep(0.02)
@@ -134,7 +135,13 @@ class LockCapacity(unittest.TestCase):
                                capture_output=True, text=True, timeout=90)
             stop.set()
             th.join(5)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            use = json.load(open(os.path.join(d, 'out', 'summary.json')))['machines'][0]['usage']
+            raw = json.load(open(os.path.join(d, 'out', 'usage.json')))['m1']
+        # one sound sample a batch (the other is dropped), joined over the machine
+        self.assertEqual(use, {'samples': 4, 'cpu_pct': 50.0, 'gpu_pct': 80.0, 'gpu_mem_pct': 10.0, 'gpu_w': None,
+                               'gpu_busy_share': 1.0})
+        self.assertEqual(len(raw), 4)
         return peak[0]
 
     def test_a_machine_with_capacity_two_runs_two_at_once(self):
