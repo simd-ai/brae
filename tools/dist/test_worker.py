@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import worker  # noqa: E402
@@ -522,6 +524,43 @@ class LockShare(unittest.TestCase):
         self.assertEqual(worker.lock_capacity(a), {}, 'no lock is shared without MPS')
         a.mps_env, a.lock_share = {'CUDA_MPS_PIPE_DIRECTORY': '/tmp/x'}, ['brae_bigmesh']
         self.assertRaises(ValueError, worker.lock_capacity, a)
+
+
+
+class RefsAfter(unittest.TestCase):
+    """A batch that needs records another batch's pack carries unpacks that pack first (coord.py refs_after)."""
+
+    def serve(self, spec, packs_ok=True):
+        calls = []
+        a = argparse.Namespace(name='w', refs='/refs', dir='/nowhere')
+        machine = types.SimpleNamespace(acquire=lambda *x: calls.append('acquire'), release=lambda h: None)
+
+        def ensure(a_, bid, n, wait=900):
+            calls.append((bid, n))
+            return packs_ok
+
+        def run(a_, slot_dir, bid, spec_):
+            calls.append('run')
+            return {n: {'status': 'passed'} for n in spec_['tests']}
+        with mock.patch.object(worker, 'ensure_refs', ensure), mock.patch.object(worker, 'run_batch', run):
+            return worker.serve_batch(a, 7, machine, '/slot', 'b00003', spec), calls
+
+    def test_the_shared_packs_first_then_its_own(self):
+        doc, calls = self.serve({'tests': ['t'], 'refs': 'replay', 'refs_after': {'b00002': 3, 'b00001': 2},
+                                 'refs_parts': 1})
+        self.assertEqual(calls, [('b00001', 2), ('b00002', 3), ('b00003', 1), 'acquire', 'run'])
+        self.assertEqual((doc['slot'], doc['tests']), (7, {'t': {'status': 'passed'}}))
+
+    def test_a_shared_pack_that_failed_fails_the_batch(self):
+        doc, calls = self.serve({'tests': ['t'], 'refs': 'replay', 'refs_after': {'b00001': 2}}, packs_ok=False)
+        self.assertIn('shares with batch b00001', doc['error'])
+        self.assertNotIn('run', calls)
+
+    def test_a_strange_refs_after_is_not_a_batch(self):
+        for after in (['b00001'], {'b00003': 1}, {'x': 1}, {'b00001': 0}, {'b00001': '2'}):
+            doc, calls = self.serve({'tests': ['t'], 'refs': 'replay', 'refs_after': after})
+            self.assertEqual(doc.get('error'), 'not a batch', after)
+            self.assertEqual(calls, [], after)
 
 
 if __name__ == '__main__':

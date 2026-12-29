@@ -368,9 +368,17 @@ class Refs(unittest.TestCase):
         n = coord.Coordinator.ship_refs(c, m, 'b00001', [t])
         self.assertGreaterEqual(n, 1)
         self.assertEqual(coord.Coordinator.ship_refs(c, m, 'b00002', [t]), 0, 'sent twice')
+        # b00002 may run before b00001 (a lock shared under MPS): it names b00001's pack while that is in flight
+        m.inflight['b00001'] = {}
+        self.assertEqual(coord.Coordinator.refs_after(c, m, 'b00002', [t]), {'b00001': n})
+        self.assertEqual(coord.Coordinator.refs_after(c, m, 'b00001', [t]), {}, 'its own pack')
+        m.inflight.clear()
+        self.assertEqual(coord.Coordinator.refs_after(c, m, 'b00002', [t]), {}, 'b00001 done: its records are there')
         w = argparse.Namespace(dir=mdir, refs=refs, src_root=os.path.join(HERE, '..', '..'))
-        self.assertTrue(worker.take_refs(w, 'b00001', n, wait=5))
+        worker.PACKS.clear()
+        self.assertTrue(worker.ensure_refs(w, 'b00001', n, wait=5), 'b00002 unpacks b00001\'s pack')
         self.assertEqual(os.listdir(os.path.join(mdir, 'queue')), [], 'parts left behind')
+        self.assertTrue(worker.ensure_refs(w, 'b00001', n, wait=5), 'then b00001 finds it unpacked')
         rc, out_, err = self.e.run(self.right, 'strict', os.path.join(refs, 'store'), os.path.join(refs, 'manifest.txt'))
         self.assertEqual(rc, 0, err)
         self.assertEqual(solution(self.right), self.fresh[self.right])
@@ -379,7 +387,8 @@ class Refs(unittest.TestCase):
         n2 = coord.Coordinator.ship_refs(c, m, 'b00003', [t2])
         p0 = os.path.join(mdir, 'queue', 'b00003.a000.tar')
         corrupt_part(p0)
-        self.assertFalse(worker.take_refs(w, 'b00003', n2, wait=5))
+        self.assertFalse(worker.ensure_refs(w, 'b00003', n2, wait=5))
+        self.assertFalse(worker.ensure_refs(w, 'b00003', n2, wait=5), 'every batch that needs it fails')
         self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
         self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
 

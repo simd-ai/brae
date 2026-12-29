@@ -454,6 +454,21 @@ def take_refs(a, bid, n, wait=900):
     return rc == 0
 
 
+PACKS, PACKS_LOCK, PACK_LOCKS = {}, threading.Lock(), {}
+
+
+def ensure_refs(a, bid, n, wait=900):
+    """take_refs once per pack, by whichever batch needs it first: the batch that carries it or one that runs beside
+    it and needs some of its records (the coordinator's refs_after). The outcome stays: a pack that failed fails
+    every batch that needs it, and the coordinator sends their records again."""
+    with PACKS_LOCK:
+        lk = PACK_LOCKS.setdefault(bid, threading.Lock())
+    with lk:
+        if bid not in PACKS:
+            PACKS[bid] = take_refs(a, bid, n, wait)
+        return PACKS[bid]
+
+
 def run_test(slot_dir, n, env, junit, log):
     """one ctest run of test n: (status, seconds, ctest's exit status, ctest's own status)"""
     with open(log, 'wb') as f:
@@ -558,7 +573,15 @@ def serve_batch(a, k, machine, slot_dir, bid, spec):
         return {'id': bid, 'worker': a.name, 'error': 'not a batch'}
     if spec.get('refs', 'off') != 'off' and not a.refs:
         return {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
-    if spec.get('refs_parts') and not take_refs(a, bid, int(spec['refs_parts'])):
+    after = spec.get('refs_after') or {}
+    if not isinstance(after, dict) or not all(isinstance(d, str) and re.fullmatch(r'b\d{5,9}', d) and d != bid
+                                              and isinstance(n, int) and 0 < n < 100000 for d, n in after.items()):
+        return {'id': bid, 'worker': a.name, 'error': 'not a batch'}
+    for d, n in sorted(after.items()):
+        if not ensure_refs(a, d, n):
+            return {'id': bid, 'worker': a.name,
+                    'error': 'the OpenFOAM records it shares with batch %s did not come or did not check' % d}
+    if spec.get('refs_parts') and not ensure_refs(a, bid, int(spec['refs_parts'])):
         return {'id': bid, 'worker': a.name, 'error': 'its OpenFOAM records did not come or did not check'}
     held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
     t1 = time.time()

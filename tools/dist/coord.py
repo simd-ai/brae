@@ -108,6 +108,8 @@ class Machine:
         self.busy_s = 0.0
         self.seen = set()
         self.shipped = set()        # record paths sent to this machine
+        self.pack_of = {}           # record path -> the batch whose pack carried it here
+        self.pack_parts = {}        # batch id -> its pack's parts
 
     def slots(self):
         return int(self.ident.get('slots') or 1) if self.ident else 0
@@ -305,6 +307,9 @@ class Coordinator:
             spec['refs'] = self.a.refs
             if self.a.refs == 'generate':
                 spec['collect'] = True      # the records go back: for --refs-collect, or for the CI scaler to publish
+            after = self.refs_after(m, bid, batch)
+            if after:
+                spec['refs_after'] = after
             parts = self.ship_refs(m, bid, batch)
             if parts:
                 spec['refs_parts'] = parts
@@ -395,6 +400,8 @@ class Coordinator:
         if doc.get('error') or not isinstance(doc.get('tests'), dict):
             b['error'] = doc.get('error') or 'no tests in the result'
             m.shipped -= set(self.batch_rels.get(bid, ()))     # it may not hold them: a retry sends them again
+            for r in self.batch_rels.get(bid, ()):
+                m.pack_of.pop(r, None)
             for n in b['tests']:
                 self.retry(self.tests[n], m, bid, 'error')
             return
@@ -475,10 +482,22 @@ class Coordinator:
             os.rename(p + '.tmp', p)
             n += 1
         m.shipped |= set(rels)
+        m.pack_of.update((r, bid) for r in rels)
+        m.pack_parts[bid] = n
         self.batch_rels[bid] = rels
         self.refs_bytes += len(data)
         self.log('refs_shipped', batch=bid, machine=m.name, records=len(rels), bytes=len(data), parts=n)
         return n
+
+    def refs_after(self, m, bid, batch):
+        """{batch: parts} of the packs still in flight to this machine that carry records the batch's tests need: two
+        batches holding records in common may run at once (a lock shared under MPS), and only the first carries them,
+        so the worker unpacks those packs before it runs this batch (worker.py ensure_refs)."""
+        refs = self.refs.get(m.kind)
+        if not refs or self.a.refs not in ('replay', 'strict'):
+            return {}
+        deps = {m.pack_of[r] for t in batch for r in refs['index'].get(t.name, []) if r in m.pack_of} - {bid}
+        return {d: m.pack_parts[d] for d in sorted(deps) if d in m.inflight and d in m.pack_parts}
 
     def collect_refs(self, m, bid, doc):
         """A generate batch's records, sent back as done/<batch>.d/refs.a<k>.tar parts: joined and unpacked into
