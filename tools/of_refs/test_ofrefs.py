@@ -450,17 +450,23 @@ class Refs(unittest.TestCase):
                                                  os.path.join(self.store, *rel.split('/')[:4], 'pathset.json')]
                    + [os.path.join(self.store, 'blobs', h[:2], h + '.z') for h in set(ofrefs.record_blobs(e))])
         worth = e['secs'] * 2**30 / size          # its seconds per GiB
-        t = types.SimpleNamespace(name='row_right')
-        for gain, sent in ((worth * 1.01, False), (worth * 0.99, True)):
-            mdir = os.path.join(self.tmp, 'gain%d' % sent)
+        short = types.SimpleNamespace(name='row_right', est={'x86': 10.0})
+        long_ = types.SimpleNamespace(name='row_right', est={'x86': 500.0})
+        # a long test's batch is judged by --refs-min-gain-long, the others by --refs-min-gain
+        for k, (t, gain, gain_long, sent) in enumerate(((short, worth * 1.01, 0, False), (short, worth * 0.99, 0, True),
+                                                        (short, worth * 1.01, worth * 0.99, False),
+                                                        (long_, worth * 1.01, worth * 0.99, True),
+                                                        (long_, worth * 1.01, 0, False))):
+            mdir = os.path.join(self.tmp, 'gain%d' % k)
             os.makedirs(os.path.join(mdir, 'queue'))
-            c = types.SimpleNamespace(a=argparse.Namespace(refs='replay', refs_min_gain=gain), refs_failed=[],
+            c = types.SimpleNamespace(a=argparse.Namespace(refs='replay', refs_min_gain=gain, long_s=400,
+                                                           refs_min_gain_long=gain_long), refs_failed=[],
                                       refs_bytes=0, batch_rels={}, costs={}, unshipped={}, log=lambda *x, **k: None,
                                       refs={'x86': {'store': self.store, 'manifest': self.manifest, 'index': index}})
             c.record_cost = lambda root, r, c=c: coord.Coordinator.record_cost(c, root, r)
             m = coord.Machine('m', mdir, 'x86')
             n = coord.Coordinator.ship_refs(c, m, 'b00001', [t])
-            self.assertEqual(n > 0, sent, gain)
+            self.assertEqual(n > 0, sent, (k, gain, gain_long))
             self.assertEqual(c.costs[rel], (e['secs'], size))
             self.assertEqual(c.unshipped, {} if sent else {('m', rel): (e['secs'], size)})
             self.assertEqual(rel in m.shipped, sent)

@@ -490,6 +490,9 @@ class Coordinator:
             return 0
         rels = sorted({r for t in batch for r in refs['index'].get(t.name, [])} - m.shipped)
         gain = getattr(self.a, 'refs_min_gain', 0)
+        if gain and any(t.est[m.kind] >= getattr(self.a, 'long_s', 400) for t in batch):
+            # a long test's OpenFOAM run, fresh, lengthens the run itself: worth more bytes (to one machine, not all)
+            gain = min(gain, getattr(self.a, 'refs_min_gain_long', gain) or gain)
         if gain:
             keep = []
             for r in rels:
@@ -831,6 +834,8 @@ def main():
     ap.add_argument('--refs-min-gain', type=float, default=0,
                     help='with --refs replay: send a record only when its OpenFOAM run took at least this many seconds '
                          'per GiB it carries; the others run OpenFOAM on the machine, as with --refs off')
+    ap.add_argument('--refs-min-gain-long', type=float, default=0,
+                    help='the same for a batch holding a test of --long-s or more (0: as --refs-min-gain)')
     ap.add_argument('--refs-collect', help='with --refs generate: DIR where the records the machines made are '
                                            'gathered, per kind (DIR/<kind>/store), for ofrefs.py publish')
     ap.add_argument('--keep-machines', action='store_true',
