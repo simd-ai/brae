@@ -69,11 +69,15 @@ def identity(build, src):
         if os.path.isfile(e):
             h.update(('%s %s\n' % (os.path.relpath(e, build), sha_file(e))).encode())
     gpu = run('nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader').splitlines()
+    try:        # x86 results follow the host CPU, not the GPU: a result is only comparable with the CPU named
+        cpu = next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), '')
+    except OSError:
+        cpu = ''
     return {'format': FORMAT, 'commit': run('git', '-C', src, 'rev-parse', 'HEAD'),
             'dirty': bool(run('git', '-C', src, 'status', '--porcelain', '--untracked-files=no')),
             'build': h.hexdigest(), 'tests': sorted(t['name'] for t in show['tests']),
             'arch': os.uname().machine, 'gpu': gpu[0] if gpu else '', 'host': socket.gethostname(),
-            'cpus': os.cpu_count(), 'of_refs': os.environ.get('BRAE_OF_REFS', 'off')}
+            'cpus': os.cpu_count(), 'cpu': cpu, 'of_refs': os.environ.get('BRAE_OF_REFS', 'off')}
 
 
 def mirror_testfiles(build, dest, lanes_bin=None):
