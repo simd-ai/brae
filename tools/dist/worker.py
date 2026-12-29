@@ -643,6 +643,10 @@ def serve(a):
                  gpu_lanes=a.gpu_lanes if a.lanes_bin else 0,
                  gpu_lane_paths=mirror_testfiles(a.build, os.path.join(a.dir, 'slots', '0'), a.lanes_bin),
                  gpu_mps=bool(a.mps_env), gpu_mps_off=a.mps_why, lock_capacity=lock_capacity(a))
+    try:                                    # serve.sh's build times and compiler-cache counts, when it wrote them
+        ident['build_info'] = json.load(open(os.environ['BRAE_DIST_BUILD_INFO']))
+    except (KeyError, OSError, ValueError):
+        pass
     tmp = os.path.join(a.dir, '.identity.json')
     with open(tmp, 'w') as f:
         json.dump(ident, f)
