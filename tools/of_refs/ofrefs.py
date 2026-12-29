@@ -783,10 +783,6 @@ def run_traced(cmd, same, places, skip):
             files[name] = before_files[rel][0]
         else:
             files[name] = file_hash(p)
-    miss = sorted({places.name(p) for p in missing if not ignored(p)
-                   and (places.in_anchor(p) or places.name(p)[:1] in ('$', '~') or p.startswith('/usr/lib/openfoam'))
-                   and not (places.in_anchor(p) and os.path.relpath(p, places.anchor) in set(after_files) | after_dirs)
-                   and not is_session(p)})
     lists = {}
     for d in sorted(listed):
         if ignored(d) or d.startswith(tempfile.gettempdir() + '/') and not places.in_anchor(d):
@@ -799,6 +795,26 @@ def run_traced(cmd, same, places, skip):
             lists[places.name(d)] = before_lists[rel]
         else:
             lists[places.name(d)] = listing(d)
+    miss = set()
+    for p in missing:
+        if ignored(p) or is_session(p) or not (places.in_anchor(p) or places.name(p)[:1] in ('$', '~')
+                                               or p.startswith('/usr/lib/openfoam')):
+            continue
+        if places.in_anchor(p):
+            rel = os.path.relpath(p, places.anchor)
+            if rel in after_files or rel in after_dirs:
+                continue   # made by the run before it looked
+            # there at the start and removed by the run before it looked (snappyHexMesh -overwrite and the sets of
+            # the mesh it replaces): the run saw it, so a match needs it as it was, not absent
+            if rel in before_files:
+                if not before_files[rel][0].startswith('link:'):
+                    files.setdefault(places.name(p), before_files[rel][0])
+                continue
+            if rel in before_dirs:
+                lists.setdefault(places.name(p), before_lists[rel])
+                continue
+        miss.add(places.name(p))
+    miss = sorted(miss)
     changed = {r: v for r, v in after_files.items() if before_files.get(r) != v}
     removed = sorted(r for r in before_files if r not in after_files)
     new_dirs = sorted(d for d in after_dirs - before_dirs)

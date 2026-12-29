@@ -34,6 +34,25 @@ print('Time = %.6f (banner)' % time.time())
 print('solved value %.17g' % (v * 2.5))
 '''
 
+FAKE_MESHER = r'''#!/usr/bin/env python3
+import os, shutil, sys
+case = sys.argv[sys.argv.index('-case') + 1] if '-case' in sys.argv else '.'
+sets = os.path.join(case, 'sets')
+shutil.rmtree(sets, ignore_errors=True)        # as snappyHexMesh -overwrite clears the old mesh's sets
+assert not os.path.exists(sets)                # and then looks for them
+old = os.path.join(case, 'old')
+if os.path.isdir(old):
+    os.rmdir(old)                              # removed unlisted (empty), then looked for
+assert not os.path.exists(old)
+stamp = os.path.join(case, 'stamp')
+if os.path.isfile(stamp):
+    os.unlink(stamp)                           # a file removed unread, then looked for
+assert not os.path.exists(stamp)
+v = open(os.path.join(case, '0', 'U')).read()
+os.makedirs(os.path.join(case, 'mesh'), exist_ok=True)
+open(os.path.join(case, 'mesh', 'points'), 'w').write('meshed from %d bytes\\n' % len(v))
+'''
+
 
 class Env:
     def __init__(self, root):
@@ -43,6 +62,9 @@ class Env:
         prog = os.path.join(self.appbin, 'fakeFoam')
         open(prog, 'w').write(FAKE_SOLVER)
         os.chmod(prog, 0o755)
+        mesher = os.path.join(self.appbin, 'fakeMesher')
+        open(mesher, 'w').write(FAKE_MESHER)
+        os.chmod(mesher, 0o755)
         self.shims = os.path.join(root, 'shims')
         self.base = dict(os.environ, FOAM_APPBIN=self.appbin, PATH=self.appbin + ':' + os.environ['PATH'],
                          HOME=os.path.join(root, 'home'))
@@ -159,6 +181,56 @@ class Refs(unittest.TestCase):
         os.makedirs(os.path.join(self.right if absent[0][0] == '@' else self.e.base['HOME'], absent[0][2:]))
         self.assertEqual(miss(self.right), '1 recorded: there ' + absent[0])
         self.assertEqual(miss(self.wrong, '-noFunctionObjects'), 'no record of this command')
+
+    def test_a_run_that_removes_what_it_later_looks_for_matches_again(self):
+        """snappyHexMesh -overwrite removes the old mesh's sets, then looks for them: the record needs them as they
+        were at the start, not absent, or it never matches the next run that meets them"""
+        def mesh(case, mode, store, manifest=None, log=None):
+            env = dict(self.e.base, BRAE_OF_REFS=mode, BRAE_OF_REFS_STORE=store)
+            if manifest:
+                env['BRAE_OF_REFS_MANIFEST'] = manifest
+            if log:
+                env['BRAE_OF_REFS_LOG'] = log
+            return subprocess.run(['fakeMesher', '-case', case], env=env, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL)
+
+        def with_sets(text):
+            shutil.rmtree(os.path.join(self.right, 'mesh'), ignore_errors=True)
+            os.makedirs(os.path.join(self.right, 'sets'), exist_ok=True)
+            os.makedirs(os.path.join(self.right, 'old'), exist_ok=True)
+            open(os.path.join(self.right, 'stamp'), 'w').write('a\n')
+            open(os.path.join(self.right, 'sets', 'c0'), 'w').write(text)
+        staging, store, manifest = (os.path.join(self.tmp, n) for n in ('mstaging', 'mstore', 'mmanifest.txt'))
+        with_sets('cells 1 2 3\n')
+        p = mesh(self.right, 'generate', staging)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rc, out = self.e.tool('publish', staging, store, manifest)
+        self.assertEqual(rc, 0, out)
+        ps = [json.load(open(os.path.join(r, 'pathset.json'))) for r, _, fs in os.walk(store) if 'pathset.json' in fs]
+        self.assertNotIn('@/sets', ps[0]['missing'])
+        with_sets('cells 1 2 3\n')
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.right, 'sets')), 'the replay removes them as the run did')
+        self.assertTrue(os.path.exists(os.path.join(self.right, 'mesh', 'points')))
+        with_sets('cells 4 5\n')
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, 0, 'a file the run removed unread cannot change what it computes')
+        with_sets('cells 1 2 3\n')
+        open(os.path.join(self.right, 'sets', 'c1'), 'w').write('cells 9\n')
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, ofrefs.EXIT_STRICT_MISS, 'it listed the sets it removed: other names, no match')
+        shutil.rmtree(os.path.join(self.right, 'sets'))
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, ofrefs.EXIT_STRICT_MISS, 'nor with no sets at all')
+        with_sets('cells 1 2 3\n')
+        open(os.path.join(self.right, 'stamp'), 'w').write('b\n')
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, ofrefs.EXIT_STRICT_MISS, 'a file it looked for again is kept as it was')
+        with_sets('cells 1 2 3\n')
+        os.rmdir(os.path.join(self.right, 'old'))
+        p = mesh(self.right, 'strict', store, manifest)
+        self.assertEqual(p.returncode, ofrefs.EXIT_STRICT_MISS, 'nor without the directory it removed unlisted')
 
     def test_replay_needs_a_manifest(self):
         rc, out, err = self.replay(self.right, manifest=False)
