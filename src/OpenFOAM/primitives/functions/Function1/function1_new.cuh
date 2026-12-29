@@ -355,8 +355,51 @@ inline std::string fileNameDollar(
     return fileNameVariable(name, raw, ctx, caseDir);
 }
 
-// fileName::expand (string.C:173-177, stringOps.C:609-700): <case>, <constant>, <system>, each `$` name as
-// fileNameDollar reads it, `\$` kept, a leading ~ for HOME. CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1: as before
+// stringOps.C:75-126 (expandLeadingTag), :186-219 (expandLeading): a <case>, <constant> or <system> tag at the start of
+// the name only, and only before a `/` or the name's end, after its `$` names are expanded (stringOps.C:685); a tag
+// anywhere else, or another tag, stays as written
+inline std::string expandLeadingFileTag(
+    const std::string& s,
+    const std::string& caseDir)
+{
+    if (s.empty() || s[0] != '<')
+    {
+        return s;
+    }
+    const std::size_t close = s.find('>');
+    if (close == std::string::npos || (close + 1 < s.size() && s[close + 1] != '/'))
+    {
+        return s;
+    }
+    const std::string tag = s.substr(1, close - 1);
+    const std::string file = close + 1 < s.size() ? s.substr(close + 2) : std::string();
+    std::string dir;
+    if (tag == "case")
+    {
+        dir = caseDir;
+    }
+    else if (tag == "constant" || tag == "system")
+    {
+        dir = caseDir + "/" + tag;
+    }
+    else
+    {
+        return s;
+    }
+    return file.empty() ? dir : dir + "/" + file;
+}
+
+// a tag anywhere in a file name read as a leading one, before its `$` names, as brae read it before
+inline bool fileNameTagsAnywhere()
+{
+    return dictControl("BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE", "a file name's <case>, <constant> and <system> are "
+                       "expanded wherever they stand, before its `$` names");
+}
+
+// fileName::expand (string.C:173-177, stringOps.C:609-700): each `$` name as fileNameDollar reads it, `\$` kept, then a
+// leading <case>, <constant> or <system> tag (expandLeadingFileTag) or ~ for HOME.
+// CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1: the `$` names as before
+// CONTROL BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1: the tags expanded anywhere, before the `$` names, as before
 inline std::string expandFileName(
     const std::string& raw,
     const Function1Context& ctx)
@@ -372,9 +415,13 @@ inline std::string expandFileName(
             p += b.size();
         }
     };
-    replaceAll("<case>", caseDir);
-    replaceAll("<constant>", caseDir + "/constant");
-    replaceAll("<system>", caseDir + "/system");
+    const bool anywhere = fileNameTagsAnywhere();
+    if (anywhere)
+    {
+        replaceAll("<case>", caseDir);
+        replaceAll("<constant>", caseDir + "/constant");
+        replaceAll("<system>", caseDir + "/system");
+    }
     std::string out;
     static const bool plain = std::getenv("BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN") != nullptr;
     if (plain && s.find('$') != std::string::npos)
@@ -432,6 +479,10 @@ inline std::string expandFileName(
                                      "OpenFOAM stops, \"Unknown variable '" + var + "'\" (stringOps.C:418-441)");
         }
         out += env;
+    }
+    if (!anywhere)
+    {
+        out = expandLeadingFileTag(out, caseDir);
     }
     if (!out.empty() && out[0] == '~')
     {

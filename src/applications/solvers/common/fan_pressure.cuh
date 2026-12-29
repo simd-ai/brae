@@ -288,16 +288,27 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 // opens the file (Table.C:59-64, TableFile.C:45-49, fileName::expand): $FOAM_CASE the case's absolute
                 // path, another name the environment's
                 // CONTROL BRAE_CONTROL_FAN_FILE_UNEXPANDED=1: the name opened as written, as before
-                if (file.find('$') != std::string::npos
+                // ...and a name without one its leading <case>, <constant> or <system> only (stringOps.C:75-126, :186-219)
+                // CONTROL BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1: a `<constant>` anywhere in it, as before
+                const bool dollar = file.find('$') != std::string::npos;
+                bool expanded = false;
+                if (dollar
                     && !dictControl("BRAE_CONTROL_FAN_FILE_UNEXPANDED", "fanPressure opens its file name as written"))
                 {
                     Function1Context fc;
                     fc.who = "fanPressure on patch " + fp.name + ": ";
                     fc.caseDir = std::filesystem::absolute(caseDir).lexically_normal().string();
                     file = function1Detail::expandFileName(file, fc);
+                    expanded = true;
+                }
+                else if (!dollar && !function1Detail::fileNameTagsAnywhere())
+                {
+                    file = function1Detail::expandLeadingFileTag(
+                        file, std::filesystem::absolute(caseDir).lexically_normal().string());
+                    expanded = true;
                 }
                 const std::string tag = "<constant>";
-                const std::size_t k = file.find(tag);
+                const std::size_t k = expanded ? std::string::npos : file.find(tag);
                 if (k != std::string::npos) file.replace(k, tag.size(), caseDir + "/constant");
                 else if (!file.empty() && file[0] != '/') file = caseDir + "/" + file;
                 std::ifstream tf(file);
