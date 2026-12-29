@@ -16,6 +16,7 @@ struct, variable or field no longer exists is reported as stale so the ledger ca
 
 usage: default_audit.py [--allow FILE] <dir>...      exit 1 on an unlisted omission or a stale entry
 """
+import functools
 import os
 import re
 import sys
@@ -113,8 +114,11 @@ def returning_builders(name, text):
     omitting everything the builder filled (24 fields at rhoSimpleFoamDriver.cu:1012, all of them
     `buildTurbulenceHookOptions`'s), so the audit penalised exactly the shape it exists to encourage."""
     sig_re = re.compile(r'\b%s\s+(\w+)\s*\(([^;{}]*)\)\s*(?:const\s*)?\{' % re.escape(name))
+    has = re.compile(r'%s\s+\w+\s*\(' % re.escape(name))    # what every match holds (led by a literal: fast)
     out = {}
     for s in text.values():
+        if name not in words(s) or not has.search(s):
+            continue
         for m in sig_re.finditer(s):
             fname = m.group(1)
             if fname in ('if', 'for', 'while', 'switch', 'return'):
@@ -132,6 +136,14 @@ def returning_builders(name, text):
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def words(s):
+    """The identifiers in a file, once per file. Every pattern below holds the struct's name as a whole word, so a
+    file without it has no match; blanking comments only removes words."""
+    return frozenset(re.findall(r'\w+', s))
+
+
+@functools.lru_cache(maxsize=None)      # once per file, not once per file and struct name
 def blank_comments(s):
     """`//` comments replaced by spaces -- same length, so every offset still points where it did.
 
@@ -154,9 +166,14 @@ def filler_functions(name, text):
     # could ever be credited to it. MEASURED: readKEpsilonCoeffsDict, the shared kEpsilon coefficient
     # reader, was invisible and its callers looked like they set nothing.
     sig_re = re.compile(r'\b(\w+)\s*\(([^;()]*?\b%s\s*&\s*(\w+)\b[^;()]*?)\)\s*(?:const\s*)?\{' % re.escape(name))
+    has = re.compile(r'%s\s*&\s*\w' % re.escape(name))     # what every match holds (led by a literal: fast)
     fillers, bodies, params = {}, {}, {}
     for s in text.values():
+        if name not in words(s):
+            continue
         s = blank_comments(s)
+        if not has.search(s):
+            continue
         for m in sig_re.finditer(s):
             fname, param = m.group(1), m.group(3)
             if fname in ('if', 'for', 'while', 'switch'):
@@ -213,8 +230,12 @@ def hand_built_sites(name, text, fillers, builders=None):
     # Compressible sstComp`) against the kEpsilonRef definition as well. Every site in this tree
     # qualifies the type, which is what C++ itself uses to tell them apart, so the audit does too.
     inst_re = re.compile(r'(?:(\w+)\s*::\s*)?\b%s\s+(\w+)\s*(?:\{\s*\})?;' % re.escape(name))
+    # every match ends in `Name var;`: the full pattern, whose optional `ns::` tries every word, runs only where one is
+    has = re.compile(r'%s\s+\w+\s*(?:\{\s*\})?;' % re.escape(name))
     sites = []
     for f, s in text.items():
+        if name not in words(s) or not has.search(s):
+            continue
         for m in inst_re.finditer(s):
             ns, var = m.group(1), m.group(2)
             window = enclosing_scope(s, m.end())
