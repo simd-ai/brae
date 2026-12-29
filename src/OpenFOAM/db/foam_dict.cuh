@@ -3607,6 +3607,70 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     ++own;
                 }
                 const bool inBody = own < useScope.size() || insideQuote(text, i);
+                // `$..name` in an #eval's expression: OpenFOAM expands the body as a string in the #eval's dictionary, a
+                // name over alphanumerics . : _ looked up as primitiveEntry looks one up, a dictionary up for each `.`
+                // after the first and its own entry there only (evalEntry.C:105, stringOps.C:280-288, :377-420,
+                // dictionarySearch.C:84-122). CONTROL BRAE_CONTROL_DICT_EVAL_CLIMB_UNREAD=1: left as written, as before
+                if (inBody && !fv && scopedValues && pass == 0 && prefix.empty() && s < text.size()
+                    && text[s] == '.' && !dictClimbUnread()
+                    && !dictControl("BRAE_CONTROL_DICT_EVAL_CLIMB_UNREAD", "an #eval body's `$..name` is left as written"))
+                {
+                    std::size_t e = s;
+                    while (e < text.size() && (std::isalnum((unsigned char)text[e]) || text[e] == '.' || text[e] == ':'
+                                               || text[e] == '_'))
+                    {
+                        ++e;
+                    }
+                    const std::string nm = text.substr(s, e - s);
+                    const std::size_t dots = nm.find_first_not_of('.');
+                    // `${..name}` braced the same, to its `}` (stringOps.C:458-605)
+                    const bool closed = !brace || (e < text.size() && text[e] == '}');
+                    if (dots != std::string::npos && nm.find_first_of(".:", dots) == std::string::npos && closed)
+                    {
+                        e += brace ? 1 : 0;
+                        const std::string form = text.substr(i, e - i);
+                        const auto refuse = [&](const std::string& why)
+                        {
+                            return std::runtime_error("brae: " + scopedFile + ": `" + form + "` in an #eval's expression "
+                                                      + why + ". OpenFOAM expands it to that entry's words, as read "
+                                                      "there (evalEntry.C:105, stringOps.C:377-420). Refused.");
+                        };
+                        std::vector<std::string> at(useScope.begin(), useScope.begin() + own);
+                        for (std::size_t k = 1; k < dots; ++k)
+                        {
+                            if (at.empty())
+                            {
+                                throw refuse("climbs above the top level, where OpenFOAM stops, \"No parent of current "
+                                             "dictionary\" (dictionarySearch.C:97-110)");
+                            }
+                            at.pop_back();
+                        }
+                        at.push_back(nm.substr(dots));
+                        const std::string full = scopeOf(at, at.size());
+                        if (writesAt.empty())
+                        {
+                            writesAt = dictEntries::firstWrites(scanned());
+                        }
+                        const auto w = writesAt.find(full);
+                        const auto as = readAs.find(full);
+                        if (w == writesAt.end() || w->second.second >= i)
+                        {
+                            throw refuse("names " + full + ", which the file has not written before it");
+                        }
+                        if (blockPaths.count(full) || definitions[full] != 1 || as == readAs.end()
+                            || as->second.find_first_of("$#{}") != std::string::npos)
+                        {
+                            throw refuse("names " + full + ", which brae does not hold as one value written once "
+                                         "before it");
+                        }
+                        out += oneLine(as->second);
+                        i = e;
+                        lastWord.clear();
+                        atEntry = false;
+                        changed = true;
+                        continue;
+                    }
+                }
                 // `${name:-word}` and `${name:+word}`: the entry OpenFOAM finds for name where the value stands, in that
                 // dictionary or one above as read so far, else the environment's (primitiveEntry.C:36-70, :87-123,
                 // :136-210). `:-` takes the word where neither holds it or what holds it is empty, `:+` takes it where
@@ -3623,12 +3687,26 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                                                            : text.substr(j + 2, close - j - 2);
                     const std::string where = fv ? refuseRepeatsIn : scopedFile;
                     std::string why;
-                    if (close == std::string::npos || altWord.find_first_of("${\"'#;\\ \t\r\n") != std::string::npos)
+                    // the word read as tokens (ITstream::parse, primitiveEntry.C:171-175, :190-206): words apart, `1 2`
+                    // its two numbers, as brae's tokenizer reads them where the word is written
+                    // CONTROL BRAE_CONTROL_DICT_ALTERNATIVE_WORDS_REFUSED=1: a word holding white space refused, as before
+                    const char* unread = dictControl("BRAE_CONTROL_DICT_ALTERNATIVE_WORDS_REFUSED", "`${name:-word}` and "
+                                                     "`${name:+word}` holding words apart are refused")
+                                         ? "${\"'#;\\ \t\r\n" : "${\"'#;\\";
+                    // `${..name:-word}`: a dictionary up for each `.` after the first, its own entry there only, as
+                    // `$..name` reads it (primitiveEntry.C:127-139, dictionarySearch.C:84-122)
+                    // CONTROL BRAE_CONTROL_DICT_ALTERNATIVE_CLIMB_REFUSED=1: refused as a path, as before
+                    const std::size_t dots = name.find_first_not_of('.');
+                    const bool climb = !fv && prefix.empty() && dots != std::string::npos && dots > 0
+                                       && name.find('.', dots) == std::string::npos && !dictClimbUnread()
+                                       && !dictControl("BRAE_CONTROL_DICT_ALTERNATIVE_CLIMB_REFUSED", "`${..name:-word}` "
+                                                       "is refused as a path");
+                    if (close == std::string::npos || altWord.find_first_of(unread) != std::string::npos)
                     {
                         why = "holds a word brae does not read as written: OpenFOAM expands it first and reads it as "
                               "tokens (primitiveEntry.C:93-100, :171-175)";
                     }
-                    else if (!prefix.empty() || name.empty() || name.find('.') != std::string::npos)
+                    else if (!climb && (!prefix.empty() || name.empty() || name.find('.') != std::string::npos))
                     {
                         why = "names an entry by its path";
                     }
@@ -3650,7 +3728,51 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                               "#default, #merge, #overwrite, #warn, #error or #remove)";
                     }
                     dictEntries::InForce f;
-                    if (why.empty())
+                    if (why.empty() && climb)
+                    {
+                        // the entry's dictionary, then up one for each further `.`: above the top level OpenFOAM stops,
+                        // "No parent of current dictionary" (dictionarySearch.C:97-110)
+                        std::vector<std::string> at(useScope.begin(), useScope.begin() + own);
+                        for (std::size_t k = 1; k < dots && why.empty(); ++k)
+                        {
+                            if (at.empty())
+                            {
+                                why = "climbs above the top level, where OpenFOAM stops, \"No parent of current "
+                                      "dictionary\" (dictionarySearch.C:97-110)";
+                            }
+                            else
+                            {
+                                at.pop_back();
+                            }
+                        }
+                        if (why.empty())
+                        {
+                            at.push_back(name.substr(dots));
+                            const std::string full = scopeOf(at, at.size());
+                            if (writesAt.empty())
+                            {
+                                writesAt = dictEntries::firstWrites(scanned());
+                            }
+                            const auto w = writesAt.find(full);
+                            f.path = full;
+                            f.found = w != writesAt.end() && w->second.second < i;
+                            f.block = f.found && blockPaths.count(full) > 0;
+                            const auto as = readAs.find(full);
+                            if (f.block)
+                            {
+                                why = "names the dictionary " + full;
+                            }
+                            else if (f.found && (definitions[full] != 1 || as == readAs.end()))
+                            {
+                                why = "names " + full + ", which brae does not hold as one value written once before it";
+                            }
+                            else if (f.found)
+                            {
+                                f.value = oneLine(as->second);
+                            }
+                        }
+                    }
+                    else if (why.empty())
                     {
                         f = dictEntries::inForce(scanned(), i, name, false);
                         if (f.splices)
