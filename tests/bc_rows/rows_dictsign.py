@@ -26,10 +26,20 @@
                             `:+` where it is set (stringOps.C:377-445, Table.C:59-64): the file's curve. Wrong: the inline
                             curve alone. emptyName: `"$_fanEmpty/fanCurveFile"`, _fanEmpty set and empty: OpenFOAM stops,
                             "Unknown variable '_fanEmpty'" (stringOps.C:418-441), and brae stops with that message
+  fanPressure-fileSignApart  the fan curve's file `(- s - t) (0 0) (+ x y)`, the cut curve with a point before it on
+                            its line, each number read through Scalar.C:145-163 (List read of the file, Table.C:59-80):
+                            the cut curve. Wrong: the inline curve alone
+  timeVaryingUniformFixedValue-tableSignApart  the top wall's table (interpolationTable, openFoamTableReader) with its
+                            values `+ v`, `- -v` and `- v`: the table's values. Wrong: the first value held
+  dynamicMeshDict-tableSignApart  the channel's zone moved by tabulated6DoFMotion, its file with each translation
+                            `- -x` and each rotation `+ r` (tabulated6DoFMotion.C:158-174): the table. Wrong: the table
+                            negated
 
 An arm's `env` is set for both codes' runs (row_gate.py). The controls: BRAE_CONTROL_DICT_SIGN_APART=1 reads a sign
 apart from its number as a token of its own (the signApart rows go red); BRAE_CONTROL_DICT_ENVIRONMENT_UNREAD=1 leaves a
-`$name` value the environment holds as written (environmentName); BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1 reads a file
+`$name` value the environment holds as written (environmentName); BRAE_CONTROL_DICT_SIGN_APART=1 also leaves the
+data files' signs apart (the fan curve's, the interpolation table's and the 6DoF table's readers);
+BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1 reads a file
 name's `$` names as before (fileNameExpand).
 rows.py reads TYPES here (unit_types).
 """
@@ -37,8 +47,10 @@ import fixtures
 import rows
 import rows_dicteval
 import rows_dictfix
+import rows_dictget
 import rows_dictscope
 import rows_fancurve
+import rows_point
 
 
 def inlet_arm(fx, name, value, wrong_speed=2.0):
@@ -129,6 +141,66 @@ def b_fan_file_expand(fx, base):
                      {'_fanEmpty': ''})], extra
 
 
+def b_fan_file_sign(fx, base):
+    """the fan curve's file with its signs apart, the cut curve and a point before it on its line: the cut curve (Scalar.C:
+    145-163). Wrong: the inline curve alone"""
+    pts = rows_fancurve.short_points(fx)
+    x, y = [float(v) for v in pts.split(') (')[1].strip('()').split()]
+    text = '(\n(- %r - %r) (0 0) (+ %r %r)\n)\n' % (x / 2, y / 2, x, y)
+    right = rows_fancurve.fan(fx, 'fanCurve { type table; file "<constant>/fanCurveSign"; }')
+    wrong = rows_fancurve.fan(fx, 'fanCurve table (%s);' % rows_fancurve.long_points(fx))
+    return [rows_fancurve.gate_arm(fx, base, 'p_fan', right, wrong)], {'constant': {'fanCurveSign': text}}
+
+
+def b_table_sign(fx, base):
+    """timeVaryingUniformFixedValue's table (interpolationTable) with its values `+ v`, `- -v` and `- v`: the table.
+    Wrong: the first value held (rows_point.b_time_varying_uniform_fixed_value's wrong form)"""
+    t_end = rows_point.run_time(fx)
+    speed = 0.25
+    t = rows_point.table([(0.0, '+ %r' % (0.4 * speed)), (0.4 * t_end, '- %r' % -speed),
+                          (0.75 * t_end, '- %r' % (0.5 * speed))])
+    right = ('type timeVaryingUniformFixedValue; file "$FOAM_CASE/constant/pointTableSign"; outOfBounds clamp; '
+             'value uniform 0;')
+    wrong = 'type fixedValue; value uniform %r;' % (0.4 * speed)
+    return [rows_point.wall_arm(fx, 'top_wall', right, wrong)], rows_point.channel(fx, {'pointTableSign': t})
+
+
+def six_dof_file(sign, apart):
+    """tabulated6DoFMotion's file over the run (0.08 s) and past it: x translation and z rotation (degrees) at each time,
+    times `sign`; `apart` writes each translation `- -x` and each rotation `+ r`"""
+    rows_ = ((0.0, 0.0, 0.0), (0.02, 0.002, 0.3), (0.04, 0.006, 0.8), (0.06, 0.008, 1.0), (0.08, 0.007, 0.9),
+             (0.1, 0.004, 0.5))
+    entry = '    (%r ((- %r 0 0) (0 0 + %r)))\n' if apart else '    (%r ((%r 0 0) (0 0 %r)))\n'
+    return ('%d\n(\n' % len(rows_)
+            + ''.join(entry % (t, (-1 if apart else 1) * sign * x, sign * r) for t, x, r in rows_) + ')\n')
+
+
+def six_dof_motion(name):
+    return fixtures.header('dictionary', 'dynamicMeshDict') + """
+dynamicFvMesh dynamicMotionSolverFvMesh;
+motionSolverLibs (fvMotionSolvers);
+motionSolver solidBody;
+cellZone channel;
+solidBodyMotionFunction tabulated6DoFMotion;
+tabulated6DoFMotionCoeffs
+{
+    CofG (%r %r 0);
+    timeDataFileName "$FOAM_CASE/constant/%s";
+}
+""" % (fixtures.L / 2, fixtures.H / 2, name)
+
+
+def b_six_dof_sign(fx, base):
+    """the channel's zone moved by tabulated6DoFMotion, its file with its signs apart: the table. Wrong: the table
+    negated"""
+    a = rows.arm('tabulated6DoF', 'U', None, [], [])
+    a['constant'] = {'dynamicMeshDict': six_dof_motion('sixDoFSign.dat'), 'sixDoFSign.dat': six_dof_file(1, True)}
+    a['wrong_constant'] = {'dynamicMeshDict': six_dof_motion('sixDoFWrong.dat'),
+                           'sixDoFWrong.dat': six_dof_file(-1, False)}
+    _, extra = rows_dictget.b_omega(fx, base)
+    return [a], extra
+
+
 TYPES = {
     'U-signApart': ('any', b_u_sign_apart, 'simpleFoam', False),
     'transportProperties-signApart': ('any', b_transport_sign_apart, 'simpleFoam pimpleFoam', False),
@@ -137,4 +209,7 @@ TYPES = {
     'transportProperties-environmentName': ('any', b_transport_environment, 'simpleFoam pimpleFoam', False),
     'U-environmentName': ('any', b_u_environment, 'simpleFoam', False),
     'fanPressure-fileNameExpand': ('any', b_fan_file_expand, 'simpleFoam pimpleFoam', False),
+    'fanPressure-fileSignApart': ('any', b_fan_file_sign, 'simpleFoam pimpleFoam', False),
+    'timeVaryingUniformFixedValue-tableSignApart': ('lam', b_table_sign, 'pimpleFoam', False),
+    'dynamicMeshDict-tableSignApart': ('lam', b_six_dof_sign, 'pimpleFoam', False),
 }
