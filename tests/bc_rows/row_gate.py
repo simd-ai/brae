@@ -86,6 +86,9 @@ def say(what, ok, figure=''):
 # time() pinned in both codes, for a row whose condition seeds its generator from the clock (the spec's `time_pin`, a
 # reason); set by main(), empty for every other row
 PIN_ENV = {}
+# the arm's own environment (its `env`, a value a case names by `$`), for both codes' runs of it; a container takes
+# APPTAINERENV_<name> (SINGULARITYENV_<name>) as <name>. Set by main() for each arm
+ARM_ENV = {}
 
 
 def pin_clock(W):
@@ -104,7 +107,7 @@ def foam(case, *commands, log):
     """run OpenFOAM commands in the case, in OpenFOAM's environment; True when every one exits 0"""
     script = 'source "%s" > /dev/null 2>&1; cd "%s" || exit 1; %s' % (
         OFBASHRC, case, ' && '.join('%s > %s.log 2>&1' % (c, c.split()[0]) for c in commands))
-    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=dict(os.environ, **PIN_ENV))
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=dict(os.environ, **PIN_ENV, **ARM_ENV))
     if r.returncode != 0:
         tail = ''
         for c in commands:
@@ -132,6 +135,7 @@ def brae(case, log, first=None):
     if CASE_SOLVER_VAR:
         env[CASE_SOLVER_VAR] = '1'
     env.update(PIN_ENV)
+    env.update(ARM_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
     path = os.path.join(case, 'brae.log')
     text = open(path, errors='replace').read() if os.path.exists(path) else ''
@@ -354,6 +358,10 @@ def main():
                                     for f, p, e in es)
         print('-- %s: %s' % (tag, show(arm['edits'])))
         print('   wrong form: %s' % show(arm['wrong']))
+        ARM_ENV.clear()
+        for k, v in sorted((arm.get('env') or {}).items()):
+            ARM_ENV.update({k: v, 'APPTAINERENV_' + k: v, 'SINGULARITYENV_' + k: v})
+            print('   environment: %s=%r, for both codes' % (k, v))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
         refused = arm.get('refused')
