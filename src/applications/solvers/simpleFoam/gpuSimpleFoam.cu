@@ -220,7 +220,7 @@ static void printUsage()
 "  BRAE_AMG_FP32=0    use the FP64 AMG preconditioner instead of FP32 (on by default)\n\n"
 "Docs and benchmarks: https://github.com/simd-ai/brae\n",
         // the list is the registry's own (solver_dispatch.cuh): written out here it named two of four solvers
-        BRAE_VERSION_STRING, braeSolverList().c_str());
+        braeVersionString(), braeSolverList().c_str());
 }
 
 int main(int argc, char** argv)
