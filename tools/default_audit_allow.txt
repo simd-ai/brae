@@ -670,3 +670,14 @@ dictEntries::Entry d opaque  # a scoped keyword's missing level: an empty block 
 dictEntries::Entry d pattern  # same
 dictEntries::Entry d slashKey  # same
 dictEntries::Entry d value  # same
+
+# FoamRegex, a compiled keyType or wordRe pattern (foam_dict.cuh), not a control read from the case
+FoamRegex out literal  # compileFoamRegex builds a pattern, never a LITERAL, and match() reads literal only under LITERAL
+FoamRegex re re  # assigned whole from compileFoamWordRe: compileFoamRegex's pattern, or a LITERAL that never reads re
+
+# dictEntries::InForce, the entry a `$` name finds where it stands (foam_dict.cuh)
+InForce f chain  # `${..name:-word}` looks its one path up: the keyword search's bookkeeping is not read there
+InForce f levels  # same
+InForce f splices  # same; that branch refuses a `$name;` keyword in the dictionary it climbs to
+InForce r path  # inForce's own result: it appends path and value with +=, which this audit does not count
+InForce r value  # same
