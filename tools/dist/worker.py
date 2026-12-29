@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""worker.py -- run the batches tools/dist/coord.py hands this machine, one ctest run per test.
+
+    worker.py --build BUILD --dir DIR --slots N [--units U] [--name NAME]
+
+DIR/queue/<id>.json is a batch: {"id", "tests": [names], "units": n, "exclusive": bool, "locks": [names]}. Each of N
+slots claims the oldest batch (an atomic rename into claimed/), runs its tests one after another and writes
+done/<id>.json; the k-th test's JUnit file and log are done/<id>.d/t<k>.xml and .log. A free slot takes the next batch at once. DIR/queue/STOP
+ends the worker when the queue is empty; DIR/heartbeat is touched every 2 s while it runs.
+
+Each test runs as `ctest -R '^<name>$'` (escaped for CMake) with BRAE_TEST_NAME set, in the slot's copy of the build tree's
+CTestTestfile.cmake files: the commands, properties and environment are ctest's own, only ctest's Testing/ files are
+per slot. ctest's TIMEOUT, SKIP_RETURN_CODE, WILL_FAIL and the pass and fail expressions apply as in the build tree.
+
+Resources on this machine: a batch holds `units` of U (its tests' MPI ranks) while it runs; it waits while another
+batch holds one of its `locks` (ctest's RESOURCE_LOCK, and a fixed scratch path two tests write); an exclusive batch
+(RUN_SERIAL) runs alone.
+"""
+import argparse
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+FORMAT = 'brae-dist-1'
+NAME = re.compile(r'[^\s/\\]+')        # a ctest test name: no whitespace and no path separator
+
+
+def ctest_regex(name):
+    """a ctest -R expression that selects exactly this name (CMake's regular expressions, not Python's)"""
+    return '^' + re.sub(r'([\^$.\[\]*+?|()\\])', r'\\\1', name) + '$'
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(*cmd, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=120, **kw).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def identity(build, src):
+    """what this worker runs: commit, build (CMakeCache.txt and every test executable in the tree), machine"""
+    show = json.loads(run('ctest', '--test-dir', build, '--show-only=json-v1') or '{"tests": []}')
+    h = hashlib.sha256(sha_file(os.path.join(build, 'CMakeCache.txt')).encode())
+    for e in sorted({t['command'][0] for t in show['tests'] if t.get('command')
+                     and t['command'][0].startswith(build + '/')}):
+        if os.path.isfile(e):
+            h.update(('%s %s\n' % (os.path.relpath(e, build), sha_file(e))).encode())
+    gpu = run('nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader').splitlines()
+    return {'format': FORMAT, 'commit': run('git', '-C', src, 'rev-parse', 'HEAD'),
+            'dirty': bool(run('git', '-C', src, 'status', '--porcelain', '--untracked-files=no')),
+            'build': h.hexdigest(), 'tests': sorted(t['name'] for t in show['tests']),
+            'arch': os.uname().machine, 'gpu': gpu[0] if gpu else '', 'host': socket.gethostname(),
+            'cpus': os.cpu_count(), 'of_refs': os.environ.get('BRAE_OF_REFS', 'off')}
+
+
+def mirror_testfiles(build, dest):
+    """the build tree's CTestTestfile.cmake files, and nothing else, under dest"""
+    for top, ds, fs in os.walk(build):
+        ds[:] = [d for d in ds if d not in ('Testing', 'CMakeFiles', '_deps') and not d.startswith('.')]
+        if 'CTestTestfile.cmake' in fs:
+            rel = os.path.relpath(top, build)
+            os.makedirs(os.path.join(dest, rel), exist_ok=True)
+            shutil.copy2(os.path.join(top, 'CTestTestfile.cmake'), os.path.join(dest, rel, 'CTestTestfile.cmake'))
+    for f in ('DartConfiguration.tcl', 'CTestCustom.cmake'):
+        if os.path.exists(os.path.join(build, f)):
+            shutil.copy2(os.path.join(build, f), os.path.join(dest, f))
+
+
+def junit_case(path, name):
+    """(status, seconds, ctest's own status) of the test in ctest's JUnit file: passed, failed, skipped or missing"""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return 'missing', 0.0, ''
+    for c in root.iter('testcase'):
+        if c.get('name') != name:
+            continue
+        secs = float(c.get('time') or 0)
+        if c.find('failure') is not None or c.find('error') is not None:
+            return 'failed', secs, c.get('status') or ''
+        if c.find('skipped') is not None or c.get('status') in ('notrun', 'disabled'):
+            return 'skipped', secs, c.get('status') or ''
+        return 'passed', secs, c.get('status') or ''
+    return 'missing', 0.0, ''
+
+
+class Machine:
+    """this machine's CPU units, its locks, and exclusive batches"""
+
+    def __init__(self, units):
+        self.units = units
+        self.free = units
+        self.running = 0
+        self.locks = set()
+        self.waiting = []           # batches waiting, in the order they asked
+        self.cv = threading.Condition()
+
+    def acquire(self, units, exclusive, locks):
+        """Units in the order batches ask for them: a batch that needs many waits only for running ones to end, never
+        for later, smaller ones (they took the units first before, and a 10-unit gate claimed at the start ran last).
+        A batch waiting for a lock does not hold the line."""
+        units = self.units if exclusive else min(max(1, units), self.units)
+        locks = set(locks)
+        me = object()
+        with self.cv:
+            self.waiting.append((me, units, exclusive, locks))
+
+            def my_turn():
+                for w, u, ex, lk in self.waiting:
+                    if self.locks & lk:
+                        continue
+                    return w is me and (self.running == 0 if ex else self.free >= u)
+                return False
+            self.cv.wait_for(my_turn)
+            self.waiting = [x for x in self.waiting if x[0] is not me]
+            self.free -= units
+            self.running += 1
+            self.locks |= locks
+            self.cv.notify_all()        # the next in line may fit too
+        return units, locks
+
+    def release(self, held):
+        units, locks = held
+        with self.cv:
+            self.free += units
+            self.running -= 1
+            self.locks -= locks
+            self.cv.notify_all()
+
+
+def claim(d, slot):
+    queued = []
+    for p in glob.glob(os.path.join(d, 'queue', '*.json')):
+        try:
+            queued.append((os.path.getmtime(p), p))
+        except OSError:
+            continue                    # claimed meanwhile by another slot
+    for _, p in sorted(queued):
+        bid = os.path.basename(p)[:-5]
+        dst = os.path.join(d, 'claimed', '%s.%d.json' % (bid, slot))
+        try:
+            os.rename(p, dst)
+        except OSError:
+            continue
+        try:
+            return bid, json.load(open(dst)), dst
+        except (OSError, ValueError):
+            return bid, None, dst
+    return None
+
+
+PART_BYTES = 16 << 20       # as the coordinator's: the relay holds a whole file in memory
+REFS_MODES = ('off', 'generate', 'replay', 'strict')
+
+
+def refs_env(a, mode):
+    """The environment tools/of_refs needs for a batch's mode (the coordinator names it): generate records into
+    REFS/staging; replay and strict read REFS/store through its trusted manifest; off runs OpenFOAM fresh. The gates'
+    own result cache stays off in every mode but off, so each test's OpenFOAM runs are its own or a reference."""
+    if mode in (None, 'off'):
+        return {}
+    if not a.refs:
+        raise ValueError('reference mode %s asked of a machine with no reference directory' % mode)
+    env = {'BRAE_OF_REFS': mode, 'BRAE_OF_REFS_SHIMS': os.path.join(a.refs, 'shims'),
+           'BRAE_OF_REFS_HASHES': os.path.join(a.refs, 'hashes'), 'BRAE_OF_REFS_ROOT': a.src_root,
+           'BRAE_OF_CACHE': 'off'}
+    if mode == 'generate':
+        env['BRAE_OF_REFS_STORE'] = os.path.join(a.refs, 'staging')
+    else:
+        env['BRAE_OF_REFS_STORE'] = os.path.join(a.refs, 'store')
+        env['BRAE_OF_REFS_MANIFEST'] = os.path.join(a.refs, 'manifest.txt')
+    return env
+
+
+UNPACK = threading.Lock()
+
+
+def take_refs(a, bid, n, wait=900):
+    """The batch's records, sent by the coordinator as queue/<batch>.a<k>.tar parts: joined and unpacked into REFS/store
+    and REFS/manifest.txt (tools/of_refs unpack checks every path, line and record), one batch at a time."""
+    parts = [os.path.join(a.dir, 'queue', '%s.a%03d.tar' % (bid, k)) for k in range(n)]
+    t0 = time.time()
+    while not all(os.path.exists(p) for p in parts):
+        if time.time() - t0 > wait:
+            return False
+        time.sleep(0.5)
+    logs = os.path.join(a.dir, 'done', bid + '.d')       # the unpack's report comes back with the batch's logs
+    os.makedirs(logs, exist_ok=True)
+    tar = os.path.join(a.refs, '.%s.tar' % bid)
+    with open(tar, 'wb') as out:
+        for p in parts:
+            with open(p, 'rb') as f:
+                shutil.copyfileobj(f, out)
+    with UNPACK:
+        rc = subprocess.run([sys.executable, os.path.join(a.src_root, 'tools', 'of_refs', 'ofrefs.py'), 'unpack',
+                             os.path.join(a.refs, 'store'), os.path.join(a.refs, 'manifest.txt'), tar],
+                            stdout=subprocess.DEVNULL, stderr=open(os.path.join(logs, 'refs-unpack.log'), 'w'),
+                            stdin=subprocess.DEVNULL).returncode
+    for p in parts + [tar]:
+        os.unlink(p)
+    return rc == 0
+
+
+def run_batch(a, slot_dir, bid, spec):
+    out = os.path.join(a.dir, 'done', bid + '.d')
+    os.makedirs(out, exist_ok=True)
+    env = dict(os.environ, **refs_env(a, spec.get('refs')))
+    res = {}
+    for k, n in enumerate(spec['tests']):
+        junit = os.path.join(out, 't%03d.xml' % k)
+        t0 = time.time()
+        if env.get('BRAE_OF_REFS'):
+            env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.refs.jsonl' % k)
+        with open(os.path.join(out, 't%03d.log' % k), 'wb') as f:
+            rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
+                                 '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=dict(env, BRAE_TEST_NAME=n)).returncode
+        st, secs, raw = junit_case(junit, n)
+        if st != 'missing' and (rc == 0) != (st in ('passed', 'skipped')):
+            st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
+        res[n] = {'status': st, 'secs': secs, 'ctest_rc': rc, 'wall': round(time.time() - t0, 3),
+                  'started': round(t0, 3), 'junit_status': raw}
+    return res
+
+
+def send_records(a, bid, n_tests):
+    """In generate mode: what the batch's runs recorded in REFS/staging, packed (tools/of_refs pack_staging) into
+    done/<batch>.d/refs.a<k>.tar parts, which go back with the batch's logs. Returns (parts, records), or an error."""
+    sys.path.insert(0, os.path.join(a.src_root, 'tools', 'of_refs'))
+    import ofrefs
+    out = os.path.join(a.dir, 'done', bid + '.d')
+    logs = [os.path.join(out, 't%03d.refs.jsonl' % k) for k in range(n_tests)]
+    buf = io.BytesIO()
+    try:
+        rc, n = ofrefs.pack_staging(os.path.join(a.refs, 'staging'), logs, buf)
+    except Exception as e:      # noqa: BLE001 - reported with the batch, its verdicts stand
+        return 'pack failed: %s' % e
+    if rc != 0:
+        return 'pack failed: exit %s' % rc
+    data, k = buf.getvalue(), 0
+    for k0 in range(0, len(data) if n else 0, PART_BYTES):
+        with open(os.path.join(out, '.refs.tmp'), 'wb') as f:
+            f.write(data[k0:k0 + PART_BYTES])
+        os.rename(os.path.join(out, '.refs.tmp'), os.path.join(out, 'refs.a%03d.tar' % k))
+        k += 1
+    return k, n
+
+
+def slot_loop(a, k, machine):
+    slot_dir = os.path.join(a.dir, 'slots', str(k))
+    mirror_testfiles(a.build, slot_dir)
+    while True:
+        got = claim(a.dir, k)
+        if got is None:
+            if os.path.exists(os.path.join(a.dir, 'queue', 'STOP')) or os.path.exists(os.path.join(a.dir, 'STOP')):
+                return
+            time.sleep(0.5)
+            continue
+        bid, spec, claimed = got
+        try:
+            doc = serve_batch(a, k, machine, slot_dir, bid, spec)
+        except Exception as e:      # noqa: BLE001 - the batch is reported, so the coordinator runs it again
+            doc = {'id': bid, 'worker': a.name, 'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
+        tmp = os.path.join(a.dir, 'done', '.%s.json' % bid)
+        with open(tmp, 'w') as f:
+            json.dump(doc, f)
+        os.rename(tmp, os.path.join(a.dir, 'done', bid + '.json'))
+        os.unlink(claimed)
+
+
+def serve_batch(a, k, machine, slot_dir, bid, spec):
+    """the result document of one claimed batch"""
+    t0 = time.time()
+    if not spec or not isinstance(spec.get('tests'), list) or not all(
+            isinstance(n, str) and NAME.fullmatch(n) for n in spec['tests']) \
+            or spec.get('refs', 'off') not in REFS_MODES:
+        return {'id': bid, 'worker': a.name, 'error': 'not a batch'}
+    if spec.get('refs', 'off') != 'off' and not a.refs:
+        return {'id': bid, 'worker': a.name, 'error': 'no reference directory on this machine'}
+    if spec.get('refs_parts') and not take_refs(a, bid, int(spec['refs_parts'])):
+        return {'id': bid, 'worker': a.name, 'error': 'its OpenFOAM records did not come or did not check'}
+    held = machine.acquire(int(spec.get('units') or 1), bool(spec.get('exclusive')), spec.get('locks') or [])
+    t1 = time.time()
+    try:
+        tests = run_batch(a, slot_dir, bid, spec)
+    finally:
+        machine.release(held)
+    doc = {'id': bid, 'worker': a.name, 'slot': k, 'tests': tests, 'claimed': round(t0, 3),
+           'waited': round(t1 - t0, 3), 'wall': round(time.time() - t1, 3)}
+    if spec.get('refs') == 'generate' and spec.get('collect'):
+        got = send_records(a, bid, len(spec['tests']))
+        if isinstance(got, tuple):
+            doc['refs_parts'], doc['refs_records'] = got
+        else:
+            doc['refs_error'] = got
+    return doc
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--build', required=True)
+    ap.add_argument('--dir', required=True)
+    ap.add_argument('--slots', type=int, required=True)
+    ap.add_argument('--units', type=int, default=os.cpu_count())
+    ap.add_argument('--name', default=socket.gethostname())
+    ap.add_argument('--src')
+    ap.add_argument('--refs', help='tools/of_refs directory (shims, hashes, staging, store, manifest.txt) for batches '
+                                   'that name a reference mode')
+    a = ap.parse_args()
+    a.build = os.path.realpath(a.build)
+    a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
+    for sub in ('queue', 'claimed', 'done', 'slots'):
+        os.makedirs(os.path.join(a.dir, sub), exist_ok=True)
+    ident = identity(a.build, a.src or os.path.dirname(a.build))
+    ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs))
+    tmp = os.path.join(a.dir, '.identity.json')
+    with open(tmp, 'w') as f:
+        json.dump(ident, f)
+    os.rename(tmp, os.path.join(a.dir, 'identity.json'))
+    machine = Machine(a.units)
+    threads = [threading.Thread(target=slot_loop, args=(a, k, machine), daemon=True) for k in range(a.slots)]
+    for t in threads:
+        t.start()
+    hb = os.path.join(a.dir, 'heartbeat')
+    while any(t.is_alive() for t in threads):
+        with open(hb + '.tmp', 'w') as f:
+            f.write('%.0f\n' % time.time())
+        os.rename(hb + '.tmp', hb)
+        time.sleep(2)
+    with open(os.path.join(a.dir, 'finished'), 'w') as f:
+        f.write('%.0f\n' % time.time())
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

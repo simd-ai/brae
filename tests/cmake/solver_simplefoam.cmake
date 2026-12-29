@@ -31,11 +31,6 @@ foreach(_sch limitedLinear limitedLinearV LUST linearUpwindV)
                      $<TARGET_FILE:test_ueqn_cuda> ${PROJECT_SOURCE_DIR}/validation/pitzDailyTurb 1576)
 endforeach()
 
-# THE MANIFEST MUST MATCH ITS GENERATOR. tools/of_manifest.py already had a --check mode that reports
-# drift, and nothing ran it -- so manifest/rhoSimpleFoam.yaml sat stale against the generator while
-# still being the file PORT.md calls authoritative. It was carrying `U 1.08e-04 (gated at 2e-3)` for a
-# gate whose bound is 5e-4 and which now holds eight fields. A check that exists but is registered
-# nowhere is not a check; this is the registration.
 # deviceAdjustPhi against OpenFOAM's own two guards. No fixture: the guards are arithmetic on three flux
 # sums, so the inputs are constructed exactly -- including the cases a real mesh reaches only by accident.
 add_executable(test_adjust_phi_guards ${PROJECT_SOURCE_DIR}/tests/test_adjust_phi_guards.cu)

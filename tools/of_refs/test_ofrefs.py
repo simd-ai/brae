@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Failure-injection tests for tools/of_refs/ofrefs.py, with a stand-in OpenFOAM program (no OpenFOAM, no GPU).
+
+    python3 tools/of_refs/test_ofrefs.py        (needs strace, as recording does, and Open MPI's mpirun)
+
+Each test records the condition and its wrong form of a small case, publishes them as a trusted run would, then
+breaks the store or the inputs and checks the shim refuses or recomputes, never replays the wrong thing.
+"""
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OFREFS = os.path.join(HERE, 'ofrefs.py')
+sys.path.insert(0, HERE)
+import ofrefs  # noqa: E402
+
+# reads the case's boundary value and writes a "solution" from it; its banner changes on every run, like OpenFOAM's
+FAKE_SOLVER = r'''#!/usr/bin/env python3
+import os, sys, time
+case = sys.argv[sys.argv.index('-case') + 1] if '-case' in sys.argv else '.'
+v = float(open(os.path.join(case, '0', 'U')).read().split('value')[1].split(';')[0])
+os.makedirs(os.path.join(case, '1'), exist_ok=True)
+open(os.path.join(case, '1', 'U'), 'w').write('internalField uniform %.17g;\n' % (v * 2.5))
+print('Time = %.6f (banner)' % time.time())
+print('solved value %.17g' % (v * 2.5))
+'''
+
+
+class Env:
+    def __init__(self, root):
+        self.root = root
+        self.appbin = os.path.join(root, 'appbin')
+        os.makedirs(self.appbin)
+        prog = os.path.join(self.appbin, 'fakeFoam')
+        open(prog, 'w').write(FAKE_SOLVER)
+        os.chmod(prog, 0o755)
+        self.shims = os.path.join(root, 'shims')
+        self.base = dict(os.environ, FOAM_APPBIN=self.appbin, PATH=self.appbin + ':' + os.environ['PATH'],
+                         HOME=os.path.join(root, 'home'))
+        self.base.pop('BRAE_OF_REFS_MANIFEST', None)
+        os.makedirs(self.base['HOME'])
+        subprocess.run([sys.executable, OFREFS, 'shims', self.shims], env=self.base, check=True,
+                       capture_output=True)
+        self.base['PATH'] = self.shims + ':' + self.base['PATH']
+        self.base['BRAE_OF_REFS_SHIMS'] = self.shims
+
+    def case(self, name, value):
+        d = os.path.join(self.root, 'cases', name)
+        os.makedirs(os.path.join(d, '0'), exist_ok=True)
+        os.makedirs(os.path.join(d, 'system'), exist_ok=True)
+        open(os.path.join(d, 'system', 'controlDict'), 'w').write('application fakeFoam;\n')
+        open(os.path.join(d, '0', 'U'), 'w').write('boundary { inlet { type fixedValue; value %s; } }\n' % value)
+        return d
+
+    def run(self, case, mode, store, manifest=None, test=None, log=None):
+        env = dict(self.base, BRAE_OF_REFS=mode, BRAE_OF_REFS_STORE=store)
+        if manifest:
+            env['BRAE_OF_REFS_MANIFEST'] = manifest
+        if test:
+            env['BRAE_TEST_NAME'] = test
+        if log:
+            env['BRAE_OF_REFS_LOG'] = log
+        p = subprocess.run(['fakeFoam', '-case', case], env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+
+    def tool(self, *args):
+        p = subprocess.run([sys.executable, OFREFS] + list(args), env=self.base, capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+
+def solution(case):
+    p = os.path.join(case, '1', 'U')
+    return open(p).read() if os.path.exists(p) else None
+
+
+def records(store):
+    return sorted(ofrefs.iter_entries(store))
+
+
+@unittest.skipUnless(shutil.which('strace'), 'recording needs strace')
+class Refs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='ofrefs-test-')
+        self.e = Env(self.tmp)
+        self.staging = os.path.join(self.tmp, 'staging')
+        self.store = os.path.join(self.tmp, 'store')
+        self.manifest = os.path.join(self.tmp, 'manifest.txt')
+        self.log = os.path.join(self.tmp, 'gen.log')
+        self.right = self.e.case('right', '1')       # the condition
+        self.wrong = self.e.case('wrong', '2')       # its wrong form
+        for c, t in ((self.right, 'row_right'), (self.wrong, 'row_wrong')):
+            rc, out, err = self.e.run(c, 'generate', self.staging, test=t, log=self.log)
+            self.assertEqual(rc, 0, err)
+        self.fresh = {c: solution(c) for c in (self.right, self.wrong)}
+        rc, out = self.e.tool('publish', self.staging, self.store, self.manifest)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('2 added', out)
+        self.reset()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def reset(self):
+        for c in (self.right, self.wrong):
+            shutil.rmtree(os.path.join(c, '1'), ignore_errors=True)
+
+    def replay(self, case, mode='replay', manifest=True):
+        return self.e.run(case, mode, self.store, self.manifest if manifest else None)
+
+    def test_replay_matches_fresh(self):
+        for c in (self.right, self.wrong):
+            rc, out, err = self.replay(c, 'strict')
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(solution(c), self.fresh[c])
+        self.assertNotEqual(self.fresh[self.right], self.fresh[self.wrong])
+
+    def test_replay_needs_a_manifest(self):
+        rc, out, err = self.replay(self.right, manifest=False)
+        self.assertEqual(rc, 2)
+        self.assertIn('needs BRAE_OF_REFS_MANIFEST', err)
+        self.assertIsNone(solution(self.right))
+
+    def test_stale_input_recomputes(self):
+        open(os.path.join(self.right, '0', 'U'), 'w').write('boundary { inlet { type fixedValue; value 3; } }\n')
+        rc, out, err = self.replay(self.right)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('%.17g' % 7.5, solution(self.right))       # computed from the new input, not the record
+        rc, out, err = self.replay(self.right, 'strict')
+        self.assertEqual(rc, ofrefs.EXIT_STRICT_MISS)
+
+    def test_corrupt_blob_fails_before_the_case_changes(self):
+        e = json.load(open(records(self.store)[0]))
+        h = [v[0] for v in e['changed'].values()][0]
+        p = ofrefs.Store(self.store).blob_path(h)
+        os.chmod(p, 0o644)
+        data = bytearray(open(p, 'rb').read())
+        data[-3] ^= 0xFF
+        open(p, 'wb').write(bytes(data))
+        failed = 0
+        for c in (self.right, self.wrong):
+            rc, out, err = self.replay(c)
+            if rc == ofrefs.EXIT_CORRUPT:
+                failed += 1
+                self.assertIsNone(solution(c))
+                self.assertFalse([f for f in os.listdir(c) if f.endswith('.ofrefs-tmp')])
+            else:
+                self.assertEqual(rc, 0, err)
+        self.assertEqual(failed, 1)
+        rc, out = self.e.tool('check', self.store)
+        self.assertEqual(rc, 1, out)
+
+    def test_missing_blob_fails(self):
+        e = json.load(open(records(self.store)[0]))
+        os.unlink(ofrefs.Store(self.store).blob_path(e['output'][0][1]))
+        codes = sorted(self.replay(c)[0] for c in (self.right, self.wrong))
+        self.assertEqual(codes, [0, ofrefs.EXIT_CORRUPT])
+
+    def test_swapped_controls_fail(self):
+        a, b = records(self.store)
+        for p in (a, b):
+            os.chmod(p, 0o644)
+        ra, rb = open(a, 'rb').read(), open(b, 'rb').read()
+        open(a, 'wb').write(rb)
+        open(b, 'wb').write(ra)
+        for c in (self.right, self.wrong):
+            rc, out, err = self.replay(c)
+            self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+            self.assertIsNone(solution(c))
+
+    def test_swapped_controls_with_a_rewritten_manifest_still_fail(self):
+        # even a manifest regenerated over the swapped store: each record names where it belongs
+        a, b = records(self.store)
+        for p in (a, b):
+            os.chmod(p, 0o644)
+        ra, rb = open(a, 'rb').read(), open(b, 'rb').read()
+        open(a, 'wb').write(rb)
+        open(b, 'wb').write(ra)
+        rc, out = self.e.tool('manifest', self.store)
+        os.chmod(self.manifest, 0o644)
+        open(self.manifest, 'w').write(out)
+        for c in (self.right, self.wrong):
+            rc, out, err = self.replay(c)
+            self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+            self.assertIn('says it belongs at', err)
+
+    def test_record_not_in_manifest_fails(self):
+        os.chmod(self.manifest, 0o644)
+        lines = open(self.manifest).read().splitlines()
+        open(self.manifest, 'w').write(lines[0] + '\n')
+        codes = sorted(self.replay(c)[0] for c in (self.right, self.wrong))
+        self.assertEqual(codes, [0, ofrefs.EXIT_CORRUPT])
+
+    def test_tampered_pathset_fails(self):
+        p = os.path.join(os.path.dirname(os.path.dirname(records(self.store)[0])), 'pathset.json')
+        os.chmod(p, 0o644)
+        ps = json.load(open(p))
+        ps['files'] = [f for f in ps['files'] if not f.endswith('/0/U')]   # drop the input that differs
+        open(p, 'w').write(ofrefs.canon(ps))
+        codes = sorted(self.replay(c)[0] for c in (self.right, self.wrong))
+        self.assertIn(ofrefs.EXIT_CORRUPT, codes)
+
+    def test_bad_manifest_fails(self):
+        os.chmod(self.manifest, 0o644)
+        open(self.manifest, 'a').write('not-a-hash somewhere\n')
+        rc, out, err = self.replay(self.right)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT)
+
+    def test_publish_refuses_a_corrupt_record(self):
+        e = json.load(open(records(self.staging)[0]))
+        p = ofrefs.Store(self.staging).blob_path(e['output'][0][1])
+        open(p, 'wb').write(b'garbage')
+        store2, man2 = os.path.join(self.tmp, 'store2'), os.path.join(self.tmp, 'manifest2.txt')
+        rc, out = self.e.tool('publish', self.staging, store2, man2)
+        self.assertEqual(rc, 1)
+        self.assertIn('REFUSED', out)
+        self.assertEqual(len(ofrefs.read_manifest(man2)), 1)
+
+    def test_verify_agrees_with_the_record(self):
+        log = os.path.join(self.tmp, 'verify.log')
+        for c in (self.right, self.wrong):
+            rc, out, err = self.e.run(c, 'verify', self.store, self.manifest, log=log)
+            self.assertEqual(rc, 0, err)
+        results = [json.loads(line)['result'] for line in open(log)]
+        self.assertEqual(results, ['verify_same', 'verify_same'])
+
+    def test_pack_ships_only_the_tests_records(self):
+        idx = os.path.join(self.tmp, 'index.json')
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        self.assertEqual(rc, 0, out)
+        open(idx, 'w').write(out)
+        self.assertEqual(sorted(json.loads(out)), ['row_right', 'row_wrong'])
+        p = subprocess.run([sys.executable, OFREFS, 'pack', self.store, self.manifest, idx, 'row_right'],
+                           env=self.e.base, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        local = os.path.join(self.tmp, 'local')
+        with tarfile.open(fileobj=io.BytesIO(p.stdout)) as t:
+            t.extractall(local)
+        self.assertEqual(len(records(local)), 1)
+        rc, out, err = self.e.run(self.right, 'strict', local, self.manifest)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        rc, out, err = self.e.run(self.wrong, 'strict', local, self.manifest)
+        self.assertEqual(rc, ofrefs.EXIT_STRICT_MISS)
+
+    def pack_of(self, test):
+        idx = os.path.join(self.tmp, 'index.json')
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        self.assertEqual(rc, 0, out)
+        open(idx, 'w').write(out)
+        p = subprocess.run([sys.executable, OFREFS, 'pack', self.store, self.manifest, idx, test],
+                           env=self.e.base, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def unpack(self, data, local, man):
+        src = os.path.join(self.tmp, 'pack.tar')
+        open(src, 'wb').write(data)
+        p = subprocess.run([sys.executable, OFREFS, 'unpack', local, man, src], env=self.e.base,
+                           capture_output=True, text=True)
+        return p.returncode, p.stderr
+
+    def retar(self, data, change):
+        """the same pack with change(name, bytes) -> (name, bytes) applied to each member"""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(data)) as src, tarfile.open(fileobj=out, mode='w') as dst:
+            for m in src:
+                name, body = change(m.name, src.extractfile(m).read())
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                dst.addfile(info, io.BytesIO(body))
+        return out.getvalue()
+
+    def test_unpack_gives_an_empty_machine_what_one_test_needs(self):
+        local, man = os.path.join(self.tmp, 'm1'), os.path.join(self.tmp, 'm1.manifest')
+        rc, err = self.unpack(self.pack_of('row_right'), local, man)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(open(man).read().splitlines()), 1)
+        rc, out, err = self.e.run(self.right, 'strict', local, man)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        rc, out, err = self.e.run(self.wrong, 'strict', local, man)
+        self.assertEqual(rc, ofrefs.EXIT_STRICT_MISS)
+        rc, err = self.unpack(self.pack_of('row_right'), local, man)        # again: nothing changes
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(open(man).read().splitlines()), 1)
+
+    def test_unpack_refuses_a_path_outside_the_store(self):
+        local, man = os.path.join(self.tmp, 'm2'), os.path.join(self.tmp, 'm2.manifest')
+        for evil in ('../escaped', 'blobs/ab/notahash.z', '/etc/x', 'ofrefs-1/x/entry.json'):
+            bad = self.retar(self.pack_of('row_right'),
+                             lambda n, b, evil=evil: (evil, b) if n.startswith('blobs/') else (n, b))
+            rc, err = self.unpack(bad, local, man)
+            self.assertEqual(rc, ofrefs.EXIT_CORRUPT, evil)
+            self.assertIn('refused member', err)
+        self.assertFalse(os.path.exists(man))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'escaped')))
+
+    def test_unpack_refuses_a_changed_blob_and_lists_nothing(self):
+        local, man = os.path.join(self.tmp, 'm3'), os.path.join(self.tmp, 'm3.manifest')
+        def flip(n, b):
+            if n.startswith('blobs/'):
+                d = bytearray(zlib.decompress(b))
+                d[len(d) // 2] ^= 1
+                return n, zlib.compress(bytes(d))
+            return n, b
+        rc, err = self.unpack(self.retar(self.pack_of('row_right'), flip), local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertFalse(os.path.exists(man))
+
+    def test_unpack_refuses_a_line_that_contradicts_the_machine(self):
+        local, man = os.path.join(self.tmp, 'm4'), os.path.join(self.tmp, 'm4.manifest')
+        data = self.pack_of('row_right')
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            line = t.extractfile('manifest.part').read().decode().split()
+        open(man, 'w').write('%s %s\n' % ('0' * 64, line[1]))
+        rc, err = self.unpack(data, local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertEqual(open(man).read().split()[0], '0' * 64)
+
+    def test_unpack_refuses_a_record_its_manifest_part_does_not_vouch_for(self):
+        local, man = os.path.join(self.tmp, 'm5'), os.path.join(self.tmp, 'm5.manifest')
+        part = lambda n, b: (n, ('%s %s\n' % ('1' * 64, b.decode().split()[1])).encode()) if n == 'manifest.part' \
+            else (n, b)                                                                         # noqa: E731
+        rc, err = self.unpack(self.retar(self.pack_of('row_right'), part), local, man)
+        self.assertEqual(rc, ofrefs.EXIT_CORRUPT, err)
+        self.assertFalse(os.path.exists(man))
+
+    def test_a_batch_takes_its_records_from_the_coordinator_to_the_worker(self):
+        """tools/dist: the coordinator packs a batch's records into parts in the machine's queue, the worker joins and
+        unpacks them, and the test then replays strictly from the machine's own store; a part that was changed makes
+        the batch an error and the coordinator forgets it sent those records"""
+        import argparse
+        import types
+        sys.path.insert(0, os.path.join(HERE, '..', 'dist'))
+        import coord
+        import worker
+        idx = os.path.join(self.tmp, 'index.json')
+        rc, out = self.e.tool('index', self.manifest, self.log)
+        open(idx, 'w').write(out)
+        mdir, refs = os.path.join(self.tmp, 'machine'), os.path.join(self.tmp, 'mrefs')
+        os.makedirs(os.path.join(mdir, 'queue'))
+        os.makedirs(os.path.join(mdir, 'done'))
+        os.makedirs(refs)
+        c = types.SimpleNamespace(a=argparse.Namespace(refs='strict'), refs_failed=[], refs_bytes=0, batch_rels={},
+                                  log=lambda *x, **k: None,
+                                  refs={'x86': {'store': self.store, 'manifest': self.manifest, 'index': json.loads(out)}})
+        m = coord.Machine('m', mdir, 'x86')
+        t = types.SimpleNamespace(name='row_right')
+        n = coord.Coordinator.ship_refs(c, m, 'b00001', [t])
+        self.assertGreaterEqual(n, 1)
+        self.assertEqual(coord.Coordinator.ship_refs(c, m, 'b00002', [t]), 0, 'sent twice')
+        w = argparse.Namespace(dir=mdir, refs=refs, src_root=os.path.join(HERE, '..', '..'))
+        self.assertTrue(worker.take_refs(w, 'b00001', n, wait=5))
+        self.assertEqual(os.listdir(os.path.join(mdir, 'queue')), [], 'parts left behind')
+        rc, out_, err = self.e.run(self.right, 'strict', os.path.join(refs, 'store'), os.path.join(refs, 'manifest.txt'))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(self.right), self.fresh[self.right])
+        # a changed part: the worker refuses the batch
+        t2 = types.SimpleNamespace(name='row_wrong')
+        n2 = coord.Coordinator.ship_refs(c, m, 'b00003', [t2])
+        p0 = os.path.join(mdir, 'queue', 'b00003.a000.tar')
+        data = bytearray(open(p0, 'rb').read())
+        data[len(data) // 2] ^= 0xff
+        open(p0, 'wb').write(bytes(data))
+        self.assertFalse(worker.take_refs(w, 'b00003', n2, wait=5))
+        self.assertIn('unpack', open(os.path.join(mdir, 'done', 'b00003.d', 'refs-unpack.log')).read())
+        self.assertEqual(len(open(os.path.join(refs, 'manifest.txt')).read().splitlines()), 1, 'listed a bad record')
+
+    def test_records_a_generate_batch_made_come_back_and_publish(self):
+        """tools/dist the other way: a machine's generate batch packs what it recorded beside its logs, the coordinator
+        unpacks it into a collection store, publish puts it in a trusted store, and a strict run elsewhere replays it.
+        A changed part is refused and the batch named; its verdicts stand."""
+        import argparse
+        import types
+        sys.path.insert(0, os.path.join(HERE, '..', 'dist'))
+        import coord
+        import worker
+        mdir, refs = os.path.join(self.tmp, 'gm'), os.path.join(self.tmp, 'grefs')
+        out = os.path.join(mdir, 'done', 'b00007.d')
+        os.makedirs(out)
+        case = self.e.case('fresh', '5')
+        rc, _, err = self.e.run(case, 'generate', os.path.join(refs, 'staging'), test='row_fresh',
+                                log=os.path.join(out, 't000.refs.jsonl'))
+        self.assertEqual(rc, 0, err)
+        fresh = solution(case)
+        w = argparse.Namespace(dir=mdir, refs=refs, src_root=os.path.join(HERE, '..', '..'))
+        parts, n = worker.send_records(w, 'b00007', 1)
+        self.assertEqual((n, parts >= 1), (1, True))
+        coll = os.path.join(self.tmp, 'collect')
+        c = types.SimpleNamespace(a=argparse.Namespace(refs_collect=coll), refs_failed=[], refs_bytes=0,
+                                  refs_collected=0, log=lambda *x, **k: None)
+        m = coord.Machine('x86-a', mdir, 'x86')
+        coord.Coordinator.collect_refs(c, m, 'b00007', {'refs_parts': parts, 'refs_records': n, 'tests': {}})
+        self.assertEqual((c.refs_failed, c.refs_collected), ([], 1))
+        trusted, tman = os.path.join(self.tmp, 'trusted'), os.path.join(self.tmp, 'trusted.txt')
+        rc, out_ = self.e.tool('publish', os.path.join(coll, 'x86', 'store'), trusted, tman)
+        self.assertEqual(rc, 0, out_)
+        self.assertIn('1 added', out_)
+        shutil.rmtree(os.path.join(case, '5'), ignore_errors=True)
+        rc, _, err = self.e.run(case, 'strict', trusted, tman)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(solution(case), fresh)
+        # a part changed on the way: refused and named
+        os.makedirs(os.path.join(mdir, 'done', 'b00008.d'))
+        shutil.copy(os.path.join(out, 't000.refs.jsonl'), os.path.join(mdir, 'done', 'b00008.d', 't000.refs.jsonl'))
+        parts, n = worker.send_records(w, 'b00008', 1)
+        p0 = os.path.join(mdir, 'done', 'b00008.d', 'refs.a000.tar')
+        data = bytearray(open(p0, 'rb').read())
+        data[len(data) // 2] ^= 0xff
+        open(p0, 'wb').write(bytes(data))
+        coord.Coordinator.collect_refs(c, m, 'b00008', {'refs_parts': parts, 'refs_records': n, 'tests': {'t': {}}})
+        self.assertEqual([f['batch'] for f in c.refs_failed], ['b00008'])
+        # a worker that sent nothing while asked to collect is named too
+        coord.Coordinator.collect_refs(c, m, 'b00009', {'tests': {}})
+        self.assertEqual([f['batch'] for f in c.refs_failed], ['b00008', 'b00009'])
+
+    @unittest.skipUnless(shutil.which('mpirun'), 'needs Open MPI')
+    def test_mpirun_run_is_recorded_and_replayed(self):
+        case = self.e.case('par', '4')
+        st = os.path.join(self.tmp, 'mpi-staging')
+        env = dict(self.e.base, BRAE_OF_REFS='generate', BRAE_OF_REFS_STORE=st, OMPI_MCA_hwloc_base_binding_policy='none',
+                   BRAE_OF_REFS_LOG=os.path.join(self.tmp, 'mpi.log'))
+        cmd = ['mpirun', '-np', '2', '--oversubscribe', 'fakeFoam', '-case', case]
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        fresh = solution(case)
+        ev = [json.loads(line) for line in open(env['BRAE_OF_REFS_LOG'])]
+        self.assertEqual([e['result'] for e in ev], ['recorded'], ev)
+        self.assertEqual(ev[0]['app'], 'mpirun')
+        store, man = os.path.join(self.tmp, 'mpi-store'), os.path.join(self.tmp, 'mpi-man.txt')
+        self.assertEqual(self.e.tool('publish', st, store, man)[0], 0)
+        shutil.rmtree(os.path.join(case, '1'))
+        env.update(BRAE_OF_REFS='strict', BRAE_OF_REFS_STORE=store, BRAE_OF_REFS_MANIFEST=man)
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(solution(case), fresh)
+
+    def test_only_openfoam_programs_are_routed(self):
+        other = os.path.join(self.tmp, 'brae-like')
+        open(other, 'w').write('#!/bin/sh\n')
+        os.chmod(other, 0o755)
+        os.environ['FOAM_APPBIN'] = self.e.appbin
+        try:
+            self.assertIsNone(ofrefs.mpirun_program(['mpirun', '-np', '2', other], self.e.shims))
+            self.assertEqual(ofrefs.mpirun_program(['mpirun', '-np', '2', os.path.join(self.e.appbin, 'fakeFoam')],
+                                                   self.e.shims), 3)
+        finally:
+            del os.environ['FOAM_APPBIN']
+        self.assertFalse(os.path.exists(os.path.join(self.e.shims, 'brae-like')))
+
+
+if __name__ == '__main__':
+    if '--require-tools' in sys.argv:
+        sys.argv.remove('--require-tools')
+        missing = [t for t in ('strace', 'mpirun') if not shutil.which(t)]
+        if missing:
+            print('of_refs tests need %s on PATH' % ' and '.join(missing))
+            sys.exit(1)
+    unittest.main(verbosity=2)

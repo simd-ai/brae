@@ -1,0 +1,62 @@
+{
+  "why": {
+    "bc_row_interFoam_atmNutkWallFunction": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_interFoam_atmNutkWallFunction_boundNut": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_pimpleFoam_atmNutkWallFunction": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_pimpleFoam_atmNutkWallFunction_boundNut": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoCentralFoam_atmNutkWallFunction": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoCentralFoam_atmNutkWallFunction_boundNut_sheared": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoCentralFoam_uniformMixed": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoSimpleFoam_atmNutkWallFunction": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoSimpleFoam_atmNutkWallFunction_boundNut": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_rhoSimpleFoam_uniformMixed": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_simpleFoam_atmNutkWallFunction": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "bc_row_simpleFoam_atmNutkWallFunction_boundNut": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "function1_forms_vs_openfoam": "x86 traps floating-point exceptions where ARM64 cannot, so OpenFOAM refuses a result the GB10's reference holds",
+    "interfoam_les_les": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_les_pbicg": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_les_pcorr_grad": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_les_uncorrected": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_moving_piston_les": "on x86 brae's host arm solves p_rgh once in 90 in one more iteration, which asserts a control the GB10 never reaches; the GB10 is the reference until that is understood",
+    "interfoam_sst_assembly_vs_openfoam": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_waterchannel_vs_openfoam": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "interfoam_write_amg_pcg_ami_conformity_changes": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "ofscan": "the drift checks read the OpenFOAM source index, which only the GB10 has",
+    "rho_central_nozzle_vs_openfoam": "its registered open checks are ARM64's: OpenFOAM's aarch64 build fuses multiply-subtract and x86 rounds them apart",
+    "rho_central_riemann_vs_openfoam": "its registered open checks are ARM64's: OpenFOAM's aarch64 build fuses multiply-subtract and x86 rounds them apart",
+    "rho_generalized_newtonian_vs_openfoam": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood",
+    "tutorial_motorbike": "on x86 it differs from OpenFOAM beyond its bound; the GB10 is the reference until that is understood"
+  },
+  "label_only": {
+    "ofscan": "gb10"
+  },
+  "only": {
+    "gb10": [
+      "bc_row_interFoam_atmNutkWallFunction",
+      "bc_row_interFoam_atmNutkWallFunction_boundNut",
+      "bc_row_pimpleFoam_atmNutkWallFunction",
+      "bc_row_pimpleFoam_atmNutkWallFunction_boundNut",
+      "bc_row_rhoCentralFoam_atmNutkWallFunction",
+      "bc_row_rhoCentralFoam_atmNutkWallFunction_boundNut_sheared",
+      "bc_row_rhoCentralFoam_uniformMixed",
+      "bc_row_rhoSimpleFoam_atmNutkWallFunction",
+      "bc_row_rhoSimpleFoam_atmNutkWallFunction_boundNut",
+      "bc_row_rhoSimpleFoam_uniformMixed",
+      "bc_row_simpleFoam_atmNutkWallFunction",
+      "bc_row_simpleFoam_atmNutkWallFunction_boundNut",
+      "function1_forms_vs_openfoam",
+      "interfoam_les_les",
+      "interfoam_les_pbicg",
+      "interfoam_les_pcorr_grad",
+      "interfoam_les_uncorrected",
+      "interfoam_moving_piston_les",
+      "interfoam_sst_assembly_vs_openfoam",
+      "interfoam_waterchannel_vs_openfoam",
+      "interfoam_write_amg_pcg_ami_conformity_changes",
+      "rho_central_nozzle_vs_openfoam",
+      "rho_central_riemann_vs_openfoam",
+      "rho_generalized_newtonian_vs_openfoam",
+      "tutorial_motorbike"
+    ]
+  }
+}
