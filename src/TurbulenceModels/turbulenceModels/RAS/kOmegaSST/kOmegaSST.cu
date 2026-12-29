@@ -269,6 +269,28 @@ void gatherCellToFaceKernel(
 // CDkOmega's own patch value needs the gradients' patch values, and gaussGrad::correctBoundaryConditions
 // (gaussGrad.C:96-115) replaces their normal component with the patch snGrad: gb = gc + n*(snGrad - n&gc).
 // y_b is the wall-distance field's patch value: zeroGradient off a wall, so the owner cell's.
+// A flux-conditional face's snGrad is vf (refValue - cell) deltaCoeffs (mixedFvPatchField.C:255-262), not its stored
+// value's, where the caller asks (KOmegaSSTInput::f1SnGradFromCoeffs)
+struct FluxSnGrad
+{
+    const label*  io    = nullptr;
+    const label*  oio   = nullptr;
+    const label*  type  = nullptr;
+    const label*  fresh = nullptr;
+    const scalar* ref   = nullptr;
+
+    __device__ scalar snGrad(int i, scalar vb, scalar vc, scalar dc) const
+    {
+        if (!type || !((io && io[i]) || (oio && oio[i])))
+        {
+            return (vb - vc) * dc;
+        }
+        // the constructor's valueFraction until the first switch: 0, or 1 where it fixed the face (ioFresh 2)
+        const bool fixed = (fresh && fresh[i]) ? fresh[i] == 2 : type[i] == 1;
+        return fixed ? (ref[i] - vc) * dc : scalar(0);
+    }
+};
+
 __global__
 void f1BoundaryKernel(
     int nB,
@@ -294,6 +316,8 @@ void f1BoundaryKernel(
     const scalar* __restrict__ nuB,
     scalar betaStar,
     scalar alphaOmega2,
+    const FluxSnGrad kSn,
+    const FluxSnGrad oSn,
     scalar* __restrict__ F1b)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -309,8 +333,8 @@ void f1BoundaryKernel(
     const scalar iMag = 1.0 / magSf[f];
     const scalar nx = Sfx[f]*iMag, ny = Sfy[f]*iMag, nz = Sfz[f]*iMag;
 
-    const scalar snK = (kB[i]  - kCell[c])  * deltaCoeffs[i];
-    const scalar snO = (ob     - omCell[c]) * deltaCoeffs[i];
+    const scalar snK = kSn.snGrad(i, kB[i], kCell[c], deltaCoeffs[i]);
+    const scalar snO = oSn.snGrad(i, ob, omCell[c], deltaCoeffs[i]);
     const scalar nK  = nx*kgx[c] + ny*kgy[c] + nz*kgz[c];
     const scalar nO  = nx*ogx[c] + ny*ogy[c] + nz*ogz[c];
     const scalar gKx = kgx[c] + nx*(snK - nK), gKy = kgy[c] + ny*(snK - nK), gKz = kgz[c] + nz*(snK - nK);
@@ -324,6 +348,24 @@ void f1BoundaryKernel(
     const scalar arg1 = fmin(fmin(a, b), scalar(10.0));
     const scalar a4   = arg1*arg1*arg1*arg1;
     F1b[i] = tanh(a4);
+}
+
+FluxSnGrad fluxSnGrad(
+    const DeviceBoundary& db,
+    bool on)
+{
+    FluxSnGrad s;
+    const std::size_t n = static_cast<std::size_t>(db.n);
+    if (!on || db.bcType.size() != n || db.refValue.size() != n)
+    {
+        return s;
+    }
+    s.io = db.ioMask.size() == n ? db.ioMask.data() : nullptr;
+    s.oio = db.oioMask.size() == n ? db.oioMask.data() : nullptr;
+    s.type = db.bcType.data();
+    s.fresh = db.ioFresh.size() == n ? db.ioFresh.data() : nullptr;
+    s.ref = db.refValue.data();
+    return s;
 }
 
 // `bounded Gauss ...` -- boundedConvectionScheme subtracts fvm::Sp(fvc::div(phi), psi), i.e. divPhi*V
@@ -392,11 +434,12 @@ void wallNutDispatchKernel(
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nB || !wfMask[i]) return;
-    const scalar kappa  = wfKappa  ? wfKappa[i]  : scalar(0.41);
-    const scalar E      = wfE      ? wfE[i]      : scalar(9.8);
-    const scalar Cmu25  = wfCmu25  ? wfCmu25[i]  : scalar(0.5477225575051661);
-    const scalar yplLam = wfYplLam ? wfYplLam[i] : scalar(11.53);
-    const int kind = wfKind ? static_cast<int>(wfKind[i]) : static_cast<int>(NutWall::Nutk);
+    // the face's own law and coefficients, as its nut patch read them; correctNut refuses a call without all five
+    const scalar kappa  = wfKappa[i];
+    const scalar E      = wfE[i];
+    const scalar Cmu25  = wfCmu25[i];
+    const scalar yplLam = wfYplLam[i];
+    const int kind = static_cast<int>(wfKind[i]);
     if (kind == static_cast<int>(NutWall::LowRe)) { nutBnd[i] = scalar(0); return; }
     if (kind == static_cast<int>(NutWall::NutkRough))
     {
@@ -870,7 +913,8 @@ void correct(
             k.data(), omega.data(), kbv.data(), obv.data(),
             kgx.data(), kgy.data(), kgz.data(), ogx.data(), ogy.data(), ogz.data(),
             in.yCell->data(), in.nuBndFace->data(),
-            in.co.betaStar, in.co.alphaOmega2, F1b.data());
+            in.co.betaStar, in.co.alphaOmega2, fluxSnGrad(dbK, in.f1SnGradFromCoeffs && !in.f1KSnGradStored),
+            fluxSnGrad(dbOmega, in.f1SnGradFromCoeffs), F1b.data());
         cudaCheck(cudaGetLastError(), "kOmegaSST F1 boundary");
         // rho*D + mu on the boundary, the dynamic form the laplacian's patch coefficient wants. mu_b is
         // formed from nu_b*rho_b rather than carried as its own buffer: both are already required
@@ -1237,6 +1281,17 @@ void correctNut(
                 // a rough face limits against the wall nut as this call was entered, which nutBnd no longer
                 // holds -- deviceSSTNutBoundary has just written every calculated face -- so it reads the
                 // caller's entry snapshot, nutBndFace
+                // each face's law, Cmu25, kappa, E and yPlusLam, as its nut patch read them (the patch's
+                // wallFunctionCoefficients, nutWallFunctionFvPatchScalarField.C:124; wallFunctionCoefficients.C:70-79).
+                // The kernel took kappa 0.41, E 9.8, Cmu 0.09, yPlusLam 11.53 and the stepwise nutk law where one was
+                // not supplied, whatever the face's patch gave; every caller supplies all five, so the fallback could
+                // only hide a caller that did not
+                const auto perFace = [&](const auto* b) { return b && static_cast<int>(b->size()) == nB; };
+                if (!perFace(in.nutWfKindBnd) || !perFace(in.nutWfCmu25Bnd) || !perFace(in.nutWfKappaBnd)
+                    || !perFace(in.nutWfEBnd) || !perFace(in.nutWfYplLamBnd))
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): a nut wall-function face needs its law, Cmu25, kappa, E and yPlusLam, one per "
+                        "boundary face; the caller supplied fewer.");
                 const bool rough = in.nutWfKsBnd != nullptr;
                 if (rough && (!in.nutWfCsBnd || !in.nutWfRoughCmu25Bnd || !in.nutBndFace
                            || static_cast<int>(in.nutBndFace->size()) != nB
@@ -1288,11 +1343,11 @@ void correctNut(
                 wallNutDispatchKernel<<<nBlk(nB), TPB>>>(
                     nB, in.wfBndMask->data(), dm.bndCell.data(), in.wallYBndFace->data(),
                     k.data(), in.nuBndFace->data(),
-                    in.nutWfKindBnd   ? in.nutWfKindBnd->data()   : nullptr,
-                    in.nutWfCmu25Bnd  ? in.nutWfCmu25Bnd->data()  : nullptr,
-                    in.nutWfKappaBnd  ? in.nutWfKappaBnd->data()  : nullptr,
-                    in.nutWfEBnd      ? in.nutWfEBnd->data()      : nullptr,
-                    in.nutWfYplLamBnd ? in.nutWfYplLamBnd->data() : nullptr,
+                    in.nutWfKindBnd->data(),
+                    in.nutWfCmu25Bnd->data(),
+                    in.nutWfKappaBnd->data(),
+                    in.nutWfEBnd->data(),
+                    in.nutWfYplLamBnd->data(),
                     in.Ux->data(), in.Uy->data(), in.Uz->data(),
                     uBx.data(), uBy.data(), uBz.data(),
                     rough ? in.nutBndFace->data() : nullptr,

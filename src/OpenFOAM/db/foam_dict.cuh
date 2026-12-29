@@ -178,6 +178,32 @@ struct FoamDict
         }
         throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`");
     }
+    // a bool entry as getOrDefault<bool> reads it, through Switch(token) (bool.C:53-57, Switch.C:223-242): switchOr's
+    // words, or an integer, on unless 0. Anything else stops OpenFOAM in Switch.C:66-78's words; `who` names the owner
+    bool boolOr(const std::string& name, bool def, const std::string& who) const
+    {
+        const auto* v = find(name);
+        if (!v || v->empty()) return def;
+        const std::string& w = v->front();
+        const std::size_t d0 = (!w.empty() && (w[0] == '-' || w[0] == '+')) ? 1 : 0;
+        if (w.size() > d0 && w.find_first_not_of("0123456789", d0) == std::string::npos)
+        {
+            return w.find_first_not_of("0", d0) != std::string::npos;
+        }
+        const bool word = !w.empty() && (std::isalpha(static_cast<unsigned char>(w[0])) || w[0] == '_');
+        if (word && (w == "false" || w == "no" || w == "off" || w == "none" || w == "f" || w == "n"))
+        {
+            return false;
+        }
+        if (word && (w == "true" || w == "yes" || w == "on" || w == "any" || w == "t" || w == "y"))
+        {
+            return true;
+        }
+        throw std::runtime_error(who + ": `" + name + " " + w + "`: "
+                                 + (word ? "Expected true/false, on/off... found " + w
+                                         : "Wrong token - expected bool/switch, found " + w)
+                                 + "; OpenFOAM stops reading it there (Switch.C:66-78, :357-375)");
+    }
     // An entry's tokens without the head OpenFOAM's List reader takes before the values: the compound tag
     // `List<T>` (ListIO.C:186-195) and the size label of `N ( ... )` (ListIO.C:196-203), which is a size and not a
     // value. A uniform list `N{v}` arrives as `N ( v ... v )` (TokenStream::uniformListAt), so without this the

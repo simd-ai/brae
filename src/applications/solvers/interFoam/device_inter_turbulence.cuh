@@ -154,6 +154,10 @@ struct DeviceInterTurbulence
     DeviceBuffer<scalar> cnKOO;
     DeviceBuffer<scalar> cnEpsOO;
     label oldStepTimeIndex = -1;
+    // the patches hold their constructors' coefficients until the closure's first correct; a rebuild after it
+    // (a topology change) seeds no construction state, and F1 reads k's stored values' snGrad from then on
+    bool constructionCoeffs = true;
+    bool corrected = false;
 
     // kOmegaSST's own, when the case names it: the CELL wall distance F1 and F2 read (wallDist::New's y,
     // not the wall functions' near-wall face distance), the faces where F1 is 1 by construction, and
@@ -197,7 +201,8 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     const GeometricField<vector>& U,
     const PrimitiveMesh& m,
     const FvGeometry& g,
-    const std::vector<FvPatch>& patches);
+    const std::vector<FvPatch>& patches,
+    bool constructionState = true);
 
 // THE MESH HAS MOVED: every distance the closure holds was measured on the mesh as it stood before,
 // and each one is a MeshObject OpenFOAM recomputes on a move. Call it after fvMesh::movePoints and

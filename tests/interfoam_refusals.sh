@@ -751,14 +751,15 @@ arm sst_nutkRoughBareKs     refused "Ks 1e-4\` -- Ks and Cs are scalarFields" ""
 arm sst_nutkRoughBlendBad   refused "sets \`blending sideways\`, which is none of stepwise" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending sideways;}"
 arm sst_nutkRoughNoValue    refused "Required entry 'value' : missing" "" "$SSTBASE; python3 -c \"import re; p='0/nut'; t=open(p).read(); t=re.sub(r'leftWall\\s*\\{[^}]*\\}', 'leftWall { type nutkRoughWallFunction; Ks uniform 1e-4; Cs uniform 0.5; }', t, count=1); open(p,'w').write(t)\""
 # `correctWalls no|0|n` RUNS now -- brae skips patchWave's wall-cell override as OpenFOAM does,
-# gated on RAS/waterChannel `correctWallsOff`. `decayControl` is still refused: it adds two terms
-# the closure does not carry.
+# gated on RAS/waterChannel `correctWallsOff`. `decayControl` is still refused at a nonzero omegaInf: it adds two
+# terms the closure does not carry, both multiplied by omegaInf (kOmegaSSTBase.C:584, :609), so at omegaInf 0 it runs.
 # ONE REFUSAL A SPELLING WALKED PAST until every switch went through FoamDict::switchOr. `decayControl`
 # tested {yes,on,true}, so `1` -- true to OpenFOAM (Switch.C:100) -- RAN, silently dropping
 # beta*sqr(omegaInf) and betaStar*omegaInf*kInf. `correctWalls` tested {false,no,off}, so `0` RAN brae's
 # always-correcting meshWave against OpenFOAM's uncorrected one. Both are refusals now.
-arm sst_decayControlOne     refused "beta*sqr(omegaInf)"      "" "$SSTBASE; sed -i 's/RASModel .*/&\n    kOmegaSSTCoeffs { decayControl 1; }/' constant/turbulenceProperties"
-arm sst_decayControlAny     refused "beta*sqr(omegaInf)"      "" "$SSTBASE; sed -i 's/RASModel .*/&\n    kOmegaSSTCoeffs { decayControl any; }/' constant/turbulenceProperties"
+arm sst_decayControlOne     refused "beta*sqr(omegaInf)"      "" "$SSTBASE; sed -i 's/RASModel .*/&\n    kOmegaSSTCoeffs { decayControl 1; omegaInf 1; }/' constant/turbulenceProperties"
+arm sst_decayControlAny     refused "beta*sqr(omegaInf)"      "" "$SSTBASE; sed -i 's/RASModel .*/&\n    kOmegaSSTCoeffs { decayControl any; omegaInf 1; }/' constant/turbulenceProperties"
+arm sst_decayControlZero    runs    -                        "" "$SSTBASE; sed -i 's/RASModel .*/&\n    kOmegaSSTCoeffs { decayControl yes; kInf 1e-5; omegaInf 0; }/' constant/turbulenceProperties"
 arm sst_correctWallsZero    runs    -                             "" "$SSTBASE; sed -i 's/wallDist { method meshWave; }/wallDist { method meshWave; correctWalls 0; }/' system/fvSchemes"
 arm sst_correctWallsN       runs    -                             "" "$SSTBASE; sed -i 's/wallDist { method meshWave; }/wallDist { method meshWave; correctWalls n; }/' system/fvSchemes"
 arm sst_switchTypo          refused "Unknown switch perhaps"  "" "$SSTBASE; sed -i 's/wallDist { method meshWave; }/wallDist { method meshWave; correctWalls perhaps; }/' system/fvSchemes"

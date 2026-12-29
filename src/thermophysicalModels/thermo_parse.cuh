@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <filesystem>
@@ -114,6 +115,18 @@ inline ThermoCoeffs readThermoCoeffs(const std::string& caseDir,
     if (!thermoIn) ownThermo = std::make_unique<FoamDict>(readDict(caseDir + "/constant/thermophysicalProperties"));
     const FoamDict& dict = thermoIn ? *thermoIn : *ownThermo;
     ThermoCoeffs c;
+    // CONTROL BRAE_CONTROL_THERMO_T_CLOSED_FORM=1: he -> T by the closed form, unseeded (ThermoCoeffs::heToTClosedForm)
+    if (std::getenv("BRAE_CONTROL_THERMO_T_CLOSED_FORM") != nullptr)
+    {
+        c.heToTClosedForm = true;
+        static bool said = false;
+        if (!said)
+        {
+            std::printf("CONTROL BRAE_CONTROL_THERMO_T_CLOSED_FORM INJECTED: he -> T by the closed form, not OpenFOAM's "
+                        "Newton from the seed, without its negative-seed and iteration-cap stops\n");
+            said = true;
+        }
+    }
 
     const FoamDict* tt = dict.subDict("thermoType");
     if (!tt)

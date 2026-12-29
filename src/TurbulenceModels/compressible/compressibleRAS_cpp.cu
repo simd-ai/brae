@@ -3,6 +3,7 @@
 
 #include "cell_wall_dist.cuh"
 #include "foam_dict.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "near_wall_dist.cuh"
@@ -102,6 +103,7 @@ SolveCtl solveCtl(const FoamDict& fv, const std::string& field)
     const FoamDict* sol = fv.subDict("solvers");
     const FoamDict* e = sol ? sol->subDict(field) : nullptr;   // literal, else the last matching regex key
     if (!e) refuse("fvSolution solvers has no entry for " + field + " (OpenFOAM stops at its first solve).");
+    refuseSolverNormNone(e, field, "this RAS closure");
     if (e->wordOr("solver", "") != "smoothSolver")
         refuse("fvSolution solver for " + field + " is `" + e->wordOr("solver", "") + "`; ported: smoothSolver.");
     const std::string sm = e->wordOr("smoother", "");
@@ -219,10 +221,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
     readKOmegaSSTCoeffs(ras, c.co);
     // decayControl (kOmegaSSTBase.C:449-468, setDecayControl): on, the omega equation gains beta*sqr(omegaInf) and the k
     // equation betaStar*omegaInf*kInf (:584, :609); off, OpenFOAM reads kInf and omegaInf and zeroes them, so the two
-    // terms vanish. The closure carries neither term, and the switch was never read here: refused when on.
+    // terms vanish, as they do at omegaInf 0. The closure carries neither term: refused when on with omegaInf nonzero.
     {
         const FoamDict* kc = ras->optionalSubDict("kOmegaSSTCoeffs");
-        if (kc->switchOr("decayControl", false))
+        if (sstDecayUncarried(*kc))
             refuse("kOmegaSSTCoeffs sets `decayControl " + kc->wordOr("decayControl", "on") + "`. OpenFOAM then adds "
                    "beta*sqr(omegaInf) to the omega equation and betaStar*omegaInf*kInf to k's (kOmegaSSTBase.C:584, "
                    ":609); the closure carries neither term. Not ported yet; remove decayControl (its kInf and omegaInf "

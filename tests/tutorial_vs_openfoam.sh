@@ -83,6 +83,8 @@ RESCONTROL="${5:-}"
 # Use it ONLY with that evidence. A case that does converge should be compared at its converged state;
 # averaging there would hide a defect inside a mean that is dominated by iterates nobody is testing.
 WINDOW="${6:-}"
+# Each code's own time limit, s; a tutorial that needs longer on the CI machine is registered with TUTORIAL_RUN_LIMIT
+RUN_LIMIT=${TUTORIAL_RUN_LIMIT:-2400}
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-$ROOT/build/brae}"
 TUT=${BRAE_OF_TUTORIALS:-/usr/lib/openfoam/openfoam2412/tutorials}/incompressible/simpleFoam
@@ -173,16 +175,16 @@ then
     # which returns nonzero on a mesh it merely has warnings about, and turbulentFlatPlate's does. Chained,
     # that silently skipped simpleFoam and the gate reported "OpenFOAM never ran".
     ofCanCompile "$W/of/Allrun.pre" || exit 1
-    ( cd "$W/of" && timeout 2400 ./Allrun.pre > allrun.log 2>&1 ) || true
-    ( cd "$W/of" && timeout 2400 simpleFoam > log.simpleFoam 2>&1 ) || true
+    ( cd "$W/of" && timeout "$RUN_LIMIT" ./Allrun.pre > allrun.log 2>&1 ) || true
+    ( cd "$W/of" && timeout "$RUN_LIMIT" simpleFoam > log.simpleFoam 2>&1 ) || true
 else
     # A tutorial need not ship an Allrun -- pitzDailyExptInlet is just 0/, constant/ and system/, meshed
     # by blockMesh and run directly. Falling back keeps the gate usable on those instead of skipping them.
     if [ -x "$W/of/Allrun" ]; then
         ofCanCompile "$W/of/Allrun" || exit 1
-        ( cd "$W/of" && timeout 2400 ./Allrun > allrun.log 2>&1 ) || true
+        ( cd "$W/of" && timeout "$RUN_LIMIT" ./Allrun > allrun.log 2>&1 ) || true
     else
-        ( cd "$W/of" && timeout 2400 blockMesh > log.blockMesh 2>&1 ) || true
+        ( cd "$W/of" && timeout "$RUN_LIMIT" blockMesh > log.blockMesh 2>&1 ) || true
         ( cd "$W/of" && timeout 3600 simpleFoam > log.simpleFoam 2>&1 ) || true
     fi
 fi
@@ -207,7 +209,7 @@ rm -rf "$W"/brae/processor*
 case "$BOUNDS" in
     REFUSE:*)
         TOKEN="${BOUNDS#REFUSE:}"
-        if ( cd "$W/brae" && timeout 2400 "$BRAE" . > run.log 2>&1 ); then
+        if ( cd "$W/brae" && timeout "$RUN_LIMIT" "$BRAE" . > run.log 2>&1 ); then
             echo "  FAIL: brae RAN a case using '$TOKEN', which it does not implement -- it must refuse"
             exit 1
         fi
@@ -221,7 +223,7 @@ case "$BOUNDS" in
         exit 1
         ;;
 esac
-( cd "$W/brae" && timeout 2400 "$BRAE" . > run.log 2>&1 ) \
+( cd "$W/brae" && timeout "$RUN_LIMIT" "$BRAE" . > run.log 2>&1 ) \
     || { echo "FAIL: brae refused or crashed on $CASE"; grep -viE 'NOTICE' "$W/brae/run.log" | tail -8; exit 1; }
 
 GATE_BOUNDS="$BOUNDS" GATE_CASE="$SPEC" GATE_STEADY="$STEADY" GATE_WINDOW="$WINDOW" python3 - "$W" <<'PY'

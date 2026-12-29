@@ -338,6 +338,12 @@ void gradKernel(
 void deviceInterpolate(const DeviceMesh& dm, const DeviceBuffer<scalar>& vol, DeviceBuffer<scalar>& sfInt)
 {
     sfInt.resize(dm.nInternalFaces);
+    // A part with no internal face (a one-cell rank) has nothing to interpolate, and a launch of zero blocks
+    // fails with an invalid argument. The boundary faces are the caller's, so nothing else is skipped.
+    if (dm.nInternalFaces == 0)
+    {
+        return;
+    }
     interpKernel<<<nBlocks(dm.nInternalFaces), TPB>>>(dm.nInternalFaces, dm.owner.data(), dm.nei.data(), dm.w.data(), vol.data(), sfInt.data());
     cudaCheck(cudaGetLastError(), "interp");
 }
@@ -410,6 +416,11 @@ void deviceSnGradInternal(const DeviceMesh& dm, const DeviceBuffer<scalar>& vf, 
 {
     const int nIf = dm.nInternalFaces;
     out.resize(nIf);
+    // No internal face, nothing to do: a launch of zero blocks is an error (deviceInterpolate above).
+    if (nIf == 0)
+    {
+        return;
+    }
     snGradInternalKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.owner.data(), dm.nei.data(),
                                                 nonOrth ? dm.nonOrthDc.data() : dm.dc.data(), vf.data(), dm.w.data(),
                                                 dm.corrVecX.data(), dm.corrVecY.data(), dm.corrVecZ.data(),
@@ -423,10 +434,15 @@ void deviceDotInterpolateSf(const DeviceMesh& dm, const DeviceBuffer<scalar>& Tc
 {
     const int nIf = dm.nInternalFaces, nB = dm.nBndFaces;
     for (int k = 0; k < 3; ++k) { fInt[k].resize(nIf); fBnd[k].resize(nB); }
-    dotInterpSfKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.nCells, dm.owner.data(), dm.nei.data(), dm.w.data(),
-                                             dm.Sfx.data(), dm.Sfy.data(), dm.Sfz.data(), Tcell.data(),
-                                             fInt[0].data(), fInt[1].data(), fInt[2].data());
-    cudaCheck(cudaGetLastError(), "dotInterpolate(Sf, T)");
+    // The internal and boundary launches are guarded apart: a part with no internal face still has its
+    // boundary faces, and a launch of zero blocks is an error (deviceInterpolate above).
+    if (nIf)
+    {
+        dotInterpSfKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.nCells, dm.owner.data(), dm.nei.data(), dm.w.data(),
+                                                 dm.Sfx.data(), dm.Sfy.data(), dm.Sfz.data(), Tcell.data(),
+                                                 fInt[0].data(), fInt[1].data(), fInt[2].data());
+        cudaCheck(cudaGetLastError(), "dotInterpolate(Sf, T)");
+    }
     if (nB)
     {
         dotSfBndKernel<<<nBlocks(nB), TPB>>>(nB, dm.bndGFace.data(), dm.Sfx.data(), dm.Sfy.data(), dm.Sfz.data(),

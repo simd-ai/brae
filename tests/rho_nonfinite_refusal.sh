@@ -14,9 +14,12 @@
 #               rather than testing nothing.
 #   ARM         brae on the same case must fail too, name the field, and say the run diverged.
 #   CONTROL     brae with BRAE_ALLOW_NONFINITE=1 must run to completion. This proves the refusal is
-#               the new check and not some other failure on the same input.
+#               the new check and not some other failure on the same input. It also sets
+#               BRAE_CONTROL_THERMO_T_CLOSED_FORM=1: OpenFOAM's he -> T stops on this case's negative T.
 #   FAIL-PROOF  brae on the tutorial AS SHIPPED (transonic, 0.5 kg/s) must still reach the last
 #               iteration with the check armed -- the guard must not fire on a healthy run.
+# The default path stops on this case at Time = 11 on species::thermo::T's iteration cap; OpenFOAM stops at Time = 19
+# on a negative T0. The two trajectories part before step 11.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-$ROOT/build/brae_rhoSimpleFoam}"
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
@@ -95,10 +98,11 @@ fi
 
 # CONTROL: the hatch restores the old behaviour, so the refusal is what stopped it.
 cp -r "$W/div" "$W/div_ctl"
-( cd "$W/div_ctl" && BRAE_ALLOW_NONFINITE=1 BRAE_RHOSIMPLEFOAM_MIRROR=cuda "$BRAE" -case "$W/div_ctl" > log.ctl 2>&1 )
+( cd "$W/div_ctl" && BRAE_ALLOW_NONFINITE=1 BRAE_CONTROL_THERMO_T_CLOSED_FORM=1 BRAE_RHOSIMPLEFOAM_MIRROR=cuda "$BRAE" \
+      -case "$W/div_ctl" > log.ctl 2>&1 )
 c_reached=$(grep -c '^Time = ' "$W/div_ctl/log.ctl" 2>/dev/null || echo 0)
 if [ "$c_reached" -eq "$N" ]; then
-    say "CONTROL  BRAE_ALLOW_NONFINITE=1 runs all $N iterations (the old behaviour)" PASS
+    say "CONTROL  the two hatches run all $N iterations (the old behaviour)" PASS
 else
     say "CONTROL  expected $N iterations with the check off, got $c_reached" FAIL
 fi

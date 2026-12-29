@@ -1190,10 +1190,28 @@ inline void writePatchEntry(
     // reads it with the patch dictionary's get, and writes it before value), and so does brae's reader ("surfaceNormalFixedValue without
     // the refValue entry OpenFOAM requires"). It is an input the solve does not change, so it is echoed as read. Without it neither code
     // started from brae's own write: the 66 M AutoCFD5 DrivAer's inlet, from brae's steady write (Arrhenius job 5495841, 2026-11-19)
-    if (d.hasNormalRef && d.type == "surfaceNormalFixedValue")
+    // uniformNormalFixedValue's uniformValue the same way, which its dictionary constructor requires (PatchFunction1::New,
+    // uniformNormalFixedValueFvPatchVectorField.C:57) and its write gives before the ramp and the value (:172-181), as
+    // ConstantField writes itself: `constant v`, or the per-face list (ConstantField.C:314-331). This wrote type and value
+    // alone, and a restart from it stopped in both codes
+    if (d.hasNormalRef && (d.type == "surfaceNormalFixedValue" || d.type == "uniformNormalFixedValue"))
     {
-        os << "        refValue        ";
-        writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        if (d.type == "surfaceNormalFixedValue")
+        {
+            os << "        refValue        ";
+            writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        }
+        else if (d.normalRefUniform)
+        {
+            os << "        uniformValue    constant ";
+            formatFoamValue(os, d.normalRefUniformValue);
+            os << ";\n";
+        }
+        else
+        {
+            os << "        uniformValue    ";
+            writeFieldValue(os, false, d.normalRefUniformValue, d.normalRefValues);
+        }
         // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
         // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
         if (d.hasRamp && d.rampFunction1.generalForm())
@@ -1710,20 +1728,51 @@ inline void writePatchEntry(
     if (d.type == "fanPressure")
     {
         // fanCurve_->writeData (`fanCurve table;` + `fanCurveCoeffs`) and `direction`, which pimpleFoam reads back from
-        // the start time's p (fan_pressure.cuh) as OpenFOAM's constructor does (.C:91-107)
-        if (!d.fanCurveType.empty() || !d.fanCurveFile.empty() || !d.fanCurveValues.empty())
+        // the start time's p (fan_pressure.cuh) as OpenFOAM's constructor does (.C:91-107). The table's outOfBounds and
+        // interpolationScheme go into fanCurveCoeffs (TableBase::writeEntries) from the dictionary the table was built on
+        // (collectFanPressure): for an inline list without fanCurveCoeffs, and for a `file` in the patch dictionary (a
+        // tableFile, written `fanCurve tableFile;` with the file in fanCurveCoeffs), the patch's own. As local OpenFOAM
+        // v2412 writes both; this wrote the inline list's without the keys, and the inline list in place of the file
+        std::string curveType = d.fanCurveType;
+        std::string curveFile = d.fanCurveFile;
+        std::string outOfBounds = d.fanCurveOutOfBounds;
+        std::string scheme = d.fanCurveInterpolation;
+        bool fromFile = false;
+        if (!d.sourcePath.empty())
         {
-            os << "        fanCurve        " << (d.fanCurveType.empty() ? "table" : d.fanCurveType) << ";\n"
+            const FoamDict src = readDict(d.sourcePath);
+            const FoamDict* bf = src.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+            const std::vector<std::string>* inlineCurve = e && !e->subDict("fanCurve") ? e->find("fanCurve") : nullptr;
+            fromFile = e && e->find("file");
+            if (fromFile || (inlineCurve && inlineCurve->size() > 1 && !e->subDict("fanCurveCoeffs")))
+            {
+                outOfBounds = e->wordOr("outOfBounds", "");
+                scheme = e->wordOr("interpolationScheme", "");
+            }
+            if (fromFile)
+            {
+                curveType = "tableFile";
+                curveFile = e->wordOr("file", "");
+                for (char& c : curveFile) if (c == '"') c = ' ';
+                const std::size_t a = curveFile.find_first_not_of(' ');
+                const std::size_t z = curveFile.find_last_not_of(' ');
+                curveFile = a == std::string::npos ? std::string() : curveFile.substr(a, z - a + 1);
+            }
+        }
+        if (!curveType.empty() || !curveFile.empty() || !d.fanCurveValues.empty())
+        {
+            os << "        fanCurve        " << (curveType.empty() ? "table" : curveType) << ";\n"
                << "        fanCurveCoeffs\n        {\n";
-            if (!d.fanCurveFile.empty()) os << "            file            \"" << d.fanCurveFile << "\";\n";
-            if (!d.fanCurveValues.empty())
+            if (!curveFile.empty()) os << "            file            \"" << curveFile << "\";\n";
+            if (!d.fanCurveValues.empty() && !fromFile)
             {
                 os << "            values          " << d.fanCurveValues.size() << "\n(\n";
                 for (const auto& e : d.fanCurveValues) os << '(' << e.first << ' ' << e.second << ")\n";
                 os << ")\n;\n";
             }
-            if (!d.fanCurveOutOfBounds.empty())   os << "            outOfBounds     " << d.fanCurveOutOfBounds << ";\n";
-            if (!d.fanCurveInterpolation.empty()) os << "            interpolationScheme " << d.fanCurveInterpolation << ";\n";
+            if (!outOfBounds.empty()) os << "            outOfBounds     " << outOfBounds << ";\n";
+            if (!scheme.empty())      os << "            interpolationScheme " << scheme << ";\n";
             os << "        }\n";
         }
         if (!d.fanDirection.empty()) os << "        direction       " << d.fanDirection << ";\n";
@@ -1831,6 +1880,12 @@ inline void writePatchEntry(
             formatFoamValue(os, v);
             os << ";\n";
         };
+        // swirlFlowRate's rho where it is not `rho` (writeEntryIfDifferent, swirlFlowRateInletVelocityFvPatchVectorField.C:
+        // 208): dropped, a restart went back to `rho`
+        if (d.type == "swirlFlowRateInletVelocity" && d.flowRateRhoName != "rho")
+        {
+            os << "        rho             " << d.flowRateRhoName << ";\n";
+        }
         if (d.hasGeomOrigin)
         {
             vec("origin", d.geomOrigin);
@@ -1950,6 +2005,17 @@ inline void writePatchEntry(
         os << "        U               constant ";
         formatFoamValue(os, d.twU);
         os << ";\n";
+    }
+    // rotatingWallVelocityFvPatchVectorField.C:140-147: origin, axis and omega's writeData (a constant: `omega constant
+    // <v>;`, Constant.C:116-122), which its dictionary constructor requires (:59-61). This wrote type and value alone, and
+    // a restart from it stopped in both codes ("Entry 'origin' not found"; brae: "needs `origin`, a non-zero `axis`")
+    if (d.type == "rotatingWallVelocity" && d.hasRwOmega)
+    {
+        os << "        origin          ";
+        formatFoamValue(os, d.rwOrigin);
+        os << ";\n        axis            ";
+        formatFoamValue(os, d.rwAxis);
+        os << ";\n        omega           constant " << d.rwOmega << ";\n";
     }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's

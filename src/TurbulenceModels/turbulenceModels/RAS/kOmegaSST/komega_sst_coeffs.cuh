@@ -6,6 +6,7 @@
 // default-constructed struct reproduces the OF defaults exactly, so callers that don't read a dict stay faithful.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -68,8 +69,7 @@ struct KOmegaSSTCoeffs
     // whether the dict named it, which is what :137-138's getOrDefault asks.
     scalar Cmu = 0.09;
     bool   CmuInDict = false;
-    // kOmegaSST-IDDES's C_DES blend as this IDDES has always read it: keys CDES1 and CDES2, 0.78 and 0.61. NOT OpenFOAM's
-    // (kOmegaSSTIDDES inherits kOmegaSSTDES's CDESkom and CDESkeps below); IDDES keeps it until its own witness.
+    // keys OpenFOAM never reads, for the controls only (BRAE_CONTROL_SST_DES_OLD_COEFFS, BRAE_CONTROL_SST_IDDES_OLD_COEFFS)
     scalar CDES1 = 0.78, CDES2 = 0.61;
     // kOmegaSSTDES and kOmegaSSTDDES (kOmegaSSTDES.C, kOmegaSSTDDES.C, v2412), from LES.optionalSubDict(type() + "Coeffs"):
     // CDES = F1 CDESkom + (1 - F1) CDESkeps (kOmegaSSTDES.C:211-225, .H:104-107); the DDES delay function's Cd1 and Cd2
@@ -80,10 +80,19 @@ struct KOmegaSSTCoeffs
     scalar Cd1 = 20.0, Cd2 = 3.0;
     scalar desKappa = 0.41;
     bool   desShielded = true;
-    // kOmegaSST-IDDES (Gritskevich/Garbaruk/Schuetze/Menter 2012) blending constants. Exponents fixed per the reference
-    // (f_dt cube, f_l ^10, f_t cube); only the multipliers are carried here (shared values with SA-IDDES).
+    // kOmegaSSTIDDES's Cdt1 20, Cdt2 3, Cl 5, Ct 1.87, fe on (kOmegaSSTIDDES.C:160-204); IDDESDelta's Cw 0.15 (IDDESDelta.C:142-149)
     scalar Cdt1 = 20.0, Cl = 5.0, Ct = 1.87, Cw = 0.15;
+    scalar Cdt2 = 3.0;
+    bool   iddesFe = true;
 };
+
+// CONTROL BRAE_CONTROL_SST_IDDES_OLD_COEFFS=1: kOmegaSSTIDDES's old reads and length scale (the reader and the closure),
+// and kOmegaSSTBase's GbyNu limit with them
+inline bool sstIddesOldCoeffs()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_SST_IDDES_OLD_COEFFS") != nullptr;
+    return on;
+}
 
 // Read RAS.kOmegaSSTCoeffs into c (absent keys keep OF defaults). `ras` may be null (-> all defaults).
 // The dict is RASModel.C:72's optionalSubDict: with no kOmegaSSTCoeffs sub-dictionary OpenFOAM reads the
@@ -123,6 +132,54 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     }
     c.CmuInDict = kc->found("Cmu");
     c.Cmu = kc->scalarOr("Cmu", c.Cmu);
+}
+
+// decayControl with omegaInf != 0: both sources scale with omegaInf (kOmegaSSTBase.C:584, :609), so 0, its default, is
+// off. CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: any omegaInf
+inline bool sstDecayUncarried(const FoamDict& kc)
+{
+    if (!kc.switchOr("decayControl", false)) return false;
+    static const bool zeroRefused = std::getenv("BRAE_CONTROL_SST_DECAY_ZERO_REFUSED") != nullptr;
+    if (zeroRefused)
+    {
+        std::printf("CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED INJECTED: decayControl is refused at any omegaInf; "
+                    "this run refuses a case OpenFOAM runs\n");
+        std::fflush(stdout);
+        return true;
+    }
+    return kc.scalarOr("omegaInf", 0) != 0;
+}
+
+// kOmegaSSTLM's transition constants, OpenFOAM's defaults (kOmegaSSTLM.C:367-428). maxLambdaIter only sets
+// where the lambda loop warns (kOmegaSSTLM.C:303-308).
+struct KOmegaSSTLMCoeffs
+{
+    scalar ca1 = 2.0, ca2 = 0.06, ce1 = 1.0, ce2 = 50.0, cThetat = 0.03, sigmaThetat = 2.0, lambdaErr = 1e-6;
+    int    maxLambdaIter = 10;
+};
+
+// From the model's coeffDict_, RAS.optionalSubDict("kOmegaSSTLMCoeffs") (RASModel.C:72), absent keys at the defaults.
+// CONTROL BRAE_CONTROL_LM_COEFFS_DEFAULT=1: the defaults whatever the case writes
+inline void readKOmegaSSTLMCoeffs(const FoamDict* ras, KOmegaSSTLMCoeffs& c)
+{
+    static const bool defaults = std::getenv("BRAE_CONTROL_LM_COEFFS_DEFAULT") != nullptr;
+    if (defaults)
+    {
+        std::printf("CONTROL BRAE_CONTROL_LM_COEFFS_DEFAULT INJECTED: kOmegaSSTLM's transition constants are OpenFOAM's "
+                    "defaults whatever kOmegaSSTLMCoeffs says; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+        return;
+    }
+    const FoamDict* d = ras ? ras->optionalSubDict("kOmegaSSTLMCoeffs") : nullptr;
+    if (!d) return;
+    c.ca1 = d->scalarOr("ca1", c.ca1);
+    c.ca2 = d->scalarOr("ca2", c.ca2);
+    c.ce1 = d->scalarOr("ce1", c.ce1);
+    c.ce2 = d->scalarOr("ce2", c.ce2);
+    c.cThetat = d->scalarOr("cThetat", c.cThetat);
+    c.sigmaThetat = d->scalarOr("sigmaThetat", c.sigmaThetat);
+    c.lambdaErr = d->scalarOr("lambdaErr", c.lambdaErr);
+    c.maxLambdaIter = d->intOr("maxLambdaIter", c.maxLambdaIter);
 }
 
 } // namespace brae

@@ -171,6 +171,7 @@ std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLapla
                 return std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver +
                        "; preconditioner " + pre + "`. Only PCG with DIC is ported for this equation.";
             }
+            e.norm = readSolverNorm(d, name);
             e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
             e.relTol = d->scalarOr("relTol", scalar(0));
             e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
@@ -488,6 +489,8 @@ void VelocityComponentLaplacianFvMotionSolver::solve(
                                  "fvMatrix::solverDict() selects the Final entry.");
     }
     const PcgEntry& e = finalIteration ? entryFinal_ : entry_;
+    refuseSolverNormNone(e.norm, "cellMotionU" + cmptName_ + (finalIteration ? "Final" : ""),
+                         std::string(WHO) + "the motion equation");
     lastSolve_ = pcg(M, psi, m, patches, e.tolerance, e.relTol, e.maxIter, e.minIter);
     ph.reset();
     cellMotionU_ = psi;

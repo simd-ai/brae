@@ -5,7 +5,7 @@
 # from rest there cannot tell.
 #
 # ARMS, one SIMPLE iteration each, every solve tight (p 1e-12, the rest 1e-13), OpenFOAM's sweep order: {outlet inletOutlet, outlet zeroGradient} x {cold from 0, restart from OpenFOAM's iteration 20}.
-# THE ORACLE: real OpenFOAM on the same bytes. On JUPITER use a build that passes scripts/jsc/of_oracle.sh of brae-multigpu: its installed v2506 returns the wrong xz from T(tmp<volTensorField>).
+# THE ORACLE: real OpenFOAM on the same bytes. Check a cluster's OpenFOAM against a known run before trusting it: one installed v2506 returns the wrong xz from T(tmp<volTensorField>).
 # THE BOUNDS, each arm: U within 1e-12, p within 1e-10 after the iteration; Ux, Uy, Uz and p first residuals within 5e-6 relative, brae printing six digits; k, omega and nut within 1e-12 on
 # the restart and coldup arms. Until brief #15 the production path carried the inlet's F1 from the adjacent cell and only the BRAE_SST_F1_PATCH arm was held there; F1 on the boundary faces is
 # now the production path. MEASURED restarted (JUPITER job 2622756): k 1.9e-14 omega 8.2e-15 nut 5.4e-15 with it, and 1.55e-06, 7.51e-06, 3.32e-05 with the cell's F1 -- the CONTROL

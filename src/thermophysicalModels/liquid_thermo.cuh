@@ -124,9 +124,8 @@ BRAE_HD inline bool thermoTInRange(scalar T, const ThermoCoeffs& c)
 // however close its answer looks. See nsrds_functions.cuh for the transcription and the two other things
 // about that loop that a from-scratch inversion would get wrong.
 //
-// The gas branch is p- and T0-independent because hConst's he is affine in T, so the closed form is the
-// fixed point OpenFOAM's loop lands on; it is what the ten compressible gates measure and it is left
-// exactly as it was.
+// The gas branch runs the same loop on hConst's Hs or Es (hConstHeToTFrom), so it also stops where OpenFOAM
+// stops: on a negative seed and past maxIter_.
 BRAE_HD inline HeToTResult thermoHeToT(
     scalar he,
     scalar p,
@@ -137,9 +136,12 @@ BRAE_HD inline HeToTResult thermoHeToT(
         return h2oEnergyToT(c.internalEnergy ? EnergyForm::sensibleInternalEnergy
                                              : EnergyForm::sensibleEnthalpy,
                             he, p, T0);
+    // OpenFOAM's Newton from the seed, with its two stops (thermoI.H:55-60, :72-82)
+    const HeToTNewton inv = hConstHeToTFrom(he, p, T0, c);
     HeToTResult r;
-    r.T         = hConstHeToT(he, c);
-    r.converged = true;
+    r.T         = inv.T;
+    r.stop      = inv.stop;
+    r.converged = inv.stop == 0;
     return r;
 }
 

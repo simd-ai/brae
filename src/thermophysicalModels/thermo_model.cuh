@@ -9,6 +9,7 @@
 #include "cf_types.cuh"
 #include "thermo_types.cuh"
 #include <cassert>
+#include <cmath>
 
 namespace brae {
 
@@ -74,6 +75,60 @@ BRAE_HD inline scalar hConstHeToT(
 {
     assertPerfectGas(c);
     return (he - c.Href + c.Cp * c.Tref) / (c.internalEnergy ? thermoCv(c) : c.Cp);
+}
+
+// The same inversion as OpenFOAM computes it: species::thermo::T (thermoI.H:43-88), Newton from the seed T0 on
+// hConst's Hs (hConstThermoI.H:115-121) or Es = Hs - p/rho (HtoEthermo.H), stopping at |dT| <= T0*tol_.
+struct HeToTNewton
+{
+    scalar T    = 0;   // the answer (Tnew); the seed where stop is 1
+    scalar Told = 0;   // the iterate before it, the maxIter message's "old T"
+    scalar Ttol = 0;
+    int    stop = 0;   // 1 the seed is negative (thermoI.H:55-60), 2 maxIter_ exceeded (:72-82): FatalErrors there
+};
+
+BRAE_HD inline HeToTNewton hConstHeToTFrom(
+    scalar he,
+    scalar p,
+    scalar T0,
+    const ThermoCoeffs& c)
+{
+    assertPerfectGas(c);
+    HeToTNewton r;
+    if (c.heToTClosedForm)
+    {
+        r.T = hConstHeToT(he, c);
+        return r;
+    }
+    r.T = T0;
+    r.Told = T0;
+    if (T0 < 0)
+    {
+        r.stop = 1;
+        return r;
+    }
+    scalar Test = T0;
+    scalar Tnew = T0;
+    const scalar Ttol = T0*scalar(1.0e-4);   // tol_, thermo.C:33
+    int iter = 0;
+    do
+    {
+        Test = Tnew;
+        // perfectGas: H and Cp 0, rho p/(R T), CpMCv R (perfectGasI.H:76-135); hConst's limit is the identity
+        const scalar Hs = c.Cp*(Test - c.Tref) + c.Href + scalar(0);
+        const scalar F = c.internalEnergy ? Hs - p/(p/(c.R*Test)) : Hs;
+        const scalar dFdT = c.internalEnergy ? (c.Cp + scalar(0)) - c.R : c.Cp + scalar(0);
+        Tnew = Test - (F - he)/dFdT;
+        if (iter++ > 100)   // maxIter_, thermo.C:36
+        {
+            r.stop = 2;
+            break;
+        }
+    } while (fabs(Tnew - Test) > Ttol);
+    r.T = Tnew;
+    r.Told = Test;
+    r.Ttol = Ttol;
+    return r;
 }
 
 // OF heThermo::alphaEff = CpByCpv*(alpha + alphat). CpByCpv is 1 for sensibleEnthalpy and gamma = Cp/Cv

@@ -4,12 +4,40 @@
 #include "stage_dump.cuh"   // sigma comparison against OF (ACMI trace)
 #include "device_blas.cuh"
 #include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
 
 namespace brae {
 
 namespace {
 constexpr int TPB = 256;
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
+
+// cellLimitedGrad's range takes the patch values its base gradient took (cellLimitedGrad.C:145-155).
+// CONTROL BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE=1: the limiter evaluates U's patches instead
+const DeviceBuffer<scalar>* const* limiterPatchValues(const DeviceBuffer<scalar>* const* UbStored, int nB)
+{
+    static const bool evaluate = std::getenv("BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE") != nullptr;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!UbStored || !UbStored[i] || UbStored[i]->size() != static_cast<std::size_t>(nB))
+        {
+            return nullptr;
+        }
+    }
+    if (evaluate)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::fprintf(stderr, "brae: CONTROL BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE INJECTED: the stress term's "
+                                 "grad(U) limiter evaluates U's patch values\n");
+        }
+        return nullptr;
+    }
+    return UbStored;
+}
 
 
 // sigma = nuEff * dev2(transpose(gradU)) per cell. T(gradU)_ij = g[j][i]; dev2 subtracts (2/3)tr on diag.
@@ -536,7 +564,10 @@ void deviceDivDevReff(
 
         // ...then LIMIT it, if the case named a limited grad(U). OF applies cellLimitedGrad to the base
         // Gauss gradient AFTER the coupled-patch contributions are in, which is exactly here.
-        if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);
+        if (gradULimitK > scalar(0))
+        {
+            deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami, limiterPatchValues(UbStored, nB));
+        }
     }
 
     // sigma cell

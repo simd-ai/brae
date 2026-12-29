@@ -1,9 +1,11 @@
 // ===================================================================================================
-// LEGACY SNAPSHOT -- frozen 2026-08-10. DO NOT DELETE, DO NOT "FIX".
+// LEGACY SNAPSHOT -- taken 2026-08-10. DO NOT DELETE, DO NOT "FIX".
 //
-// This is the GPU-first rhoSimpleFoam as it stood when the ground-truth rewrite was decided. It is
+// This was the GPU-first rhoSimpleFoam as it stood when the ground-truth rewrite was decided. It is
 // kept building and runnable as brae_rhoSimpleFoam_legacy so the new CPU-first path always has
-// something to diff against, and so the five validated tutorials keep a working reference.
+// something to diff against, and so the five validated tutorials keep a working reference. It is not
+// a frozen copy: the shared code it calls has changed under it, and it has been edited since to keep
+// building and to follow shared changes (its git log), so it is not the solver as it stood then.
 //
 // It validates on squareBend (~1e-06), angledDuct, squareBendLiq, squareBendLiqNoNewtonian, naca0012.
 // It DIVERGES on gasMixing/injectorPipe. The cause is NOT known: the boundary-muEff defect that once
@@ -405,14 +407,20 @@ int main(int argc, char** argv)
             std::ifstream fa(caseDir + "/system/fvOptions"), fb(caseDir + "/constant/fvOptions");
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam", tStart, controlDict.scalarOr("endTime", 1000));
+        // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
+        if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
+        if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "
                               "dropped -> wrong physics):";
             for (const auto& u : fvo.unsupported) msg += "\n  - " + u;
             msg += "\nRemove/disable them, or use a supported form. Supported on the compressible solver: "
-                   "limitTemperature, explicitPorositySource[DarcyForchheimer|fixedCoeff], "
+                   "limitTemperature, explicitPorositySource[fixedCoeff], "
                    "vectorSemiImplicitSource, limitVelocity, velocityDampingConstraint; "
                    "selectionMode all|cellZone.";
             throw std::runtime_error(msg);
@@ -524,7 +532,7 @@ int main(int argc, char** argv)
                         fvo.hasMomentum ? " momentum" : "",
                         fvo.limUActive ? " limitVelocity" : "");
         }
-        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS);
+        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS, eSolve.norm);
 
         // Seed the thermo: T from the case, he from T, then one thermo.correct() so rho/psi/mu/alpha are
         // consistent before the first momentum predictor, and rhoPrev so the first relax has a partner.

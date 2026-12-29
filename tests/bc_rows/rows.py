@@ -508,19 +508,29 @@ def b_abl(field):
     return b
 
 
+def v2_turbulent_inlet(fx, a, field, typ):
+    """simpleFoam's BRAE_SIMPLEFOAM_V2 refuses the turbulent inlets by name: it would hold the file's value, where OpenFOAM
+    rebuilds it at every updateCoeffs"""
+    if fx['app'] == 'simpleFoam':
+        a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', r"simpleFoamV2 \(BRAE_SIMPLEFOAM_V2=1\): %s patch 'inlet' is %s, whose "
+                                                    r"inflow value OpenFOAM rebuilds" % (field, typ))
+    return a
+
+
 def b_intensity(fx, base):
     """k from twice the fixture's 5 % intensity. Wrong: fixedValue at the fixture's inlet k"""
-    return [arm('k_inlet', 'k', 'inlet',
+    return [v2_turbulent_inlet(fx, arm('k_inlet', 'k', 'inlet',
                 [('k', 'inlet', 'type turbulentIntensityKineticEnergyInlet; intensity 0.1; value uniform 1;')],
-                [('k', 'inlet', 'type fixedValue; value %s;' % base_value(base, 'k', 'inlet'))])]
+                [('k', 'inlet', 'type fixedValue; value %s;' % base_value(base, 'k', 'inlet'))]),
+                               'k', 'turbulentIntensityKineticEnergyInlet')]
 
 
 def b_mixing_length(field, typ):
     def b(fx, base):
         """the inlet's value from a mixing length 0.05 (the fixture's is 0.035). Wrong: fixedValue at the fixture's"""
-        return [arm(field + '_inlet', field, 'inlet',
+        return [v2_turbulent_inlet(fx, arm(field + '_inlet', field, 'inlet',
                     [(field, 'inlet', 'type %s; mixingLength 0.05; value uniform 1;' % typ)],
-                    [(field, 'inlet', 'type fixedValue; value %s;' % base_value(base, field, 'inlet'))])]
+                    [(field, 'inlet', 'type fixedValue; value %s;' % base_value(base, field, 'inlet'))]), field, typ)]
     return b
 
 
@@ -907,6 +917,40 @@ def case_solver():
     return out
 
 
+# An opt-in driver a green row's gate also runs under, registered beside the row (tests/cmake/bc_rows.cmake): the
+# variable, set to 1 for brae, and the test name's suffix
+UNDER_VARS = {'BRAE_SIMPLEFOAM_V2': 'v2'}
+
+
+def under():
+    """every unit's UNDER (rows_<unit>.py: row -> (variable, why)), checked: a known row, one of UNDER_VARS, a reason,
+    and no row whose id the variant's test name would take"""
+    import glob
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    for path in sorted(glob.glob(os.path.join(here, 'rows_*.py'))):
+        mod = importlib.import_module(os.path.splitext(os.path.basename(path))[0])
+        for rid, entry in getattr(mod, 'UNDER', {}).items():
+            if rid in out:
+                sys.exit('%s: %s already runs under %s' % (os.path.basename(path), rid, out[rid][0]))
+            out[rid] = entry
+    known = set(rows())
+    cs = case_solver()
+    for rid, (var, why) in out.items():
+        if rid not in known:
+            sys.exit('UNDER names %s, which rows.py does not have' % rid)
+        if rid in cs:
+            sys.exit('%s runs under a case solver, which its %s variant would drop' % (rid, var))
+        if var not in UNDER_VARS:
+            sys.exit('%s: %s is not one of %s' % (rid, var, ' '.join(sorted(UNDER_VARS))))
+        if not why.strip():
+            sys.exit('%s: a row run under %s says why' % (rid, var))
+        if '%s-%s' % (rid, UNDER_VARS[var]) in known:
+            sys.exit('%s: its %s variant would take the test name of the row %s-%s' % (rid, var, rid, UNDER_VARS[var]))
+    return out
+
+
 def rows():
     out = {}
     for typ, (closure, builder, solvers, restart) in unit_types().items():
@@ -972,6 +1016,10 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['--list-registered-case-solver']:
         cs = case_solver()
         print('\n'.join(r for r in registered() if r in cs))
+    elif sys.argv[1:2] == ['--list-registered-under']:
+        # `<row> <variable> <suffix>` for each green row an opt-in driver also runs
+        un = under()
+        print('\n'.join('%s %s %s' % (r, un[r][0], UNDER_VARS[un[r][0]]) for r in registered() if r in un))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:

@@ -1,7 +1,9 @@
-// SLICE 0 -- the vertical slice's driver, and for now a byte-faithful COPY of the shared one.
+// SLICE 0 -- the vertical slice's driver, made as a byte-faithful COPY of the shared one. It is no longer one.
 //
-// COPIED FROM src/applications/solvers/rhoSimpleFoam/gpuRhoSimpleFoam.cu -- identical to the donor, verified by tools/slice_provenance.py (a diff, not a sha -- a sha goes
-// stale the moment the donor is touched and a stale one looks exactly like a current one). Tier C (to be re-ported, host first).
+// COPIED FROM src/applications/solvers/rhoSimpleFoam/gpuRhoSimpleFoam.cu -- and since drifted from the donor: the two
+// have been edited apart, and tools/slice_provenance.py (a diff, not a sha -- a sha goes stale the moment the donor is
+// touched and a stale one looks exactly like a current one) reports this copy DRIFTED.
+// Tier C (to be re-ported, host first).
 //
 // Nothing is transcribed yet, deliberately. Slice 0's only job is to prove the SEAM: that this folder
 // builds as its own target, links the Tier-A infrastructure it is supposed to share (AMG-PCG, LDU, mesh,
@@ -437,14 +439,20 @@ int main(int argc, char** argv)
             std::ifstream fa(caseDir + "/system/fvOptions"), fb(caseDir + "/constant/fvOptions");
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam", tStart, controlDict.scalarOr("endTime", 1000));
+        // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
+        if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
+        if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
+            fvo.unsupported.push_back(why);
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "
                               "dropped -> wrong physics):";
             for (const auto& u : fvo.unsupported) msg += "\n  - " + u;
             msg += "\nRemove/disable them, or use a supported form. Supported on the compressible solver: "
-                   "limitTemperature, explicitPorositySource[DarcyForchheimer|fixedCoeff], "
+                   "limitTemperature, explicitPorositySource[fixedCoeff], "
                    "vectorSemiImplicitSource, limitVelocity, velocityDampingConstraint; "
                    "selectionMode all|cellZone.";
             throw std::runtime_error(msg);
@@ -587,7 +595,7 @@ int main(int argc, char** argv)
                         fvo.hasMomentum ? " momentum" : "",
                         fvo.limUActive ? " limitVelocity" : "");
         }
-        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS);
+        solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS, eSolve.norm);
 
         // Seed the thermo: T from the case, he from T, then one thermo.correct() so rho/psi/mu/alpha are
         // consistent before the first momentum predictor, and rhoPrev so the first relax has a partner.

@@ -15,13 +15,18 @@
 #     model brae does not implement (v2f); `bounded backward` on pimpleFoam; `ddt(U) backward` beside `default Euler` on
 #     pimpleFoam (its pair, `ddt(U) Euler`, is accepted); `grad(p) cellLimited leastSquares 1`, a limiter no grad(p) site
 #     applies (its pairs, `default leastSquares` and `grad(T) leastSquares`, are accepted); a PIMPLE control pimpleFoam does
-#     not read; and a
-#     directory that is no case (exit 3)
+#     not read; an MRF zone over half an inletOutlet outlet, and one with no origin (the zone with the outlet nonRotating and
+#     movingWallVelocity walls accepted); and a directory that is no case (exit 3)
 #   command words beside case directories: a case directory called run, check, solvers or capabilities still runs as that case
 #   on `brae <word>` (and brae says so), while `brae <word> -case ...` / `--json` is the command; `brae run -case D` refuses an
 #   unknown application exactly as `brae -case D` does
 #   check --setup on the steady case (a GPU): the solver sets the case up and stops before its first iteration
 #   -parallel with no multi-GPU layer installed is refused, naming brae-mgpu
+#   CONTROL `select` in fvSolution, each solver beside brae run directly: refused, as brae refuses it
+#   fvOptions: an actuationDiskSource on a cellSet, the mesh with no cellZones file, and a steady source's time window that
+#   covers the run are accepted; CONTROL a window that does not cover it is refused, as simpleFoam refuses it
+#   validation/rhoBoxDF (rhoSimpleFoam, DarcyForchheimer): refused by name on the default driver; CONTROL accepted under
+#   BRAE_RHOSIMPLEFOAM_MIRROR=1, the host mirror that applies it
 #   memory (one GPU, a GPU visible): the steady case's line is ok; CONTROL its copy with an owner header claiming 200,000,000
 #   cells (310 GiB at the measured 1,555 bytes a cell, past any GPU's memory) is refused, "does not fit on one GPU" (brief #15:
 #   check called occDrivAerStaticMesh's 65.3M cells runnable on one GH200, where its first step ran out of memory)
@@ -256,6 +261,130 @@ rc=$?
 [ $rc = 2 ] && grep -q "2 active zones (MRF_A, MRF_B)" "$WORK/ctl-mrf2.log" \
     && ok "CONTROL two active MRF zones refused by check (exit 2), as simpleFoam refuses them" \
     || bad "CONTROL mrf2" "exit $rc: $(tail -n 3 "$WORK/ctl-mrf2.log" | tr '\n' ' ')"
+
+# simpleFoam's own MRF set-up, which check runs: a zone over the cells of half the outlet, an inletOutlet there, is refused as
+# the solver refuses it, and so is a zone with no origin; the zone with the outlet nonRotating and movingWallVelocity walls runs
+mrfcase()   # <dir> <nonRotatingPatches> <origin entry> <wall U entry>
+{
+    rm -rf "$1"
+    cp -r "$steady" "$1"
+    python3 - "$1" "$2" "$3" "$4" << 'PY6'
+import re, sys
+d, nonrot, origin, wall = sys.argv[1:5]
+t = open(d + '/constant/polyMesh/owner').read()
+t = re.sub(r'//[^\n]*', '', t[t.index('}', t.index('FoamFile')) + 1:])
+m = re.search(r'(\d+)\s*\(', t)
+owner = [int(x) for x in t[m.end():t.index(')', m.end())].split()]
+o = re.search(r'outlet\s*\{[^}]*nFaces\s+(\d+);[^}]*startFace\s+(\d+);', open(d + '/constant/polyMesh/boundary').read())
+n, s0 = int(o.group(1)), int(o.group(2))
+cells = sorted(set(owner[s0:s0 + n // 2]))
+open(d + '/constant/polyMesh/cellZones', 'w').write(
+    'FoamFile { version 2.0; format ascii; class regIOobject; location "constant/polyMesh"; object cellZones; }\n'
+    '1\n(\nrotor\n{\n    type cellZone;\n    cellLabels List<label> %d\n(\n%s\n)\n;\n}\n)\n' % (len(cells), '\n'.join(map(str, cells))))
+open(d + '/constant/MRFProperties', 'w').write(
+    'FoamFile { version 2.0; format ascii; class dictionary; object MRFProperties; }\n'
+    'MRF1 { cellZone rotor; active yes; nonRotatingPatches (%s); %s axis (0 0 1); omega 10; }\n' % (nonrot, origin))
+p = d + '/0/U'
+s = open(p).read()
+s2 = re.sub(r'(outlet\s*\{)[^}]*\}', r'\1 type inletOutlet; inletValue uniform (0 0 0); value uniform (0 0 0); }', s)
+for w in ('upperWall', 'lowerWall'):
+    s2 = re.sub(r'(%s\s*\{)[^}]*\}' % w, r'\1 %s }' % wall, s2)
+assert s2 != s
+open(p, 'w').write(s2)
+PY6
+}
+mrfcase "$WORK/ctl-mrfio" "" "origin (0.29 0 0);" "type noSlip;"
+"$BIN" check -case "$WORK/ctl-mrfio" > "$WORK/ctl-mrfio.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "patch \`outlet\` has [0-9]* face(s) in the zone and U \`inletOutlet\` there" "$WORK/ctl-mrfio.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/ctl-mrfio.log" \
+    && ok "CONTROL an MRF zone over half an inletOutlet outlet refused by check (exit 2), as simpleFoam refuses it" \
+    || bad "CONTROL mrfio" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/ctl-mrfio.log" | tr '\n' ' ')"
+mrfcase "$WORK/ctl-mrforigin" "outlet" "" "type noSlip;"
+"$BIN" check -case "$WORK/ctl-mrforigin" > "$WORK/ctl-mrforigin.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "zone \`MRF1\` has no \`origin\` of three components" "$WORK/ctl-mrforigin.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/ctl-mrforigin.log" \
+    && ok "CONTROL an MRF zone with no origin refused by check (exit 2), as simpleFoam refuses it" \
+    || bad "CONTROL mrforigin" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/ctl-mrforigin.log" | tr '\n' ' ')"
+mrfcase "$WORK/arm-mrf" "outlet" "origin (0.29 0 0);" "type movingWallVelocity; value uniform (0 0 0);"
+"$BIN" check -case "$WORK/arm-mrf" > "$WORK/arm-mrf.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-mrf.log" \
+    && grep -qE "\[ok +\] MRF +one rotating zone, cellZone rotor: [0-9]+ cells" "$WORK/arm-mrf.log" \
+    && ok "the zone with the outlet nonRotating and movingWallVelocity walls accepted (exit $rc, SUPPORTED)" \
+    || bad "mrf arm" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/arm-mrf.log" | tr '\n' ' ')"
+
+# fvOptions as the run takes them: an actuationDiskSource on a cellSet with no cellZones file, and a steady window that
+# covers the run [0, 2000], are accepted; a window that does not is refused by name
+fvocase()   # <dir> <fvOptions entries>
+{
+    rm -rf "$1"
+    cp -r "$steady" "$1"
+    rm -f "$1/constant/polyMesh/cellZones"
+    printf 'FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n%s\n' "$2" > "$1/constant/fvOptions"
+}
+fvocase "$WORK/arm-adset" "disk { type actuationDiskSource; selectionMode cellSet; cellSet disk; fields (U); diskDir (1 0 0); Cp 0.386; Ct 0.58; diskArea 0.001; monitorMethod points; monitorCoeffs { points ((0.1 0 0)); } }"
+mkdir -p "$WORK/arm-adset/constant/polyMesh/sets"
+printf 'FoamFile { version 2.0; format ascii; class cellSet; object disk; }\n3\n(\n100\n101\n102\n)\n' > "$WORK/arm-adset/constant/polyMesh/sets/disk"
+"$BIN" check -case "$WORK/arm-adset" > "$WORK/arm-adset.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-adset.log" \
+    && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/arm-adset.log" \
+    && ok "an actuationDiskSource on a cellSet, no cellZones file: accepted (exit $rc, SUPPORTED)" \
+    || bad "fvOptions cellSet disk" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-adset.log" | tr '\n' ' ')"
+WIN='m { type vectorSemiImplicitSource; selectionMode all; volumeMode specific; sources { U ((1 0 0) 0); } WINDOW }'
+fvocase "$WORK/arm-wincover" "${WIN/WINDOW/timeStart 0; duration 1e6;}"
+"$BIN" check -case "$WORK/arm-wincover" > "$WORK/arm-wincover.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-wincover.log" \
+    && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/arm-wincover.log" \
+    && ok "a steady source's time window covering the run: accepted (exit $rc, SUPPORTED)" \
+    || bad "fvOptions covering window" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-wincover.log" | tr '\n' ' ')"
+fvocase "$WORK/ctl-winpart" "${WIN/WINDOW/timeStart 1; duration 1;}"
+"$BIN" check -case "$WORK/ctl-winpart" > "$WORK/ctl-winpart.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "does not cover this run \[0.000000, 2000.000000\]" "$WORK/ctl-winpart.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/ctl-winpart.log" \
+    && ok "CONTROL a steady source's time window [1, 2] refused by check (exit 2), as simpleFoam refuses it" \
+    || bad "CONTROL winpart" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/ctl-winpart.log" | tr '\n' ' ')"
+
+# DarcyForchheimer on rhoSimpleFoam: OpenFOAM's Cd takes the per-cell mu and rho, which only the host mirror applies
+dfc="$WORK/arm-rhodf"
+rm -rf "$dfc"
+cp -r "$SRC/validation/rhoBoxDF" "$dfc"
+cp -r "$dfc/0.orig" "$dfc/0"
+"$BIN" check -case "$dfc" > "$WORK/arm-rhodf.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "source 'porosity' (explicitPorositySource, DarcyForchheimer): OpenFOAM builds" "$WORK/arm-rhodf.log" \
+    && grep -q "^verdict: REFUSED" "$WORK/arm-rhodf.log" \
+    && ok "rhoSimpleFoam DarcyForchheimer refused by name on the default driver (exit 2)" \
+    || bad "rhoSimpleFoam DarcyForchheimer" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-rhodf.log" | tr '\n' ' ')"
+BRAE_RHOSIMPLEFOAM_MIRROR=1 "$BIN" check -case "$dfc" > "$WORK/ctl-rhodf.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/ctl-rhodf.log" \
+    && ok "CONTROL the same case under BRAE_RHOSIMPLEFOAM_MIRROR=1: fvOptions accepted (exit $rc)" \
+    || bad "CONTROL rhoSimpleFoam DarcyForchheimer mirror" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/ctl-rhodf.log" | tr '\n' ' ')"
+
+# `select` in fvSolution (solution.C:149-158): each solver installed beside brae refuses it when run directly
+sel="$WORK/ctl-select"
+rm -rf "$sel"
+cp -r "$steady" "$sel"
+printf 'select alt;\nalt\n{\n}\n' >> "$sel/system/fvSolution"
+for exe in brae_pimpleFoam brae_rhoSimpleFoam brae_interFoam brae_rhoCentralFoam
+do
+    sib="$(dirname "$BIN")/$exe"
+    if [ ! -x "$sib" ]
+    then
+        bad "CONTROL $exe select" "no $sib beside brae"
+        continue
+    fi
+    "$sib" -case "$sel" > "$WORK/ctl-select-$exe.log" 2>&1
+    rc=$?
+    [ $rc != 0 ] && grep -q "system/fvSolution has \`select alt\`" "$WORK/ctl-select-$exe.log" \
+        && ok "CONTROL $exe run directly refuses \`select\` in fvSolution (exit $rc)" \
+        || bad "CONTROL $exe select" "exit $rc: $(tail -n 2 "$WORK/ctl-select-$exe.log" | tr '\n' ' ')"
+done
 
 # the multi-GPU mode with no multi-GPU layer installed: refused by name (`brae check -parallel` checks the execution mode the run
 # will use, brief #15)

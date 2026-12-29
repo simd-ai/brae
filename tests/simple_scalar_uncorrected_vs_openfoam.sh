@@ -5,7 +5,7 @@
 #
 # ARMS: pitzDailyTurb (kEpsilon) and pitzDailySST (kOmegaSST, BRAE_SST_F1_PATCH=1: without it the inlet's F1 is its own gap), laplacian and snGrad each `uncorrected`, then each `orthogonal` and
 # `corrected`, whose answers this must not move. OpenFOAM to iteration 50, then two iterations from its bytes in each code, every solve tight (p 1e-12, the rest 1e-13), OpenFOAM's sweep order.
-# THE ORACLE: real OpenFOAM on the same bytes. On JUPITER use a build that passes brae-multigpu's scripts/jsc/of_oracle.sh.
+# THE ORACLE: real OpenFOAM on the same bytes. Check a cluster's OpenFOAM against a known run before trusting it.
 # THE BOUND: every field within 1e-10 relative L2, each arm.
 # THE `corrected` ARMS FIX THE OUTLET of epsilon or omega at the cells' own values at 50, in both codes. KNOWN GAP, not this gate's: OpenFOAM's wall function overwrites the cell in the wall and outlet
 # corner, and its zeroGradient outlet face keeps the value stored before that, which grad(<field>) reads; brae re-evaluates the face from the overwritten cell, and only `corrected` reads that gradient.

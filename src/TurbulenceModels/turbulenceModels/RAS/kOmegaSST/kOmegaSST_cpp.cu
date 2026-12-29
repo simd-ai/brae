@@ -358,6 +358,21 @@ std::vector<scalar> correctNut(const std::vector<scalar>& k, const std::vector<s
 
 namespace {
 
+// CONTROL BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE=1: omega's coefficients updated at its equation, after F1, as before
+bool hostOmegaSwitchLate()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE INJECTED: omega's patch coefficients are updated "
+                    "after F1; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
 // D() and the full right-hand side of an assembled system, in the SAME form tools/dumpKOmegaSST writes
 // for OpenFOAM's: the diagonal including the boundary internalCoeffs, and the source with boundaryCoeffs
 // folded into their face cells. Matching the capture point to the dump point is not optional -- comparing
@@ -790,6 +805,31 @@ void correct(
     if (res && res->captureStages) res->G = G;
     sd.scalars("G", G);
 
+    // omega_.boundaryFieldRef().updateCoeffs() (kOmegaSSTBase.C:541): the flux-conditional patches set their
+    // valueFraction and the turbulent inlets recompute their refValue from the current fields, before CDkOmega and F1
+    const auto updateOmegaCoeffs = [&]()
+    {
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            // turbulentMixingLengthFrequencyInlet: refValue = sqrt(kp)/(Cmu^0.25*L), from k's CURRENT
+            // patch values. Its Cmu is `coeffDict().getOrDefault("Cmu", 0.09)`
+            // (turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-138) -- kOmegaSSTCoeffs
+            // { Cmu } when the case names one, else 0.09, and NOT betaStar, which this passed: with
+            // kOmegaSSTCoeffs { betaStar 0.11; } the inlet omega read 379.76 where OpenFOAM writes
+            // 399.30 (the field 1.21e-03 at t=1), with { Cmu 0.12; } 399.30 against 371.59 (1.73e-03)
+            // (rho_turbinlet_cmu_vs_openfoam).
+            omega.boundary[pi]->updateTurbulentInlet({}, k.boundary[pi]->value(), co.Cmu, co.CmuInDict);
+            omega.boundary[pi]->updateFromFlux(phi.boundary[pi]);
+        }
+    };
+    // F1 reads omega's snGrad from these coefficients (mixedFvPatchField.C:255-262). CONTROL
+    // BRAE_CONTROL_SST_HOST_OMEGA_SWITCH_LATE=1: at the omega equation, as before
+    const bool omegaSwitchLate = hostOmegaSwitchLate();
+    if (!omegaSwitchLate)
+    {
+        updateOmegaCoeffs();
+    }
+
     // ---- CDkOmega, F1, F2 ------------------------------------------------------------------------
     // The case's gradScheme on each, as OpenFOAM resolves grad(k) and grad(omega) separately.
     // The base scheme first -- fvc::grad(k_) and fvc::grad(omega_) through the case's `grad(k)` and
@@ -882,22 +922,9 @@ void correct(
                                  comp ? comp->rho : nullptr, comp ? comp->rhoBnd : nullptr,
                                  comp ? comp->nuBnd : nullptr, &f1Bnd);
 
-        // fvMatrix's constructor calls psi.boundaryFieldRef().updateCoeffs(), and that is where
-        // OpenFOAM's flux-conditional boundaries read the flux and set their valueFraction, and where the
-        // turbulent inlets RECOMPUTE their refValue from the current fields. Without it every such patch
-        // keeps whatever it was seeded with and contributes nothing to the system, whatever value it
-        // carries -- which is two of the four defects the kEpsilon port turned up, found the same way.
-        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        if (omegaSwitchLate)
         {
-            // turbulentMixingLengthFrequencyInlet: refValue = sqrt(kp)/(Cmu^0.25*L), from k's CURRENT
-            // patch values. Its Cmu is `coeffDict().getOrDefault("Cmu", 0.09)`
-            // (turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-138) -- kOmegaSSTCoeffs
-            // { Cmu } when the case names one, else 0.09, and NOT betaStar, which this passed: with
-            // kOmegaSSTCoeffs { betaStar 0.11; } the inlet omega read 379.76 where OpenFOAM writes
-            // 399.30 (the field 1.21e-03 at t=1), with { Cmu 0.12; } 399.30 against 371.59 (1.73e-03)
-            // (rho_turbinlet_cmu_vs_openfoam).
-            omega.boundary[pi]->updateTurbulentInlet({}, k.boundary[pi]->value(), co.Cmu, co.CmuInDict);
-            omega.boundary[pi]->updateFromFlux(phi.boundary[pi]);
+            updateOmegaCoeffs();
         }
 
         // THE LIMITER'S WEIGHTS, beside the device's `omegaLimW`. Recomputed here with exactly what

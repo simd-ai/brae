@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "solver_norm.cuh"   // refuseSolverNormNone
 
 namespace brae {
 namespace rhoCentral {
@@ -754,6 +755,7 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
             refuse(std::string("fvSolution smoother `") + c.smoother + "` for " + fld + "; this stage ports "
                    "GaussSeidel and symGaussSeidel.");
         c.symmetric = (c.smoother == "symGaussSeidel");
+        refuseSolverNormNone(sd, fld, "rhoCentralFoam's viscous corrector");
         c.tolerance = sd->scalarOr("tolerance", 1e-6);   // lduMatrixSolver.C readControls
         c.relTol = sd->scalarOr("relTol", 0);
         c.maxIter = static_cast<int>(sd->scalarOr("maxIter", 1000));
@@ -996,6 +998,8 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (sd->wordOr("solver", "").empty())
                 refuse(std::string("fvSolution solvers' entry for ") + fld + " names no `solver`; OpenFOAM reads the "
                        "word (lduMatrixSolver.C:150) and stops without it, before it finds the matrix diagonal.");
+            // diagonalSolver's base reads `norm` too (lduMatrixSolver.C:187,203): a name outside the three stops
+            readSolverNorm(sd, fld).noNorm();
         }
     }
 
@@ -1527,7 +1531,10 @@ Case readRhoCentralCase(const std::string& caseDir)
                     {
                         if (f.start == k0 && f.count == p.size)
                         {
-                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, Function1::table(f.curve),
+                            // the curve's outOfBounds and interpolationScheme with it (TableBase.C:69-86)
+                            Function1 curve = Function1::table(f.curve);
+                            curve.setTableKeys(f.keys);
+                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, std::move(curve),
                                                             f.nonDimensional, f.nd});
                             found = true;
                         }
@@ -1736,6 +1743,10 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (Ttypes[pi] == "totalTemperature")
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
+                // gamma is required (totalTemperatureFvPatchScalarField.C:80, dict.get): the reader's default 1 ran here
+                if (!d->gammaGiven)
+                    refuse("T patch '" + p.name + "' is `totalTemperature`: Required entry 'gamma' missing "
+                           "(totalTemperatureFvPatchScalarField.C:80, dict.get); OpenFOAM stops on it.");
                 for (label i = 0; i < p.size; ++i)
                 {
                     cs.ttFaces.push_back(k0 + i);

@@ -29,7 +29,7 @@
 #include "turbulence_setup.cuh"   // selectNutWall: the nut wall function the 0/nut BC chooses
 #include "device_komega_sst.cuh"    // deviceKOmegaSSTCorrect building blocks + KOmegaSSTCoeffs
 #include "komega_sst_coeffs.cuh"
-#include "kOmegaSSTLM_cpp.cuh"   // the LM coefficient reader; the reference this port was gated against
+#include "kOmegaSSTLM_cpp.cuh"   // the _cpp reference this port was gated against
 #include "realizableKE_cpp.cuh"   // RealizableKECoeffs + readRealizableKECoeffs
 #include "SpalartAllmaras_cpp.cuh"
 #include "spalart_coeffs.cuh"
@@ -67,6 +67,13 @@ __global__ void nuEffBndK(int nBnd, int nHave, brae::scalar nu, const brae::scal
 {
     const int j = blockIdx.x*blockDim.x + threadIdx.x;
     if (j < nBnd) out[j] = (j < nHave) ? nu + nutB[j] : nu;
+}
+// the MRF frame velocity onto its faces' fixed values, one component
+__global__ void mrfFrameK(int n, const brae::label* __restrict__ faces, const brae::scalar* __restrict__ v,
+                          brae::scalar* __restrict__ ref)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) ref[faces[i]] = v[i];
 }
 
 namespace brae {
@@ -475,8 +482,145 @@ bool switchOn(const FoamDict& d, const std::string& key, bool def)
     return def;
 }
 
+// kOmegaSSTLM's ReThetat or gammaInt on its own entry (kOmegaSSTLM.C:546, :583; solution.C:474-478), lduMatrix::solver's
+// defaults where it names none (lduMatrixSolver.C:193-207): "" or why this driver does not solve on the entry as written
+std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, bool diluKE, int polyDegKE,
+                              ScalarSolveSettings& out)
+{
+    const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+    if (!s)
+        return "Entry '" + f + "' not found in dictionary system/fvSolution/solvers (solution.C:474-478)";
+    out.stop = ScalarStopRule{s->scalarOr("tolerance", 1e-6), s->scalarOr("relTol", 0.0),
+                              static_cast<int>(s->scalarOr("maxIter", 1000)), static_cast<int>(s->scalarOr("minIter", 0))};
+    const std::string solver = s->wordOr("solver", "");
+    const std::string smoother = s->wordOr("smoother", "");
+    const std::string prec = s->wordOr("preconditioner", "");
+    out.gs = solver == "smoothSolver" && (smoother == "symGaussSeidel" || smoother == "GaussSeidel");
+    out.gsSymmetric = smoother != "GaussSeidel";
+    out.nSweeps = out.gs ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+    if (out.gs)
+        return out.nSweeps >= 1 ? "" : "solvers/" + f + " nSweeps " + std::to_string(out.nSweeps) + ": this driver's "
+                                      "smoothSolver evaluates the residual between sweeps (smoothSolver.C:95-119, :202-209)";
+    if (solver.empty())
+        return "Entry 'solver' not found in dictionary system/fvSolution/solvers/" + f + " (lduMatrixSolver.C:148)";
+    // the Krylov path takes k's preconditioner (turbPrecon, turbPolyDeg): DILU, or the diagonal where k's is Jacobi
+    const std::string runs = diluKE ? "DILU" : (polyDegKE == 1 ? "diagonal" : "");
+    if (solver == "PBiCGStab" && !runs.empty() && prec == runs)
+        return "";
+    return "solvers/" + f + " asks `solver " + solver + (smoother.empty() ? "" : "; smoother " + smoother)
+         + (prec.empty() ? "" : "; preconditioner " + prec) + "`; this driver solves it with smoothSolver and a "
+           "GaussSeidel-family smoother, or with PBiCGStab preconditioned as k is";
+}
+
+// OpenFOAM rebuilds these inlets' refValue from U or k, and the model's Cmu, at every updateCoeffs; this driver never
+// updates them. CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED=1: run on the file's value
+void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::string& field)
+{
+    if (std::getenv("BRAE_CONTROL_V2_TURB_INLET_UNREFUSED"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED INJECTED: %s's turbulent inlets hold the file's value; "
+                    "this run's numbers are deliberately wrong\n", field.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    for (const PatchFieldData<scalar>& b : fd.boundary)
+    {
+        const char* where = b.type == "turbulentIntensityKineticEnergyInlet"
+                                ? "turbulentIntensityKineticEnergyInletFvPatchScalarField.C:142"
+                          : b.type == "turbulentMixingLengthFrequencyInlet"
+                                ? "turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-148"
+                          : b.type == "turbulentMixingLengthDissipationRateInlet"
+                                ? "turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:149-159"
+                                : nullptr;
+        if (where)
+        {
+            throw std::runtime_error("brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1): " + field + " patch '" + b.name
+                                     + "' is " + b.type + ", whose inflow value OpenFOAM rebuilds at every updateCoeffs ("
+                                     + where + "); this driver holds the file's value. Refused rather than run on it; "
+                                     "the default simpleFoam path updates it.");
+        }
+    }
+}
+
 } // namespace
 
+
+namespace {   // reopened
+
+// What this driver's text reads of fvSchemes cannot tell apart: a sub-dictionary in a block schemesLookup populates
+// (schemesLookupDetail.C:92-122), which OpenFOAM stops on where a term looks it up ("Attempt to return stream of primitives
+// from a dictionary entry", dictionaryEntry.C:70-79) and ignores where none does (:76-89), and a named laplacianSchemes
+// entry, which a laplacian looks up ahead of `default` (:76-89) and this driver never does. The blockers, by name
+std::vector<std::string> v2SchemeEntriesRefused(const std::string& caseDir)
+{
+    std::vector<std::string> out;
+    std::string text;
+    try { text = readFvSchemesText(caseDir); } catch (...) { return out; }
+    static const std::set<std::string> populated = {"ddtSchemes", "d2dt2Schemes", "interpolationSchemes", "divSchemes",
+                                                    "gradSchemes", "lnGradSchemes", "snGradSchemes", "laplacianSchemes",
+                                                    "fluxRequired"};
+    auto trimmed = [](const std::string& b)
+    {
+        std::size_t a = 0, e = b.size();
+        while (a < e && std::isspace(static_cast<unsigned char>(b[a]))) ++a;
+        while (e > a && std::isspace(static_cast<unsigned char>(b[e - 1]))) --e;
+        return b.substr(a, e - a);
+    };
+    std::vector<std::string> stack;
+    std::string buf;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/')
+        {
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*')
+        {
+            const std::size_t e = text.find("*/", i + 2);
+            i = (e == std::string::npos) ? text.size() : e + 1;
+            continue;
+        }
+        if (c == '{')
+        {
+            const std::string key = trimmed(buf);
+            if (stack.size() == 1 && populated.count(stack.front()))
+            {
+                out.push_back("fvSchemes " + stack.front() + " `" + key + " { ... }` is a sub-dictionary. OpenFOAM stops "
+                              "on one a term looks up (Attempt to return stream of primitives from a dictionary entry, "
+                              "dictionaryEntry.C:70-79) and ignores one no term names (schemesLookupDetail.C:76-89); this "
+                              "driver reads fvSchemes as text and tells neither. Refused.");
+            }
+            stack.push_back(key);
+            buf.clear();
+        }
+        else if (c == '}')
+        {
+            if (!stack.empty()) stack.pop_back();
+            buf.clear();
+        }
+        else if (c == ';')
+        {
+            const std::string st = trimmed(buf);
+            const std::string key = st.substr(0, st.find_first_of(" \t\r\n"));
+            if (stack.size() == 1 && stack.front() == "laplacianSchemes" && !key.empty() && key != "default")
+            {
+                out.push_back("laplacianSchemes names `" + key + "`, which a laplacian looks up ahead of `default` "
+                              "(schemesLookupDetail.C:76-89); this driver runs every laplacian on `default`. Refused "
+                              "rather than run a named scheme under another's.");
+            }
+            buf.clear();
+        }
+        else
+        {
+            buf += c;
+        }
+    }
+    return out;
+}
+
+} // namespace
 
 EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
 {
@@ -514,7 +658,22 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         if (meshOk)
         {
             const cpu::fvOptions::OptionList ol = cpu::fvOptions::read(caseDir, mo);
-            const std::string bad = ol.firstUnsupported();
+            // a constraint is read as an implemented option and then taken below for a porosity with no resistance
+            for (const cpu::fvOptions::Option& o : ol.options)
+            {
+                if (o.active && o.unsupported.empty() && o.constraint != cpu::fvOptions::Option::Constraint::none)
+                    r.blockers.push_back("fvOptions declares `" + o.name + "` (" + o.type + "), a constraint the rebuilt "
+                                         "path does not apply (fvOptions.constrain is not ported). Refused rather than "
+                                         "run without it.");
+                // the porosity upload below takes DarcyForchheimer's d and f only
+                if (o.active && o.unsupported.empty() && o.fixedCoeff)
+                    r.blockers.push_back("fvOptions declares `" + o.name + "` (explicitPorositySource, fixedCoeff): "
+                                         "OpenFOAM adds Cd = rho*(alpha + beta*|U|) to UEqn (fixedCoeff.C:68-72); the "
+                                         "rebuilt path applies DarcyForchheimer only. Refused rather than run without "
+                                         "it; the default simpleFoam driver applies it.");
+            }
+            // the disks are this path's: built from readFvOptions and the mesh, below
+            const std::string bad = ol.firstUnsupported({"rotorDisk", "rotorDiskSource", "actuationDiskSource"});
             if (!bad.empty())
                 r.blockers.push_back("fvOptions declares `" + bad + "`, which the rebuilt path does not "
                                      "implement. Ported: explicitPorositySource/DarcyForchheimer, "
@@ -555,6 +714,7 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
         // pitzDaily: the existing solver's Ux residual fell 1 -> 0.022 over 20 iterations while the
         // rebuilt path plateaued at ~0.5. The term vanishes at convergence, so a converged comparison
         // cannot see it -- which is precisely why the guard has to.
+        for (const std::string& b : v2SchemeEntriesRefused(caseDir)) r.blockers.push_back(b);
         const LaplacianScheme lap = laplacianScheme(caseDir);
         if (!lap.unsupported.empty())
             r.blockers.push_back("laplacianSchemes asks for `" + lap.unsupported + "`, which caps the "
@@ -612,6 +772,26 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                      "OpenFOAM "
                                      "registers 26 incompressible turbulence models (ofscan: impls "
                                      "incompressible::turbulenceModel).");
+            // kOmegaSSTBase's F3 and decayControl (kOmegaSSTBase.C:103-113, :584, :609): this closure carries neither, so
+            // they are refused as on the default path. CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED=1: run as off
+            const bool sstFamily = (model == "kOmegaSST" || model == "kOmegaSSTLM");
+            if (sstFamily && std::getenv("BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED INJECTED: F3 and decayControl run as off; "
+                            "this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else if (sstFamily)
+            {
+                try
+                {
+                    refuseUncarriedSSTSwitches(ras, model + "Coeffs", model);
+                }
+                catch (const std::runtime_error& e)
+                {
+                    r.blockers.push_back(e.what());
+                }
+            }
         }
         else if (simType != "laminar")
         {
@@ -723,6 +903,64 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                              gradField + "` resolves to " + std::to_string((double)kField) +
                                              "; the rebuilt turbulence transport applies grad(" + field +
                                              ")'s coefficient to both.");
+                    }
+                }
+            }
+            // kOmegaSSTLM's ReThetat and gammaInt go through div(phi,omega)'s scheme, limitedLinear at 1, on Gauss linear
+            // gradients with no limiter. CONTROL BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED=1: unchecked, as before
+            static const bool lmSchemesUnchecked = std::getenv("BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED") != nullptr;
+            if (model == "kOmegaSSTLM" && lmSchemesUnchecked)
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::printf("CONTROL BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED INJECTED: ReThetat's and gammaInt's "
+                                "fvSchemes are not checked; this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
+            }
+            if (model == "kOmegaSSTLM" && !lmSchemesUnchecked && !schemesText.empty())
+            {
+                const auto spelt = [](const TurbDivScheme& s)
+                {
+                    char c[32];
+                    std::snprintf(c, sizeof(c), " %g", (double)s.coeff);
+                    return (s.bounded ? "bounded " : "") + s.scheme + (s.scheme == "limitedLinear" ? c : "");
+                };
+                const TurbDivScheme om = divTurbScheme(caseDir, "div(phi,omega)");
+                const bool corrected = laplacianScheme(caseDir).corrected;
+                const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+                for (const std::string f : {"ReThetat", "gammaInt"})
+                {
+                    const std::string key = "div(phi," + f + ")";
+                    const TurbDivScheme ts = divTurbScheme(caseDir, key);
+                    if (ts.scheme != om.scheme || ts.bounded != om.bounded
+                        || (ts.scheme == "limitedLinear" && ts.coeff != 1.0))
+                    {
+                        r.blockers.push_back("`" + key + "` is `" + spelt(ts) + "`; the rebuilt kOmegaSSTLM transports "
+                                             + f + " with div(phi,omega)'s `" + (om.bounded ? "bounded " : "")
+                                             + om.scheme + "`"
+                                             + (om.scheme == "limitedLinear" ? " at coefficient 1." : "."));
+                    }
+                    // grad(<f>) for limitedLinear's limiter and the corrected laplacian, and the one its linearUpwind names
+                    std::vector<std::pair<std::string, std::string>> taken;
+                    if (corrected || ts.scheme == "limitedLinear")
+                    {
+                        taken.emplace_back("grad(" + f + ")", "grad(" + f + ")");
+                    }
+                    if (ts.scheme == "linearUpwind")
+                    {
+                        taken.emplace_back(ts.gradName, "linearUpwind's gradient `" + ts.gradName + "`");
+                    }
+                    for (const auto& [g, said] : taken)
+                    {
+                        const std::string val = resolveGradSchemeEntry(grads, g);
+                        if (val.empty() || !deviceDriverGaussUncomputed(val, true).empty())
+                        {
+                            r.blockers.push_back("kOmegaSSTLM's " + f + ": " + said + " resolves to `" + val + "`; the "
+                                                 "rebuilt kOmegaSSTLM takes it as Gauss linear, unlimited.");
+                        }
                     }
                 }
             }
@@ -914,13 +1152,14 @@ int runSimpleFoamV2(const std::string& caseDir)
                 static_cast<double>(deltaT), static_cast<int>(nSteps));
 
     // ---- MRF ---------------------------------------------------------------------------------
-    // HOOK 1, UEqn.H:3 -- MRF.correctBoundaryVelocity(U). It runs HERE, before the device boundary is
-    // built, because the included patch faces take the frame velocity Omega x (Cf - origin) and that
-    // value has to be in the field the DeviceVectorBoundary is built from. brae's noSlip is a fixedValue
-    // whose matrix coefficients come from its live value, exactly as OpenFOAM's does, so the assignment
-    // reaches internalCoeffs/boundaryCoeffs.
+    // The frame velocity goes on at each UEqn (UEqn.H:3), in the loop, so validate() reads U as read (simpleFoam.C:92).
+    // CONTROL BRAE_CONTROL_V2_MRF_START_ONCE=1: set once here instead, before validate() and the wall data
+    static const bool mrfStartOnce = std::getenv("BRAE_CONTROL_V2_MRF_START_ONCE") != nullptr;
     std::vector<cpu::MRF::Zone>  mrfZones;
     std::vector<DeviceMRFZone>   dMrf;
+    std::vector<label>           mrfUFaces;      // the included faces, as boundary-face indices
+    std::vector<scalar>          mrfUFrame[3];   // Omega x (Cf - origin) on them, by component
+    bool                         mrfOnWall = false;
     {
         const std::vector<cpu::MRF::ZoneSpec> specs = cpu::MRF::readMRFProperties(caseDir + "/constant");
         if (!specs.empty())
@@ -936,7 +1175,68 @@ int runSimpleFoamV2(const std::string& caseDir)
                         "` is not in constant/polyMesh/cellZones.");
                 mrfZones.push_back(cpu::MRF::buildZone(sp, it->second, m, fvp));
             }
-            cpu::MRF::correctBoundaryVelocity(f.U, mrfZones, fvp);
+            // an included face on a condition that does not hold the forced value is refused
+            {
+                const FieldData<vector> UFd = readField<vector>(caseDir + "/" + startTime + "/U");
+                std::vector<std::string> uTypes(fvp.size());
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const PatchFieldData<vector>* d = findPatchEntry(UFd.boundary, fvp[pi]);
+                    if (d)
+                    {
+                        uTypes[pi] = d->fileType.empty() ? d->type : d->fileType;
+                    }
+                }
+                const std::string unheld = cpu::MRF::unheldFrameVelocity(mrfZones, fvp, uTypes);
+                if (!unheld.empty())
+                {
+                    throw std::runtime_error("simpleFoam v2 MRF: " + unheld + ". OpenFOAM forces Omega x r there before "
+                                             "each UEqn (MRFZone.C:499-526, UEqn.H:3): a condition whose updateCoeffs "
+                                             "rewrites its value ends on its own, and zeroGradient, slip, symmetry or "
+                                             "inletOutlet read the forced value before the next evaluate. This path holds "
+                                             "it as a fixed value, which is right on fixedValue, noSlip and "
+                                             "movingWallVelocity (a static mesh) only. Refused.");
+                }
+            }
+            if (mrfStartOnce)
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_MRF_START_ONCE INJECTED: the MRF frame velocity set once before "
+                            "validate(); this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+                cpu::MRF::correctBoundaryVelocity(f.U, mrfZones, fvp);
+            }
+            else
+            {
+                // the device boundary's face order (coupled patches skipped); a face two zones include takes the
+                // later one's, as MRFZoneList applies them in order
+                std::map<label, vector> frame;
+                for (const cpu::MRF::Zone& z : mrfZones)
+                {
+                    if (!z.active) continue;
+                    label start = 0;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                        if (pi < z.includedFaces.size())
+                        {
+                            for (label i : z.includedFaces[pi])
+                            {
+                                frame[start + i] = cross(z.Omega, fvp[pi].Cf[i] - z.origin);
+                            }
+                            // read as Uw.snGrad() at the correction (omegaWallFunctionFvPatchScalarField.C:329)
+                            if (!z.includedFaces[pi].empty() && fvp[pi].type == "wall") mrfOnWall = true;
+                        }
+                        start += fvp[pi].size;
+                    }
+                }
+                for (const auto& e : frame)
+                {
+                    mrfUFaces.push_back(e.first);
+                    mrfUFrame[0].push_back(e.second.x);
+                    mrfUFrame[1].push_back(e.second.y);
+                    mrfUFrame[2].push_back(e.second.z);
+                }
+            }
             for (const cpu::MRF::Zone& z : mrfZones)
             {
                 dMrf.push_back(buildDeviceMRFZone(z, m, g, fvp));
@@ -957,6 +1257,15 @@ int runSimpleFoamV2(const std::string& caseDir)
     // flow angle, which writes into these (deviceUpdateMixedFreestream).
     DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
     DeviceBoundary dbP = buildDeviceBoundary(f.p, fvp, g);
+    DeviceBuffer<label>  dMrfUFaces;
+    DeviceBuffer<scalar> dMrfUFrame[3];
+    if (!mrfUFaces.empty())
+    {
+        if (mrfUFaces.back() >= static_cast<label>(dbU.comp[0].n))
+            throw std::runtime_error("brae simpleFoam v2: MRF included faces outside U's device boundary");
+        dMrfUFaces.copyFrom(mrfUFaces);
+        for (int k = 0; k < 3; ++k) dMrfUFrame[k].copyFrom(mrfUFrame[k]);
+    }
     // Does any patch actually carry a mixed BC? Only then is the per-step update worth running.
     bool hasMixedBC = false;
     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1096,11 +1405,16 @@ int runSimpleFoamV2(const std::string& caseDir)
     // cannot disagree about what the case asked for.
     NutWall v2NutWall = NutWall::Nutk;
     scalar relaxK = 0.7, relaxEps = 0.7;
+    scalar relaxReThetat = 0.0, relaxGammaInt = 0.0;   // kOmegaSSTLM's, each under its own name; 0 is unrelaxed
     // k/epsilon linear-solver settings, read from fvSolution below. Declared here because the turbulence
     // hook is a lambda defined above that point and captures them by reference; it does not run until the
     // outer loop, by which time they are set.
     scalar tolKE = 1e-10, relTolKE = 0.0;
     bool   gsKE  = false;
+    // kOmegaSSTLM's ReThetat and gammaInt, each on its own entry (v2TransitionSolve); null runs k's rule
+    ScalarSolveSettings v2ReThetatSolve{}, v2GammaIntSolve{};
+    const ScalarSolveSettings* v2ReThetatEntry = nullptr;
+    const ScalarSolveSettings* v2GammaIntEntry = nullptr;
     // div(phi,k) / div(phi,<second>): scheme, its coefficient as the device's twoByk, and `bounded`.
     bool   limitedK = false, limitedEps = false;
     bool   boundedK = false, boundedEps = false;
@@ -1189,7 +1503,7 @@ int runSimpleFoamV2(const std::string& caseDir)
     bool   lmModel = false;
     DeviceBuffer<scalar> dReThetat, dGammaInt, dGammaIntEff;
     DeviceBoundary       dbReThetat, dbGammaInt;
-    cpu::kOmegaSSTLM::Coeffs lmCoeffs{};
+    KOmegaSSTLMCoeffs lmCoeffs;
     cpu::SA::Coeffs saCoeffs;
     // nutUSpaldingWallFunction faces, and their wall distance. See where they are built for why the mask
     // is keyed off nut's BC rather than the patch type.
@@ -1448,13 +1762,17 @@ int runSimpleFoamV2(const std::string& caseDir)
         const FieldData<scalar> kFd = readField<scalar>(caseDir + "/" + startTime + "/" + firstField);
         refuseFrozenPerStepBC(kFd, firstField, "simpleFoamV2", false);
         refuseFrozenExpressionBC(kFd, firstField, "simpleFoamV2");
+        refuseUnmaintainedTurbulentInlets(kFd, firstField);
         kF   = buildField<scalar>(kFd, fvp, nC);
+        std::vector<scalar> wallCmu, wallKappa, wallE, wallBeta1;   // each wall function patch's own, for the wall data
         if (!saModel)
         {
             const FieldData<scalar> eFd = readField<scalar>(caseDir + "/" + startTime + "/" + secondField);
             refuseFrozenPerStepBC(eFd, secondField, "simpleFoamV2", false);
             refuseFrozenExpressionBC(eFd, secondField, "simpleFoamV2");
+            refuseUnmaintainedTurbulentInlets(eFd, secondField);
             epsF = buildField<scalar>(eFd, fvp, nC);
+            wallFunctionPatchCoeffs(fvp, eFd, epsF, secondField, keCoeffs, wallCmu, wallKappa, wallE, wallBeta1);
         }
         const FieldData<scalar> nutFd = readField<scalar>(caseDir + "/" + startTime + "/nut");
         refuseFrozenPerStepBC(nutFd, "nut", "simpleFoamV2", false);
@@ -1570,16 +1888,56 @@ int runSimpleFoamV2(const std::string& caseDir)
         std::vector<std::vector<vector>> wallU(fvp.size());
         for (std::size_t pi = 0; pi < fvp.size(); ++pi) wallU[pi] = f.U.boundary[pi]->value();
         wall = buildDeviceWallData(m, g, fvp, wallU);
+        // a wall in an MRF zone takes the frame velocity at the first UEqn, after this snapshot: re-gathered
+        if (mrfOnWall) wall.refreshUw = true;
+        // the walls' own coefficients, as the default path fills them; without, the omega wall function took the model's
+        // beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408). CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL=1: without
+        if (std::getenv("BRAE_CONTROL_V2_WALL_COEFFS_MODEL"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL INJECTED: the wall functions take the model's Cmu, kappa, "
+                        "E and beta1, not their patch's; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            fillEpsilonWallCoeffs(wall, fvp, {}, wallCmu, wallKappa, wallE, wallBeta1);
+        }
+        // each epsilon wall's own lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:242, :338, :414), as the
+        // default path fills it; without, every wall ran it off. CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF=1: without
+        if (!saModel && secondField == "epsilon")
+        {
+            if (std::getenv("BRAE_CONTROL_V2_WALL_LOWRE_OFF"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_WALL_LOWRE_OFF INJECTED: every epsilon wall function runs "
+                            "lowReCorrection off; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else
+            {
+                std::vector<WallBlender> blenders;
+                std::vector<char> lowRes;
+                wallBlendLists(epsF, false, blenders, lowRes);
+                fillWallBlend(wall, fvp, {}, false, blenders, lowRes);
+            }
+        }
 
         if (sstModel)
         {
             // F1/F2 blend on the wall distance at EVERY cell (kOmegaSSTBase.C), not the near-wall face
             // distance the wall functions use. Two different quantities with the same symbol in OpenFOAM.
             dY.copyFrom(cellWallDist(m, g, fvp));
-            readKOmegaSSTCoeffs(turbProps.subDict("RAS"), sstCoeffs);
-            // kOmegaSSTLM's own coeffDict. The device carried OpenFOAM's DEFAULTS hardcoded, so a case
-            // that overrode ca1 or cThetat ran the defaults silently.
-            if (lmModel) cpu::kOmegaSSTLM::readCoeffs(turbProps.subDict("RAS"), lmCoeffs);
+            // kOmegaSSTLM's SST constants and its own from one coeffDict, kOmegaSSTLMCoeffs (RASModel.C:72).
+            // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: the SST constants from kOmegaSSTCoeffs
+            static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+            if (lmModel && lmCoeffsSstName)
+            {
+                std::printf("CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME INJECTED: kOmegaSSTLM's SST constants come from "
+                            "kOmegaSSTCoeffs; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            readKOmegaSSTCoeffs(turbProps.subDict("RAS"), sstCoeffs,
+                                (lmModel && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs");
+            if (lmModel) readKOmegaSSTLMCoeffs(turbProps.subDict("RAS"), lmCoeffs);
         }
         // SA needs the same CELL wall distance: dTilda is y everywhere, not only near the wall.
         if (saModel) dY.copyFrom(cellWallDist(m, g, fvp));
@@ -1688,6 +2046,27 @@ int runSimpleFoamV2(const std::string& caseDir)
                     + std::to_string(sl.second) + ": it reads `" + (saModel ? std::string("k") : sl.first)
                     + "` alone and takes 0.7 where it is absent. The default simpleFoam path (BRAE_SIMPLEFOAM_V2 "
                       "unset) runs it. Refusing rather than relaxing by another factor.");
+            }
+            // ReThetat and gammaInt each under its own name (kOmegaSSTLM.C:544, :581), readRelaxationFactors's lookup.
+            // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: both with omega's factor, named or not, as before
+            if (lmModel)
+            {
+                const auto own = [&](const std::string& name)
+                {
+                    scalar f = 1.0;
+                    relaxLookup(src, name, f);
+                    return (relaxEquationNamed(src, name, f) && f > 0) ? f : scalar(0);
+                };
+                relaxReThetat = own("ReThetat");
+                relaxGammaInt = own("gammaInt");
+                if (std::getenv("BRAE_CONTROL_LM_RELAX_OMEGA") != nullptr)
+                {
+                    std::printf("CONTROL BRAE_CONTROL_LM_RELAX_OMEGA INJECTED: ReThetat and gammaInt are relaxed with "
+                                "omega's factor; this run's numbers are deliberately wrong\n");
+                    relaxReThetat = relaxGammaInt = relaxEps;
+                }
+                std::printf("  kOmegaSSTLM relaxation: ReThetat %g, gammaInt %g (0: unrelaxed)\n",
+                            (double)relaxReThetat, (double)relaxGammaInt);
             }
         }
 
@@ -1968,13 +2347,19 @@ int runSimpleFoamV2(const std::string& caseDir)
             // SECOND, so k and omega always advance on the PREVIOUS iteration's gammaIntEff. Reversing
             // these two lines is a different (more implicit) scheme.
             if (lmModel)
+            {
+                // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574).
+                refreshBoundaryNut();
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
-                                         gf.phiInt, gf.phiBnd, nu, relaxEps, tolKE, relTolKE,
+                                         gf.phiInt, gf.phiBnd, nu, lmCoeffs, relaxReThetat, relaxGammaInt, tolKE, relTolKE,
                                          /*keCheckEvery*/1, boundedEps, nonOrthLaplacian, gsKE,
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,
-                                         closureLapLimit);   // `limited corrected <psi>` on ReThetat and gammaInt
+                                         closureLapLimit,   // `limited corrected <psi>` on ReThetat and gammaInt
+                                         /*gradULeastSq*/false, &nb,
+                                         v2ReThetatEntry, v2GammaIntEntry, gradUSchemeLimit);
+            }
             }
             else
             deviceKEpsilonCorrect(dm, wall, dbEps, dbK, dbU, gf.Ux, gf.Uy, gf.Uz,
@@ -2042,7 +2427,11 @@ int runSimpleFoamV2(const std::string& caseDir)
             // nuEff for the NEXT iteration: nu + nut, with the boundary value from the wall function --
             // NOT the owner cell's. That distinction is the defect that once made boundary viscosity
             // 2000x too small; deviceBoundaryNut is what applies the wall function per face.
-            refreshBoundaryNut();
+            // kOmegaSSTLM made it before its transition solve, and nothing since has moved nut, k or U
+            if (!lmModel)
+            {
+                refreshBoundaryNut();
+            }
 
             // nuEff = nu + nut on the DEVICE, where nut already lives. This used to pull nut and its
             // boundary to the host, add nu in a CPU loop, interpolate to the faces on the host and
@@ -2087,6 +2476,27 @@ int runSimpleFoamV2(const std::string& caseDir)
     // about brae's pressure step, not a fidelity fix, and it is not applied here.
     if (const FoamDict* solvers = fvSolution.subDict("solvers"))
     {
+        // every solve here divides by the normFactor, so `norm none` on a field it solves is refused by name
+        {
+            std::vector<std::string> solved{"p", "U"};
+            if (ras && turbulenceOn)
+            {
+                solved.push_back(saModel ? "nuTilda" : "k");
+                if (!saModel)
+                {
+                    solved.push_back(sstModel ? "omega" : "epsilon");
+                }
+                if (lmModel)
+                {
+                    solved.push_back("ReThetat");
+                    solved.push_back("gammaInt");
+                }
+            }
+            for (const std::string& f : solved)
+            {
+                refuseSolverNormNone(solvers->subDict(f), f, "simpleFoam (V2)");
+            }
+        }
         // subDict resolves OpenFOAM regex keys, so `"(U|k|epsilon|omega|f|v2)"` is found by "U".
         if (const FoamDict* sp = solvers->subDict("p"))
         {
@@ -2171,6 +2581,26 @@ int runSimpleFoamV2(const std::string& caseDir)
                                            + std::to_string(polyDegKE)
                                            + " truncated Neumann series (the case names none)").c_str()
                                         : "diagonalPBiCGStab"));
+        }
+        // CONTROL BRAE_CONTROL_LM_SOLVE_KE=1: both on k's rule, at kUnreadEntryMaxIter, unrefused
+        if (lmModel && std::getenv("BRAE_CONTROL_LM_SOLVE_KE"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_LM_SOLVE_KE INJECTED: ReThetat and gammaInt are solved on k's rule; this "
+                        "run's numbers are deliberately wrong\n");
+        }
+        else if (lmModel)
+        {
+            const char* names[2] = {"ReThetat", "gammaInt"};
+            ScalarSolveSettings* settings[2] = {&v2ReThetatSolve, &v2GammaIntSolve};
+            const ScalarSolveSettings** entries[2] = {&v2ReThetatEntry, &v2GammaIntEntry};
+            for (int q = 0; q < 2; ++q)
+            {
+                const std::string why = v2TransitionSolve(solvers, names[q], diluKE, polyDegKE, *settings[q]);
+                if (!why.empty())
+                    throw std::runtime_error("brae: simpleFoam (V2): kOmegaSSTLM: " + why + "; refused rather than "
+                                             "solved otherwise");
+                *entries[q] = settings[q];
+            }
         }
         if (const FoamDict* su = solvers->subDict("U"))
         {
@@ -2288,6 +2718,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             if (a.good() || b.good()) rzones = readCellZones(caseDir + "/constant/polyMesh");
         }
         const FvOptionsData fvo = readFvOptions(caseDir, rzones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "simpleFoam (BRAE_SIMPLEFOAM_V2)", startTimeVal, endTimeVal);
         // A source brae recognises by name but cannot apply here would otherwise run as if it were not
         // in the case at all -- a turbine site with no turbines converges perfectly well.
         if (!fvo.unsupported.empty())
@@ -2561,6 +2992,18 @@ int runSimpleFoamV2(const std::string& caseDir)
     {
         ++iter;
         timeValue += deltaT;   // Time::operator++ ACCUMULATES the value, it does not multiply (Time.C:1067)
+        // MRF.correctBoundaryVelocity(U), UEqn.H:3: the included faces take Omega x (Cf - origin), forced
+        // (MRFZone.C:524), before the boundary updates below and the UEqn read U's patches
+        const int nMrfU = static_cast<int>(dMrfUFaces.size());
+        if (nMrfU > 0)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                mrfFrameK<<<nuEffBlocks(nMrfU), NUEFF_TPB>>>(nMrfU, dMrfUFaces.data(), dMrfUFrame[k].data(),
+                                                             dbU.comp[k].refValue.data());
+            }
+            cudaCheck(cudaGetLastError(), "MRF frame velocity");
+        }
         // inletOutlet: resolve each face to fixedValue|zeroGradient from the PREVIOUS iteration's
         // boundary flux, as OF's updateCoeffs does. The rebuilt driver did NONE of this -- the mask was
         // built once and never consulted -- so an inletOutlet outlet stayed pinned at its inletValue with

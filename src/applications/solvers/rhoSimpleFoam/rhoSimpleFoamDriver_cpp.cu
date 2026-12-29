@@ -16,6 +16,7 @@
 #include "scheme_parse.cuh"
 #include "solver_controls.cuh"
 #include "write_control.cuh"
+#include "device_thermo.cuh"   // ThermoTStop
 
 #include <cmath>
 #include <cstdio>
@@ -660,6 +661,7 @@ int runMirror(const std::string& caseDir)
         runsAs.pSolver = "PBiCGStab";
         runsAs.pPrecon = "DILU";
         readLinearSolverControls(fvSolution, secondName, lctl, "SIMPLE", f.heName, runsAs);
+        refuseNormNoneSteady(lctl, secondName, f.heName, "the OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR)");
         in.tolU    = lctl.tolU;    in.relTolU    = lctl.relTolU;    in.maxIterU    = lctl.maxIterU;    in.minIterU    = lctl.minIterU;
         in.tolP    = lctl.tolP;    in.relTolP    = lctl.relTolP;    in.maxIterP    = lctl.maxIterP;    in.minIterP    = lctl.minIterP;
         in.tolHe   = lctl.tolHe;   in.relTolHe   = lctl.relTolHe;   in.maxIterHe   = lctl.maxIterHe;   in.minIterHe   = lctl.minIterHe;
@@ -772,7 +774,18 @@ int runMirror(const std::string& caseDir)
         in.time = time.timeValue();
         in.deltaT = time.deltaT();
         in.firstIteration = (nStepsThisProcess++ == 0);
-        const Residuals r = rhoSimpleStep(f, in, m, g, patches);
+        const Residuals r = [&]()
+        {
+            try
+            {
+                return rhoSimpleStep(f, in, m, g, patches);
+            }
+            catch (const ThermoTStop& e)
+            {
+                throw std::runtime_error(e.line("rhoSimpleFoam (mirror)", "Time = " + WriteControl::timeName(wc.timeValue(iter)),
+                                                ioPrecision()));
+            }
+        }();
 
         auto res = [&](const char* k) { return r.count(k) ? (double)r.at(k) : 0.0; };
         std::printf("Time = %s   U %.4e   %s %.4e   p %.4e",

@@ -834,7 +834,12 @@ void deviceSolveScalarTransport(
     // host arithmetic below, the identity gate's other arm.
     DeviceBuffer<scalar> dnf;
     scalar normF = scalar(1);
-    if (normFactorOnHost())
+    if (stop.noNorm)
+    {
+        // `norm none` on the field's entry: normFactor 1 (lduMatrixSolver.C:246-249)
+        dnf.copyFrom(std::vector<scalar>{normF});
+    }
+    else if (normFactorOnHost())
     {
         normF = [&]{
             const int n = static_cast<int>(field.size());

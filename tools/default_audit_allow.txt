@@ -71,6 +71,7 @@ KOmegaSSTInput sstIn copiedKSource  # same site, same refusal
 KOmegaSSTInput sstIn kLowReMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads k with no WallFunctionScope open (rhoCreateFields_cpp.cu:800), so the factory refuses kLowReWallFunction by name (fv_patch_field.cuh, carriesKLowRe); set by interFoam's builder only
 KOmegaSSTInput sstIn kLowReCo  # same site, same refusal
 KOmegaSSTInput sstIn kLowReY  # same site, same refusal
+KOmegaSSTInput sstIn f1KSnGradStored  # rhoTurbulenceHook.cu: rhoSimpleFoam's mesh is static (rhoSimpleFoam.C:58, createMesh.H), so no topology change re-seeds k's patches mid-run; interFoam's builder sets it after one
 NutWallLawCase law blendN  # turbulence_setup.cuh: this site builds the law for nutURough, atmNut and atmNutU only; blendN is nutUBlendedWallFunction's, set where that law is built (nut_wall_function.cuh:544)
 KOmegaSSTInput sin alphatPrtFace
 KOmegaSSTInput sin alphatWallMask
@@ -120,6 +121,8 @@ DeviceSimpleControls ctl correctPhi              # PIMPLE's, read on a MOVING me
 DeviceSimpleControls ctl meshUpdateControl       # same: the mesh-update cadence is the transient driver's
 DeviceSimpleControls ctl meshUpdateInterval      # same
 DeviceSimpleControls ctl moveMeshOuterCorrectors # same (PIMPLE moveMeshOuterCorrectors)
+DeviceSimpleControls ctl pcorrAsked              # same: what pcorr names, for correctPhi's notice on a moving mesh
+DeviceSimpleControls ctl pcorrFinalAsked         # same
 DeviceSimpleControls ctl momentumPredictor       # a PISO/PIMPLE switch: OF's SIMPLE always predicts momentum, so the default `true` IS simpleFoam's behaviour
 DeviceSimpleControls ctl solveFlow               # PIMPLE's `solveFlow no`; SIMPLE has no such entry, and the preflight would report an unread one
 DeviceSimpleControls ctl turbOnFinalIterOnly     # PIMPLE's turbOnFinalIterOnly: the steady loop corrects turbulence every iteration, as OF's simpleFoam does
@@ -150,15 +153,20 @@ DeviceSimpleControls ctl writeCache
 # at the pimpleFoam and rhoSimpleFoam sites IS OpenFOAM's own sweep order, what those drivers ran before.
 DeviceSimpleControls ctl colourWhereGaussSeidel
 # kOmegaSSTLM's div(phi,ReThetat) and div(phi,gammaInt) (solver_controls.cuh:368-375) are read by simpleFoam alone
-# (gpuSimpleFoam.cu:110 transitionScalarScheme, called at :508), which sets lmSchemeRead. Left unset, the closure
-# transports both upwind, `bounded` as div(phi,U) says (device_simple_foam.cu:4562-4567): what every driver ran
+# (gpuSimpleFoam.cu:110 transitionScalarScheme, called at :530), which sets lmSchemeRead. Left unset, the closure
+# transports both upwind, `bounded` as div(phi,U) says (device_simple_foam.cu:4679-4683): what every driver ran
 # before the fields existed. pimpleFoam refuses any other entry on the two (gpuPimpleFoam.cu:308-325);
-# gpuRhoSimpleFoam refuses kOmegaSSTLM itself (gpuRhoSimpleFoam.cu:955); the legacy and slice rho drivers are
-# developer executables (tests/cmake/developer.cmake:165,176) that `brae` does not dispatch to.
+# gpuRhoSimpleFoam refuses kOmegaSSTLM itself (gpuRhoSimpleFoam.cu:957); the legacy and slice rho drivers are
+# developer executables (tests/cmake/developer.cmake:164,175) that `brae` does not dispatch to.
 DeviceSimpleControls ctl lmSchemeRead
 DeviceSimpleControls ctl boundedLM
 DeviceSimpleControls ctl limitedLM
 DeviceSimpleControls ctl luLM
+# ...and the two fields' gradient limiters, which simpleFoam and pimpleFoam read (transitionFieldGradRefused,
+# scheme_parse.cuh:835). The same three rho sites leave them 0 for the same reasons, and the legacy and slice
+# drivers hand the solver no ReThetat or gammaInt at all (gpuRhoSimpleFoamLegacy.cu:467, rho_simple_foam_slice.cu:521).
+DeviceSimpleControls ctl gradReThetatLimitK  # rho sites: kOmegaSSTLM refused (gpuRhoSimpleFoam) or not dispatched (legacy, slice)
+DeviceSimpleControls ctl gradGammaIntLimitK  # same
 
 # ---- Compressible (kEpsilon_cpp.cuh:138, the closures' optional compressible half) -------------------
 # Built at four interFoam sites (inter_turbulence_cpp.cu: `comp`/`sstComp` at 593 and 602 inside
@@ -421,22 +429,42 @@ SolveControls sv colouring
 SolveControls sv gsColour
 SolveControls sv polyDeg
 
-# ---- the tail: four records that are not case controls ----------------------------------------------
+# ---- DeviceWallData (device_kepsilon.cuh:178), the wall functions' geometry ---------------------------------
+# One builder, buildDeviceWallData, fills the geometry (nWF, nWC, invNw and its form, nBndFaces) and leaves each
+# wall's blender and lowReCorrection empty for its callers to fill (fillWallBlend). The audit does not take that
+# function for a builder (its signature starts `inline` and has a `= {}` default), so its own local and
+# simpleFoamV2.cu's `wall = buildDeviceWallData(...)` each read as omitting what the other sets.
+DeviceWallData wall nWF              # simpleFoamV2.cu: the struct comes whole from buildDeviceWallData, which sets it
+DeviceWallData wall nWC              # same
+DeviceWallData wall nBndFaces        # same
+DeviceWallData wall invNwByWallCell  # same
+DeviceWallData w wfBlend             # buildDeviceWallData's own local: its callers fill it (fillWallBlend)
+DeviceWallData w wfBlendN            # same
+DeviceWallData w wfLowRe             # same
+
+# ---- the tail: five records that are not case controls ----------------------------------------------
 # Tok (patchExprFunction1.cu:54) is the expression lexer's TOKEN variant, like Val above: a number
 # token carries `num`, a name/operator token carries `text`, and each site fills its own shape.
 Tok t *
 Tok e *
 # SolverPerformance (pcg.cuh:16) is an OUTPUT record the solvers fill as they run: a site that reports
 # a converged-at-entry solve writes the residuals and leaves nIterations at 0, which IS the count.
-# HeToTResult (nsrds_functions.cuh:147) is the energy inversion's output: the sites that return an
-# EXACT inversion (no Newton loop) leave `iterations` and `residual` at 0, which is that result.
+# HeToTResult (nsrds_functions.cuh:147) is the energy inversion's output. The gas site (thermoHeToT) reports
+# OpenFOAM's two stops through `stop`, with `converged` its negation, and leaves `iterations` and `residual` at 0:
+# only the liquid failure message reads them, and a gas failure throws on `stop` first. The liquid site
+# (h2oEnergyToT) reports the same two stops through `converged`, which every caller throws on, so its `stop` is 0.
 HeToTResult r iterations
 HeToTResult r residual
+HeToTResult r stop       # h2oEnergyToT: the liquid inversion's stops go through `converged`
 # GSFusedComponent (device_amg.cuh:362) carries the normFactor EITHER as a host scalar or as a device
 # pointer -- two entry points for the same solve (device_amg.cuh:256 and :261, item 66) -- so a site
 # using one leaves the other null by construction.
 GSFusedComponent one normFactor
 GSFusedComponent one dNormFactor
+# GSLevelParts (device_sym_gauss_seidel.cuh:110) names the parts of a Gauss-Seidel level set a caller reads, not a
+# case control. gsLevelCoefsRefresh reads the entry sources (gsPermuteCoefK on fwdEntSrc/bwdEntSrc), so the
+# default `true` is what it asks for.
+GSLevelParts reads entSrc  # gsLevelCoefsRefresh reads the coefficient sources
 
 # UNARMED, and named so rather than left to look armed: two cited refusals still have no arm.
 #   InterTurbulenceStepInput ti cn / rhoOO -- "BRAE_INTER_HOST_CLOSURE under CrankNicolson is not
@@ -530,6 +558,13 @@ Flow fv rhoOld                 # same: rho.oldTime() is fvm::ddt's, in correct()
 Flow fv controlPhiUndivided    # a negative control of correct()'s phi(); validate reads no phi
 Flow fv time                   # validate reads no time: a z0 table of time holds its start-time value from the read (AtmZ0 in
                                # fv_patch_field.cuh, OpenFOAM's start-up evaluation), and correct() alone applies it per step
+# ...and correct()'s site (correctTurbulence): KOmegaSST::correct reads none of U's stored patch values
+# (compressibleRAS.cu:593, validate() alone does). Its grad(U) is on dbU and the current cells; in OpenFOAM U does
+# not change between its last patch evaluation (rhoCentralFoam.C:232, then the viscous U solve) and correct() at
+# :290, so there the stored values are the evaluated ones
+Flow fl UxB                    # correct() reads no stored U patch values; only validate()'s grad(U) does
+Flow fl UyB                    # same
+Flow fl UzB                    # same
 
 # ---- TurbScalarGradLimits at the rebuilt simpleFoam (simpleFoamV2.cu, v2GradLim) ----------------------------
 # The least-squares flags stay false, Gauss linear, because the rebuilt driver's envelope refuses by name every
@@ -610,3 +645,15 @@ MappedSampling ms hasOffsets  # same
 MappedSampling ms distance  # same
 MappedSampling ms hasDistance  # same
 MappedSampling ms other  # same
+
+# brae check's MRF step builds the patches' addressing alone: cpu::MRF::setUpSimpleFoamZones classifies the zone's
+# faces from it and reads no patch geometry
+FvPatch ap Cf  # never read from this site's patches (see above)
+FvPatch ap nf  # same
+FvPatch ap magSf  # same
+FvPatch ap deltaCoeffs  # same
+FvPatch ap ppMin  # same
+
+# buildDeviceWallData leaves the wall velocity a snapshot (refreshUw false); a caller whose walls take a later value asks
+# for the re-gather itself (simpleFoamV2.cu, an MRF zone on a wall)
+DeviceWallData w refreshUw  # buildDeviceWallData's own local: its callers set it

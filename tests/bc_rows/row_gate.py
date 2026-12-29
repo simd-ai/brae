@@ -23,14 +23,18 @@ EVERY ARM ASSERTS, in this order:
   restart   (a stateful condition, `restart` in the spec) brae stopped at the spec's step and restarted from its own
             write, against OpenFOAM stopped and restarted the same way, at the end: within the bound. The restart's
             write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
-            not compared against nothing.
+            not compared against nothing. An arm's `restart_edit` (a function of the restart step's directory) edits both
+            codes' writes alike before they restart, with OpenFOAM restarted unedited as its premise.
   balance   (`balance` in the spec, the radiation rows) the P1 model's absorbed radiation over the cells and its net
             flux through the patches (tests/radiation/energy_balance.py), brae's each within the bound of OpenFOAM's.
 
 A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
 brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
-carries OpenFOAM's measured response to the setting. An arm's `boundary_edit` (a function of the boundary file's text)
-edits the mesh's boundary file after meshing, for an entry the mesher's write leaves out.
+carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex and optionally the
+variable's values, ('1',) when absent; or a list of these) makes it a refusal arm when the gate runs with that variable at
+one of those values, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
+`boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
+mesher's write leaves out.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -123,8 +127,12 @@ def brae(case, log):
         env[CASE_SOLVER_VAR] = '1'
     env.update(PIN_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
+    path = os.path.join(case, 'brae.log')
+    text = open(path, errors='replace').read() if os.path.exists(path) else ''
+    # a control's INJECTED line, echoed whatever the exit: a control run that reaches the end prints no log below
+    for line in sorted({l.strip() for l in text.splitlines() if re.search(r'CONTROL \S+ INJECTED', l)}):
+        print('    %s: %s' % (log, line[:300]))
     if r.returncode != 0:
-        text = open(os.path.join(case, 'brae.log'), errors='replace').read()
         # brae's refusal names itself on one line, often far above the log's tail
         said = [l for l in text.splitlines() if re.search(r'error|ERROR|refus|unsupported|not ported', l)
                 and 'NOTICE' not in l]
@@ -229,10 +237,33 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     return case, True
 
 
-def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
+def stop_said(pattern, m_of, text, of_text, arm, bound):
+    """whether brae's log says OpenFOAM's message (a group `value` within the bound of OpenFOAM's), and the figure; with
+    the arm's `stop_time`, at OpenFOAM's last `Time =` before it, or before the first (brae's last up to its line's end)"""
+    if 'value' in m_of.groupdict():
+        v = float(m_of.group('value'))
+        hit = next((m for m in re.finditer(pattern, text) if abs(float(m.group('value')) - v) <= bound * abs(v)), None)
+        found = (hit.group(0), hit.end()) if hit else None
+    else:
+        i = text.find(m_of.group(0))
+        found = (m_of.group(0), i + len(m_of.group(0))) if i >= 0 else None
+    if found is None:
+        return False, 'brae stopped on another message'
+    said = '"%s" in its log' % found[0]
+    if not arm.get('stop_time'):
+        return True, said
+    t_of = re.findall(r'^Time = (\S+)', of_text[:m_of.start()], re.M)
+    eol = text.find('\n', found[1])
+    t_br = re.findall(r'(?<![A-Za-z])Time = ([0-9][0-9.eE+-]*)', text[:eol if eol >= 0 else len(text)])
+    t_of, t_br = (t_of[-1] if t_of else None), (t_br[-1] if t_br else None)
+    where = lambda t: 'at Time = %s' % t if t else 'before the first Time'
+    return t_of == t_br, '%s %s, OpenFOAM %s' % (said, where(t_br), where(t_of))
+
+
+def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only, bound):
     """an arm on which OpenFOAM stops (rows.arm's `stop`: the regex of OpenFOAM's FatalError message, and what it is):
-    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave, and the arm
-    fails where brae runs on or stops on another"""
+    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave (stop_said),
+    and the arm fails where brae runs on or stops on another"""
     pattern, what = arm['stop']
     right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
     say('%s: OpenFOAM meshes the case' % tag, m1)
@@ -240,7 +271,8 @@ def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
         return
     ok_of = foam(right, fx['app'], log=tag + ' OpenFOAM (expected to stop)')
     log_of = os.path.join(right, fx['app'] + '.log')
-    m_of = re.search(pattern, open(log_of, errors='replace').read()) if os.path.exists(log_of) else None
+    of_text = open(log_of, errors='replace').read() if os.path.exists(log_of) else ''
+    m_of = re.search(pattern, of_text)
     say('%s: PREMISE OpenFOAM stops: %s' % (tag, what), not ok_of and m_of is not None,
         'MEASURED %s' % (('"%s"' % m_of.group(0)) if m_of else ('it ran to the end' if ok_of else 'another stop')))
     if premise_only or m_of is None:
@@ -249,10 +281,9 @@ def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
     ok_brae = m3 and brae(ours, tag + ' brae (expected to stop)')
     log_br = os.path.join(ours, 'brae.log')
     text = open(log_br, errors='replace').read() if os.path.exists(log_br) else ''
-    said = m_of.group(0) in text
+    said, figure = stop_said(pattern, m_of, text, of_text, arm, bound)
     say('%s: GATE brae stops where OpenFOAM stops, with its message' % tag, m3 and not ok_brae and said,
-        'MEASURED %s' % ('brae ran to the end' if ok_brae else ('"%s" in its log' % m_of.group(0)) if said
-                         else 'brae stopped on another message'))
+        'MEASURED %s' % ('brae ran to the end' if ok_brae else figure))
 
 
 def main():
@@ -316,11 +347,16 @@ def main():
         print('   wrong form: %s' % show(arm['wrong']))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
-        if arm.get('refused'):
+        refused = arm.get('refused')
+        under = arm.get('refused_under') or []
+        for u in (under if isinstance(under, list) else [under]):
+            if os.environ.get(u[0]) in (u[2] if len(u) > 2 else ('1',)):
+                refused = u[1]
+        if refused:
             # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
             # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the
             # row's doc; here only brae runs, on the case as OpenFOAM meshed it
-            print('   refused: brae must stop and its log match /%s/' % arm['refused'])
+            print('   refused: brae must stop and its log match /%s/' % refused)
             if premise_only:
                 continue
             ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
@@ -329,12 +365,12 @@ def main():
                 continue
             ran = brae(ours, tag + ' brae')
             text = open(os.path.join(ours, 'brae.log'), errors='replace').read()
-            hit = re.search(arm['refused'], text)
+            hit = re.search(refused, text)
             said = hit.group(0)[:300] if hit else ('brae ran to step %d' % steps if ran else 'brae stopped without it')
             say('%s: REFUSAL brae stops and names it' % tag, not ran and hit is not None, said)
             continue
         if arm.get('stop'):
-            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only)
+            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only, bound)
             continue
         right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
         wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)
@@ -385,9 +421,21 @@ def main():
             fb = check_fields.read(mid) if os.path.exists(mid) else None
             say('%s: RESTART brae wrote the field and its patch at step %d' % (tag, restart),
                 fb is not None and (arm['patch'] is None or arm['patch'] in fb))
+            # an arm's restart_edit edits both writes at the restart step alike; OpenFOAM restarted unedited is its premise
+            edit = arm.get('restart_edit')
+            of_u = os.path.join(A, 'of_restart_unedited')
+            if edit:
+                shutil.copytree(right, of_u, ignore=shutil.ignore_patterns(t_end, '*.log'))
+                for dst in (of_r, br_r):
+                    edit(os.path.join(dst, t_mid))
             ok1 = foam(of_r, fx['app'], log=tag + ' OpenFOAM restart')
             ok2 = brae(br_r, tag + ' brae restart')
             say('%s: RESTART both codes restart from their own write at step %d' % (tag, restart), ok1 and ok2)
+            if ok1 and edit:
+                ok3 = foam(of_u, fx['app'], log=tag + ' OpenFOAM restart unedited')
+                du, wu, _ = compare(os.path.join(of_u, t_end), os.path.join(of_r, t_end), names) if ok3 else (0, '', 0)
+                say('%s: RESTART PREMISE the edit moves OpenFOAM\'s restart (> %g)' % (tag, CONTROL_FACTOR * bound),
+                    ok3 and du > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (du, wu))
             if ok1 and ok2:
                 dr, wr, _ = compare(os.path.join(br_r, t_end), os.path.join(of_r, t_end), names, arm['patch'])
                 say('%s: RESTART brae restarted within the bound of OpenFOAM restarted' % tag, dr <= bound,

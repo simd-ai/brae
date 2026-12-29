@@ -216,6 +216,7 @@ void wallFnKernel(
     const scalar* __restrict__ wuy,
     const scalar* __restrict__ wuz,
     const scalar* __restrict__ invNw,
+    bool invNwByWallCell,   // invNw holds one entry a wall cell (DeviceWallData::invNwByWallCell), not one a cell
     const scalar* __restrict__ k,
     const scalar* __restrict__ Ux,
     const scalar* __restrict__ Uy,
@@ -257,7 +258,7 @@ void wallFnKernel(
     if (wc >= nWC) return;
 
     const int c = wcCell[wc];
-    const scalar kc = k[c], iN = invNw[c];
+    const scalar kc = k[c], iN = invNw[invNwByWallCell ? wc : c];
     scalar g0 = 0.0, e0 = 0.0;
     for (label j = wcStart[wc]; j < wcStart[wc+1]; ++j)
     {
@@ -430,7 +431,8 @@ void epsReactionKernel(
     scalar beta,
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
-    const scalar* __restrict__ rho)   // compressible: OF weights EVERY RHS term by alpha*rho
+    const scalar* __restrict__ rho,   // compressible: OF weights EVERY RHS term by alpha*rho
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -439,6 +441,7 @@ void epsReactionKernel(
     //   == C1*alpha*rho*GbyNu*Cmu*k - fvm::SuSp(((2/3)C1 - C3)*alpha*rho*divU, eps)
     //      - fvm::Sp(C2*alpha*rho*eps/k, eps)
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = ((2.0/3.0) * C1 - C3) * divU[c];   // OF SuSp(((2/3)C1 - C3)*divU, eps)
     // RNGkEpsilon.C: the G production alone carries (C1 - R). gByNu IS OF's S2 (= dev(twoSymm(gradU)) &&
     // gradU, the same contraction G/nut is built from), so eta needs nothing the standard path does not
@@ -452,6 +455,11 @@ void epsReactionKernel(
     }
     diag[c]   += rw * V[c] * (C2 * eps[c] / k[c] + fmax(sp, 0.0));
     source[c] += rw * (V[c] * (C1p * Cmu * k[c] * gByNu[c]) - V[c] * fmin(sp, 0.0) * eps[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * eps[c];
+    }
 }
 
 
@@ -465,7 +473,8 @@ void kReactionKernel(
     const scalar* __restrict__ divU,
     scalar* __restrict__ diag,
     scalar* __restrict__ source,
-    const scalar* __restrict__ rho)   // compressible: alpha*rho on every RHS term
+    const scalar* __restrict__ rho,   // compressible: alpha*rho on every RHS term
+    int splitBeforeRho)
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
@@ -473,9 +482,15 @@ void kReactionKernel(
     // OF kEpsilon.C k equation:
     //   == alpha*rho*G - fvm::SuSp((2/3)*alpha*rho*divU, k) - fvm::Sp(alpha*rho*eps/k, k)
     const scalar rw = rho ? rho[c] : scalar(1);
+    const scalar rs = splitBeforeRho ? scalar(1) : rw;
     const scalar sp = (2.0/3.0) * divU[c];
     diag[c]   += rw * V[c] * (eps[c] / k[c] + fmax(sp, 0.0));
     source[c] += rw * (V[c] * G[c] - V[c] * fmin(sp, 0.0) * k[c]);
+    if (rs < 0)   // fvm::SuSp(rho*s) splits on rho*s: where rho < 0 the parts swap (device_kepsilon.cuh)
+    {
+        diag[c]   -= rw * V[c] * fabs(sp);
+        source[c] -= rw * V[c] * fabs(sp) * k[c];
+    }
 }
 
 
@@ -1249,7 +1264,7 @@ void deviceWallEpsG0(
     if (w.nWC > 0)
         wallFnKernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                               w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
-                                              w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(), Uy.data(),
+                                              w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), w.invNwByWallCell, k.data(), Ux.data(), Uy.data(),
                                               Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atm, nutWall, co.epsLowRe, eps0.data(), G0.data(),
                                               (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                               (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
@@ -1282,7 +1297,7 @@ void deviceEpsReaction(
                                                    co.C1, co.C2, co.C3, co.Cmu,
                                                    co.rng ? 1 : 0, co.eta0, co.beta,
                                                    diag.data(), source.data(),
-                                                   rho ? rho->data() : nullptr);
+                                                   rho ? rho->data() : nullptr, suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "epsReaction");
 }
 
@@ -1298,7 +1313,8 @@ void deviceKReaction(
     const DeviceBuffer<scalar>* rho)
 {
     kReactionKernel<<<nBlocks(dm.nCells), TPB>>>(dm.nCells, dm.V.data(), k.data(), eps.data(), G.data(), divU.data(),
-                                                 diag.data(), source.data(), rho ? rho->data() : nullptr);
+                                                 diag.data(), source.data(), rho ? rho->data() : nullptr,
+                                                 suspSplitBeforeRhoControl() ? 1 : 0);
     cudaCheck(cudaGetLastError(), "kReaction");
 }
 
@@ -1648,8 +1664,20 @@ void deviceKEpsilonCorrect(
         char wfn[512]; std::snprintf(wfn, sizeof wfn, "%s/wall_%04d", wd, wi);
         std::ofstream wo(wfn); wo.precision(10);
         const std::vector<scalar> hE0 = eps0.host(), hG0 = G0.host(), hW = wall.wallW.size() ? wall.wallW.host() : std::vector<scalar>(nC, 1.0);
-        const std::vector<scalar> hInv = wall.invNw.host(), hE = eps.host(), hK = k.host();
+        std::vector<scalar> hInv = wall.invNw.host();
+        const std::vector<scalar> hE = eps.host(), hK = k.host();
         const std::vector<label>  hIs = wall.isWallCell.host();
+        if (wall.invNwByWallCell)
+        {
+            // one entry a wall cell: spread back over the cells for the dump's per-cell columns
+            const std::vector<label> hWc = wall.wcCell.host();
+            std::vector<scalar> byCell(static_cast<std::size_t>(nC), scalar(0));
+            for (std::size_t i = 0; i < hWc.size(); ++i)
+            {
+                byCell[static_cast<std::size_t>(hWc[i])] = hInv[i];
+            }
+            hInv = std::move(byCell);
+        }
         wo << "# cell isWall wallW invNw eps0 G0 epsIn k\n";
         for (int c = 0; c < nC; ++c)
             wo << c << ' ' << (int)hIs[c] << ' ' << hW[c] << ' ' << hInv[c] << ' '

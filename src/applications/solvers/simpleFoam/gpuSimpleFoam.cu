@@ -18,6 +18,7 @@
 #include "foam_field_writer.cuh"
 #include "forces.cuh"
 #include "mrf_read.cuh"
+#include "MRF_cpp.cuh"   // cpu::MRF: MRFZoneList as OpenFOAM reads and classifies it
 #include "fv_options.cuh"
 #include "turbulent_inlet.cuh"
 #include "solution_health.cuh"
@@ -105,7 +106,7 @@ static void refuseSimpleFoamMeshMotion(const std::string& caseDir)
 // whatever they named: on T3A's `bounded Gauss linearUpwind grad` k was 6.8e-03 from OpenFOAM by iteration 5 and
 // gammaInt 8.8e-03 by 60 (tight solves, OpenFOAM's sweep order), where with both upwind in both codes the fields are
 // 1.6e-08 apart through iteration 30. deviceKOmegaSSTLMCorrect transports the two with one scheme -- upwind, limitedLinear 1, or
-// linearUpwind on the field's unlimited Gauss linear gradient -- so anything else is refused by name.
+// linearUpwind on a Gauss linear gradient, cellLimited or not, each field's own -- so anything else is refused by name.
 // CONTROL BRAE_CONTROL_LM_SCALARS_UPWIND=1: both upwind, `bounded` from div(phi,U), as before.
 static void transitionScalarScheme(
     const std::string& caseDir,
@@ -113,6 +114,8 @@ static void transitionScalarScheme(
 {
     if (std::getenv("BRAE_CONTROL_LM_SCALARS_UPWIND") != nullptr)
     {
+        std::printf("CONTROL BRAE_CONTROL_LM_SCALARS_UPWIND INJECTED: ReThetat and gammaInt are transported upwind; "
+                    "this run's numbers are deliberately wrong\n");
         return;
     }
     const FieldDivScheme re = parseFieldDivScheme(caseDir, "ReThetat");
@@ -129,16 +132,20 @@ static void transitionScalarScheme(
     }
     else if (re.linearUpwind)
     {
+        // each one's linearUpwind takes the gradient it names (linearUpwind.C:70-82), cellLimited where that entry says
         const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
-        for (const std::string& name : {re.luGradName, ga.luGradName})
+        const std::pair<std::string, scalar*> lu[2] = {{re.luGradName, &ctl.gradReThetatLULimitK},
+                                                       {ga.luGradName, &ctl.gradGammaIntLULimitK}};
+        for (const auto& [name, limitK] : lu)
         {
             FieldGradScheme fg;
             fg.raw = resolveGradSchemeEntry(grads, name);
             classifyGradScheme(fg);
-            if (why.empty() && (!fg.gaussLinear || fg.cellLimitK != 0.0 || !fg.unsupportedLimiter.empty()))
+            *limitK = transitionGradUnlimited() ? 0.0 : fg.cellLimitK;
+            if (why.empty() && !transitionGradUnlimited() && (fg.raw.empty() || !deviceDriverGaussUncomputed(fg.raw, false).empty()))
             {
                 why = "their linearUpwind's gradient `" + name + "` resolves to `" + fg.raw + "`, and this driver "
-                      "takes it as Gauss linear, unlimited";
+                      "takes it as Gauss linear, cellLimited <k> or not";
             }
         }
     }
@@ -153,6 +160,22 @@ static void transitionScalarScheme(
     ctl.boundedLM = re.bounded;
     ctl.limitedLM = re.limited;
     ctl.luLM = re.linearUpwind;
+}
+
+// kOmegaSSTLM's grad(ReThetat) and grad(gammaInt) where the two equations take them (transitionFieldGradRefused); every
+// driver that runs the model calls it once its schemes are read
+static void transitionFieldGrads(
+    const std::string& caseDir,
+    DeviceSimpleControls& ctl,
+    const char* app)
+{
+    const std::string why = transitionFieldGradRefused(caseDir, ctl.lmSchemeRead && ctl.limitedLM, ctl);
+    if (!why.empty())
+    {
+        throw std::runtime_error(std::string("brae: ") + app + ": kOmegaSSTLM: fvSchemes gradSchemes: " + why + ". This "
+                                 "driver takes them as Gauss linear, optionally cellLimited <k> (minmod), and computes "
+                                 "nothing else; refused rather than run another gradient under the case's name.");
+    }
 }
 
 static void printUsage()
@@ -506,6 +529,7 @@ int main(int argc, char** argv)
         if (ctl.lm)
         {
             transitionScalarScheme(caseDir, ctl);
+            transitionFieldGrads(caseDir, ctl, "simpleFoam");
         }
 
         // linearUpwind on k, epsilon and omega is HONOURED as the case names it, as it is on nuTilda, on pimpleFoam and
@@ -845,9 +869,28 @@ int main(int argc, char** argv)
         startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
         startMappedFromValue<scalar>(tf.eps.boundary);
 
-        // MRF rotating zone (constant/MRFProperties + polyMesh/cellZones), if present
-        const MRFConfig mrfCfg = readMRFProperties(caseDir + "/constant");
+        // MRF as MRFZone reads and classifies it (MRFZone.C:48-193, :543-596), after createPhi.H (createFields.H:29, :45).
+        // CONTROL BRAE_CONTROL_MRF_LEGACY_FACES=1: mrf_zone.cuh's classification and mrfCorrectBoundaryVelocity instead
+        static const bool mrfLegacyFaces = std::getenv("BRAE_CONTROL_MRF_LEGACY_FACES") != nullptr;
+        MRFConfig mrfCfg;
         MRFZone mrfZone;
+        std::vector<cpu::MRF::Zone> mrfZones;
+        if (mrfLegacyFaces)
+        {
+            std::printf("CONTROL BRAE_CONTROL_MRF_LEGACY_FACES INJECTED: mrf_zone.cuh's MRF face classification\n");
+            mrfCfg = readMRFProperties(caseDir + "/constant");
+        }
+        else
+        {
+            // the set-up `brae check` runs too, so the two refuse alike
+            mrfZones = cpu::MRF::setUpSimpleFoamZones(caseDir, m, fvp, UFd.boundary);
+            for (const cpu::MRF::Zone& z : mrfZones)
+            {
+                std::printf("  MRF: cellZone %s, Omega (%.4g %.4g %.4g), origin (%.4g %.4g %.4g), %zu cells, %zu internal "
+                            "faces\n", z.cellZone.c_str(), z.Omega.x, z.Omega.y, z.Omega.z, z.origin.x, z.origin.y,
+                            z.origin.z, z.cells.size(), z.internalFaces.size());
+            }
+        }
         if (mrfCfg.active)
         {
             const auto zones = readCellZones(caseDir + "/constant/polyMesh");
@@ -893,6 +936,8 @@ int main(int argc, char** argv)
                                   phiWasRead);
         // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
         solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
+        // p's faces that p.relax() leaves at its blend until the next solve, and a fixedFluxPressure's `value` until the first
+        solver.setHeldPressureFaces(pFd, fvp);
         // ...and a restart's cyclic interface flux, as gpuPimpleFoam puts it back: the constructor rebuilds the pair's flux
         // from U (right for a fresh start), where OpenFOAM's createPhi reads the written one (READ_IF_PRESENT), the
         // conservative flux the previous run ended with. MEASURED on the bc rows' cyclic baffle, simpleFoam restarted at
@@ -957,6 +1002,7 @@ int main(int argc, char** argv)
             return 0;
         }
         if (mrfCfg.active) solver.setMRF(mrfZone, m, g, mrfCfg.nonRotatingPatches);
+        if (!mrfZones.empty()) solver.setMRFZones(mrfZones, m, g);
 
         // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled
         // once; applied each SIMPLE iteration in the momentum predictor). The snippet's time is the iteration's (the loop
@@ -973,6 +1019,7 @@ int main(int argc, char** argv)
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        refuseSteadyTimeWindows(fvo, "simpleFoam", startTimeValue, controlDict.scalarOr("endTime", 1000));
         // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
         // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
         // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and
@@ -1453,10 +1500,25 @@ int main(int argc, char** argv)
                 {
                     kSolv = "Jacobi-BiCGStab";
                 }
+                // ReThetat and gammaInt on their own entries (TransitionSolve), Krylov ones preconditioned as k is, a
+                // sweep in colour order under the colour rule; under BRAE_CONTROL_LM_SOLVE_KE on omega's rule
+                static const bool lmSolveKE = std::getenv("BRAE_CONTROL_LM_SOLVE_KE") != nullptr;
+                auto transitionSolv = [&](const DeviceSimpleControls::TransitionSolve& t) -> const char*
+                {
+                    const bool gs = lmSolveKE ? ctl.gsEps : t.gs;
+                    const bool sym = lmSolveKE ? ctl.gsKESym : t.gsSymmetric;
+                    if (gs && solver.colourTurbulence())
+                        return sym ? "smoothSolver[colourSymGaussSeidel]" : "smoothSolver[colourGaussSeidel]";
+                    if (gs)
+                        return sym ? "smoothSolver[symGaussSeidel]" : "smoothSolver[GaussSeidel]";
+                    return ctl.diluKE ? "DILUPBiCGStab" : "Jacobi-BiCGStab";
+                };
                 for (const auto& e : turbulenceReport())   // Solving for omega/k/epsilon/... in solve order, like OF
                 {
+                    const char* solv = e.field == "ReThetat" ? transitionSolv(ctl.reThetatSolve)
+                                     : e.field == "gammaInt" ? transitionSolv(ctl.gammaIntSolve) : kSolv;
                     std::printf("%s:  Solving for %s, Initial residual = %g, Final residual = %g, No Iterations %d\n",
-                                kSolv, e.field.c_str(), e.perf.initialResidual, e.perf.finalResidual,
+                                solv, e.field.c_str(), e.perf.initialResidual, e.perf.finalResidual,
                                 e.perf.nIterations);
                     // ...and Foam::bound's line immediately after that field's own solve line, which is
                     // where OpenFOAM emits it: bound() is called between the two solves in the model's

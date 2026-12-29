@@ -17,6 +17,7 @@
 // over to it whenever a case's controlDict says `application pimpleFoam` (solvers/common/solver_dispatch.cuh).
 #include "primitive_mesh.cuh"
 #include "../common/start_time.cuh"   // OF Time::setControls() startFrom, shared
+#include "../common/solver_dispatch.cuh"   // refuseSelectedDictionaries: run directly, this binary refuses what `brae` does
 #include "../common/read_surface_field.cuh"   // readSurfaceField / readPhiIfPresent (OF READ_IF_PRESENT)
 #include "moving_mesh_write_cpp.cuh"
 #include "fv_geometry.cuh"
@@ -118,6 +119,7 @@ try
         else if (a[0] != '-')                  caseDir = a;
     }
     setCaseEnvironment(caseDir);   // FOAM_CASE, before any dictionary is read (argList.C:891-893)
+    refuseSelectedDictionaries(caseDir);   // `select` in fvSchemes or fvSolution, as `brae` refuses it (solver_dispatch.cuh)
 
     // ---- case dictionaries ----
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
@@ -321,6 +323,14 @@ try
                                              + "Gauss upwind` (bounded as div(phi,U) is). Name that on div(phi,ReThetat) and "
                                              "div(phi,gammaInt); simpleFoam honours the other schemes on them.");
                 }
+            }
+            // ...and grad(ReThetat), grad(gammaInt), which the corrected laplacian takes (transitionFieldGradRefused)
+            const std::string gradWhy = transitionFieldGradRefused(caseDir, /*limited*/false, ctl);
+            if (!gradWhy.empty())
+            {
+                throw std::runtime_error("brae: pimpleFoam: kOmegaSSTLM: fvSchemes gradSchemes: " + gradWhy + ". This driver "
+                                         "takes them as Gauss linear, optionally cellLimited <k> (minmod), and computes "
+                                         "nothing else; refused rather than run another gradient under the case's name.");
             }
         }
     }
@@ -846,6 +856,37 @@ try
         ctl.correctPhi = pimpleAlg.correctPhi;
         if (ctl.correctPhi)
             std::printf("  PIMPLE correctPhi on: phi is rebuilt from Uf and projected divergence-free after each mesh move\n");
+        // pcorr's and pcorrFinal's solver, preconditioner and smoother, which correctPhi announces it does not run.
+        // CONTROL BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED=1: not read, no notice.
+        static const bool pcorrUnannounced = std::getenv("BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED") != nullptr;
+        if (ctl.correctPhi && pcorrUnannounced)
+        {
+            std::printf("CONTROL BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED INJECTED: pcorr's solver entries are not read\n");
+        }
+        else if (ctl.correctPhi)
+        {
+            const FoamDict* solvers = fvSolution.subDict("solvers");
+            auto asked = [&](const std::string& f)
+            {
+                const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+                if (!s)
+                {
+                    return std::string();
+                }
+                const std::string solver = s->wordOr("solver", "");
+                const FoamDict* pd = s->subDict("preconditioner");
+                const std::string prec = pd ? pd->wordOr("preconditioner", "") : s->wordOr("preconditioner", "");
+                const std::string smoother = s->wordOr("smoother", "");
+                if (solver == "PCG" && prec == "diagonal")
+                {
+                    return std::string();
+                }
+                return "'" + solver + "'" + (prec.empty() ? std::string() : " with preconditioner '" + prec + "'")
+                     + (smoother.empty() ? std::string() : " with smoother '" + smoother + "'");
+            };
+            ctl.pcorrAsked = asked("pcorr");
+            ctl.pcorrFinalAsked = asked("pcorrFinal");
+        }
     }
     // PREFLIGHT the algorithm block before anything is built. Every control brae intends to honour has
     // been read by this point, so whatever is left in PIMPLE is a control it would ignore -- and an
@@ -876,6 +917,8 @@ try
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
     // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
     solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
+    // p's faces that p.relax() leaves at its blend until the next solve, and a fixedFluxPressure's `value` until the first
+    solver.setHeldPressureFaces(pFd, fvp);
     solver.setDdtCorr(ddtCorrOn);
 
     // Maxwell viscoelastic stress: sigma is a TRANSPORTED symmTensor field with its own initial

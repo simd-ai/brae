@@ -18,7 +18,7 @@
 #   history   The solve arm for 30 iterations: every iteration's initial residuals and the count of bounding lines. At these tight entries: at p 1e-9 OpenFOAM's GAMG stops after 16 sweeps and brae's after 24,
 #             a near-zero omega amplifies the difference through 1/omega in CDkOmega (cell 8749, CDkOmega 51,258 and 104,988), and kOmegaSST breaks at iteration 24 (job 2648101). OpenFOAM against itself with
 #             only p's tolerance moved 1e-9 to 0.9e-9 passes this arm's k bound at iteration 28, where tight brae holds it throughout (job 2648136).
-# THE ORACLE: real OpenFOAM on the same bytes. On JUPITER use a build that passes brae-multigpu's scripts/jsc/of_oracle.sh.
+# THE ORACLE: real OpenFOAM on the same bytes. Check a cluster's OpenFOAM against a known run before trusting it.
 # THE BOUNDS: start, interior and solve, every held field within 1e-10 relative L2. history, U, p and k residuals within 2e-5 of OpenFOAM's and the second field's within 2e-4. It was 1e-2 for the wall rows'
 # diagonal, which left the norm factor 0.42% out on omega and 0.27% on epsilon with no field to show it (device_scalar_transport.cuh, wfRelaxICKernel). MEASURED with that fixed: omega 7.6e-05, epsilon 3.9e-06.
 # PREMISES, asserted: both codes print `bounding`, and the solve arm's OpenFOAM really bounds.

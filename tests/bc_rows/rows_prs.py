@@ -73,6 +73,29 @@ def b_hydrostatic(fx, base):
     return [a], {'constant': {'g': g_file()}}
 
 
+def b_hydrostatic_skew(fx, base):
+    """b_hydrostatic's arm on the sheared channel (fixtures geometry 'skew'), whose internal faces are non-orthogonal.
+    The momentum predictor's grad(p) reads the patch's stored value (the `value` entry at the first iteration, p.relax()'s
+    blend after it); the pressure fvMatrix's constructor then runs updateCoeffs, which sets the formula (fvMatrix.C:396),
+    before fvm::laplacian takes its corrected snGrad's explicit part from fvc::grad(p) (gaussLaplacianSchemes.C), so
+    the first corrector's non-orthogonal correction reads the formula on the patch. simpleFoam: also with p relaxed 0.3
+    under SIMPLE, where the stored value is the blend at every iteration. Wrong: fixedValue at pRefValue, the rho*g term
+    left out"""
+    arms, extra = b_hydrostatic(fx, base)
+    extra['geometry'] = 'skew'
+    if fx['app'] == 'simpleFoam':
+        a = arms[0]
+        r = rows.arm(a['name'] + '_relaxed', a['field'], a['patch'], a['edits'], a['wrong'])
+        s = fixtures.solution(fx, None)
+        for old, new in (('consistent yes;', 'consistent no;'),
+                         ('relaxationFactors {', 'relaxationFactors { fields { p 0.3; }')):
+            assert old in s
+            s = s.replace(old, new)
+        r['system'] = {'fvSolution': s}
+        arms = arms + [r]
+    return arms, extra
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # fixedFluxExtrapolatedPressure: fixedFluxPressure in every member (fixedFluxExtrapolatedPressureFvPatchScalarField.C),
 # but constrainHbyA leaves HbyA's extrapolated value on its patches where U fixes its own (constrainHbyA.C:56-67), so
@@ -300,9 +323,57 @@ def b_syringe(fx, base):
     return [rows.arm(pf + '_' + patch, pf, patch, edits, [(pf, patch, 'type fixedValue; value uniform %r;' % ps)])]
 
 
+def b_syringe_skew(fx, base):
+    """b_syringe's arm on the sheared channel (fixtures geometry 'skew'), whose internal faces are non-orthogonal. The
+    momentum predictor's grad(p) reads the patch's stored value; the pressure fvMatrix's constructor then runs
+    updateCoeffs (fvMatrix.C:396), which writes the syringe's new pressure over it (syringePressureFvPatchScalarField.C:
+    223-225), before fvm::laplacian takes its corrected snGrad's explicit part from fvc::grad(p) (gaussLaplacianSchemes.C),
+    so the first corrector's non-orthogonal correction reads the new pressure on the patch. Wrong: fixedValue at its
+    starting pressure, the state frozen"""
+    return b_syringe(fx, base), {'geometry': 'skew'}
+
+
+# the sheared channel with a pressure-driven inlet amplifies where a linear solve stops: OpenFOAM against itself, the
+# fixture's tolerances (p 1e-12, the rest 1e-13) against 1e-15 everywhere, differs by 2.692e-09 on the simpleFoam plenum
+# at step 20 (1.006e-08 at step 15), by 2.120e-09 on a fixedValue p there at step 11 and by 4.710e-08 on pimpleFoam's
+# kOmegaSST fixedValue p at step 20 (v2412 runs). 1e-15 is out of reach: OpenFOAM's solves stall at round-off, up to
+# 3.2e-14 on p, and a quarter of them ran to maxIter; at 1e-13 none does. The _tight rows run both codes on the same
+# case with every linear-solver tolerance at TIGHT (relTol 0 as staged); the bound is the suite's
+TIGHT = '1e-13'
+
+
+def tight(fx, arms):
+    """the arms, their wrong forms too, with every linear-solver tolerance of the fixture's fvSolution at TIGHT"""
+    s = fixtures.solution(fx, None)
+    assert s.count('tolerance 1e-12;') == 1 and s.count('tolerance 1e-13;') == 1, 'the fixture\'s tolerances moved'
+    s = s.replace('tolerance 1e-12;', 'tolerance %s;' % TIGHT).replace('tolerance 1e-13;', 'tolerance %s;' % TIGHT)
+    out = []
+    for a in arms:
+        a = dict(a)
+        a['system'] = dict(a.get('system') or {}, fvSolution=s)
+        out.append(a)
+    return out
+
+
+def b_syringe_skew_tight(fx, base):
+    """b_syringe_skew at TIGHT tolerances (above): the first corrector's non-orthogonal correction reads the syringe's
+    new pressure (syringePressureFvPatchScalarField.C:223-225, written in the pressure fvMatrix's constructor,
+    fvMatrix.C:396). Wrong: fixedValue at its starting pressure, the state frozen"""
+    return tight(fx, b_syringe(fx, base)), {'geometry': 'skew'}
+
+
+def b_plenum_skew_tight(fx, base):
+    """b_plenum on the sheared channel at TIGHT tolerances (above): the plenum's updateCoeffs writes
+    lerp(p_old, p_new, fraction) (plenumPressureFvPatchScalarField.C:300) in the pressure fvMatrix's constructor
+    (fvMatrix.C:396), and the first corrector's non-orthogonal correction reads it. Wrong: the plenum's volume 1e30, its
+    state frozen at the start"""
+    return tight(fx, b_plenum(fx, base)), {'geometry': 'skew'}
+
+
 TYPES = {
     'uniformDensityHydrostaticPressure': ('any', b_hydrostatic,
                                           'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'uniformDensityHydrostaticPressure_skew': ('any', b_hydrostatic_skew, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fixedFluxExtrapolatedPressure': ('any', b_ffep, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
     'totalPressure_rcf': ('any', b_total_rcf, 'rhoCentralFoam', False),
     'totalPressure_psi': ('any', b_total_psi, 'rhoSimpleFoam rhoCentralFoam', False),
@@ -313,4 +384,9 @@ TYPES = {
     'rotatingTotalPressure_psi': ('any', b_rotating_total_psi, 'rhoSimpleFoam rhoCentralFoam', True),
     'plenumPressure': ('any', b_plenum, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
     'syringePressure': ('any', b_syringe, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
+    'syringePressure_skew': ('any', b_syringe_skew, 'simpleFoam', False),
+    'syringePressure_skew_tight': ('any', b_syringe_skew_tight, 'simpleFoam pimpleFoam', False),
+    'syringePressure_skew_tight_lam': ('lam', b_syringe_skew_tight, 'simpleFoam pimpleFoam', False),
+    'plenumPressure_skew_tight': ('any', b_plenum_skew_tight, 'simpleFoam pimpleFoam', False),
+    'plenumPressure_skew_tight_lam': ('lam', b_plenum_skew_tight, 'simpleFoam pimpleFoam', False),
 }

@@ -241,8 +241,12 @@ def b_eps_low_re_coeffs(typ, extra=''):
         arms = [coeff_arm('epsilon_lowRe_E', 'epsilon', lr + E_LOW + ' value uniform 1;', lr + 'value uniform 1;', fx)]
         if typ == 'epsilonWallFunction':
             bi = 'type epsilonWallFunction; blending binomial; '
-            arms.append(coeff_arm('epsilon_binomial_n3', 'epsilon', bi + 'n 3; value uniform 1;', bi + 'value uniform 1;',
-                                  fx))
+            a = coeff_arm('epsilon_binomial_n3', 'epsilon', bi + 'n 3; value uniform 1;', bi + 'value uniform 1;', fx)
+            if fx['app'] == 'simpleFoam':
+                # BRAE_SIMPLEFOAM_V2's closures run the default blender only, and the factory refuses binomial by name
+                a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', r"\(epsilonWallFunction\) sets `blending binomial` with n "
+                                                            r"[0-9.]+; this driver's closures run the condition's default")
+            arms.append(a)
         return arms, {'constant': rows_wfvar.viscous(fx, LOWRE_MORE[fx['fluid']])}
     return b
 
@@ -339,6 +343,17 @@ def b_model_wall_coeffs(model, second):
     return b
 
 
+def b_model_beta1(fx, base):
+    """kOmegaSSTCoeffs' beta1 0.09, the walls' omegaWallFunction at their own beta1, default 0.075: omegaVis = 6 nuw/(beta1
+    y^2) takes the patch's (omegaWallFunctionFvPatchScalarField.C:222, :408), the model's reaches the omega equation alone.
+    On the viscous fixture (the module's docstring) so that omegaVis carries weight. Wrong: beta1 0.09 on every wall too,
+    what a port runs that hands the walls the model's beta1"""
+    constant = rows_wfvar.viscous(fx)
+    constant['turbulenceProperties'] = turbulence_properties('kOmegaSST', 'kOmegaSSTCoeffs { beta1 0.09; }')
+    w = on_walls(fx, 'omega', 'type omegaWallFunction; beta1 0.09; value uniform 1;')
+    return [rows.arm('model_beta1', 'omega', rows.walls(fx)[0], [], w)], {'constant': constant}
+
+
 # each key alone against RAS{} without it (local serial OpenFOAM v2412, simpleFoam, 2026-12-18): kEpsilon Cmu 1.111e-01,
 # C1 1.455e-03, C2 2.849e-02, sigmak 1.015e-02, sigmaEps 1.275e-02; realizableKE A0 1.092e-01, C2 3.963e-02, sigmak
 # 1.054e-02, sigmaEps 1.780e-02; RNGkEpsilon Cmu 6.509e-02, C1 3.928e-04, C2 8.278e-03, sigmak 1.321e-02, sigmaEps
@@ -373,7 +388,9 @@ def b_mixing_length_cmu_rke(fx, base):
     e = [('epsilon', 'inlet', 'type turbulentMixingLengthDissipationRateInlet; mixingLength 0.05; Cmu 0.12; '
                               'value uniform 1;')]
     w = [('epsilon', 'inlet', 'type turbulentMixingLengthDissipationRateInlet; mixingLength 0.05; value uniform 1;')]
-    return [rows.arm('epsilon_inlet', 'epsilon', 'inlet', e, w)], {'constant': {'turbulenceProperties': tp}}
+    a = rows.v2_turbulent_inlet(fx, rows.arm('epsilon_inlet', 'epsilon', 'inlet', e, w), 'epsilon',
+                                'turbulentMixingLengthDissipationRateInlet')
+    return [a], {'constant': {'turbulenceProperties': tp}}
 
 
 # THE RELEASE BINARY ON THESE ROWS (develop f89a1ac1, the GH200 build, Arrhenius job 6890692; 6890483 before the arms
@@ -475,6 +492,7 @@ TYPES = {
     'compressible::alphatJayatillekeWallFunction-coeffs': ('ras', b_alphat_jayatilleke_coeffs,
                                                            'rhoSimpleFoam rhoCentralFoam', False),
     'kOmegaSSTCoeffs-wallKappaE': ('ras', b_model_wall_coeffs('kOmegaSST', 'omega'), ALL, False),
+    'kOmegaSSTCoeffs-wallBeta1': ('ras', b_model_beta1, ALL, False),
     'kEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('kEpsilon', 'epsilon'), KE, False),
     'realizableKECoeffs-wallKappaE': ('ke', b_model_wall_coeffs('realizableKE', 'epsilon'), RKE, False),
     'RNGkEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('RNGkEpsilon', 'epsilon'), RNG, False),

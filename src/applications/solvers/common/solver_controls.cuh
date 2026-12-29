@@ -10,6 +10,7 @@
 #include "smagorinsky_coeffs.cuh"
 #include "function1.cuh"   // atmWallZ0Time: a table-of-time z0
 #include "deshybrid_coeffs.cuh"
+#include "solver_norm.cuh"   // SolverNorm: each entry's `norm`
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -47,6 +48,22 @@ struct DeviceSimpleControls
     // keeps relaxing with the factors above, as before.
     bool relaxEquationU = true, relaxEquationK = true, relaxEquationEps = true;
     bool relaxEquationUFinal = true, relaxEquationKFinal = true, relaxEquationEpsFinal = true;
+    // kOmegaSSTLM's two equations, each relaxed under its own name (kOmegaSSTLM.C:544, :581)
+    scalar relaxReThetat = 0.7, relaxReThetatFinal = 0.7, relaxGammaInt = 0.7, relaxGammaIntFinal = 0.7;
+    bool relaxEquationReThetat = true, relaxEquationReThetatFinal = true;
+    bool relaxEquationGammaInt = true, relaxEquationGammaIntFinal = true;
+    // ...each solved on its own fvSolution entry, the Final one in PIMPLE's final iteration (kOmegaSSTLM.C:546, :583;
+    // fvMatrix.C:1536-1541). `refused` says why this driver cannot solve on the entry as written; empty when it can.
+    struct TransitionSolve
+    {
+        scalar tol = 1e-6, relTol = 0.0;
+        int maxIter = 1000, minIter = 0;
+        bool gs = false, gsSymmetric = true;
+        int nSweeps = 1;
+        SolverNorm norm;
+        std::string refused;
+    };
+    TransitionSolve reThetatSolve, reThetatSolveFinal, gammaIntSolve, gammaIntSolveFinal;
     vector bodyForce{0, 0, 0};                     // constant momentum source (drives periodic/cyclic channels). +V*g.
     // lduMatrix::defaultTolerance is 1e-6 for every field (lduMatrix.C:45, read at lduMatrixSolver.C:199);
     // these were 1e-8 / 1e-7 / 1e-8, which a driver bypassing the reader would have run in silence.
@@ -59,6 +76,7 @@ struct DeviceSimpleControls
     // filled -- so he solved to 1e-8/0 whatever the case said.
     scalar tolHe = 1e-6, relTolHe = 0.0;
     int    maxIterHe = 1000, minIterHe = 0;
+    SolverNorm normHe;
     // fvSolution's `Final` VARIANTS (solvers.pFinal / UFinal / kFinal ...). PIMPLE spends its early outer
     // correctors getting close and its last one getting the answer, so OF gives the last one its own,
     // tighter settings: pimpleControl::loop calls mesh.data().setFinalIteration(true) on the final outer
@@ -115,11 +133,13 @@ struct DeviceSimpleControls
     // minIter -- which the device closures took until 2026-10-22: with k staged at 1e-13 beside omega at
     // 1e-15, k ran to its sweep cap at every solve on motorBike. They stay for the callers that still carry
     // one rule for the pair or take the pair's for a field of their own: the rho mirror drivers' host
-    // closures, kOmegaSSTLM's transition scalars, Maxwell's sigma, a scalarTransport object's relTol.
+    // closures, Maxwell's sigma, a scalarTransport object's relTol.
     scalar tolK = 1e-6, relTolK = 0.0, tolKFinal = 1e-6, relTolKFinal = 0.0;
     int    maxIterK = 1000, minIterK = 0, maxIterKFinal = 1000, minIterKFinal = 0;
     scalar tolEps = 1e-6, relTolEps = 0.0, tolEpsFinal = 1e-6, relTolEpsFinal = 0.0;
     int    maxIterEps = 1000, minIterEps = 0, maxIterEpsFinal = 1000, minIterEpsFinal = 0;
+    // each entry's `norm` (solver_norm.cuh); the k slot is nuTilda's under Spalart-Allmaras
+    SolverNorm normP, normPFinal, normU, normUFinal, normK, normKFinal, normEps, normEpsFinal;
     // TWO flags, because OF selects the Final entry two different ways and the difference is visible in
     // its log on any PISO-mode case (nOuterCorrectors 1, two pressure correctors):
     //
@@ -153,12 +173,26 @@ struct DeviceSimpleControls
     int    uMinIter() const { return finalIter  ? minIterUFinal : minIterU; }
     scalar pTol()     const { return finalInner ? tolPFinal     : tolP; }
     scalar pRelTol()  const { return finalInner ? relTolPFinal  : relTolP; }
+    bool   pNoNorm()  const { return (finalInner ? normPFinal : normP).noNorm(); }
+    bool   uNoNorm()  const { return (finalIter  ? normUFinal : normU).noNorm(); }
+    bool   kNoNorm()  const { return (finalIter  ? normKFinal : normK).noNorm(); }
+    bool   epsNoNorm() const { return (finalIter ? normEpsFinal : normEps).noNorm(); }
     scalar uRelax()   const { return finalIter  ? relaxUFinal   : relaxU; }
     bool   uRelaxed() const { return finalIter  ? relaxEquationUFinal : relaxEquationU; }
     // The factor for a solve that, like fvMatrix::relax(alpha) itself (fvMatrix.C:1104), leaves the
     // matrix as assembled for alpha <= 0 (deviceSolveScalarTransport): 0 when the case names none.
     scalar kRelaxEqn()   const { return (finalIter ? relaxEquationKFinal : relaxEquationK) ? kRelax() : scalar(0); }
     scalar epsRelaxEqn() const { return (finalIter ? relaxEquationEpsFinal : relaxEquationEps) ? epsRelax() : scalar(0); }
+    scalar reThetatRelaxEqn() const
+    {
+        return (finalIter ? relaxEquationReThetatFinal : relaxEquationReThetat)
+            ? (finalIter ? relaxReThetatFinal : relaxReThetat) : scalar(0);
+    }
+    scalar gammaIntRelaxEqn() const
+    {
+        return (finalIter ? relaxEquationGammaIntFinal : relaxEquationGammaInt)
+            ? (finalIter ? relaxGammaIntFinal : relaxGammaInt) : scalar(0);
+    }
     scalar pRelax()   const { return finalIter  ? relaxPFinal   : relaxP; }
     scalar kRelax()   const { return finalIter  ? relaxKFinal   : relaxK; }
     scalar epsRelax() const { return finalIter  ? relaxEpsFinal : relaxEps; }
@@ -279,6 +313,9 @@ struct DeviceSimpleControls
     // an entry fvSolution lacks: OpenFOAM stops at the pass that looks it up (solution.C:474-478), so brae refuses there
     bool   pcorrMissing = false;
     bool   pcorrFinalMissing = false;
+    SolverNorm normPcorr, normPcorrFinal;
+    // the solver each of the two entries names where it is not PCG with diagonal, which correctPhi runs: its notice
+    std::string pcorrAsked, pcorrFinalAsked;
     bool   maxwell = false;
     scalar maxwellNuM = 0.0;
     scalar maxwellLambda = 0.0;
@@ -307,6 +344,7 @@ struct DeviceSimpleControls
     scalar tolSigma = 1e-6, relTolSigma = 0.0, tolSigmaFinal = 1e-6, relTolSigmaFinal = 0.0;
     int    maxIterSigma = 1000, minIterSigma = 0, maxIterSigmaFinal = 1000, minIterSigmaFinal = 0;
     bool   sigmaFinalMissing = false;
+    SolverNorm normSigma, normSigmaFinal;
     // its solver: smoothSolver + a GaussSeidel-family smoother, which one, and nSweeps (sigma, sigmaFinal)
     bool   gsSigmaSym = true, gsSigmaFinal = false, gsSigmaSymFinal = true;
     int    nSweepsSigma = 1, nSweepsSigmaFinal = 1;
@@ -373,6 +411,10 @@ struct DeviceSimpleControls
     bool   boundedLM = false;
     bool   limitedLM = false;
     bool   luLM = false;
+    // ...and their gradients' cellLimited coefficients, 0 unlimited: grad(ReThetat) and grad(gammaInt), each its own entry
+    // (transitionFieldGradRefused), and the gradient each one's linearUpwind names (transitionScalarScheme)
+    scalar gradReThetatLimitK = 0.0, gradGammaIntLimitK = 0.0;
+    scalar gradReThetatLULimitK = 0.0, gradGammaIntLULimitK = 0.0;
     // "the case ASKED for smoothSolver + a GaussSeidel smoother", read from fvSolution
     // solvers.{k|nuTilda} / {epsilon|omega} / U. For `symGaussSeidel` brae now runs OpenFOAM's own
     // sweep (device_sym_gauss_seidel.cuh level-schedules symGaussSeidelSmoother.C without changing an
@@ -534,6 +576,7 @@ struct DeviceSimpleControls
     // "kEpsilon" -- a wrong statement in the run log about which equations are being solved.
     std::string modelName = "laminar";
     KOmegaSSTCoeffs ksstCoeffs;                    // kOmegaSST coeffs (default = OF); read from RAS.kOmegaSSTCoeffs.
+    KOmegaSSTLMCoeffs lmCoeffs;                    // kOmegaSSTLM's transition constants (default = OF), from kOmegaSSTLMCoeffs.
     bool   sa = false;                             // RASModel SpalartAllmaras (one-equation: the "k" slot holds nuTilda; no 2nd scalar).
     bool   des = false;                            // SpalartAllmarasDDES/kOmegaSSTDDES (simulationType LES): DES length-scale limiter; needs sa/sst=true.
     bool   iddes = false;                          // SpalartAllmarasIDDES: the improved (WMLES-capable) length scale on the SA DES path; implies des+sa.

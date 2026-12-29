@@ -45,6 +45,7 @@
 // coupled patches.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "solver_norm.cuh"   // SolverNorm
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "fvc.cuh"   // SurfaceScalarField
@@ -187,6 +188,7 @@ private:
         scalar relTol = 0;
         int maxIter = 0;
         int minIter = 0;
+        SolverNorm norm;   // its `norm`, refused at the solve that takes the entry
     };
     PcgEntry entry_;
     PcgEntry entryFinal_;

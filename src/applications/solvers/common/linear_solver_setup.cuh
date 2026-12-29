@@ -21,6 +21,7 @@
 #include <regex>
 #include "foam_dict.cuh"
 #include "brae_notice.cuh"   // noticeApproximated / noticeIgnored
+#include "solver_norm.cuh"   // readSolverNorm
 #include "solution_relaxation.cuh"   // fieldRelaxation, equationRelaxation: solution.C's lookup
 #include <algorithm>
 #include <cmath>
@@ -512,6 +513,21 @@ inline void readLinearSolverControls(
     ctl.maxIterP = solverMaxIter("p", 1000);
     ctl.maxIterU = solverMaxIter("U", 1000);
     ctl.minIterP = solverMinIter("p", 0);
+    // each entry's `norm` (lduMatrixSolver.C:203); a Final entry the case omits takes its base field's
+    auto entryNorm = [&](const std::string& f)
+    {
+        return readSolverNorm(solvers ? solvers->subDict(f) : nullptr, f);
+    };
+    auto finalNorm = [&](const std::string& f, const SolverNorm& base)
+    {
+        return (solvers && solvers->subDict(f)) ? entryNorm(f) : base;
+    };
+    ctl.normP = entryNorm("p");
+    ctl.normU = entryNorm("U");
+    ctl.normPFinal = finalNorm("pFinal", ctl.normP);
+    ctl.normUFinal = finalNorm("UFinal", ctl.normU);
+    ctl.normPcorr = entryNorm("pcorr");
+    ctl.normPcorrFinal = finalNorm("pcorrFinal", ctl.normPcorr);
     // pcorr (CorrectPhi). The tutorials spell the key as the regex "pcorr.*"; FoamDict already does OF's
     // regex-keyword lookup, so this finds it either way. Defaults are OF's lduMatrix ones, not p's --
     // a case that asks for correctPhi without a pcorr entry gets a converged projection, not p's relTol.
@@ -581,6 +597,8 @@ inline void readLinearSolverControls(
             ctl.relTolSigma = solverRelTol("sigma");
             ctl.maxIterSigma = solverMaxIter("sigma", 1000);
             ctl.minIterSigma = solverMinIter("sigma", 0);
+            ctl.normSigma = entryNorm("sigma");
+            ctl.normSigmaFinal = finalNorm("sigmaFinal", ctl.normSigma);
             readFinal("sigmaFinal", ctl.sigmaFinalMissing, ctl.tolSigmaFinal, ctl.relTolSigmaFinal,
                       ctl.maxIterSigmaFinal, ctl.minIterSigmaFinal,
                       ctl.tolSigma, ctl.relTolSigma, ctl.maxIterSigma, ctl.minIterSigma);
@@ -620,6 +638,7 @@ inline void readLinearSolverControls(
     if (!heName.empty())
     {
         ctl.tolHe     = solverTol(heName, kOpenFoamDefaultTolerance);
+        ctl.normHe    = entryNorm(heName);
         ctl.relTolHe  = solverRelTol(heName);
         ctl.maxIterHe = solverMaxIter(heName, 1000);
         ctl.minIterHe = solverMinIter(heName, 0);
@@ -694,6 +713,8 @@ inline void readLinearSolverControls(
             ctl.maxIterKFinal = ctl.maxIterK;
             ctl.minIterKFinal = ctl.minIterK;
             readOwnStop("nuTildaFinal", ctl.tolKFinal, ctl.relTolKFinal, ctl.maxIterKFinal, ctl.minIterKFinal);
+            ctl.normK = entryNorm("nuTilda");
+            ctl.normKFinal = finalNorm("nuTildaFinal", ctl.normK);
             ctl.gsK = useSymGS("nuTilda") && runsAs.smoothSolverOnTurbulence;
             ctl.gsEps = false;
             noticeSolverChoice("nuTilda", "PBiCGStab", krylovPreconGs("nuTilda", ctl.gsK), ctl.gsK);
@@ -759,6 +780,10 @@ inline void readLinearSolverControls(
             ctl.minIterEpsFinal = ctl.minIterEps;
             readOwnStop("kFinal", ctl.tolKFinal, ctl.relTolKFinal, ctl.maxIterKFinal, ctl.minIterKFinal);
             readOwnStop(secondName + "Final", ctl.tolEpsFinal, ctl.relTolEpsFinal, ctl.maxIterEpsFinal, ctl.minIterEpsFinal);
+            ctl.normK = entryNorm("k");
+            ctl.normEps = entryNorm(secondName);
+            ctl.normKFinal = finalNorm("kFinal", ctl.normK);
+            ctl.normEpsFinal = finalNorm(secondName + "Final", ctl.normEps);
             // BRAE_CONTROL_TURB_PAIR_ONE_RULE=1, the stop-rule gate's CONTROL
             // (tests/simple_turbulence_stop_rule_vs_openfoam.sh): both fields under the merged figures, as the
             // device closures solved them before each field's own was handed down.
@@ -827,6 +852,60 @@ inline void readLinearSolverControls(
                 // and otherwise the larger degree.
                 ctl.diluKE = kc.dilu || sc.dilu;
                 ctl.polyDegKE = ctl.diluKE ? 1 : std::max(kc.polyDeg, sc.polyDeg);
+            }
+            // kOmegaSSTLM's two scalars, each on the entry fvMatrix::solve() looks up (solution.C:474-478, mandatory),
+            // with lduMatrix::solver's defaults (lduMatrixSolver.C:193-207) and its `norm` (:203)
+            auto transition = [&](const std::string& f, DeviceSimpleControls::TransitionSolve& t)
+            {
+                t = DeviceSimpleControls::TransitionSolve{};
+                const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+                if (!s)
+                {
+                    t.refused = "Entry '" + f + "' not found in dictionary system/fvSolution/solvers, where OpenFOAM "
+                                "looks up the entry it solves this field on (solution.C:474-478)";
+                    return;
+                }
+                t.tol = solverTol(f, kOpenFoamDefaultTolerance);
+                t.relTol = solverRelTol(f);
+                t.maxIter = solverMaxIter(f, 1000);
+                t.minIter = solverMinIter(f, 0);
+                t.gs = useSymGS(f) && runsAs.smoothSolverOnTurbulence;
+                t.gsSymmetric = gsIsSymmetric(f);
+                t.norm = readSolverNorm(s, f);
+                const std::string solver = s->wordOr("solver", "");
+                const std::string prec = s->wordOr("preconditioner", "");
+                // the Krylov path's preconditioner is k's and omega's (turbPrecon), DILU or the diagonal
+                const bool krylov = solver == "PBiCGStab" && prec == (ctl.diluKE ? "DILU" : "diagonal");
+                if (t.gs)
+                {
+                    t.nSweeps = s->found("nSweeps") ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+                    if (t.nSweeps < 1)
+                        t.refused = "solvers/" + f + " nSweeps " + std::to_string(t.nSweeps) + ": this driver's smoothSolver "
+                                    "evaluates the residual between sweeps; OpenFOAM's fixed-count or endless branch "
+                                    "(smoothSolver.C:95-119, :202-209) is not run here";
+                }
+                else if (solver.empty())
+                {
+                    t.refused = "Entry 'solver' not found in dictionary system/fvSolution/solvers/" + f + ", which "
+                                "lduMatrix::solver::New reads (lduMatrixSolver.C:148)";
+                }
+                else if (!krylov)
+                {
+                    const std::string smoother = s->wordOr("smoother", "");
+                    t.refused = "solvers/" + f + " asks `solver " + solver
+                              + (smoother.empty() ? std::string() : "; smoother " + smoother)
+                              + (prec.empty() ? std::string() : "; preconditioner " + prec)
+                              + "`; this driver solves it with smoothSolver and a GaussSeidel-family smoother, or with "
+                                "PBiCGStab preconditioned as k and " + secondName + " are ("
+                              + (ctl.diluKE ? "DILU" : "diagonal") + ")";
+                }
+            };
+            if (ctl.lm)
+            {
+                transition("ReThetat", ctl.reThetatSolve);
+                transition("ReThetatFinal", ctl.reThetatSolveFinal);
+                transition("gammaInt", ctl.gammaIntSolve);
+                transition("gammaIntFinal", ctl.gammaIntSolveFinal);
             }
         }
     }
@@ -1017,6 +1096,17 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     ctl.relaxEquationUFinal   = relaxEquationNamed(eqSrc, "UFinal", ctl.relaxUFinal);
     ctl.relaxEquationKFinal   = relaxEquationNamed(eqSrc, kName + std::string("Final"), ctl.relaxKFinal);
     ctl.relaxEquationEpsFinal = relaxEquationNamed(eqSrc, sName + "Final", ctl.relaxEpsFinal);
+    if (ctl.lm)
+    {
+        ctl.relaxReThetat = 1.0;      relaxLookup(eqSrc, "ReThetat", ctl.relaxReThetat);
+        ctl.relaxGammaInt = 1.0;      relaxLookup(eqSrc, "gammaInt", ctl.relaxGammaInt);
+        ctl.relaxReThetatFinal = 1.0; relaxLookup(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
+        ctl.relaxGammaIntFinal = 1.0; relaxLookup(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+        ctl.relaxEquationReThetat      = relaxEquationNamed(eqSrc, "ReThetat", ctl.relaxReThetat);
+        ctl.relaxEquationGammaInt      = relaxEquationNamed(eqSrc, "gammaInt", ctl.relaxGammaInt);
+        ctl.relaxEquationReThetatFinal = relaxEquationNamed(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
+        ctl.relaxEquationGammaIntFinal = relaxEquationNamed(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+    }
     // Control: relax every equation the case does not name with factor 1, as brae did before.
     if (const char* c = std::getenv("BRAE_CONTROL_RELAX_UNNAMED_AS_ONE"); c && c[0] == '1')
     {
@@ -1026,6 +1116,10 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
         ctl.relaxEquationUFinal = true;
         ctl.relaxEquationKFinal = true;
         ctl.relaxEquationEpsFinal = true;
+        ctl.relaxEquationReThetat = true;
+        ctl.relaxEquationGammaInt = true;
+        ctl.relaxEquationReThetatFinal = true;
+        ctl.relaxEquationGammaIntFinal = true;
     }
     // the last corrector's p.relax() asks for pFinal (GeometricField.C:1099-1114), a `default` answering it as any name
     ctl.relaxPFinal = 1.0;
@@ -1064,6 +1158,13 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     fixEquationRelax(ctl.relaxUFinal, ctl.relaxEquationUFinal, "UFinal");
     fixEquationRelax(ctl.relaxKFinal, ctl.relaxEquationKFinal, kName + std::string("Final"));
     fixEquationRelax(ctl.relaxEpsFinal, ctl.relaxEquationEpsFinal, sName + "Final");
+    if (ctl.lm)
+    {
+        fixEquationRelax(ctl.relaxReThetat, ctl.relaxEquationReThetat, "ReThetat");
+        fixEquationRelax(ctl.relaxGammaInt, ctl.relaxEquationGammaInt, "gammaInt");
+        fixEquationRelax(ctl.relaxReThetatFinal, ctl.relaxEquationReThetatFinal, "ReThetatFinal");
+        fixEquationRelax(ctl.relaxGammaIntFinal, ctl.relaxEquationGammaIntFinal, "gammaIntFinal");
+    }
     // a factor read where no equation names one (the fallback 1 above) still divides nothing
     auto fixRelax = [](scalar& a)
     {
@@ -1099,7 +1200,28 @@ struct EnergySolverControls
     scalar tol = 1e-10;
     scalar relTol = 0.0;
     bool   useGS = false;
+    SolverNorm norm;
 };
+
+// a driver whose solves all divide by the normFactor: `norm none` on any entry it solves is refused by name
+inline void refuseNormNoneSteady(
+    const DeviceSimpleControls& ctl,
+    const std::string& secondName,
+    const std::string& heName,
+    const std::string& where)
+{
+    refuseSolverNormNone(ctl.normP, "p", where);
+    refuseSolverNormNone(ctl.normU, "U", where);
+    if (!heName.empty())
+    {
+        refuseSolverNormNone(ctl.normHe, heName, where);
+    }
+    if (ctl.turbulent)
+    {
+        refuseSolverNormNone(ctl.normK, ctl.sa ? "nuTilda" : "k", where);
+        refuseSolverNormNone(ctl.normEps, secondName, where);
+    }
+}
 
 inline EnergySolverControls readEnergySolverControls(
     const FoamDict& fvSolution,
@@ -1116,6 +1238,7 @@ inline EnergySolverControls readEnergySolverControls(
     if (!s) return e;
     e.tol = s->scalarOr("tolerance", e.tol);
     e.relTol = s->scalarOr("relTol", e.relTol);
+    e.norm = readSolverNorm(s, solvers->subDict(primary) ? primary : fallback);
     if (s->wordOr("solver", "") == "smoothSolver")
     {
         const std::string sm = s->wordOr("smoother", "");

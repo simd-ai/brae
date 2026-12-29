@@ -49,6 +49,7 @@
 // (surface_slip_displacement_cpp.cuh); a solver for
 // cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss linear corrected,
 // Gauss linear and linear.
+#include "solver_norm.cuh"   // SolverNorm
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
 #include "fv_geometry.cuh"
@@ -257,6 +258,7 @@ private:
     std::vector<std::string> diffusivityPatches_;
     GamgControls controls_;
     GamgControls controlsFinal_;
+    SolverNorm norm_, normFinal_;   // the two entries' `norm`, refused at the solve that takes the entry
     vector g_{0, 0, 0};
     scalar startTime_ = 0;
     bool gravityRegistered_ = false;

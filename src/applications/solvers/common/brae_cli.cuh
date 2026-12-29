@@ -23,7 +23,8 @@
 #include "start_time.cuh"
 #include "solid_body_motion.cuh"   // readMeshMotion: what pimpleFoam refuses of a dynamicMeshDict
 #include "velocity_component_laplacian.cuh"   // readVelocityComponentLaplacian: pimpleFoam's other motion solver
-#include "mrf_read.cuh"            // readMRFProperties: the zones simpleFoam rotates
+#include "mrf_read.cuh"            // readMRFProperties: pimpleFoam's refusal of an active zone
+#include "MRF_cpp.cuh"             // setUpSimpleFoamZones: simpleFoam's MRF set-up
 #include "fv_options.cuh"          // readFvOptions: what every solver here refuses of an fvOptions
 #include "patch_entry_lookup.cuh"  // findPatchEntry: the entry a patch takes, the solver's rule
 #include "pimple_controls.cuh"
@@ -296,11 +297,17 @@ inline std::vector<Capability> capabilities()
     for (const std::string& m : lesModelNames())
     {
         const bool plainDes = (m == "kOmegaSSTDES" || m == "SpalartAllmarasDES");
-        v.push_back(cap("turbulence", m, plainDes ? "approximated" : "implemented", "pimpleFoam", "1 GPU",
-                        plainDes ? "LES; runs with DDES shielding, which OpenFOAM's plain DES has not" : "LES"));
+        v.push_back(cap("turbulence", m, "implemented", "pimpleFoam", "1 GPU",
+                        plainDes ? "LES; plain DES, no DDES delay (SpalartAllmarasDES.C:137-150, kOmegaSSTDES.C:115-122)"
+                                 : "LES"));
     }
+    // which models readTurbulenceModel takes each delta under
+    const std::map<std::string, std::string> deltaUse = {
+        {"cubeRootVol", "Smagorinsky, WALE, DES and DDES; the IDDES models stop on it, as OpenFOAM's do"},
+        {"maxDeltaxyz", "DES and DDES; refused under Smagorinsky and WALE; the IDDES models stop on it, as OpenFOAM's do"},
+        {"IDDESDelta", "the IDDES models, hmax maxDeltaxyz or maxDeltaxyzCubeRoot; refused under the others"}};
     for (const std::string& d : lesDeltaNames())
-        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", "IDDES makes its own length scale"));
+        v.push_back(cap("LES delta", d, "implemented", "pimpleFoam", "1 GPU", deltaUse.at(d)));
     v.push_back(cap("turbulence", "laminar (Stokes)", "implemented", "simpleFoam pimpleFoam rhoSimpleFoam interFoam", "1 GPU",
                     "Maxwell and generalizedNewtonian powerLaw per solver (readLaminarModel's envelope)"));
     // boundary conditions: the factory's list
@@ -308,7 +315,9 @@ inline std::vector<Capability> capabilities()
     {
         const bool refused = listHas(patchFieldTypesAlwaysRefused(), t);
         std::string note = "one factory for every solver (fv_patch_field.cuh)";
-        if (t == "fixedMean" || t == "fanPressure") note = "refused by simpleFoam (built once, never updated per step)";
+        // simpleFoam updates fanPressure and fixedMean on U per step, and refuses fixedMean on p (gpuSimpleFoam.cu's
+        // refuseFrozenPerStepBC calls)
+        if (t == "fixedMean") note = "refused by simpleFoam on p (built once, never updated per step); updated on U";
         if (refused) note = "named so its refusal can say why; not implemented";
         // advective: rebuilt every updateCoeffs from the old-time patch values, which gpuPimpleFoam's device path does, and
         // interFoam's device loop for advective and acousticWaveTransmissive (rhoCentralFoam runs both on p, its own list)
@@ -428,8 +437,8 @@ inline std::vector<Capability> capabilities()
                     "OF-mirror arms compute it"));
     // kOmegaSSTLM's transition scalars: simpleFoam reads their entries (transitionScalarScheme), pimpleFoam does not
     v.push_back(cap("div scheme", "ReThetat|gammaInt upwind, limitedLinear 1, linearUpwind", "implemented", "simpleFoam",
-                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on an unlimited Gauss linear gradient; "
-                    "anything else refused by name at start-up"));
+                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on a Gauss linear gradient, cellLimited "
+                    "or not; anything else refused by name at start-up"));
     v.push_back(cap("div scheme", "ReThetat|gammaInt", "refused", "pimpleFoam", "1 GPU",
                     "kOmegaSSTLM: both run `Gauss upwind`, `bounded` as div(phi,U) says; any other entry is refused at start-up"));
     // snGrad / laplacian: readSnGrad's four
@@ -443,9 +452,15 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("ddt", "Euler / backward / CrankNicolson / localEuler", "implemented", "interFoam", "1 GPU",
                     "interFoam's own reader (inter_case_cpp.cu)"));
     // linear solvers: a policy, not a table
-    v.push_back(cap("linear solver", "p, p_rgh, pcorr: any entry", "approximated", "all", "1 GPU",
+    v.push_back(cap("linear solver", "p, p_rgh: any entry", "approximated", "all", "1 GPU",
                     "brae runs its AMG-preconditioned PCG to the entry's tolerance and relTol, whatever solver it names, and says "
                     "so (NOTICE [approximated]); the policy in CLAUDE.md"));
+    v.push_back(cap("linear solver", "pcorr, pcorrFinal: any entry but PCG with diagonal", "approximated", "pimpleFoam",
+                    "1 GPU", "correctPhi runs Jacobi-PCG (PCG with diagonal) to the entry's tolerance, relTol, maxIter and "
+                    "minIter, whatever solver it names, and says so (NOTICE [approximated])"));
+    v.push_back(cap("linear solver", "pcorr, pcorrFinal: any entry", "approximated", "interFoam", "1 GPU",
+                    "the device loop runs its AMG-preconditioned PCG whatever solver the entry names and says so ('pcorr: ... "
+                    "asks for'); the host arm, and BRAE_PRESSURE_CASE_SOLVER=1, run the case's own"));
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: smoothSolver GaussSeidel|symGaussSeidel", "implemented",
                     legacy3, "1 GPU", "OpenFOAM's sweep, its stopping rule (tolerance, relTol, maxIter, minIter, nSweeps)"));
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: any other entry", "approximated", legacy3, "1 GPU",
@@ -460,7 +475,8 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("grad scheme", "any other base or limiter (cellMDLimited, faceLimited, faceMDLimited, Gauss pointLinear, ...)",
                     "refused", legacy3, "1 GPU",
                     "by name at start-up on grad(p), grad(U), grad(pcorr), the gradient div(phi,U)'s linearUpwind or LUST "
-                    "names, the turbulence fields' gradients and the gradient each turbulence field's linearUpwind names"));
+                    "names, the turbulence fields' gradients (kOmegaSSTLM's ReThetat and gammaInt included) and the "
+                    "gradient each turbulence field's linearUpwind names"));
     // mesh and parallel
     v.push_back(cap("mesh", "polyMesh ascii / binary / gzip", "implemented", "all", "1 GPU", "cellZones ascii and binary"));
     v.push_back(cap("mesh", "cyclic, cyclicAMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
@@ -880,24 +896,84 @@ inline int checkCommand(int argc, char** argv)
     // fvOptions, through readFvOptions, the reader every solver here calls: a source it cannot apply -- an unsupported type, a
     // velocityDampingConstraint with no UMax or a selection it does not implement, a zone the mesh does not have -- is refused by
     // name, as the solver refuses it at its set-up. The reader takes cell volumes and centres for a few sources' coefficients;
-    // check has no geometry, so it hands arrays the size of the zones' cells (what a selection indexes), and their values are
+    // check has no geometry, so it hands arrays the size of the mesh's cells (zero centres, unit volumes), and their values are
     // not reported.
     if (legacyFamily && (std::filesystem::exists(caseDir + "/system/fvOptions") || std::filesystem::exists(caseDir + "/constant/fvOptions")))
     {
         checkStep(r, "fvOptions", [&]() {
-            const std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            std::map<std::string, std::vector<label>> zones = readCellZones(caseDir + "/constant/polyMesh");
+            // a case not meshed yet has no zones to look in: each zone a source names is taken as found and empty, so a zone
+            // the mesh lacks is the run's refusal, not check's
+            if (!std::filesystem::exists(caseDir + "/constant/polyMesh/faces") &&
+                !std::filesystem::exists(caseDir + "/constant/polyMesh/faces.gz"))
+            {
+                const std::string p = std::filesystem::exists(caseDir + "/system/fvOptions") ? caseDir + "/system/fvOptions"
+                                                                                            : caseDir + "/constant/fvOptions";
+                std::vector<const FoamDict*> todo{};
+                const FoamDict d = readDict(p);
+                todo.push_back(&d);
+                while (!todo.empty())
+                {
+                    const FoamDict* x = todo.back();
+                    todo.pop_back();
+                    for (const auto& l : x->leaves)
+                        if (l.first == "cellZone" && l.second.size() == 1) zones.emplace(l.second[0], std::vector<label>{});
+                    for (const auto& s : x->subs) todo.push_back(&s.second);
+                }
+            }
             label n = 0;
             for (const auto& z : zones)
                 for (const label c : z.second)
                     n = std::max(n, c + 1);
+            // the mesh's cell count, so a source on every cell or on a cellSet selects the run's cells: the owner file's
+            // `nCells:` note, else the mesh read; a mesh check cannot read keeps the zones' size
+            const std::string poly = caseDir + "/constant/polyMesh";
+            if (std::filesystem::exists(poly + "/owner") || std::filesystem::exists(poly + "/owner.gz"))
+            {
+                std::ifstream f(poly + "/owner");
+                std::string head(4096, '\0');
+                f.read(&head[0], static_cast<std::streamsize>(head.size()));
+                head.resize(static_cast<std::size_t>(f.gcount()));
+                const std::size_t at = head.find("nCells:");
+                if (at != std::string::npos)
+                    n = std::max(n, static_cast<label>(std::atol(head.c_str() + at + 7)));
+                else
+                    try
+                    {
+                        PrimitiveMesh m;
+                        m.read(poly);
+                        n = std::max(n, m.nCells());
+                    }
+                    catch (const std::exception&) {}
+            }
             const std::vector<scalar> V(static_cast<std::size_t>(n), scalar(1));
             const std::vector<vector> C(static_cast<std::size_t>(n), vector{0, 0, 0});
             const FvOptionsData fo = readFvOptions(caseDir, zones, V, n, C);
-            if (!fo.unsupported.empty())
+            std::vector<std::string> refused = fo.unsupported;
+            if ((app == "simpleFoam" || app == "rhoSimpleFoam") && !fo.windows.empty())   // refuseSteadyTimeWindows'
+            {
+                const scalar start = static_cast<scalar>(resolveStartTime(caseDir, controlDict).value);
+                for (const std::string& w : steadyWindowsNotCovering(fo, start, controlDict.scalarOr("endTime", 1000)))
+                    refused.push_back(w);
+            }
+            if (app == "rhoSimpleFoam")   // the rhoSimpleFoam drivers' refusal of a rotorDisk they do not apply
+            {
+                const std::string why = rotorDiskNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
+            // and of a DarcyForchheimer porosity, which only the host mirror (BRAE_RHOSIMPLEFOAM_MIRROR=1) applies
+            const char* mirrorEnv = std::getenv("BRAE_RHOSIMPLEFOAM_MIRROR");
+            const std::string mirror = mirrorEnv ? mirrorEnv : "";
+            if (app == "rhoSimpleFoam" && mirror != "1" && mirror != "cpu")
+            {
+                const std::string why = darcyForchheimerNotApplied(fo, "rhoSimpleFoam");
+                if (!why.empty()) refused.push_back(why);
+            }
+            if (!refused.empty())
             {
                 std::string all;
-                for (const std::string& u : fo.unsupported) all += "\n              " + u;
-                throw std::runtime_error(std::to_string(fo.unsupported.size()) + " fvOptions source(s) brae cannot apply:" + all);
+                for (const std::string& u : refused) all += "\n              " + u;
+                throw std::runtime_error(std::to_string(refused.size()) + " fvOptions source(s) brae cannot apply:" + all);
             }
             std::string what = std::to_string(fo.count) + " source(s)";
             if (fo.vdcActive)
@@ -907,15 +983,47 @@ inline int checkCommand(int argc, char** argv)
         });
     }
 
-    // MRF, through the reader simpleFoam calls (mrf_read.cuh): one active zone runs; a second is refused, by the solver and so
-    // here. pimpleFoam applies none, and refuses an active zone at its setup.
+    // MRF: simpleFoam's own set-up on the mesh and the start time's U, so check refuses what the solver refuses; on a case
+    // with no mesh yet, its read alone. pimpleFoam applies none, and refuses an active zone at its setup.
     if ((app == "simpleFoam" || app == "pimpleFoam") && std::filesystem::exists(caseDir + "/constant/MRFProperties"))
     {
         checkStep(r, "MRF", [&]() {
-            const MRFConfig mrf = readMRFProperties(caseDir + "/constant");
-            if (mrf.active && app == "pimpleFoam")
-                throw std::runtime_error("constant/MRFProperties has an active zone, and pimpleFoam does not apply MRF");
-            return mrf.active ? std::string("one rotating zone, cellZone ") + mrf.cellZone : std::string("no active zone");
+            if (app == "pimpleFoam")
+            {
+                if (readMRFProperties(caseDir + "/constant").active)
+                    throw std::runtime_error("constant/MRFProperties has an active zone, and pimpleFoam does not apply MRF");
+                return std::string("no active zone");
+            }
+            const std::vector<cpu::MRF::ZoneSpec> specs = cpu::MRF::readSimpleFoamZones(caseDir + "/constant");
+            if (specs.empty()) return std::string("no active zone");
+            const std::string what = "one rotating zone, cellZone " + specs.front().cellZone;
+            const std::string poly = caseDir + "/constant/polyMesh";
+            if (!std::filesystem::exists(poly + "/owner") && !std::filesystem::exists(poly + "/owner.gz"))
+                return what + "; its faces are classified once the case has a mesh";
+            PrimitiveMesh m;
+            m.read(poly);
+            m.runMappedWallsAsWalls();
+            // the patches' addressing as buildPatches gives the solver, without the geometry no check reads
+            std::vector<FvPatch> patches;
+            for (const PatchInfo& pi : m.patches())
+            {
+                FvPatch ap;
+                ap.name = pi.name;
+                ap.type = pi.type;
+                ap.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
+                ap.inGroups = pi.inGroups;
+                ap.start = pi.start;
+                ap.size = pi.size;
+                ap.faceCells.assign(m.owner().begin() + pi.start, m.owner().begin() + pi.start + pi.size);
+                patches.push_back(std::move(ap));
+            }
+            const std::string start = resolveStartTime(caseDir, controlDict).name;
+            const FieldData<vector> U = readField<vector>(caseDir + "/" + start + "/U");
+            const std::vector<cpu::MRF::Zone> zones = cpu::MRF::setUpSimpleFoamZones(caseDir, m, patches, U.boundary);
+            std::size_t moving = 0;
+            for (const auto& f : zones.front().includedFaces) moving += f.size();
+            return what + ": " + std::to_string(zones.front().cells.size()) + " cells, " + std::to_string(moving)
+                   + " boundary face(s) moving with the frame";
         });
     }
 
@@ -1027,7 +1135,9 @@ inline int checkCommand(int argc, char** argv)
                 ++entries;
                 const bool known = isPatchFieldTypeName(t.second);
                 const bool always = listHas(patchFieldTypesAlwaysRefused(), t.second);
-                const bool frozen = (app == "simpleFoam") && (t.second == "fixedMean" || t.second == "fanPressure");
+                // simpleFoam refuses fixedMean on p alone: it updates fixedMean on U and fanPressure per step
+                // (gpuSimpleFoam.cu's refuseFrozenPerStepBC calls)
+                const bool frozen = (app == "simpleFoam") && t.second == "fixedMean" && field == "p";
                 // the advective pair: on U under pimpleFoam and interFoam, on p under rhoCentralFoam (rhoCentralControls.cu)
                 const bool advPair = t.second == "advective" || t.second == "acousticWaveTransmissive";
                 const bool advPairRun = ((app == "pimpleFoam" || app == "interFoam") && field == "U")

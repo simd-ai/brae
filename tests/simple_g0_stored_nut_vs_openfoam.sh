@@ -4,7 +4,7 @@
 # patch values the last correctNut stored (omegaWallFunctionFvPatchScalarField.C:199-200). The legacy closures
 # (deviceKOmegaSSTCorrect, deviceKEpsilonCorrect) made that nut again from the current U and k, a Spalding Newton from zero at
 # tolerance 0.01 whatever the patch said: on the official DrivAer's boundary conditions k 7.1e-02 from OpenFOAM after 3 iterations,
-# 1.1e-03 with the stored value (brae-mgpu brief #18, JUPITER 2836461). They now read it (deviceStoredWallNut).
+# 1.1e-03 with the stored value (found by an OpenFOAM comparison of the distributed driver). They now read it (deviceStoredWallNut).
 #
 # CASE validation/pitzDailySST with both walls nutUSpaldingWallFunction at the official case's own `tolerance 1e-9` (OpenFOAM's
 # correctNut converges to it from the stored nut; the made-again value stopped at 0.01 from zero), kqRWallFunction and
@@ -18,7 +18,7 @@
 #   premise  the control is injected
 #   arm      U p k omega (internal and every patch) and nut's internal field, relative L2 within BOUND. nut's written NON-WALL
 #            patches are measured and printed, not held: the legacy driver writes there a nut that correctNut has not evaluated
-#            again (D4, open in public brae; brae-mgpu docs/deploy/OFFICIAL_CASE_AUDIT.md, public change 6), which on the first run
+#            again (D4, open in public brae), which on the first run
 #            put the outlet 1.05e-02 from OpenFOAM's in BOTH arms and hid the control behind it
 #   control  X at least 10 x B's distance and above BOUND
 # BOUND 2e-11: one decade above B's worst on the first run (JUPITER 2838597: U 5.4e-13, p 1.3e-12, k 3.8e-13, omega 2.0e-12, nut

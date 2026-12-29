@@ -75,6 +75,8 @@ struct RhoDeviceFields
     // everywhere else (patchDistMethodTemplates.C:40-48), so at a wall y_b = 0 drives arg1 to its
     // min(...,10) cap and F1_b = tanh(10^4) = 1, while off a wall y_b is the adjacent cell's value.
     DeviceBuffer<label>  f1OneMask;
+    // F1 reads k's and omega's flux-conditional snGrad from their coefficients (KOmegaSSTInput::f1SnGradFromCoeffs)
+    bool                 f1SnGradFromCoeffs = false;
     // nutkWallFunction's own Cmu^0.25 / kappa / E / yPlusLam per boundary face (the nut patch's entry,
     // WallFunctionCoeffs); the epsilon patch's ride in wall.wf* (item 16h-port).
     DeviceBuffer<scalar> nutWfCmu25Bnd, nutWfKappaBnd, nutWfEBnd, nutWfYplLamBnd;

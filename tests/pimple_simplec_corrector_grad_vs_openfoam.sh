@@ -2,7 +2,7 @@
 # pimpleFoam's SIMPLEC terms on the second pressure corrector (public brae's PIMPLE step), against OpenFOAM v2412 pimpleFoam.
 # pEqn.H (consistent yes) corrects phiHbyA by interpolate(rAtU - rAU)*snGrad(p)*magSf and HbyA by (rAU - rAtU)*grad(p) from the p
 # ENTERING the corrector. The legacy driver took grad(p) from the momentum predictor, which is that p on the first corrector
-# only: from the second on the previous corrector has solved p. Found by brae-mgpu's oracle gate (brief #18): U 6.3e-02 from
+# only: from the second on the previous corrector has solved p. Found by an OpenFOAM comparison of the distributed driver: U 6.3e-02 from
 # OpenFOAM after one step, 7.2e-14 with the gradient refreshed. The SIMPLEC block now takes the current p's gradient.
 #
 # CASE validation/pitzDaily laminar from OpenFOAM simpleFoam laminar's own iteration 50 (fields varying everywhere), Euler, ONE

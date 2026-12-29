@@ -291,13 +291,16 @@ stage_allrun()   # stage_allrun <src> <dir> <deltaT or ""> -- mesh as the Allrun
     # snappyHexMesh, the per-processor refinementHistory removal and restore0Dir -processor). Run as shipped
     # it left processor directories and a written time the solver then started from.
     # controlDict_nextWrite is motorBike's second run, a restart this staging does not take.
+    # The tutorials' scripts run on past a failed runApplication, so a tool that dies (snappyHexMesh) would leave
+    # blockMesh's box staged and cached as the mesh: any failed step ends the staging instead.
+    local strict='eval "of_$(declare -f runApplication)"; runApplication() { of_runApplication "$@" || { echo "FAILED: runApplication $* (exit $?)"; exit 1; }; }'
     sed -E -e '/decomposePar|reconstructPar|redistributePar/d' -e '/\$\(getApplication\)|runApplication +interFoam|runParallel +interFoam/d' \
-        -e '/controlDict_nextWrite/d' -e 's/runParallel/runApplication/' -e 's#^\./Allrun\.pre#bash ./Allrun.pre.mesh#' \
-        "$d/Allrun" > "$d/Allrun.mesh"
+        -e '/controlDict_nextWrite/d' -e 's/runParallel/runApplication/' -e 's#^\./Allrun\.pre$#bash ./Allrun.pre.mesh || exit 1#' \
+        -e "/bin\/tools\/RunFunctions/a $strict" "$d/Allrun" > "$d/Allrun.mesh"
     if [ -f "$d/Allrun.pre" ]; then
         sed -E -e '/decomposePar|reconstructPar|redistributePar/d' -e 's/restore0Dir -processor/restore0Dir/' \
             -e 's#^ls -d processor.*refinementHistory$#rm -f constant/polyMesh/refinementHistory#' \
-            -e 's/runParallel/runApplication/' "$d/Allrun.pre" > "$d/Allrun.pre.mesh"
+            -e 's/runParallel/runApplication/' -e "/bin\/tools\/RunFunctions/a $strict" "$d/Allrun.pre" > "$d/Allrun.pre.mesh"
     fi
     ofCanCompile "$d/Allrun.mesh" "$d/Allrun.pre.mesh" || return 1
     ( cd "$d" && bash ./Allrun.mesh > log.allrunmesh 2>&1 ) || return 1

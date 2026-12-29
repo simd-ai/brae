@@ -105,6 +105,11 @@ struct KOmegaSSTInput
     const DeviceBuffer<label>*  omegaManipMask = nullptr;
     // Per boundary face: 1 where F1 is 1 by construction (a wall or empty patch). See rhoCreateFields.cuh.
     const DeviceBuffer<label>*  f1OneMask    = nullptr;
+    // F1's patch half takes an inletOutlet or outletInlet face's snGrad from its coefficients, vf (refValue - cell)
+    // deltaCoeffs (mixedFvPatchField.C:255-262), not from its stored value; vf the constructor's while ioFresh is set
+    bool                        f1SnGradFromCoeffs = false;
+    // ...but k's from its stored value where ioFresh was re-seeded mid-run: that value is the mapped one
+    bool                        f1KSnGradStored = false;
 
     // --- the flux-conditional and turbulent inlets, refreshed where OpenFOAM refreshes them ---
     // omega_.boundaryFieldRef().updateCoeffs() (kOmegaSSTBase.C:541) fires BEFORE the gradients, so

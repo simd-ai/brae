@@ -529,6 +529,39 @@ int main()
         }
     }
 
+    // ---- each entry's `norm` (lduMatrixSolver.C:203): none, default, L1_scaled; another name stops at the solve ----
+    {
+        const std::string d = base + "/norm";
+        std::filesystem::create_directories(d + "/system");
+        {
+            std::ofstream f(d + "/system/fvSolution");
+            f << "FoamFile { version 2.0; format ascii; class dictionary; object fvSolution; }\n"
+              << "solvers\n{\n"
+              << "    p      { solver GAMG; tolerance 1e-07; relTol 0; norm none; }\n"
+              << "    U      { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-09; norm L1_scaled; }\n"
+              << "    UFinal { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-09; norm none; }\n"
+              << "    k      { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-09; norm bogus; }\n"
+              << "    omega  { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-09; norm default; }\n"
+              << "}\nPIMPLE { nCorrectors 2; }\n";
+        }
+        DeviceSimpleControls c;
+        c.turbulent = true;
+        c.sst = true;
+        readLinearSolverControls(readDict(d + "/system/fvSolution"), "omega", c, "PIMPLE");
+        eqBool("p norm none", c.normP.none, true);
+        eqBool("absent pFinal takes p's norm", c.normPFinal.none, true);
+        eqBool("U norm L1_scaled is scaled", c.normU.none, false);
+        eqBool("UFinal norm none", c.normUFinal.none, true);
+        eqBool("omega norm default is scaled", c.normEps.none, false);
+        bool stopped = false;
+        try { (void)c.normK.noNorm(); }
+        catch (const std::exception& e)
+        {
+            stopped = std::string(e.what()).find("Lookup:norm enumeration bogus is not in enumeration") != std::string::npos;
+        }
+        eqBool("k norm bogus stops at its solve with OpenFOAM's message", stopped, true);
+    }
+
     std::printf("linear_solver_setup: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

@@ -17,6 +17,7 @@
 #include "residual_control.cuh"
 #include "rhoSimpleFoamDriver_cpp.cuh"   // buildStepInput: the SHARED case -> StepInput parse
 #include "rhoThermoDevice.cuh"           // effectiveTransport, device-resident
+#include "device_thermo.cuh"             // ThermoTStop
 #include "rhoTurbulenceHook.cuh"         // correctTurbulence, device-resident
 #include "solution_directions.cuh"       // polyMesh::solutionD(): which U components are solved
 #include "device_mesh.cuh"               // deviceDiv: continuityErrs.H on the device arm
@@ -706,6 +707,7 @@ int runMirrorCuda(const std::string& caseDir)
             runsAs.pPrecon = pAmgPrecon ? "GAMG" : diluP ? "DILU" : "diagonal";
         }
         readLinearSolverControls(fvSolution, secondName, lctl, "SIMPLE", hf.heName, runsAs);
+        refuseNormNoneSteady(lctl, secondName, hf.heName, "the OF-mirror (BRAE_RHOSIMPLEFOAM_MIRROR)");
         hin.tolU    = lctl.tolU;    hin.relTolU    = lctl.relTolU;    hin.maxIterU    = lctl.maxIterU;    hin.minIterU    = lctl.minIterU;
         hin.tolP    = lctl.tolP;    hin.relTolP    = lctl.relTolP;    hin.maxIterP    = lctl.maxIterP;    hin.minIterP    = lctl.minIterP;
         hin.tolHe   = lctl.tolHe;   hin.relTolHe   = lctl.relTolHe;   hin.maxIterHe   = lctl.maxIterHe;   hin.minIterHe   = lctl.minIterHe;
@@ -1275,7 +1277,15 @@ int runMirrorCuda(const std::string& caseDir)
                 {tf + 1,          &thermoBadBnd,  true},
             };
             deviceReadValues(rv2, 4);
-            thermoThrowIfFailed(thermoBadCell, thermoBadBnd, dev.f);
+            try
+            {
+                thermoThrowIfFailed(thermoBadCell, thermoBadBnd, dev.f, hf.thermo);
+            }
+            catch (const ThermoTStop& e)
+            {
+                throw std::runtime_error(e.line("rhoSimpleFoam (mirror, cuda)", "Time = " + WriteControl::timeName(wc.timeValue(iter)),
+                                                ioPrecision()));
+            }
             const scalar sumLocal = hf.deltaT * sumMagR / sumV;
             const scalar global   = hf.deltaT * dotR / sumV;
             cumulativeContErr += global;

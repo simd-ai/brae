@@ -3304,7 +3304,11 @@ inline void readPatchEntry(
                 // word stopped every solver's reader on it ("expected ';' got '('").
                 if (p.fanCurveType == "table" && ts.peek() != ";")
                 {
+                    // beside fanCurveCoeffs the table is built on fanCurveCoeffs, the inline list unread
+                    // (Function1New.C:123-132): one read before this keeps its values for the writer
+                    const auto coeffsValues = p.fanCurveValues;
                     readFanCurveValues(ts, p);
+                    if (p.tableCoeffsSeen.count("fanCurve")) p.fanCurveValues = coeffsValues;
                 }
                 // any other inline Function1 (`constant 20`, ...) is carried by its type alone;
                 // the drivers read the curve themselves and refuse what they do not evaluate
@@ -3318,7 +3322,9 @@ inline void readPatchEntry(
         else if (key == "fanCurveCoeffs" && ts.peek() == "{")
         {
             ts.expect("{");
+            p.fanCurveValues.clear();   // an inline list read before it is not the table's (Function1New.C:123-132)
             readFanCurveCoeffs(ts, p);
+            p.tableCoeffsSeen.insert("fanCurve");
             ts.expect("}");
         }
         else if (key == "direction" && ts.peek() != "(" && ts.peek() != "{")   // fanPressure: in | out

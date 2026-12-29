@@ -93,8 +93,28 @@ struct DeviceGaussSeidelLevels
     DeviceBuffer<label> bwdEntStart, bwdEntNbr, bwdEntSrc;
     int nEntries = 0;                      // 2 * nInternalFaces when the CSR is built, 0 when not
 
+    // The parts the set holds (GSLevelParts). bwdOff and maxLevelWidth are kept whatever is held: they are host-side and the
+    // path choice reads the widest level of both walks. hasEntNbr and hasEntSrc cover every half the set holds.
+    bool hasBackward = false;
+    bool hasEntNbr = false;
+    bool hasEntSrc = false;
+
     int levels() const { return (int)fwdOff.size() - 1; }
 };
+
+// The parts of a level set a caller reads. gsLevelsFor(A) builds every part, as before. A caller that sweeps the ascending
+// walk only (GaussSeidelSmoother), or that keeps the entries' neighbours in a walk order of its own, asks for less; a later
+// call that asks for more has the missing parts built then, into the same set. A memory census of a 16.6 M-cell rank of a
+// transient GaussSeidel case: the descending walk's cells, starts and CSR were 896 MiB it never read, and both
+// halves' neighbour cells 768 MiB that a walk-order sweep reads once, to make its own positions.
+struct GSLevelParts
+{
+    bool backward = true;    // the descending walk's cells and its CSR
+    bool entNbr = true;      // the CSR's neighbour cells (the public sweeps read them)
+    bool entSrc = true;      // the CSR's coefficient sources (gsLevelCoefsRefresh reads them)
+};
+// Whether lv holds every part `parts` names; a CSR part counts as held where the set has no CSR (nEntries 0)
+bool gsLevelsHold(const DeviceGaussSeidelLevels& lv, const GSLevelParts& parts);
 
 // The sweep's per-solve operands in walk order, refreshed once per solve (the values change every solve,
 // the order never): the coefficients, shared by a vector matrix's components, and the per-component
@@ -149,6 +169,8 @@ GSLevelShape gsLevelShape(
 
 // The level-scheduled sweeps, cached per matrix (keyed on A.owner, as the colouring was).
 const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A);
+// ...holding at least `parts`: a cached set that lacks one has it built in place (the addressing downloaded once more)
+const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A, const GSLevelParts& parts);
 
 // One sweep on psi in place. `b` is the folded source the linear solver was handed (fvMatrixSolve.C has
 // already added boundaryCoeffs into it and internalCoeffs into the diagonal), exactly the `source` OF's

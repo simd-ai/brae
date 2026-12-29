@@ -126,3 +126,12 @@ add_test(NAME use_implicit_vs_openfoam
                  ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/use_implicit_vs_openfoam.py)
 set_tests_properties(use_implicit_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
                      LABELS default-path)
+
+# pimpleFoam's correctPhi runs Jacobi-PCG on pcorr and pcorrFinal whatever the entry names, and says so
+# (tests/pcorr_solver_notice.py): GAMG's notice, and brae within OpenFOAM's PCG with diagonal by the bc_rows bound that
+# pimpleFoam/solverNorm-pcorr-iterating holds this channel to; no notice on that entry. CONTROL BRAE_CONTROL_PCORR_SOLVER_UNANNOUNCED=1.
+add_test(NAME pcorr_solver_notice
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/pcorr_solver_notice.py)
+set_tests_properties(pcorr_solver_notice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                     LABELS default-path)
