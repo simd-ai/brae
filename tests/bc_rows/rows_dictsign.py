@@ -31,23 +31,25 @@
                             the cut curve. Wrong: the inline curve alone
   timeVaryingUniformFixedValue-tableSignApart  the top wall's table (interpolationTable, openFoamTableReader) with its
                             values `+ v`, `- -v` and `- v`: the table's values. Wrong: the first value held
-  dynamicMeshDict-tableSignApart  the channel's zone moved by tabulated6DoFMotion, its file with each translation
-                            `- -x` and each rotation `+ r` (tabulated6DoFMotion.C:158-174): the table. Wrong: the table
-                            negated
+  solidBodyMotionDisplacement-tableSignApart  the paddle's tabulated6DoFMotion file with each translation `- -x` and
+                            each rotation `+ r` (tabulated6DoFMotion.C:158-174): rows_point's tabulated6DoF table. Wrong:
+                            the table negated
+  solidBodyMotionDisplacement-fileNameExpand  the paddle's `timeDataFileName
+                            "$FOAM_CASE/${_sixUnset:-constant}/motion6DoF.dat"` (tabulated6DoFMotion.C:151): the table.
+                            Wrong: the table negated. emptyName: `"$_sixEmpty/motion6DoF.dat"`, _sixEmpty set and empty:
+                            OpenFOAM stops, "Unknown variable '_sixEmpty'", and brae stops with that message
 
 An arm's `env` is set for both codes' runs (row_gate.py). The controls: BRAE_CONTROL_DICT_SIGN_APART=1 reads a sign
-apart from its number as a token of its own (the signApart rows go red); BRAE_CONTROL_DICT_ENVIRONMENT_UNREAD=1 leaves a
-`$name` value the environment holds as written (environmentName); BRAE_CONTROL_DICT_SIGN_APART=1 also leaves the
-data files' signs apart (the fan curve's, the interpolation table's and the 6DoF table's readers);
-BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1 reads a file
-name's `$` names as before (fileNameExpand).
+apart from its number as a token of its own, in a dictionary and in the fan curve's, the interpolation table's and the
+6DoF table's files (the signApart rows go red); BRAE_CONTROL_DICT_ENVIRONMENT_UNREAD=1 leaves a `$name` value the
+environment holds as written (environmentName); BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1 reads a file name's `$` names
+as before (fileNameExpand).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
 import rows
 import rows_dicteval
 import rows_dictfix
-import rows_dictget
 import rows_dictscope
 import rows_fancurve
 import rows_point
@@ -165,40 +167,38 @@ def b_table_sign(fx, base):
     return [rows_point.wall_arm(fx, 'top_wall', right, wrong)], rows_point.channel(fx, {'pointTableSign': t})
 
 
-def six_dof_file(sign, apart):
-    """tabulated6DoFMotion's file over the run (0.08 s) and past it: x translation and z rotation (degrees) at each time,
-    times `sign`; `apart` writes each translation `- -x` and each rotation `+ r`"""
-    rows_ = ((0.0, 0.0, 0.0), (0.02, 0.002, 0.3), (0.04, 0.006, 0.8), (0.06, 0.008, 1.0), (0.08, 0.007, 0.9),
-             (0.1, 0.004, 0.5))
-    entry = '    (%r ((- %r 0 0) (0 0 + %r)))\n' if apart else '    (%r ((%r 0 0) (0 0 %r)))\n'
-    return ('%d\n(\n' % len(rows_)
-            + ''.join(entry % (t, (-1 if apart else 1) * sign * x, sign * r) for t, x, r in rows_) + ')\n')
+def six_dof_sign_table():
+    """rows_point.six_dof_table(1) with each translation `- -x` and each rotation `+ r`"""
+    rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.15, 0.008, 1.0), (0.2, 0.007, 0.9),
+             (0.25, 0.004, 0.5))
+    return ('%d\n(\n' % len(rows_) + ''.join('    (%r ((- %r 0 0) (0 0 + %r)))\n' % (t, -x, r) for t, x, r in rows_)
+            + ')\n')
 
 
-def six_dof_motion(name):
-    return fixtures.header('dictionary', 'dynamicMeshDict') + """
-dynamicFvMesh dynamicMotionSolverFvMesh;
-motionSolverLibs (fvMotionSolvers);
-motionSolver solidBody;
-cellZone channel;
-solidBodyMotionFunction tabulated6DoFMotion;
-tabulated6DoFMotionCoeffs
-{
-    CofG (%r %r 0);
-    timeDataFileName "$FOAM_CASE/constant/%s";
-}
-""" % (fixtures.L / 2, fixtures.H / 2, name)
+def six_dof(name):
+    return ('type solidBodyMotionDisplacement; solidBodyMotionFunction tabulated6DoFMotion; tabulated6DoFMotionCoeffs '
+            '{ CofG (0 0 0); timeDataFileName "%s"; } value uniform (0 0 0);' % name)
 
 
 def b_six_dof_sign(fx, base):
-    """the channel's zone moved by tabulated6DoFMotion, its file with its signs apart: the table. Wrong: the table
+    """the paddle's tabulated6DoFMotion file with its signs apart: rows_point's tabulated6DoF table. Wrong: the table
     negated"""
-    a = rows.arm('tabulated6DoF', 'U', None, [], [])
-    a['constant'] = {'dynamicMeshDict': six_dof_motion('sixDoFSign.dat'), 'sixDoFSign.dat': six_dof_file(1, True)}
-    a['wrong_constant'] = {'dynamicMeshDict': six_dof_motion('sixDoFWrong.dat'),
-                           'sixDoFWrong.dat': six_dof_file(-1, False)}
-    _, extra = rows_dictget.b_omega(fx, base)
-    return [a], extra
+    return ([rows_point.paddle_arm('tabulated6DoF', six_dof('$FOAM_CASE/constant/motion6DoFSign.dat'),
+                                   six_dof('$FOAM_CASE/constant/motion6DoF_wrong.dat'))],
+            rows_point.tank({'motion6DoFSign.dat': six_dof_sign_table(),
+                             'motion6DoF_wrong.dat': rows_point.six_dof_table(-1)}))
+
+
+def b_six_dof_file_expand(fx, base):
+    """the paddle's tabulated6DoFMotion file name through `${name:-word}` (tabulated6DoFMotion.C:151, stringOps.C:
+    377-445): the table. Wrong: the table negated. A set and empty name: OpenFOAM stops (stringOps.C:418-441)"""
+    a = rows_point.paddle_arm('defaultWord', six_dof('$FOAM_CASE/${_sixUnset:-constant}/motion6DoF.dat'),
+                              six_dof('$FOAM_CASE/constant/motion6DoF_wrong.dat'))
+    b = rows_point.paddle_arm('emptyName', six_dof('$_sixEmpty/motion6DoF.dat'), six_dof('$_sixEmpty/motion6DoF.dat'))
+    b['stop'] = (r"Unknown variable '_sixEmpty'", 'the environment holds _sixEmpty empty')
+    return ([a, with_env(b, {'_sixEmpty': ''})],
+            rows_point.tank({'motion6DoF.dat': rows_point.six_dof_table(1),
+                             'motion6DoF_wrong.dat': rows_point.six_dof_table(-1)}))
 
 
 TYPES = {
@@ -211,5 +211,6 @@ TYPES = {
     'fanPressure-fileNameExpand': ('any', b_fan_file_expand, 'simpleFoam pimpleFoam', False),
     'fanPressure-fileSignApart': ('any', b_fan_file_sign, 'simpleFoam pimpleFoam', False),
     'timeVaryingUniformFixedValue-tableSignApart': ('lam', b_table_sign, 'pimpleFoam', False),
-    'dynamicMeshDict-tableSignApart': ('lam', b_six_dof_sign, 'pimpleFoam', False),
+    'solidBodyMotionDisplacement-tableSignApart': ('lam', b_six_dof_sign, 'interFoam', False),
+    'solidBodyMotionDisplacement-fileNameExpand': ('lam', b_six_dof_file_expand, 'interFoam', False),
 }
