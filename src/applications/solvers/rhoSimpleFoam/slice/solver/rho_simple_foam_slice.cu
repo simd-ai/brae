@@ -440,12 +440,17 @@ int main(int argc, char** argv)
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
-        refuseSteadyTimeWindows(fvo, "rhoSimpleFoam", tStart, controlDict.scalarOr("endTime", 1000));
+        // a developer executable no row gates: every window not covering the run, and the forms only the default drivers
+        // are gated on, refused with the rest
+        for (const std::string& w : fvOptionsNotGated(fvo, "rhoSimpleFoamSlice", true, tStart, controlDict.scalarOr("endTime", 1000)))
+            fvo.unsupported.push_back(w);
         // a rotorDisk is read, and this driver hands none to its solver (setRotorDisk): refused with the rest
         if (const std::string why = rotorDiskNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
             fvo.unsupported.push_back(why);
         if (const std::string why = darcyForchheimerNotApplied(fvo, "rhoSimpleFoam"); !why.empty())
             fvo.unsupported.push_back(why);
+        // the windows' state the solver's sources hold, '1' per window on (fvOptionsWindowOff); empty until the loop
+        std::string fvoWindowState;
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "
@@ -481,7 +486,7 @@ int main(int argc, char** argv)
                 "with the wrong physics.");
 
         const std::string second = ctl.sst ? "omega" : "epsilon";
-        readRelaxationFactors(fvSolution, ctl);   // shared; adds the alpha<=0 guard this copy lacked
+        readRelaxationFactors(fvSolution, ctl, false);   // shared; adds the alpha<=0 guard this copy lacked
 
         // fvSolution -> ctl, through the SHARED reader. This driver previously read only tolP/tolU/tolKE
         // by hand and silently dropped relTol{P,U,KE}, consistent (SIMPLEC), nNonOrthogonalCorrectors,
@@ -825,6 +830,26 @@ int main(int argc, char** argv)
         while (time.loop())
         {
             const int iter = time.timeIndex();
+            // a time window's source on or off at this iteration's time (cellSetOption::isActive, cellSetOption.C:385,
+            // cellSetOptionI.H:43-52), as gpuRhoSimpleFoam.cu switches them. CONTROL
+            // BRAE_CONTROL_FVOPTIONS_STEADY_WINDOW_IGNORED=1: every source at every iteration, as before
+            if (!fvo.windows.empty() && !fvoptions_detail::steadyWindowIgnored())
+            {
+                std::string state;
+                const std::set<std::string> off = fvOptionsWindowOff(fvo.windows, time.timeValue(), state);
+                if (fvoWindowState.empty())
+                {
+                    fvoWindowState.assign(fvo.windows.size(), '1');
+                }
+                if (state != fvoWindowState)
+                {
+                    const FvOptionsData now = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), false, &off);
+                    solver.resetFvOptions(now);
+                    std::printf("  fvOptions at time %g: %d source(s) on, %zu held off by their time window\n",
+                                static_cast<double>(time.timeValue()), now.count, off.size());
+                    fvoWindowState = state;
+                }
+            }
             clearTurbulenceReport();
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.

@@ -657,3 +657,27 @@ FvPatch ap ppMin  # same
 # buildDeviceWallData leaves the wall velocity a snapshot (refreshUw false); a caller whose walls take a later value asks
 # for the re-gather itself (simpleFoamV2.cu, an MRF zone on a wall)
 DeviceWallData w refreshUw  # buildDeviceWallData's own local: its callers set it
+
+# dictEntries::Entry, the resolver's entry (foam_dict.cuh): each site sets the fields its kind of entry has
+dictEntries::Entry e dict  # a `$` substitution kept as written: find and merge skip it and write() writes its value alone
+dictEntries::Entry e isDict  # same
+dictEntries::Entry e key  # same
+dictEntries::Entry e keyText  # same
+dictEntries::Entry e pattern  # same
+dictEntries::Entry e slashKey  # same
+dictEntries::Entry e opaque  # the keyword site: the `$` substitution returns before it
+dictEntries::Entry d opaque  # a scoped keyword's missing level: an empty block under a literal word (dictionarySearch.C:562)
+dictEntries::Entry d pattern  # same
+dictEntries::Entry d slashKey  # same
+dictEntries::Entry d value  # same
+
+# FoamRegex, a compiled keyType or wordRe pattern (foam_dict.cuh), not a control read from the case
+FoamRegex out literal  # compileFoamRegex builds a pattern, never a LITERAL, and match() reads literal only under LITERAL
+FoamRegex re re  # assigned whole from compileFoamWordRe: compileFoamRegex's pattern, or a LITERAL that never reads re
+
+# dictEntries::InForce, the entry a `$` name finds where it stands (foam_dict.cuh)
+InForce f chain  # `${..name:-word}` looks its one path up: the keyword search's bookkeeping is not read there
+InForce f levels  # same
+InForce f splices  # same; that branch refuses a `$name;` keyword in the dictionary it climbs to
+InForce r path  # inForce's own result: it appends path and value with +=, which this audit does not count
+InForce r value  # same

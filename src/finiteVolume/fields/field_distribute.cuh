@@ -55,9 +55,9 @@ GeometricField<T> distributeField(
             for (const PatchFieldData<T>& b : gfd.boundary)   // else regex ((?i) ok)
                 try
                 {
-                    if (std::regex_match(p.name, compileFoamRegex(b.name))) d = &b;
+                    if (compileFoamRegex(b.name).match(p.name)) d = &b;
                 }
-                catch (const std::regex_error&) {}
+                catch (const std::exception&) {}
         PatchFieldData<T> synth;                                                                    // constraint default
         if (!d && isConstraintPatchType(p.type))
         {

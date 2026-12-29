@@ -11409,7 +11409,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 const std::string v = word(key, true, "");
                 try
                 {
-                    return ofSwitchToken(v, key.c_str());
+                    const std::vector<std::string>* lv = literalEntry(e, key);
+                    return FoamDict::switchAt(v, key, lv && e.leafQuoted(lv), lv ? e.leafSign(lv) : 0);
                 }
                 catch (const std::exception& ex)
                 {
@@ -12467,7 +12468,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     {
                         throw std::runtime_error(who + "`requireMatch` is not a switch.");
                     }
-                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm), e->leafSign(rm));
                 }
                 for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
                                       "areaNormalisationMode", "restartUncoveredSourceFace"})
@@ -12622,7 +12623,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     {
                         throw std::runtime_error(who + "`requireMatch` is not a switch.");
                     }
-                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm), e->leafSign(rm));
                 }
                 for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
                                       "areaNormalisationMode", "restartUncoveredSourceFace"})
@@ -13113,7 +13114,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             spec.Lref = checked("Lref", 1, 1.0e-15);
             spec.scale = checked("scale", 1, 0);
             spec.m = checked("m", 0.5, 0);
-            spec.nCellPerEddy = static_cast<label>(e->scalarOr("nCellPerEddy", 5));
+            spec.nCellPerEddy = e->intOr("nCellPerEddy", 5);
             if (e->switchOr("writeEddies", false))
             {
                 std::printf("  NOTICE turbulentDFSEMInlet patch '%s': writeEddies is output only (the eddies' OBJ files); "

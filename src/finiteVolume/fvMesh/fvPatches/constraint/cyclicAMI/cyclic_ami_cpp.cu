@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <optional>
 #include "cyclic_ami_cpp.cuh"
+#include "foam_dict.cuh"
 #include "interface/ami_interface.cuh"   // periodicAMIWeights: the periodic tiling, shared with the device loops
 #include <cmath>
 #include <fstream>
@@ -78,7 +79,9 @@ void checkBoundaryEntry(
         // to the device drivers' weights (PatchInfo::amiRestartUncovered); this walk does not take it
         if (key == "restartUncoveredSourceFace")
         {
-            if (value == "false" || value == "no" || value == "off" || value == "0")
+            // a bool read through Switch (faceAreaWeightAMI.C:599, bool.C:53-57)
+            if (FoamDict::switchWordsByHand() ? (value == "false" || value == "no" || value == "off" || value == "0")
+                                              : !FoamDict::switchText(value, key))
             {
                 refuse("OpenFOAM then leaves a face its advancing front covered in part as it is "
                        "(faceAreaWeightAMI.C:687); this walk searches such a face again, as the default does.");
@@ -111,7 +114,9 @@ void checkBoundaryEntry(
         }
         if (key == "requireMatch")
         {
-            if (value != "true" && value != "yes" && value != "on" && value != "1")
+            // a bool read through Switch (AMIInterpolation.C:562, bool.C:53-57)
+            if (FoamDict::switchWordsByHand() ? (value != "true" && value != "yes" && value != "on" && value != "1")
+                                              : !FoamDict::switchText(value, key))
             {
                 refuse("requireMatch false normalises the weights by the face area instead of by their sum "
                        "(AMIInterpolation::normaliseWeights); only the conformal form is ported.");

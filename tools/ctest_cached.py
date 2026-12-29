@@ -64,7 +64,9 @@ def loadedBytesHash(path):
     (`tmpxft_<pid>_...cudafe1.cpp`) in the symbol table -- while .text, .rodata, .data and .nv_fatbin are the
     same bytes. Every executable linked from it then differs too, in its symbol table and in the build id
     the linker takes over the whole file. Neither is code a test can run, so neither is in the fingerprint:
-    a rebuilt tree finds its recorded passes again. Returns None for a file that is not a 64-bit ELF."""
+    a rebuilt tree finds its recorded passes again. Nor is .brae_commit, the commit `brae --version` names
+    (brae_cli.cuh): a build at another commit with the same code finds them too. Returns None for a file that is
+    not a 64-bit ELF."""
     with open(path, 'rb') as f:
         head = f.read(64)
         if len(head) < 64 or head[:4] != b'\x7fELF' or head[4] != 2 or head[5] != 1:
@@ -84,8 +86,8 @@ def loadedBytesHash(path):
         h = hashlib.sha256()
         for name, kind, flags, offset, size in sections:
             label = names[name:names.index(b'\0', name)]
-            # SHF_ALLOC, not SHT_NOBITS (no bytes in the file), and not the linker's id of the whole file
-            if not (flags & 2) or kind == 8 or label == b'.note.gnu.build-id':
+            # SHF_ALLOC, not SHT_NOBITS (no bytes in the file), not the linker's id of the whole file, not the commit
+            if not (flags & 2) or kind == 8 or label in (b'.note.gnu.build-id', b'.brae_commit'):
                 continue
             h.update(label + b'\0' + struct.pack('<QQ', flags, size))
             f.seek(offset)

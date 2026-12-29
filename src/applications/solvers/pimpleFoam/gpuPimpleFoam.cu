@@ -947,10 +947,9 @@ try
     // calls, so this driver only ever had to READ them and hand them over -- it refused instead, which
     // cost pimpleFoam/laminar/planarPoiseuille and pimpleFoam/LES/periodicPlaneChannel.
     //
-    // What a transient driver must add over the steady one is the TIME WINDOW. OF's cellSetOption is
-    // active only for timeStart <= t <= timeStart + duration; steady has no time and ignores it, but
-    // marching a windowed source outside its window is exactly the silent wrong physics the refusal
-    // existed to prevent. brae bakes every source into one set of buffers, so it cannot switch an
+    // The TIME WINDOW: OF's cellSetOption is active only for timeStart <= t <= timeStart + duration
+    // (cellSetOptionI.H:43-52), and marching a windowed source outside its window is exactly the silent
+    // wrong physics the refusal existed to prevent. brae bakes every source into one set of buffers, so it cannot switch an
     // individual one on and off mid-run: a window that does not cover the whole run is refused, and one
     // that does is applied unconditionally, which is the same thing OF computes.
     FvOptionsData fvo;
@@ -961,6 +960,9 @@ try
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // the fvOptions forms this driver is not gated on against OpenFOAM (its windows are refused below)
+        for (const std::string& w : fvOptionsNotGated(fvo, "pimpleFoam", false, startTime, endTime))
+            fvo.unsupported.push_back(w);
         // meanVelocityForce's constructor reads its gradient from the start's uniform/<name>Properties when the file exists
         // (meanVelocityForce.C:104-117), and correct() writes it there at every write time (:49-73, 186). brae read none and
         // started from 0: on LES/periodicHill/transient, restarted from steadyState's 1500 (gradient 65.5961), the first
@@ -1688,9 +1690,9 @@ try
                 {
                     try
                     {
-                        if (std::regex_match(fvp[pi].name, compileFoamRegex(b.name))) hit = &b.type;
+                        if (compileFoamRegex(b.name).match(fvp[pi].name)) hit = &b.type;
                     }
-                    catch (const std::regex_error&) {}                     // a name that is not a regex
+                    catch (const std::exception&) {}                     // a name that is not a regex
                 }
             if (hit && *hit == "movingWallVelocity") mwvPatch[pi] = 1;
         }

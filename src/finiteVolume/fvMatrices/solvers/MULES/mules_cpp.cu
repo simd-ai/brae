@@ -41,7 +41,7 @@ Controls readControls(const FoamDict& fvSolution, const std::string& psiName)
         throw std::runtime_error(
             "brae MULES: fvSolution has no `solvers/" + psiName + "` entry. mesh.solverDict(psi.name()) "
             "is where every MULES control lives, and it is the same entry alphaControls reads.");
-    c.nLimiterIter  = static_cast<label>(sd->scalarOr("nLimiterIter",  scalar(3)));
+    c.nLimiterIter  = sd->intOr("nLimiterIter", 3);
     c.smoothLimiter = sd->scalarOr("smoothLimiter", scalar(0));
     c.extremaCoeff  = sd->scalarOr("extremaCoeff",  scalar(0));
     // boundaryExtremaCoeff DEFAULTS TO extremaCoeff, not to 0 (MULESTemplates.C:218-226). A case that

@@ -34,7 +34,9 @@ carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a
 variable's values, ('1',) when absent; or a list of these) makes it a refusal arm when the gate runs with that variable at
 one of those values, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
 `boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
-mesher's write leaves out.
+mesher's write leaves out. An arm's `system_late` (system files) is written over the case after meshing and setFields, for a
+file OpenFOAM's mesher or setFields cannot read. An arm's `brae_first` (an option, -partition) has brae run the case with it before the
+gate's run, which must exit 0 too.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -84,6 +86,9 @@ def say(what, ok, figure=''):
 # time() pinned in both codes, for a row whose condition seeds its generator from the clock (the spec's `time_pin`, a
 # reason); set by main(), empty for every other row
 PIN_ENV = {}
+# the arm's own environment (its `env`, a value a case names by `$`), for both codes' runs of it; a container takes
+# APPTAINERENV_<name> (SINGULARITYENV_<name>) as <name>. Set by main() for each arm
+ARM_ENV = {}
 
 
 def pin_clock(W):
@@ -102,7 +107,7 @@ def foam(case, *commands, log):
     """run OpenFOAM commands in the case, in OpenFOAM's environment; True when every one exits 0"""
     script = 'source "%s" > /dev/null 2>&1; cd "%s" || exit 1; %s' % (
         OFBASHRC, case, ' && '.join('%s > %s.log 2>&1' % (c, c.split()[0]) for c in commands))
-    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=dict(os.environ, **PIN_ENV))
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=dict(os.environ, **PIN_ENV, **ARM_ENV))
     if r.returncode != 0:
         tail = ''
         for c in commands:
@@ -118,14 +123,19 @@ def foam(case, *commands, log):
 CASE_SOLVER_VAR = None
 
 
-def brae(case, log):
+def brae(case, log, first=None):
     """the front door on the case, as a customer runs it; OpenFOAM's environment for #includeEtc. None of the suite's
-    case-solver variables reaches brae but the row's own, if it names one"""
-    script = 'source "%s" > /dev/null 2>&1; cd "%s" && "%s" -case . > brae.log 2>&1' % (OFBASHRC, case, BRAE)
+    case-solver variables reaches brae but the row's own, if it names one. `first`: an option brae runs the case with
+    before (an arm's `brae_first`, -partition), into the same log"""
+    run = '"%s" -case . > brae.log 2>&1' % BRAE
+    if first:
+        run = '"%s" %s -case . > brae.log 2>&1 && "%s" -case . >> brae.log 2>&1' % (BRAE, first, BRAE)
+    script = 'source "%s" > /dev/null 2>&1; cd "%s" && %s' % (OFBASHRC, case, run)
     env = {k: v for k, v in os.environ.items() if k not in rows.CASE_SOLVER_VARS}
     if CASE_SOLVER_VAR:
         env[CASE_SOLVER_VAR] = '1'
     env.update(PIN_ENV)
+    env.update(ARM_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
     path = os.path.join(case, 'brae.log')
     text = open(path, errors='replace').read() if os.path.exists(path) else ''
@@ -232,8 +242,11 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
         fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
     for field in sorted({x[0] for x in later}):
         open(os.path.join(case, '0', field), 'w').write(fixtures.field_text(field, fields[field]))
-    if fx['fluid'] == 'twoPhase':
-        return case, foam(case, 'setFields', log=name + ' setFields')
+    if fx['fluid'] == 'twoPhase' and not foam(case, 'setFields', log=name + ' setFields'):
+        return case, False
+    # after setFields too, whose mesh reads fvSchemes
+    for f, text in (arm.get('system_late') or {}).items():
+        open(os.path.join(case, 'system', f), 'w').write(text)
     return case, True
 
 
@@ -345,6 +358,10 @@ def main():
                                     for f, p, e in es)
         print('-- %s: %s' % (tag, show(arm['edits'])))
         print('   wrong form: %s' % show(arm['wrong']))
+        ARM_ENV.clear()
+        for k, v in sorted((arm.get('env') or {}).items()):
+            ARM_ENV.update({k: v, 'APPTAINERENV_' + k: v, 'SINGULARITYENV_' + k: v})
+            print('   environment: %s=%r, for both codes' % (k, v))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
         refused = arm.get('refused')
@@ -389,7 +406,7 @@ def main():
         if premise_only:
             continue
         ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
-        ok_brae = m3 and brae(ours, tag + ' brae')
+        ok_brae = m3 and brae(ours, tag + ' brae', arm.get('brae_first'))
         say('%s: brae runs the case to step %d' % (tag, steps), ok_brae)
         if not ok_brae:
             continue

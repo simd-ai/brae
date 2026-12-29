@@ -16,6 +16,7 @@
 #include "foam_token_reader.cuh"
 #include "function1.cuh"
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -74,6 +75,38 @@ inline const FoamDict* literalSub(
         d.queried.insert(key);
     }
     return hit;
+}
+
+// the entry `key` of d, literally: of a value and a block of that name, the one written last (dictionary.C:641-670), or
+// the block where brae does not know the order (`ordered` false)
+struct LiteralEntry
+{
+    const std::vector<std::string>* leaf = nullptr;
+    const FoamDict* sub = nullptr;
+    bool ordered = true;
+};
+
+inline LiteralEntry literalEntry(
+    const FoamDict& d,
+    const std::string& key)
+{
+    LiteralEntry e;
+    e.sub = literalSub(d, key);
+    e.leaf = literalLeaf(d, key);
+    if (e.sub && e.leaf)
+    {
+        const FoamDict::Answer a = d.answer(key, false);
+        e.ordered = a.ordered;
+        if (!a.ordered || a.block)
+        {
+            e.leaf = nullptr;
+        }
+        else
+        {
+            e.sub = nullptr;
+        }
+    }
+    return e;
 }
 
 inline bool isNumberToken(const std::string& t)
@@ -231,9 +264,142 @@ std::vector<std::pair<scalar, Type>> readTableList(Cursor& c)
                                              });
 }
 
-// fileName::expand (fileName.C, stringOps::inplaceExpand): <case>, <constant>, <system> and $FOAM_CASE / ${FOAM_CASE} for
-// the case directory, any other $VAR / ${VAR} from the environment, a leading ~ for HOME. A relative name stays relative
-// to the working directory, as OpenFOAM's IFstream opens it.
+// a file name's `$` name as getVariable reads it without a dictionary: `:-word`, `:+word`, else the environment's;
+// empty stops OpenFOAM, "Unknown variable" (stringOps.C:294-325, :377-445)
+inline std::string fileNameVariable(
+    const std::string& name,
+    const std::string& raw,
+    const Function1Context& ctx,
+    const std::string& caseDir)
+{
+    char alt = 0;
+    std::size_t at = 0;
+    for (std::size_t p = name.find(':'); p != std::string::npos && p + 1 < name.size(); p = name.find(':', p + 1))
+    {
+        if (name[p + 1] == '-' || name[p + 1] == '+')
+        {
+            alt = name[p + 1];
+            at = p;
+            break;
+        }
+    }
+    const std::string lookup = alt ? name.substr(0, at) : name;
+    std::string value;
+    if (lookup == "FOAM_CASE")
+    {
+        value = caseDir;
+    }
+    else if (const char* env = std::getenv(lookup.c_str()))
+    {
+        value = env;
+    }
+    if (value.empty() ? alt == '-' : alt == '+')
+    {
+        value = name.substr(at + 2);
+    }
+    if (value.empty())
+    {
+        throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + lookup + ", which "
+                                 + (std::getenv(lookup.c_str()) ? "is empty" : "is not set") + (alt ? " with an empty "
+                                 "word after `:" + std::string(1, alt) + "`" : std::string()) + ": OpenFOAM stops, "
+                                 "\"Unknown variable '" + lookup + "'\" (stringOps.C:418-441)");
+    }
+    return value;
+}
+
+// the `$` at s[i], `i` moved past it: `${...}` expanded inside first, `$NAME` over alphanumerics . : _, a `$` before
+// anything else kept, `${{` refused (stringOps.C:280-288, :458-605)
+inline std::string fileNameDollar(
+    const std::string& s,
+    std::size_t& i,
+    const std::string& raw,
+    const Function1Context& ctx,
+    const std::string& caseDir)
+{
+    if (i + 1 < s.size() && s[i + 1] == '{')
+    {
+        if (i + 2 < s.size() && s[i + 2] == '{')
+        {
+            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` holds a `${{` expression, which "
+                                     "OpenFOAM evaluates (stringOps.C:470-476, :546-581); brae does not. Refused.");
+        }
+        std::string name;
+        for (i += 2; i < s.size(); )
+        {
+            if (s[i] == '}')
+            {
+                ++i;
+                return fileNameVariable(name, raw, ctx, caseDir);
+            }
+            if (s[i] == '$')
+            {
+                name += fileNameDollar(s, i, raw, ctx, caseDir);
+                continue;
+            }
+            name += s[i++];
+        }
+        throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` has an unclosed ${");
+    }
+    std::size_t e = i + 1;
+    while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '.' || s[e] == ':' || s[e] == '_'))
+    {
+        ++e;
+    }
+    if (e == i + 1)
+    {
+        ++i;
+        return "$";
+    }
+    const std::string name = s.substr(i + 1, e - i - 1);
+    i = e;
+    return fileNameVariable(name, raw, ctx, caseDir);
+}
+
+// stringOps.C:75-126 (expandLeadingTag), :186-219 (expandLeading): a <case>, <constant> or <system> tag at the start of
+// the name only, and only before a `/` or the name's end, after its `$` names are expanded (stringOps.C:685); a tag
+// anywhere else, or another tag, stays as written
+inline std::string expandLeadingFileTag(
+    const std::string& s,
+    const std::string& caseDir)
+{
+    if (s.empty() || s[0] != '<')
+    {
+        return s;
+    }
+    const std::size_t close = s.find('>');
+    if (close == std::string::npos || (close + 1 < s.size() && s[close + 1] != '/'))
+    {
+        return s;
+    }
+    const std::string tag = s.substr(1, close - 1);
+    const std::string file = close + 1 < s.size() ? s.substr(close + 2) : std::string();
+    std::string dir;
+    if (tag == "case")
+    {
+        dir = caseDir;
+    }
+    else if (tag == "constant" || tag == "system")
+    {
+        dir = caseDir + "/" + tag;
+    }
+    else
+    {
+        return s;
+    }
+    return file.empty() ? dir : dir + "/" + file;
+}
+
+// a tag anywhere in a file name read as a leading one, before its `$` names, as brae read it before
+inline bool fileNameTagsAnywhere()
+{
+    return dictControl("BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE", "a file name's <case>, <constant> and <system> are "
+                       "expanded wherever they stand, before its `$` names");
+}
+
+// fileName::expand (string.C:173-177, stringOps.C:609-700): each `$` name as fileNameDollar reads it, `\$` kept, then a
+// leading <case>, <constant> or <system> tag (expandLeadingFileTag) or ~ for HOME.
+// CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1: the `$` names as before
+// CONTROL BRAE_CONTROL_FILE_NAME_TAGS_ANYWHERE=1: the tags expanded anywhere, before the `$` names, as before
 inline std::string expandFileName(
     const std::string& raw,
     const Function1Context& ctx)
@@ -249,11 +415,31 @@ inline std::string expandFileName(
             p += b.size();
         }
     };
-    replaceAll("<case>", caseDir);
-    replaceAll("<constant>", caseDir + "/constant");
-    replaceAll("<system>", caseDir + "/system");
+    const bool anywhere = fileNameTagsAnywhere();
+    if (anywhere)
+    {
+        replaceAll("<case>", caseDir);
+        replaceAll("<constant>", caseDir + "/constant");
+        replaceAll("<system>", caseDir + "/system");
+    }
     std::string out;
-    for (std::size_t i = 0; i < s.size(); ++i)
+    static const bool plain = std::getenv("BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN") != nullptr;
+    if (plain && s.find('$') != std::string::npos)
+    {
+        std::printf("CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN INJECTED: a file name's `$` names read as before; "
+                    "this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    for (std::size_t i = 0; i < s.size() && !plain; )
+    {
+        if (s[i] != '$' || i + 1 >= s.size() || (i > 0 && s[i - 1] == '\\'))
+        {
+            out += s[i++];
+            continue;
+        }
+        out += fileNameDollar(s, i, raw, ctx, caseDir);
+    }
+    for (std::size_t i = 0; i < s.size() && plain; ++i)
     {
         if (s[i] != '$')
         {
@@ -289,10 +475,14 @@ inline std::string expandFileName(
         const char* env = std::getenv(var.c_str());
         if (!env)
         {
-            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + var + ", which is not set "
-                                     "(stringOps::inplaceExpand stops on an unknown variable)");
+            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + var + ", which is not set: "
+                                     "OpenFOAM stops, \"Unknown variable '" + var + "'\" (stringOps.C:418-441)");
         }
         out += env;
+    }
+    if (!anywhere)
+    {
+        out = expandLeadingFileTag(out, caseDir);
     }
     if (!out.empty() && out[0] == '~')
     {
@@ -829,7 +1019,14 @@ std::shared_ptr<const Function1Of<Type>> function1New(
 {
     using namespace function1Detail;
     std::string modelType;
-    const FoamDict* coeffs = literalSub(dict, entryName);
+    const LiteralEntry entry = literalEntry(dict, entryName);
+    if (!entry.ordered && !FoamDict::orderUnread())
+    {
+        throw std::runtime_error("brae: " + ctx.who + "`" + entryName + "` is written both as a value and as a block, of "
+                                 "which OpenFOAM keeps the one written last (dictionary.C:641-670), and brae does not "
+                                 "know which that is here. Refused.");
+    }
+    const FoamDict* coeffs = entry.sub;
     if (coeffs)
     {
         const std::vector<std::string>* t = literalLeaf(*coeffs, "type");
@@ -840,7 +1037,7 @@ std::shared_ptr<const Function1Of<Type>> function1New(
         }
         modelType = t->front();
     }
-    else if (const std::vector<std::string>* v = literalLeaf(dict, entryName))
+    else if (const std::vector<std::string>* v = entry.leaf)
     {
         if (!v->empty() && isWordToken(v->front()))
         {

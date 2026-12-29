@@ -1,5 +1,8 @@
 #include "solid_body_motion_function_cpp.cuh"
+#include "function1_new.cuh"   // expandFileName
 #include <cmath>
+#include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <regex>
@@ -33,6 +36,51 @@ scalar requiredScalar(
             "and stops without it.");
     }
     return d.scalarOr(key, scalar(0));
+}
+
+// readEntry of a scalar: one number and nothing after it (Scalar.C:145-175, entry.C:120-140)
+// CONTROL BRAE_CONTROL_MOTION_OMEGA_SCALAR=1: the last token of the value read, as before
+scalar entryScalar(
+    const FoamDict& d,
+    const std::string& key,
+    const std::string& type)
+{
+    const scalar last = requiredScalar(d, key, type);
+    static const bool lastToken = [] {
+        const bool on = std::getenv("BRAE_CONTROL_MOTION_OMEGA_SCALAR") != nullptr;
+        if (on)
+        {
+            std::printf("CONTROL BRAE_CONTROL_MOTION_OMEGA_SCALAR INJECTED: a motion function's scalar read as the "
+                        "last token of its value; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return on;
+    }();
+    if (lastToken)
+    {
+        return last;
+    }
+    const std::vector<std::string>& v = *d.find(key);
+    const bool sign = v.size() > 1 && (v[0] == "-" || v[0] == "+");
+    const std::string& t = v[sign ? 1 : 0];
+    char* end = nullptr;
+    std::strtod(t.c_str(), &end);
+    const bool number = !t.empty() && end != nullptr && *end == '\0';
+    const bool word = !t.empty() && (std::isalpha(static_cast<unsigned char>(t[0])) || t[0] == '_');
+    if (!number)
+    {
+        throw std::runtime_error(
+            std::string(WHO) + type + "'s `" + key + "` is not a scalar. OpenFOAM reads it with readEntry and stops: "
+            "\"Wrong token type - expected scalar value, found " + (word ? "word '" + t + "'" : t) + "\"");
+    }
+    const std::size_t excess = v.size() - (sign ? 2 : 1);
+    if (excess > 0)
+    {
+        throw std::runtime_error(
+            std::string(WHO) + type + "'s `" + key + "` is not a scalar. OpenFOAM reads it with readEntry and stops: "
+            "\"Entry '" + key + "' has " + std::to_string(excess) + " excess tokens in stream\"");
+    }
+    return (sign && v[0] == "-") ? -std::abs(last) : last;
 }
 
 vector requiredVector(
@@ -196,7 +244,7 @@ public:
     :
         origin_(requiredVector(c, "origin", "oscillatingRotatingMotion")),
         amplitude_(requiredVector(c, "amplitude", "oscillatingRotatingMotion")),
-        omega_(requiredScalar(c, "omega", "oscillatingRotatingMotion"))
+        omega_(entryScalar(c, "omega", "oscillatingRotatingMotion"))
     {}
     std::string type() const override
     {
@@ -230,16 +278,16 @@ public:
     explicit SDA(const FoamDict& c)
     {
         CofG_ = requiredVector(c, "CofG", "SDA");
-        lamda_ = requiredScalar(c, "lamda", "SDA");
-        rollAmax_ = requiredScalar(c, "rollAmax", "SDA");
-        rollAmin_ = requiredScalar(c, "rollAmin", "SDA");
-        heaveA_ = requiredScalar(c, "heaveA", "SDA");
-        swayA_ = requiredScalar(c, "swayA", "SDA");
-        Q_ = requiredScalar(c, "Q", "SDA");
-        Tp_ = requiredScalar(c, "Tp", "SDA");
-        Tpn_ = requiredScalar(c, "Tpn", "SDA");
-        dTi_ = requiredScalar(c, "dTi", "SDA");
-        dTp_ = requiredScalar(c, "dTp", "SDA");
+        lamda_ = entryScalar(c, "lamda", "SDA");
+        rollAmax_ = entryScalar(c, "rollAmax", "SDA");
+        rollAmin_ = entryScalar(c, "rollAmin", "SDA");
+        heaveA_ = entryScalar(c, "heaveA", "SDA");
+        swayA_ = entryScalar(c, "swayA", "SDA");
+        Q_ = entryScalar(c, "Q", "SDA");
+        Tp_ = entryScalar(c, "Tp", "SDA");
+        Tpn_ = entryScalar(c, "Tpn", "SDA");
+        dTi_ = entryScalar(c, "dTi", "SDA");
+        dTp_ = entryScalar(c, "dTp", "SDA");
         // Rescale parameters according to the given scale parameter. SMALL
         if (lamda_ > 1 + scalar(1e-15))
         {
@@ -385,19 +433,11 @@ public:
         {
             file = file.substr(1, file.size() - 2);
         }
-        const std::pair<std::string, std::string> tags[] = {
-            {"<constant>", caseDir + "/constant"},
-            {"<case>", caseDir},
-            {"$FOAM_CASE", caseDir},
-            {"${FOAM_CASE}", caseDir}};
-        for (const auto& tag : tags)
-        {
-            const std::size_t p = file.find(tag.first);
-            if (p != std::string::npos)
-            {
-                file.replace(p, tag.first.size(), tag.second);
-            }
-        }
+        // fileName::expand (tabulated6DoFMotion.C:151), as a Function1's file name is expanded
+        Function1Context fc;
+        fc.who = "solidBodyMotionFunction tabulated6DoFMotion: ";
+        fc.caseDir = caseDir;
+        file = function1Detail::expandFileName(file, fc);
         std::ifstream in(file);
         if (!in.good())
         {
@@ -418,9 +458,24 @@ public:
         const bool countless = first != std::string::npos && text[first] == '(';
         static const std::regex number(R"([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> values;
+        const bool signApart = dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is "
+                                           "read as a token of its own");
         for (std::sregex_iterator it(text.begin(), text.end(), number), end; it != end; ++it)
         {
-            values.push_back(std::stod(it->str()));
+            scalar v = std::stod(it->str());
+            // a sign apart from its number is one number to the List read, 0 - value (Scalar.C:145-163, joinSignApart)
+            std::size_t q = static_cast<std::size_t>(it->position());
+            while (q > 0 && std::isspace(static_cast<unsigned char>(text[q - 1])))
+            {
+                --q;
+            }
+            if (!signApart && q > 0 && q < static_cast<std::size_t>(it->position())
+                && (text[q - 1] == '-' || text[q - 1] == '+')
+                && (q == 1 || std::isspace(static_cast<unsigned char>(text[q - 2])) || text[q - 2] == '('))
+            {
+                v = text[q - 1] == '-' ? 0.0 - v : v;
+            }
+            values.push_back(v);
         }
         const std::size_t head = countless ? 0 : 1;
         bool listed = values.size() > head && (values.size() - head)%7 == 0;

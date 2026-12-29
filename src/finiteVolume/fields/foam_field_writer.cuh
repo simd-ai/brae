@@ -34,6 +34,15 @@
 
 namespace brae {
 
+// A switch the field reader took (the reader stops on a word Switch cannot read); absent, false.
+// CONTROL BRAE_CONTROL_SWITCH_WORDS_HAND=1: true only as true, yes or on, as before
+inline bool writtenSwitch(const std::string& w, const char* key, bool quoted = false)
+{
+    if (w.empty()) return false;
+    if (FoamDict::switchWordsByHand()) return w == "true" || w == "yes" || w == "on";
+    return FoamDict::switchAt(w, key, quoted);
+}
+
 // THE WRITE PATH'S OPTIONS AND COUNTERS (2026-11-19, the 66 M cell DrivAer I/O study). A driver that takes the options sets them once,
 // before its first write; unset, every file is written as it always was.
 //   binary  OpenFOAM's `writeFormat binary`: each nonuniform list as its raw little-endian doubles, as v2412 writes one (" \nN\n(",
@@ -1476,8 +1485,8 @@ inline void writePatchEntry(
             {
                 os << "        requireMatch    " << requireMatch << ";\n";
             }
-            if (literalIn(e, "setAverage") == "true" || literalIn(e, "setAverage") == "yes"
-                || literalIn(e, "setAverage") == "on")
+            // setAverage as the reader took it, through Switch (mappedPatchFieldBase.C:357-358)
+            if (writtenSwitch(literalIn(e, "setAverage"), "setAverage", e && e->keyQuoted("setAverage")))
             {
                 os << "        setAverage      true;\n";
                 os << "        average         " << literalIn(e, "average") << ";\n";
@@ -1645,7 +1654,7 @@ inline void writePatchEntry(
                 os << "        " << key << std::string(w < 16 ? 16 - w : 1, ' ') << v << ";\n";
             }
         };
-        const bool on = literal("setAverage") == "true" || literal("setAverage") == "yes" || literal("setAverage") == "on";
+        const bool on = writtenSwitch(literal("setAverage"), "setAverage", e && e->keyQuoted("setAverage"));
         if (d.type == "mappedMixedField")
         {
             const std::string offset = literal("offset");
@@ -2853,17 +2862,17 @@ inline void writeVolField(
                 {
                     try
                     {
-                        const std::regex re = compileFoamRegex(b.name);
-                        if (std::regex_match(p.name, re)) hit = true;
+                        const FoamRegex re = compileFoamRegex(b.name);
+                        if (re.match(p.name)) hit = true;
                         else
                             for (const auto& g : p.inGroups)
-                                if (std::regex_match(g, re))
+                                if (re.match(g))
                                 {
                                     hit = true;
                                     break;
                                 }
                     }
-                    catch (const std::regex_error&) {}
+                    catch (const std::exception&) {}
                 }
                 if (hit) d = &b;
             }

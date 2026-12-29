@@ -744,8 +744,8 @@ int runMirrorCuda(const std::string& caseDir)
             };
             if (diluKE && !keeps("BRAE_DILU_KE"))
             {
-                const int deg = std::max(neumannDegreeIfRelaxed(fvSolution, "k"),
-                                         neumannDegreeIfRelaxed(fvSolution, secondName));
+                const int deg = std::max(neumannDegreeIfRelaxed(fvSolution, "k", false),
+                                         neumannDegreeIfRelaxed(fvSolution, secondName, false));
                 if (deg > 1)
                 {
                     diluKE = false;
@@ -756,7 +756,7 @@ int runMirrorCuda(const std::string& caseDir)
             }
             if (diluHe && !keeps("BRAE_DILU_HE"))
             {
-                const int deg = neumannDegreeIfRelaxed(fvSolution, hf.heName);
+                const int deg = neumannDegreeIfRelaxed(fvSolution, hf.heName, false);
                 if (deg > 1)
                 {
                     diluHe = false;

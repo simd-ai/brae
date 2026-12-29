@@ -315,8 +315,9 @@ rc=$?
     && ok "the zone with the outlet nonRotating and movingWallVelocity walls accepted (exit $rc, SUPPORTED)" \
     || bad "mrf arm" "exit $rc: $(grep -E 'MRF|verdict' "$WORK/arm-mrf.log" | tr '\n' ' ')"
 
-# fvOptions as the run takes them: an actuationDiskSource on a cellSet with no cellZones file, and a steady window that
-# covers the run [0, 2000], are accepted; a window that does not is refused by name
+# fvOptions as the run takes them: an actuationDiskSource on a cellSet with no cellZones file, a steady window that
+# covers the run [0, 2000], and a semiImplicitSource window inside it, which simpleFoam switches as OpenFOAM does, are
+# accepted; a window simpleFoam does not switch (limitVelocity's) is refused by name
 fvocase()   # <dir> <fvOptions entries>
 {
     rm -rf "$1"
@@ -341,12 +342,19 @@ rc=$?
     && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/arm-wincover.log" \
     && ok "a steady source's time window covering the run: accepted (exit $rc, SUPPORTED)" \
     || bad "fvOptions covering window" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-wincover.log" | tr '\n' ' ')"
-fvocase "$WORK/ctl-winpart" "${WIN/WINDOW/timeStart 1; duration 1;}"
+fvocase "$WORK/arm-winpart" "${WIN/WINDOW/timeStart 1; duration 1;}"
+"$BIN" check -case "$WORK/arm-winpart" > "$WORK/arm-winpart.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-winpart.log" \
+    && grep -qE "\[ok +\] fvOptions +1 source\(s\)" "$WORK/arm-winpart.log" \
+    && ok "a steady semiImplicitSource's time window [1, 2]: accepted (exit $rc, SUPPORTED), as simpleFoam switches it" \
+    || bad "fvOptions semi window" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/arm-winpart.log" | tr '\n' ' ')"
+fvocase "$WORK/ctl-winpart" "lim { type limitVelocity; selectionMode all; max 100; timeStart 1; duration 1; }"
 "$BIN" check -case "$WORK/ctl-winpart" > "$WORK/ctl-winpart.log" 2>&1
 rc=$?
 [ $rc = 2 ] && grep -q "does not cover this run \[0.000000, 2000.000000\]" "$WORK/ctl-winpart.log" \
     && grep -q "^verdict: REFUSED" "$WORK/ctl-winpart.log" \
-    && ok "CONTROL a steady source's time window [1, 2] refused by check (exit 2), as simpleFoam refuses it" \
+    && ok "CONTROL a steady limitVelocity's time window [1, 2] refused by check (exit 2), as simpleFoam refuses it" \
     || bad "CONTROL winpart" "exit $rc: $(grep -E -A2 'fvOptions|verdict' "$WORK/ctl-winpart.log" | tr '\n' ' ')"
 
 # DarcyForchheimer on rhoSimpleFoam: OpenFOAM's Cd takes the per-cell mu and rho, which only the host mirror applies

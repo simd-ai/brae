@@ -42,10 +42,7 @@ constexpr scalar kROOTVSMALL = 1e-150;
 }
 
 // The scheme statement OpenFOAM resolves for `key` in an fvSchemes block (compressibleRAS::ofSchemeStatement): the entry
-// whose keyword IS key, else the last quoted keyword -- a regular expression to OpenFOAM -- that matches it, else
-// `default`. Statement by statement: a keyword like reconstruct(rho) carries parentheses, and the comparison is on the
-// whole keyword, so reconstruct(rho) never answers for reconstruct(rhoU). This used to unquote a quoted keyword and
-// compare it as text, so a pattern answered nothing and a quoted name answered as if it were the name.
+// whose keyword's text is key, quoted or not, else the last quoted keyword whose pattern matches it, else `default`.
 std::string schemeStatement(const std::string& caseDir, const std::string& block, const std::string& key)
 {
     return compressibleRAS::ofSchemeStatement(caseDir, block, key);
@@ -758,9 +755,9 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
         refuseSolverNormNone(sd, fld, "rhoCentralFoam's viscous corrector");
         c.tolerance = sd->scalarOr("tolerance", 1e-6);   // lduMatrixSolver.C readControls
         c.relTol = sd->scalarOr("relTol", 0);
-        c.maxIter = static_cast<int>(sd->scalarOr("maxIter", 1000));
-        c.minIter = static_cast<int>(sd->scalarOr("minIter", 0));
-        c.nSweeps = static_cast<int>(sd->scalarOr("nSweeps", 1));   // smoothSolver.C readControls
+        c.maxIter = sd->intOr("maxIter", 1000);
+        c.minIter = sd->intOr("minIter", 0);
+        c.nSweeps = sd->intOr("nSweeps", 1);   // smoothSolver.C readControls
         if (c.nSweeps < 1)
             refuse(std::string("fvSolution nSweeps ") + std::to_string(c.nSweeps) + " for " + fld + "; the fixed "
                    "sweep count without a residual (nSweeps < 0) is not ported.");
@@ -906,6 +903,8 @@ Case readRhoCentralCase(const std::string& caseDir)
 
     // ---- fvSchemes ------------------------------------------------------------------------------------------------
     const FoamDict fvSchemes = readDict(caseDir + "/system/fvSchemes");
+    // a block's `default` sub-dictionary stops OpenFOAM as it reads fvSchemes (schemesLookupDetail.C:100-122)
+    refuseSchemeDefaultDictionaries(readFvSchemesText(caseDir));
     const std::string flux = fvSchemes.wordOr("fluxScheme", "Kurganov");   // readFluxScheme.H
     if (flux != "Kurganov" && flux != "Tadmor")
         refuse("fvSchemes fluxScheme `" + flux + "` is not a valid choice; options are Tadmor, Kurganov "

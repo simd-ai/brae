@@ -247,7 +247,7 @@ inline void auditFvSchemes(const std::string& caseDir)
     try
     {
         const std::string blk =
-            fvSchemesBlock(readFileExpanded(caseDir + "/system/fvSchemes"), "divSchemes");
+            fvSchemesBlock(readFvSchemesText(caseDir), "divSchemes");
         for (std::size_t i = blk.find("div("); i != std::string::npos; i = blk.find("div(", i + 1))
         {
             const std::string key = divKeyOf(blk.substr(i));
