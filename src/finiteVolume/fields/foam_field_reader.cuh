@@ -53,7 +53,8 @@ inline bool ofSwitchToken(
     const std::string& v,
     const char*        key)
 {
-    return FoamDict::switchAt(v, key, ts.position() > 0 && ts.quotedAt(ts.position() - 1));
+    return FoamDict::switchAt(v, key, ts.position() > 0 && ts.quotedAt(ts.position() - 1),
+                              ts.position() > 0 ? ts.signAt(ts.position() - 1) : 0);
 }
 
 template <typename T> inline T readFoamValue(TokenStream& ts);

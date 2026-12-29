@@ -418,7 +418,7 @@ inline bool thermalSwitchOr(
     const std::string& def)
 {
     const std::vector<std::string>* v = thermalEntry(e, key);
-    return FoamDict::switchAt(thermalWordOr(e, key, def), key, v && e.leafQuoted(v));
+    return FoamDict::switchAt(thermalWordOr(e, key, def), key, v && e.leafQuoted(v), v ? e.leafSign(v) : 0);
 }
 
 // A list of scalars, `(a b c)` or `n (a b c)` (ListIO.C:210-290)

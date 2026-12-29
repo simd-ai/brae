@@ -16,6 +16,7 @@
 #include "foam_token_reader.cuh"
 #include "function1.cuh"
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -263,9 +264,99 @@ std::vector<std::pair<scalar, Type>> readTableList(Cursor& c)
                                              });
 }
 
-// fileName::expand (fileName.C, stringOps::inplaceExpand): <case>, <constant>, <system> and $FOAM_CASE / ${FOAM_CASE} for
-// the case directory, any other $VAR / ${VAR} from the environment, a leading ~ for HOME. A relative name stays relative
-// to the working directory, as OpenFOAM's IFstream opens it.
+// a file name's `$` name as getVariable reads it without a dictionary: `:-word`, `:+word`, else the environment's;
+// empty stops OpenFOAM, "Unknown variable" (stringOps.C:294-325, :377-445)
+inline std::string fileNameVariable(
+    const std::string& name,
+    const std::string& raw,
+    const Function1Context& ctx,
+    const std::string& caseDir)
+{
+    char alt = 0;
+    std::size_t at = 0;
+    for (std::size_t p = name.find(':'); p != std::string::npos && p + 1 < name.size(); p = name.find(':', p + 1))
+    {
+        if (name[p + 1] == '-' || name[p + 1] == '+')
+        {
+            alt = name[p + 1];
+            at = p;
+            break;
+        }
+    }
+    const std::string lookup = alt ? name.substr(0, at) : name;
+    std::string value;
+    if (lookup == "FOAM_CASE")
+    {
+        value = caseDir;
+    }
+    else if (const char* env = std::getenv(lookup.c_str()))
+    {
+        value = env;
+    }
+    if (value.empty() ? alt == '-' : alt == '+')
+    {
+        value = name.substr(at + 2);
+    }
+    if (value.empty())
+    {
+        throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` names $" + lookup + ", which "
+                                 + (std::getenv(lookup.c_str()) ? "is empty" : "is not set") + (alt ? " with an empty "
+                                 "word after `:" + std::string(1, alt) + "`" : std::string()) + ": OpenFOAM stops, "
+                                 "\"Unknown variable '" + lookup + "'\" (stringOps.C:418-441)");
+    }
+    return value;
+}
+
+// the `$` at s[i], `i` moved past it: `${...}` expanded inside first, `$NAME` over alphanumerics . : _, a `$` before
+// anything else kept, `${{` refused (stringOps.C:280-288, :458-605)
+inline std::string fileNameDollar(
+    const std::string& s,
+    std::size_t& i,
+    const std::string& raw,
+    const Function1Context& ctx,
+    const std::string& caseDir)
+{
+    if (i + 1 < s.size() && s[i + 1] == '{')
+    {
+        if (i + 2 < s.size() && s[i + 2] == '{')
+        {
+            throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` holds a `${{` expression, which "
+                                     "OpenFOAM evaluates (stringOps.C:470-476, :546-581); brae does not. Refused.");
+        }
+        std::string name;
+        for (i += 2; i < s.size(); )
+        {
+            if (s[i] == '}')
+            {
+                ++i;
+                return fileNameVariable(name, raw, ctx, caseDir);
+            }
+            if (s[i] == '$')
+            {
+                name += fileNameDollar(s, i, raw, ctx, caseDir);
+                continue;
+            }
+            name += s[i++];
+        }
+        throw std::runtime_error("brae: " + ctx.who + "file name `" + raw + "` has an unclosed ${");
+    }
+    std::size_t e = i + 1;
+    while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '.' || s[e] == ':' || s[e] == '_'))
+    {
+        ++e;
+    }
+    if (e == i + 1)
+    {
+        ++i;
+        return "$";
+    }
+    const std::string name = s.substr(i + 1, e - i - 1);
+    i = e;
+    return fileNameVariable(name, raw, ctx, caseDir);
+}
+
+// fileName::expand (string.C:173-177, stringOps.C:609-700): <case>, <constant>, <system>, each `$` name as
+// fileNameDollar reads it, `\$` kept, a leading ~ for HOME. CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN=1: as before
 inline std::string expandFileName(
     const std::string& raw,
     const Function1Context& ctx)
@@ -285,7 +376,23 @@ inline std::string expandFileName(
     replaceAll("<constant>", caseDir + "/constant");
     replaceAll("<system>", caseDir + "/system");
     std::string out;
-    for (std::size_t i = 0; i < s.size(); ++i)
+    static const bool plain = std::getenv("BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN") != nullptr;
+    if (plain && s.find('$') != std::string::npos)
+    {
+        std::printf("CONTROL BRAE_CONTROL_FILE_NAME_VARIABLES_PLAIN INJECTED: a file name's `$` names read as before; "
+                    "this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    for (std::size_t i = 0; i < s.size() && !plain; )
+    {
+        if (s[i] != '$' || i + 1 >= s.size() || (i > 0 && s[i - 1] == '\\'))
+        {
+            out += s[i++];
+            continue;
+        }
+        out += fileNameDollar(s, i, raw, ctx, caseDir);
+    }
+    for (std::size_t i = 0; i < s.size() && plain; ++i)
     {
         if (s[i] != '$')
         {

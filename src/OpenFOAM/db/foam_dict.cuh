@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -92,6 +93,8 @@ struct FoamDict
     // The leaves whose value's first token was a quoted string, its quotes stripped by the tokenizer: a string token,
     // which no Switch reads (Switch.C:227-246)
     std::set<std::string> quotedValues;
+    // The leaves whose first token is a number written with its sign apart (`- 1`, `+1`), and that sign (Switch.C:74-77)
+    std::map<std::string, char> signedValues;
 
     // Every key this dict was ever ASKED for. The point is the complement: a key that is in the file but
     // never in here is an input brae read off disk and then ignored -- the single failure mode that has
@@ -257,8 +260,17 @@ struct FoamDict
         std::vector<std::string> vals,
         bool uniform,
         bool merging = false,
-        bool quoted = false)
+        bool quoted = false,
+        char sign = 0)
     {
+        if (sign)
+        {
+            signedValues[key] = sign;
+        }
+        else
+        {
+            signedValues.erase(key);
+        }
         if (uniform)
         {
             uniformLists.insert(key);
@@ -362,8 +374,9 @@ struct FoamDict
             if (o.second >= 0)
             {
                 auto& l = from.leaves[static_cast<std::size_t>(o.second)];
+                const auto sign = from.signedValues.find(l.first);
                 putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true,
-                        from.quotedValues.count(l.first) > 0);
+                        from.quotedValues.count(l.first) > 0, sign == from.signedValues.end() ? 0 : sign->second);
             }
             else
             {
@@ -605,7 +618,20 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
-        return switchToken(v->front(), name, leafQuoted(v));
+        return switchToken(v->front(), name, leafQuoted(v), leafSign(v));
+    }
+    // the sign `v`, a leaf of this dictionary, was written with apart from its first number, or 0
+    char leafSign(const std::vector<std::string>* v) const
+    {
+        for (const auto& l : leaves)
+        {
+            if (&l.second == v)
+            {
+                const auto it = signedValues.find(l.first);
+                return it == signedValues.end() ? 0 : it->second;
+            }
+        }
+        return 0;
     }
     // whether `v`, a leaf of this dictionary, was a quoted string, its quotes stripped by the tokenizer
     bool leafQuoted(const std::vector<std::string>* v) const
@@ -625,8 +651,18 @@ struct FoamDict
         return quotedValues.count(key) > 0;
     }
     // a switch's token as Switch reads it: a string token stops OpenFOAM (Switch.C:227-246)
-    static bool switchToken(const std::string& w, const std::string& name, bool quoted)
+    // ...and a sign written apart from its number is a punctuation token OpenFOAM's Switch stops on too
+    // (ISstream.C:586-593, :769-772), where brae's tokenizer holds the number it signs (TokenStream::signAt)
+    static bool switchToken(const std::string& w, const std::string& name, bool quoted, char sign = 0)
     {
+        if (sign && !switchStringsRead())
+        {
+            throw std::runtime_error("Unknown switch " + std::string(1, sign) + " " + w + " for entry `" + name + "`: "
+                                     "OpenFOAM reads the `" + std::string(1, sign) + "` before the number as "
+                                     "punctuation and stops, \"Wrong token - expected bool/switch, found ...: "
+                                     "punctuation '" + std::string(1, sign) + "'\" (ISstream.C:586-593, :769-772, "
+                                     "Switch.C:74-77)");
+        }
         if (quoted && !switchStringsRead())
         {
             throw std::runtime_error("brae: dictionary entry `" + name + "` holds the string \"" + w + "\" where a "
@@ -637,7 +673,7 @@ struct FoamDict
     }
     // ...for a reader that takes the token off its stream or the file's text, its quotes kept (switchText)
     // CONTROL BRAE_CONTROL_SWITCH_SITES_QUOTED_READ=1: these readers take a quoted word as a switch, as before
-    static bool switchAt(const std::string& w, const std::string& name, bool quoted)
+    static bool switchAt(const std::string& w, const std::string& name, bool quoted, char sign = 0)
     {
         static const bool unread = [] {
             const bool c = std::getenv("BRAE_CONTROL_SWITCH_SITES_QUOTED_READ") != nullptr;
@@ -649,7 +685,7 @@ struct FoamDict
             }
             return c;
         }();
-        return switchToken(w, name, quoted && !unread);
+        return switchToken(w, name, quoted && !unread, sign);
     }
     static bool switchText(const std::string& v, const std::string& name)
     {
@@ -897,6 +933,7 @@ inline void removeEntries(FoamDict& d, TokenStream& ts)
         {
             d.uniformLists.erase(g);
             d.quotedValues.erase(g);
+            d.signedValues.erase(g);
             d.listed.erase(g);
             d.pushed.erase(g);
         }
@@ -974,6 +1011,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             int parens = 0;
             bool uniformList = false;
             const bool quotedValue = !ts.eof() && ts.quotedAt(ts.position());
+            const char signValue = ts.eof() ? 0 : ts.signAt(ts.position());
             while (!ts.eof())
             {
                 const std::string& t = ts.peek();
@@ -1013,7 +1051,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 throw std::runtime_error("brae: dictionary entry '" + key + "' opens a list `(` that is not closed");
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
-            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue);
+            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue, signValue);
         }
     }
     return d;
@@ -1536,6 +1574,85 @@ inline InForce inForce(const TextScan& s, std::size_t at, const std::string& nam
                        bool removes = false);
 inline bool referenceNames(const std::string& s, std::size_t at, const std::vector<std::string>& names);
 inline std::vector<std::pair<std::size_t, std::string>> removedNames(const std::string& t);
+}
+
+// `-$x`: the sign stays a token of its own before the entry's tokens (ISstream.C:712-775, primitiveEntry.C:127-210)
+// CONTROL BRAE_CONTROL_DICT_SIGN_APART=1: glued, as before
+inline void signApart(std::string& out)
+{
+    const std::size_t n = out.size();
+    if (n > 0 && (out[n - 1] == '-' || out[n - 1] == '+')
+        && (n == 1 || std::isspace(static_cast<unsigned char>(out[n - 2]))
+            || (out[n - 2] != '\0' && std::strchr("(){}[];", out[n - 2]) != nullptr))
+        && !dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is read as a token of its "
+                        "own"))
+    {
+        out += ' ';
+    }
+}
+
+// The environment's string as OpenFOAM's tokens (primitiveEntry.C:171-175, ISstream.C:580-820), single-spaced; false,
+// with `why`, where brae's tokenizer would read it otherwise (quotes, `$`, `#`, `;`, braces, a word with parentheses)
+inline bool foamEnvTokens(const std::string& v, std::string& out, std::string& why)
+{
+    std::vector<std::string> t;
+    for (std::size_t i = 0; i < v.size(); )
+    {
+        const char c = v[i];
+        if (std::isspace(static_cast<unsigned char>(c)))
+        {
+            ++i;
+            continue;
+        }
+        if (c == '\0' || std::strchr("\"'$#\\;{}", c) != nullptr)
+        {
+            why = std::string("holds `") + c + "`";
+            return false;
+        }
+        if (std::strchr("()[]:,=+*/", c) != nullptr)
+        {
+            t.emplace_back(1, c);
+            ++i;
+            continue;
+        }
+        std::size_t e = i + 1;
+        if (std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-')
+        {
+            while (e < v.size() && v[e] != '\0' && (std::isdigit(static_cast<unsigned char>(v[e]))
+                                                    || std::strchr("+-.eE", v[e]) != nullptr))
+            {
+                ++e;
+            }
+            const std::string n = v.substr(i, e - i);
+            if (n != "-" && !isFoamNumberToken(n))
+            {
+                why = "holds `" + n + "`, which OpenFOAM's tokenizer cannot read as a number";
+                return false;
+            }
+            t.push_back(n);
+            i = e;
+            continue;
+        }
+        while (e < v.size() && !std::isspace(static_cast<unsigned char>(v[e])) && v[e] != '\0'
+               && std::strchr("\"'/;{}", v[e]) == nullptr)
+        {
+            ++e;
+        }
+        const std::string w = v.substr(i, e - i);
+        if (w.find_first_of("()$#\\") != std::string::npos)
+        {
+            why = "holds the word `" + w + "`, which brae's tokenizer does not read as one";
+            return false;
+        }
+        t.push_back(w);
+        i = e;
+    }
+    out.clear();
+    for (const std::string& w : t)
+    {
+        out += (out.empty() ? "" : " ") + w;
+    }
+    return true;
 }
 
 inline std::string expandDictVariables(const std::string& rawIn, const std::string& refuseRepeatsIn = std::string(),
@@ -3358,6 +3475,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                                                  "\"Illegal dictionary entry or environment variable name " + name
                                                  + "\" (primitiveEntry.C:152-169). Refused.");
                     }
+                    signApart(out);
                     out += takesWord ? altWord : f.found ? f.value : envValue;
                     i = close + 1;
                     lastWord.clear();
@@ -3608,6 +3726,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                             throw refuse("whose entry " + full + " holds a `$` name brae did not read where that entry is "
                                          "written");
                         }
+                        signApart(out);
                         out += v->second.find('$') != std::string::npos && !raw ? as->second : v->second;
                         i = end;
                         changed = true;
@@ -4477,6 +4596,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         writes[full].push_back(Write{i, openBlocks, false, mode == "merge" || mode == "overwrite",
                                                      mode == "overwrite"});
                     }
+                    if (!keyword && !inBody)
+                    {
+                        signApart(out);
+                    }
                     out += body;
                     if (named)
                     {
@@ -4484,6 +4607,44 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         lastWordAt = i;
                     }
                     i = j;
+                    changed = true;
+                    continue;
+                }
+                // a value no entry is named for: the environment's string as tokens, an empty one a stop
+                // (primitiveEntry.C:136-175). CONTROL BRAE_CONTROL_DICT_ENVIRONMENT_UNREAD=1: left as written
+                if (!keyword && !inBody && !name.empty() && s == i + (brace ? 2 : 1)
+                    && (!brace || (j > 0 && text[j - 1] == '}')) && (brace || j >= text.size() || text[j] != '/')
+                    && name.find_first_of("-.") == std::string::npos
+                    && !std::isdigit(static_cast<unsigned char>(name[0])) && std::getenv(name.c_str()) != nullptr
+                    && !dictControl("BRAE_CONTROL_DICT_ENVIRONMENT_UNREAD", "a `$name` value the environment holds is "
+                                    "left as written"))
+                {
+                    const std::string where = fv ? refuseRepeatsIn : scopedFile;
+                    const std::string envValue = std::getenv(name.c_str());
+                    if (envValue.empty())
+                    {
+                        throw std::runtime_error("brae: " + where + ": `" + text.substr(i, j - i) + "` names " + name
+                                                 + ", which no dictionary open there holds, and the environment holds it "
+                                                 "empty: OpenFOAM stops, \"Illegal dictionary entry or environment "
+                                                 "variable name " + name + "\" (primitiveEntry.C:152-167). Refused.");
+                    }
+                    std::string toks;
+                    std::string why;
+                    if (!foamEnvTokens(envValue, toks, why))
+                    {
+                        throw std::runtime_error("brae: " + where + ": `" + text.substr(i, j - i) + "` takes the "
+                                                 "environment's " + name + ", which " + why + ". OpenFOAM reads the "
+                                                 "environment's string as tokens (primitiveEntry.C:171-175, "
+                                                 "ITstream::parse); brae does not read this one alike. Refused.");
+                    }
+                    signApart(out);
+                    out += toks;
+                    if (j < text.size() && !std::isspace(static_cast<unsigned char>(text[j])))
+                    {
+                        out += ' ';
+                    }
+                    i = j;
+                    lastWord.clear();
                     changed = true;
                     continue;
                 }

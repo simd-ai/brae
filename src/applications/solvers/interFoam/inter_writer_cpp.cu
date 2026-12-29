@@ -366,7 +366,7 @@ bool leafBool(
     // as the reader took it, through Switch (bool.C:53-57)
     const std::string w = leafWord(d, k, "false");
     if (FoamDict::switchWordsByHand()) return w == "true" || w == "on" || w == "yes" || w == "y" || w == "t";
-    return FoamDict::switchAt(w, k, d.leafQuoted(leaf(d, k)));
+    return FoamDict::switchAt(w, k, d.leafQuoted(leaf(d, k)), d.leafSign(leaf(d, k)));
 }
 
 // `uniform (x y z)` as the tokenizer leaves it -- `(`, three values, `)` or `(x`, `y`, `z)` depending on

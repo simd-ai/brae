@@ -11410,7 +11410,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 try
                 {
                     const std::vector<std::string>* lv = literalEntry(e, key);
-                    return FoamDict::switchAt(v, key, lv && e.leafQuoted(lv));
+                    return FoamDict::switchAt(v, key, lv && e.leafQuoted(lv), lv ? e.leafSign(lv) : 0);
                 }
                 catch (const std::exception& ex)
                 {
@@ -12468,7 +12468,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     {
                         throw std::runtime_error(who + "`requireMatch` is not a switch.");
                     }
-                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm));
+                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm), e->leafSign(rm));
                 }
                 for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
                                       "areaNormalisationMode", "restartUncoveredSourceFace"})
@@ -12623,7 +12623,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     {
                         throw std::runtime_error(who + "`requireMatch` is not a switch.");
                     }
-                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm));
+                    sm.requireMatch = FoamDict::switchAt(rm->front(), "requireMatch", e->leafQuoted(rm), e->leafSign(rm));
                 }
                 for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
                                       "areaNormalisationMode", "restartUncoveredSourceFace"})

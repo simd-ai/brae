@@ -664,7 +664,9 @@ void expandUniformLists(
     std::size_t end,
     std::vector<std::string>& out,
     std::vector<std::size_t>* opened,
-    std::vector<char>* outQuoted = nullptr)
+    std::vector<char>* outQuoted = nullptr,
+    const std::vector<char>* signs = nullptr,
+    std::vector<char>* outSigns = nullptr)
 {
     for (std::size_t i = begin; i < end; )
     {
@@ -682,6 +684,10 @@ void expandUniformLists(
                 {
                     outQuoted->resize(out.size(), 0);
                 }
+                if (outSigns)
+                {
+                    outSigns->resize(out.size(), 0);
+                }
                 i = past;
                 continue;
             }
@@ -691,8 +697,82 @@ void expandUniformLists(
         {
             outQuoted->push_back(quoted[i]);
         }
+        if (outSigns)
+        {
+            outSigns->push_back(signs ? (*signs)[i] : 0);
+        }
         ++i;
     }
+}
+
+// A sign apart from its number: OpenFOAM reads a lone `-` (ISstream.C:769-772) and any `+` (:586-593) as punctuation,
+// and a scalar or label read takes it with the next number, 0 - value for `-` (Scalar.C:145-163, int32IO.C:103-122).
+// Joined here into one token; `signs` keeps the sign for Switch, which stops on it (Switch.C:74-77). `--3` and `-+3`
+// stop OpenFOAM, "ill defined primitiveEntry" (primitiveEntryIO.C:235-243). CONTROL BRAE_CONTROL_DICT_SIGN_APART=1
+void joinSigns(
+    std::vector<std::string>& t,
+    std::vector<char>& quoted,
+    std::vector<char>& signs)
+{
+    signs.assign(t.size(), 0);
+    bool any = false;
+    for (std::size_t i = 0; i < t.size() && !any; ++i)
+    {
+        any = !quoted[i] && !t[i].empty() && (t[i][0] == '+' || t[i] == "-"
+                                              || (t[i][0] == '-' && t[i].size() > 1 && (t[i][1] == '-' || t[i][1] == '+')));
+    }
+    if (!any || dictControl("BRAE_CONTROL_DICT_SIGN_APART", "a sign written apart from its number is read as a token "
+                            "of its own"))
+    {
+        return;
+    }
+    std::vector<std::string> out;
+    std::vector<char> q;
+    std::vector<char> sg;
+    out.reserve(t.size());
+    for (std::size_t i = 0; i < t.size(); ++i)
+    {
+        const std::string& w = t[i];
+        if (!quoted[i] && w.size() > 2 && w[0] == '-' && (w[1] == '-' || w[1] == '+')
+            && (std::isdigit(static_cast<unsigned char>(w[2])) || w[2] == '.'))
+        {
+            throw std::runtime_error("brae: `" + w + "` is a run of signs OpenFOAM's tokenizer reads as one number it "
+                                     "cannot read (ISstream.C:712-790), and it stops, \"ill defined primitiveEntry\" "
+                                     "(primitiveEntryIO.C:235-243). Refused.");
+        }
+        char sign = 0;
+        std::string num;
+        if (!quoted[i] && (w == "-" || w == "+") && i + 1 < t.size() && !quoted[i + 1] && isFoamNumberToken(t[i + 1]))
+        {
+            sign = w[0];
+            num = t[i + 1];
+        }
+        else if (!quoted[i] && w.size() > 1 && w[0] == '+' && isFoamNumberToken(w.substr(1)))
+        {
+            sign = '+';
+            num = w.substr(1);
+        }
+        if (!sign)
+        {
+            out.push_back(w);
+            q.push_back(quoted[i]);
+            sg.push_back(0);
+            continue;
+        }
+        if (w.size() == 1)
+        {
+            ++i;
+        }
+        const bool negative = num[0] == '-';
+        const std::string mag = negative ? num.substr(1) : num;
+        const bool zero = std::strtod(mag.c_str(), nullptr) == 0.0;
+        out.push_back(zero || negative == (sign == '-') ? mag : "-" + mag);
+        q.push_back(0);
+        sg.push_back(sign);
+    }
+    t.swap(out);
+    quoted.swap(q);
+    signs.swap(sg);
 }
 
 // OpenFOAM's uniform list `N{v}`: UList::writeList writes a list of a contiguous type with two or more entries, all
@@ -835,7 +915,8 @@ std::size_t expandUniformList(
 std::vector<std::string> tokenize(
     const std::string& s,
     std::vector<std::size_t>& uniformOpen,
-    std::vector<char>* quotedOut)
+    std::vector<char>* quotedOut,
+    std::vector<char>* signsOut = nullptr)
 {
     std::vector<std::string> t;
     std::vector<char> quoted;
@@ -893,12 +974,19 @@ std::vector<std::string> tokenize(
         }
     }
     flush();
+    // a sign apart from its number first: `2{- 3}` is a uniform list of -3 (ListIO.C:268-283 reads its one value so)
+    std::vector<char> signs;
+    joinSigns(t, quoted, signs);
     uniformOpen.clear();
     if (!braceAfterLabel || std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT"))
     {
         if (quotedOut)
         {
             *quotedOut = quoted;
+        }
+        if (signsOut)
+        {
+            *signsOut = signs;
         }
         return t;
     }
@@ -908,7 +996,11 @@ std::vector<std::string> tokenize(
     {
         quotedOut->clear();
     }
-    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen, quotedOut);
+    if (signsOut)
+    {
+        signsOut->clear();
+    }
+    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen, quotedOut, &signs, signsOut);
     return out;
 }
 
@@ -1104,7 +1196,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
     std::vector<char> quoted;
-    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen, &quoted);
+    std::vector<char> signs;
+    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen, &quoted, &signs);
 
     // Skip the leading "FoamFile { ... }" header dict, if present.
     std::size_t i = 0;
@@ -1125,6 +1218,7 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     }
     toks_.assign(all.begin() + i, all.end());
     quoted_.assign(quoted.begin() + static_cast<std::ptrdiff_t>(std::min(i, quoted.size())), quoted.end());
+    signs_.assign(signs.begin() + static_cast<std::ptrdiff_t>(std::min(i, signs.size())), signs.end());
     for (const std::size_t at : uniformOpen)
     {
         if (at >= i)
@@ -1137,6 +1231,11 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
 bool TokenStream::quotedAt(std::size_t i) const
 {
     return i < quoted_.size() && quoted_[i] != 0;
+}
+
+char TokenStream::signAt(std::size_t i) const
+{
+    return i < signs_.size() ? signs_[i] : 0;
 }
 
 bool TokenStream::uniformListAt() const

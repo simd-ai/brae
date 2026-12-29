@@ -840,13 +840,14 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                      && (pi.type == "mappedPatch" || pi.type == "mappedWall") && ts.peek() != "{")
             {
                 const bool quoted = ts.quotedAt(ts.position());
+                const char sign = ts.signAt(ts.position());
                 const std::string v = ts.next();
                 ts.expect(";");
                 auto isTrue = [&](const std::string& w)
                 {
                     if (!FoamDict::switchWordsByHand())
                     {
-                        return FoamDict::switchAt(w, key, quoted && w == v);
+                        return FoamDict::switchAt(w, key, quoted && w == v, w == v ? sign : 0);
                     }
                     if (w == "true" || w == "yes" || w == "on" || w == "y" || w == "t" || w == "1")
                     {

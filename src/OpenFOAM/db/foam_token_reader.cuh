@@ -49,6 +49,27 @@ inline double foamReadScalar(const std::string& token)
     return foamRoundUnderflow(parsed);
 }
 
+// One token OpenFOAM's tokenizer reads as a number: it starts with a digit, `.` or `-`, every character is one its number
+// scan takes (digits, `+`, `-`, `.`, `e`, `E`, ISstream.C:712-745), and it reads whole as a label or a scalar
+// (ISstream.C:765-790). A lone `-` is punctuation (ISstream.C:769-772), and so is a `+` before anything (:586-593).
+inline bool isFoamNumberToken(const std::string& s)
+{
+    if (s.empty() || s == "-" || !((s[0] >= '0' && s[0] <= '9') || s[0] == '.' || s[0] == '-'))
+    {
+        return false;
+    }
+    for (const char c : s)
+    {
+        if (!((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E'))
+        {
+            return false;
+        }
+    }
+    char* end = nullptr;
+    std::strtod(s.c_str(), &end);
+    return end != s.c_str() && *end == '\0';
+}
+
 // Slurp a whole file, transparently handling gzip and resolving <base> -> <base>.gz when <base> is absent
 // (OF writeCompression). maxBytes>0 stops early (header sniffing). Throws "cannot open" if neither exists.
 std::vector<char> gzSlurp(const std::string& base, std::size_t maxBytes = 0);
@@ -105,6 +126,9 @@ public:
     bool               uniformListAt() const;
     // whether the token at `i` was a quoted string, its quotes stripped (a string token, ISstream.C:597-613)
     bool               quotedAt(std::size_t i) const;
+    // the sign, `-` or `+`, the token at `i` was written with apart from its number (`- 3`, `+3`), which it holds
+    // applied (foam_token_reader.cu, joinSigns); 0 for any other token
+    char               signAt(std::size_t i) const;
     // the cursor, and the token at `i` before it
     std::size_t        position() const { return pos_; }
     const std::string& tokenAt(std::size_t i) const { return toks_[i]; }
@@ -114,6 +138,7 @@ private:
     std::vector<std::string> verbatim_;   // the raw bodies, indexed by the placeholder's number
     std::vector<std::size_t> uniformOpen_;   // positions in toks_ of each written-out uniform list's `(`, ascending
     std::vector<char>        quoted_;        // per token of toks_: a quoted string
+    std::vector<char>        signs_;         // per token of toks_: the sign written apart from its number, or 0
     std::size_t              pos_ = 0;
 };
 
