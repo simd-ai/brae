@@ -3,6 +3,7 @@
 # commit: build, then serve test batches from BRAE_DIST_DIR (tools/dist/worker.py) until the coordinator stops it.
 #   BRAE_DIST_DIR    the directory the relay mirrors to the coordinator (required)
 #   BRAE_DIST_SLOTS  tests at once (default 16)
+#   BRAE_DIST_GPU_LANES  brae runs on the GPU at once (default 0: no limit; worker.py --gpu-lanes)
 #   BRAE_DIST_MPS    0 (default) or 1: CUDA MPS shares the GPU between processes, but one fatal GPU error tears down
 #                    every process on it, so tests would share faults
 #   BRAE_DIST_NAME   the machine's name in the results
@@ -32,4 +33,4 @@ mkdir -p "$refs"
                                 python3 tools/of_refs/ofrefs.py shims "$1"' _ "$refs/shims" > /dev/null \
     || fail "tools/of_refs shims could not be made"
 python3 tools/dist/worker.py --build build --dir "$dir" --slots "${BRAE_DIST_SLOTS:-16}" --units "$(nproc)" \
-    --name "${BRAE_DIST_NAME:-$(hostname)}" --refs "$refs"
+    --name "${BRAE_DIST_NAME:-$(hostname)}" --refs "$refs" --gpu-lanes "${BRAE_DIST_GPU_LANES:-0}"

@@ -14,7 +14,8 @@ per slot. ctest's TIMEOUT, SKIP_RETURN_CODE, WILL_FAIL and the pass and fail exp
 
 Resources on this machine: a batch holds `units` of U (its tests' MPI ranks) while it runs; it waits while another
 batch holds one of its `locks` (ctest's RESOURCE_LOCK, and a fixed scratch path two tests write); an exclusive batch
-(RUN_SERIAL) runs alone.
+(RUN_SERIAL) runs alone. With --gpu-lanes N, at most N brae runs use the GPU at once (install_gpu_lanes); the
+rest of a test (OpenFOAM, its references, the comparison) is not held back.
 """
 import argparse
 import glob
@@ -23,6 +24,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -71,17 +73,105 @@ def identity(build, src):
             'cpus': os.cpu_count(), 'of_refs': os.environ.get('BRAE_OF_REFS', 'off')}
 
 
-def mirror_testfiles(build, dest):
-    """the build tree's CTestTestfile.cmake files, and nothing else, under dest"""
+def mirror_testfiles(build, dest, lanes_bin=None):
+    """the build tree's CTestTestfile.cmake files, and nothing else, under dest. With lanes_bin (install_gpu_lanes),
+    every path to a brae executable in them names its lane wrapper instead; returns how many paths were changed."""
+    wrapped = set()
+    if lanes_bin:
+        wrapped = {e for e in os.listdir(lanes_bin) if not os.path.islink(os.path.join(lanes_bin, e))}
+    roots = sorted({os.path.realpath(build), os.path.abspath(build)}, key=len, reverse=True)
+    path = re.compile('(?:%s)/(brae(?:_\\w+)?)(?=[";) ]|$)' % '|'.join(re.escape(r) for r in roots), re.M)
+    changed = [0]
+
+    def lane(m):
+        if m.group(1) not in wrapped:
+            return m.group(0)
+        changed[0] += 1
+        return os.path.join(lanes_bin, m.group(1))
     for top, ds, fs in os.walk(build):
         ds[:] = [d for d in ds if d not in ('Testing', 'CMakeFiles', '_deps') and not d.startswith('.')]
         if 'CTestTestfile.cmake' in fs:
             rel = os.path.relpath(top, build)
             os.makedirs(os.path.join(dest, rel), exist_ok=True)
-            shutil.copy2(os.path.join(top, 'CTestTestfile.cmake'), os.path.join(dest, rel, 'CTestTestfile.cmake'))
+            src, dst = os.path.join(top, 'CTestTestfile.cmake'), os.path.join(dest, rel, 'CTestTestfile.cmake')
+            shutil.copy2(src, dst)
+            if wrapped:
+                with open(src) as f:
+                    text = path.sub(lane, f.read())
+                with open(dst, 'w') as f:
+                    f.write(text)
     for f in ('DartConfiguration.tcl', 'CTestCustom.cmake'):
         if os.path.exists(os.path.join(build, f)):
             shutil.copy2(os.path.join(build, f), os.path.join(dest, f))
+    return changed[0]
+
+
+# GPU lanes. brae runs that share one GPU slow each other far more than their number: on a GH200 held to 20 cores,
+# four runs of a 640-cell case took 256 s at once against 11.7 s each alone, whatever CUDA wait mode; 48 boundary
+# rows at 16 slots ran their brae 13x faster one at a time (wall 180 s -> 131 s, the same verdicts).
+LANE_WRAPPER = r'''#!/bin/bash
+# tools/dist GPU lane (worker.py --gpu-lanes): this brae runs once one of @N@ lanes is free. An MPI rank goes ahead
+# without one (its ranks need each other), and so does a run that waited @WAIT@ s. Exec keeps brae's process, exit
+# status and signals; the lane is held by the open lock file until brae exits.
+real=@REAL@
+dir=@DIR@
+if [ -z "${OMPI_COMM_WORLD_SIZE:-}${PMIX_RANK:-}${PMI_RANK:-}${PMI_SIZE:-}" ]; then
+    t0=${EPOCHREALTIME/./}
+    log=$dir/waits/${BRAE_TEST_NAME:--}.log
+    while :; do
+        for ((i = 0; i < @N@; i++)); do
+            exec {fd}>> "$dir/lane.$i"
+            if flock -n "$fd"; then
+                printf 'lane %d wait_us %d\n' "$i" "$(( ${EPOCHREALTIME/./} - t0 ))" >> "$log"
+                exec "$real" "$@"
+            fi
+            exec {fd}>&-
+        done
+        if (( ${EPOCHREALTIME/./} - t0 > @WAIT@ * 1000000 )); then
+            printf 'lane none wait_us %d\n' "$(( ${EPOCHREALTIME/./} - t0 ))" >> "$log"
+            exec "$real" "$@"
+        fi
+        sleep 0.05
+    done
+fi
+exec "$real" "$@"
+'''
+
+
+def install_gpu_lanes(build, root, lanes, wait):
+    """root/bin: the build directory's top level as symlinks, but each brae executable (brae, brae_<solver>) a lane
+    wrapper, so a test that finds a sibling by the binary's directory still finds it; root/lane.<i> the locks,
+    root/waits/<test>.log each run's wait. Returns root/bin."""
+    b = os.path.join(root, 'bin')
+    os.makedirs(os.path.join(root, 'waits'), exist_ok=True)
+    os.makedirs(b, exist_ok=True)
+    for i in range(lanes):
+        open(os.path.join(root, 'lane.%d' % i), 'a').close()
+    build = os.path.realpath(build)
+    for e in sorted(os.listdir(build)):
+        src, dst = os.path.join(build, e), os.path.join(b, e)
+        if os.path.lexists(dst):
+            continue
+        if re.fullmatch(r'brae(_\w+)?', e) and os.path.isfile(src) and os.access(src, os.X_OK):
+            with open(dst + '.tmp', 'w') as f:
+                f.write(LANE_WRAPPER.replace('@N@', str(int(lanes))).replace('@WAIT@', str(int(wait)))
+                        .replace('@DIR@', shlex.quote(os.path.realpath(root))).replace('@REAL@', shlex.quote(src)))
+            os.chmod(dst + '.tmp', 0o755)
+            os.rename(dst + '.tmp', dst)
+        else:
+            os.symlink(src, dst)
+    return b
+
+
+def gpu_waits(root, name):
+    """(runs, seconds waited, runs that went ahead without a lane) of a test's brae runs, from its wait log"""
+    try:
+        lines = open(os.path.join(root, 'waits', name + '.log')).read().split('\n')
+    except OSError:
+        return 0, 0.0, 0
+    runs = [l.split() for l in lines if l.startswith('lane ')]
+    return (len(runs), round(sum(int(r[3]) for r in runs if len(r) == 4) / 1e6, 3),
+            sum(1 for r in runs if r[1] == 'none'))
 
 
 def junit_case(path, name):
@@ -248,6 +338,8 @@ def run_batch(a, slot_dir, bid, spec):
         t0 = time.time()
         if env.get('BRAE_OF_REFS'):
             env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.refs.jsonl' % k)
+        if getattr(a, 'lanes_bin', None) and os.path.exists(os.path.join(a.lanes_root, 'waits', n + '.log')):
+            os.unlink(os.path.join(a.lanes_root, 'waits', n + '.log'))     # a test run here before: this run's only
         with open(os.path.join(out, 't%03d.log' % k), 'wb') as f:
             rc = subprocess.run(['ctest', '--test-dir', slot_dir, '-R', ctest_regex(n), '--no-tests=error',
                                  '--output-on-failure', '--output-junit', junit], stdout=f, stderr=subprocess.STDOUT,
@@ -257,6 +349,8 @@ def run_batch(a, slot_dir, bid, spec):
             st = 'inconsistent'            # ctest's exit status and its JUnit disagree: neither is believed
         res[n] = {'status': st, 'secs': secs, 'ctest_rc': rc, 'wall': round(time.time() - t0, 3),
                   'started': round(t0, 3), 'junit_status': raw}
+        if getattr(a, 'lanes_bin', None):
+            res[n]['gpu_runs'], res[n]['gpu_wait'], res[n]['gpu_nolane'] = gpu_waits(a.lanes_root, n)
     return res
 
 
@@ -285,7 +379,7 @@ def send_records(a, bid, n_tests):
 
 def slot_loop(a, k, machine):
     slot_dir = os.path.join(a.dir, 'slots', str(k))
-    mirror_testfiles(a.build, slot_dir)
+    mirror_testfiles(a.build, slot_dir, getattr(a, 'lanes_bin', None))
     while not machine.lost:
         got = claim(a.dir, k)
         if got is None:
@@ -358,6 +452,10 @@ def main():
     ap.add_argument('--src')
     ap.add_argument('--refs', help='tools/of_refs directory (shims, hashes, staging, store, manifest.txt) for batches '
                                    'that name a reference mode')
+    ap.add_argument('--gpu-lanes', type=int, default=0,
+                    help='at most this many brae runs use the GPU at once (0: no limit)')
+    ap.add_argument('--gpu-lane-wait', type=float, default=60,
+                    help='seconds a brae run waits for a lane before it goes ahead without one')
     a = ap.parse_args()
     a.build = os.path.realpath(a.build)
     a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
@@ -366,8 +464,12 @@ def main():
     why = gpu_problem()
     if why:
         return failed(a, 'the GPU is unusable: ' + why, 1)
+    a.lanes_root = os.path.join(a.dir, 'gpu-lanes')
+    a.lanes_bin = install_gpu_lanes(a.build, a.lanes_root, a.gpu_lanes, a.gpu_lane_wait) if a.gpu_lanes > 0 else None
     ident = identity(a.build, a.src or os.path.dirname(a.build))
-    ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs))
+    ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs),
+                 gpu_lanes=a.gpu_lanes if a.lanes_bin else 0,
+                 gpu_lane_paths=mirror_testfiles(a.build, os.path.join(a.dir, 'slots', '0'), a.lanes_bin))
     tmp = os.path.join(a.dir, '.identity.json')
     with open(tmp, 'w') as f:
         json.dump(ident, f)

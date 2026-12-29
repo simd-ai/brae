@@ -51,7 +51,7 @@ class Worker(unittest.TestCase):
                 raise RuntimeError('disk full')
             return {'fine': {'status': 'passed', 'secs': 0.1}}
         worker.run_batch = run_batch
-        worker.mirror_testfiles = lambda build, dest: os.makedirs(dest, exist_ok=True)
+        worker.mirror_testfiles = lambda build, dest, lanes_bin=None: os.makedirs(dest, exist_ok=True)
         try:
             a = type('A', (), {'dir': self.d, 'build': self.d, 'name': 'w', 'refs': None})()
             t = threading.Thread(target=worker.slot_loop, args=(a, 0, worker.Machine(4)))
@@ -79,7 +79,7 @@ class Worker(unittest.TestCase):
                 raise AssertionError('the GPU was checked after a batch that passed')
             return gpu
         worker.run_batch = lambda a, slot_dir, bid, spec: {n: dict(results[n], secs=0.1) for n in spec['tests']}
-        worker.mirror_testfiles = lambda build, dest: os.makedirs(dest, exist_ok=True)
+        worker.mirror_testfiles = lambda build, dest, lanes_bin=None: os.makedirs(dest, exist_ok=True)
         worker.gpu_problem = gpu_problem
         machine = worker.Machine(4)
         try:
@@ -200,6 +200,107 @@ class Worker(unittest.TestCase):
         self.assertIn('the GPU is unusable: nvidia-smi -L: exit 255', open(os.path.join(self.d, 'failed')).read())
         self.assertFalse(os.path.exists(os.path.join(self.d, 'identity.json')))
         self.assertTrue(os.path.exists(os.path.join(self.d, 'queue', 'b00001.json')))
+
+
+FAKE_BRAE = r"""#!/bin/bash
+echo "$$ start $(date +%s.%N)" >> "$FAKE_LOG"
+sleep "${FAKE_SECS:-0.3}"
+echo "$$ end $(date +%s.%N)" >> "$FAKE_LOG"
+{ printf '%s\n' "$@"; echo "env ${BRAE_FOO:-unset}"; } > "$FAKE_LOG.args.$$"
+exit "${FAKE_RC:-0}"
+"""
+
+
+class GpuLanes(unittest.TestCase):
+    """--gpu-lanes: each brae run takes one of N lanes (lock files) before it execs brae, so at most N run at once;
+    brae's arguments, environment and exit status are its own; MPI ranks and a run that waited too long go ahead"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='dist-lanes-test-')
+        self.build = os.path.join(self.d, 'build')
+        os.makedirs(os.path.join(self.build, 'tests'))
+        for name, text, mode in (('brae', FAKE_BRAE, 0o755), ('brae_pimpleFoam', FAKE_BRAE, 0o755),
+                                 ('brae-agent', '#!/bin/sh\n', 0o755), ('libbrae.so', '', 0o644)):
+            with open(os.path.join(self.build, name), 'w') as f:
+                f.write(text)
+            os.chmod(os.path.join(self.build, name), mode)
+        b = self.build
+        with open(os.path.join(b, 'tests', 'CTestTestfile.cmake'), 'w') as f:
+            f.write('add_test([=[row]=] "/s/default_path_run.sh" "BRAE_BIN=%s/brae" "/s/row_gate.py" "a/b")\n'
+                    'set_tests_properties([=[p]=] PROPERTIES  ENVIRONMENT "BRAE_BIN=%s/brae_pimpleFoam;X=1")\n'
+                    'add_test([=[agent]=] "%s/brae-agent" "%s/braeX" "%s/brae_pimpleFoam")\n'
+                    'add_test([=[direct]=] "%s/brae" "-case" ".")\n' % (b, b, b, b, b, b))
+        self.log = os.path.join(self.d, 'runs.log')
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def lanes(self, n, wait=60):
+        return worker.install_gpu_lanes(self.build, os.path.join(self.d, 'lanes'), n, wait)
+
+    def run_brae(self, bin_, n, **env):
+        e = dict(os.environ, FAKE_LOG=self.log, BRAE_TEST_NAME='t', **env)
+        procs = [subprocess.Popen([os.path.join(bin_, 'brae'), 'arg %d' % i, '-case', '.'], env=e) for i in range(n)]
+        return [p.wait() for p in procs]
+
+    def intervals(self):
+        t = {}
+        for line in open(self.log):
+            pid, what, at = line.split()
+            t.setdefault(pid, {})[what] = float(at)
+        return sorted((v['start'], v['end']) for v in t.values())
+
+    def most_at_once(self):
+        ev = sorted([(a, 1) for a, _ in self.intervals()] + [(b, -1) for _, b in self.intervals()])
+        now = peak = 0
+        for _, d in ev:
+            now += d
+            peak = max(peak, now)
+        return peak
+
+    def test_the_test_files_name_the_wrappers_and_siblings_stay_reachable(self):
+        bin_ = self.lanes(2)
+        n = worker.mirror_testfiles(self.build, os.path.join(self.d, 'slot'), bin_)
+        text = open(os.path.join(self.d, 'slot', 'tests', 'CTestTestfile.cmake')).read()
+        self.assertEqual(n, 4)
+        self.assertIn('"BRAE_BIN=%s/brae"' % bin_, text)
+        self.assertIn('"BRAE_BIN=%s/brae_pimpleFoam;X=1"' % bin_, text)
+        self.assertIn('"%s/brae" "-case"' % bin_, text)
+        self.assertIn('"%s/brae-agent"' % self.build, text)        # not brae: unchanged
+        self.assertIn('"%s/braeX"' % self.build, text)             # not a file of the build: unchanged
+        self.assertTrue(os.path.islink(os.path.join(bin_, 'brae-agent')))
+        self.assertEqual(os.path.realpath(os.path.join(bin_, 'libbrae.so')), os.path.join(self.build, 'libbrae.so'))
+        self.assertFalse(os.path.islink(os.path.join(bin_, 'brae')))
+        plain = worker.mirror_testfiles(self.build, os.path.join(self.d, 'plain'))
+        self.assertEqual(plain, 0)
+        self.assertEqual(open(os.path.join(self.d, 'plain', 'tests', 'CTestTestfile.cmake')).read(),
+                         open(os.path.join(self.build, 'tests', 'CTestTestfile.cmake')).read())
+
+    def test_one_lane_runs_one_brae_at_a_time_and_keeps_its_arguments_environment_and_status(self):
+        rcs = self.run_brae(self.lanes(1), 4, FAKE_RC='7', BRAE_FOO='bar')
+        self.assertEqual(rcs, [7, 7, 7, 7])
+        self.assertEqual(self.most_at_once(), 1)
+        args = sorted(open(os.path.join(self.d, f)).read() for f in os.listdir(self.d) if '.args.' in f)
+        self.assertEqual(args, ['arg %d\n-case\n.\nenv bar\n' % i for i in range(4)])
+        runs, waited, nolane = worker.gpu_waits(os.path.join(self.d, 'lanes'), 't')
+        self.assertEqual((runs, nolane), (4, 0))
+        self.assertGreater(waited, 0.3 * (1 + 2 + 3) - 0.2)
+
+    def test_two_lanes_let_two_run_together(self):
+        self.run_brae(self.lanes(2), 4, FAKE_SECS='0.5')
+        self.assertEqual(self.most_at_once(), 2)
+
+    def test_an_mpi_rank_and_a_run_that_waited_too_long_go_ahead(self):
+        import fcntl
+        bin_ = self.lanes(1, wait=1)
+        with open(os.path.join(self.d, 'lanes', 'lane.0'), 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)           # the only lane is taken
+            self.assertEqual(self.run_brae(bin_, 1, OMPI_COMM_WORLD_SIZE='2', FAKE_SECS='0'), [0])
+            self.assertEqual(worker.gpu_waits(os.path.join(self.d, 'lanes'), 't'), (0, 0.0, 0))
+            self.assertEqual(self.run_brae(bin_, 1, FAKE_SECS='0'), [0])
+        runs, waited, nolane = worker.gpu_waits(os.path.join(self.d, 'lanes'), 't')
+        self.assertEqual((runs, nolane), (1, 1))
+        self.assertGreaterEqual(waited, 1.0)
 
 
 if __name__ == '__main__':
