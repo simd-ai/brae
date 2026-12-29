@@ -102,10 +102,29 @@ def junit_case(path, name):
     return 'missing', 0.0, ''
 
 
+def gpu_problem(timeout=60):
+    """'' while the GPU answers nvidia-smi -L (or there is no nvidia-smi), else what is wrong. A container can lose
+    its GPU while the host keeps it (a host daemon-reload drops the device rule the NVIDIA hook added), and a GPU can
+    fall off the bus: every test after that fails, and its failure says nothing about the code."""
+    exe = shutil.which('nvidia-smi')
+    if not exe:
+        return ''
+    try:
+        p = subprocess.run([exe, '-L'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 'nvidia-smi -L: %s' % e
+    out = p.stdout.decode(errors='replace').strip()
+    if p.returncode != 0 or not out.startswith('GPU '):
+        return 'nvidia-smi -L: exit %d: %s' % (p.returncode, out.splitlines()[0][:200] if out else '')
+    return ''
+
+
 class Machine:
     """this machine's CPU units, its locks, and exclusive batches"""
 
     def __init__(self, units):
+        self.lost = ''              # why the GPU is unusable: no batch is claimed and the worker ends
         self.units = units
         self.free = units
         self.running = 0
@@ -267,7 +286,7 @@ def send_records(a, bid, n_tests):
 def slot_loop(a, k, machine):
     slot_dir = os.path.join(a.dir, 'slots', str(k))
     mirror_testfiles(a.build, slot_dir)
-    while True:
+    while not machine.lost:
         got = claim(a.dir, k)
         if got is None:
             if os.path.exists(os.path.join(a.dir, 'queue', 'STOP')) or os.path.exists(os.path.join(a.dir, 'STOP')):
@@ -284,6 +303,8 @@ def slot_loop(a, k, machine):
             json.dump(doc, f)
         os.rename(tmp, os.path.join(a.dir, 'done', bid + '.json'))
         os.unlink(claimed)
+        if doc.get('gpu'):
+            machine.lost = machine.lost or doc['gpu']
 
 
 def serve_batch(a, k, machine, slot_dir, bid, spec):
@@ -303,6 +324,10 @@ def serve_batch(a, k, machine, slot_dir, bid, spec):
         tests = run_batch(a, slot_dir, bid, spec)
     finally:
         machine.release(held)
+    if any(r['status'] not in ('passed', 'skipped') for r in tests.values()):
+        why = gpu_problem()
+        if why:                 # the coordinator runs the batch again elsewhere; this machine is done
+            return {'id': bid, 'worker': a.name, 'error': 'the GPU is unusable here: ' + why, 'gpu': why}
     doc = {'id': bid, 'worker': a.name, 'slot': k, 'tests': tests, 'claimed': round(t0, 3),
            'waited': round(t1 - t0, 3), 'wall': round(time.time() - t1, 3)}
     if spec.get('refs') == 'generate' and spec.get('collect'):
@@ -312,6 +337,15 @@ def serve_batch(a, k, machine, slot_dir, bid, spec):
         else:
             doc['refs_error'] = got
     return doc
+
+
+def failed(a, why, rc):
+    """tools/dist/serve.sh's failed file, for the machine's owner; returns rc"""
+    print(why, file=sys.stderr)
+    with open(os.path.join(a.dir, 'failed.tmp'), 'w') as f:
+        f.write(why + '\n')
+    os.rename(os.path.join(a.dir, 'failed.tmp'), os.path.join(a.dir, 'failed'))
+    return rc
 
 
 def main():
@@ -329,6 +363,9 @@ def main():
     a.src_root = os.path.realpath(a.src or os.path.dirname(a.build))
     for sub in ('queue', 'claimed', 'done', 'slots'):
         os.makedirs(os.path.join(a.dir, sub), exist_ok=True)
+    why = gpu_problem()
+    if why:
+        return failed(a, 'the GPU is unusable: ' + why, 1)
     ident = identity(a.build, a.src or os.path.dirname(a.build))
     ident.update(name=a.name, slots=a.slots, units=a.units, started=time.time(), refs=bool(a.refs))
     tmp = os.path.join(a.dir, '.identity.json')
@@ -340,11 +377,16 @@ def main():
     for t in threads:
         t.start()
     hb = os.path.join(a.dir, 'heartbeat')
-    while any(t.is_alive() for t in threads):
+    while any(t.is_alive() for t in threads) and not machine.lost:
         with open(hb + '.tmp', 'w') as f:
             f.write('%.0f\n' % time.time())
         os.rename(hb + '.tmp', hb)
         time.sleep(2)
+    if machine.lost:
+        # no heartbeat from now: the coordinator loses this machine and runs what it holds elsewhere; the tests still
+        # running here end with the container (or the job)
+        sys.stdout.flush()
+        os._exit(failed(a, 'the GPU became unusable: ' + machine.lost, 3))
     with open(os.path.join(a.dir, 'finished'), 'w') as f:
         f.write('%.0f\n' % time.time())
     return 0
