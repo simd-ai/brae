@@ -48,6 +48,7 @@
 #include "device_boundary.cuh"
 #include "device_kepsilon.cuh"   // deviceGradU, for the body's shear
 #include "forces_device.cuh"
+#include "pool_steps.cuh"   // the host heap trim; BRAE_POOL_STATS: the pool census
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -3863,7 +3864,7 @@ RunReport runInterFoamDevice(
             {
                 part.emplace("U hook: the device boundary built whole");
                 uEmptyCurrent();
-                db = uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f.U, fvp, g, false));
+                db = uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f.U, fvp, g, false), nullptr, false);
                 uBoundaryBuiltIn = &db;
                 uBoundaryBuiltShape = std::move(shape);
                 uBoundaryBuiltEpoch = meshGeometryEpoch;
@@ -5950,7 +5951,7 @@ RunReport runInterFoamDevice(
       // ghf on the pair: gravity dotted with the face centre, which does not change with the solution
       if (!cyclics.empty()) dGhfIf.copyFrom(coupledFace(gf, cyclics)); }
     DeviceBuffer<scalar> dRho, dMu, dNu;
-    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
     // the body's faces for its load on the device, kept across moves (deviceInterBodyLoad)
     InterBodyLoadFaces bodyLoadFaces;
     // the io switch on the state the run starts from, as rhoSimpleFoam's device arm does right after its
@@ -6311,12 +6312,17 @@ RunReport runInterFoamDevice(
         pBFrozen = staticPressureBoundary(f.p_rgh, f.rhoBnd, f.ghfBoundary);
     }
     interPhase::start();
+    poolStatsAt("start-up", false);
+    hostTrim();
     for (label s = 0; s < nSteps; ++s)
     {
         interPhase::mark("0 between steps (clock, write, downloads)");
         if (!(rep.time < endTime - scalar(0.5)*rep.deltaT)) break;   // Time::run(), Time.C:1000
+        if (s > 0) poolStatsAtStepEnd(static_cast<long>(s));
+        poolPhase("step");
         // a step has ended: the pool hands back what has sat idle too long (DevicePool::endOfStep)
         if (s > 0) detail::devicePool().endOfStep();
+        if (s > 0) hostTrimAfterFirstStep();
         // the pool's counters once the first step has asked for every size a fixed mesh needs
         if (s == 1 && !poolAtLoopSet)
         {
@@ -7359,7 +7365,7 @@ RunReport runInterFoamDevice(
                 if (!uOldGeometry)
                 {
                     uEmptyCurrent();
-                    dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+                    dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
                 }
                 recordUBoundaryBuilt(dbU);
                 refreshPart.emplace("refresh: the turbulence closure's distances");
@@ -7912,7 +7918,7 @@ RunReport runInterFoamDevice(
                     dUFixes.copyFrom(uFixes);
                     dUNamesRhoPhi.copyFrom(uNamesRhoPhi);
                     uEmptyCurrent();
-                    dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+                    dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
                     recordUBoundaryBuilt(dbU);
                     if (uNamesRhoPhiAny) deviceUpdateInletOutlet(dbU, uSwitchFlux(dPhiB));
                     else                 deviceUpdateInletOutlet(dbU, dPhiB);
@@ -8507,6 +8513,7 @@ RunReport runInterFoamDevice(
 
         rep.steps = s + 1;
         rep.time += rep.deltaT;
+        poolPhase("output");
 
         // runTime.write() (interFoam.C:175): the cells from the device into writer-owned copies, the patch
         // values as the hooks left them on the host. The closure is the exception: its download writes
@@ -8817,6 +8824,7 @@ RunReport runInterFoamDevice(
     if (fieldsOut) *fieldsOut = std::move(f);
     rep.gradUCacheConsumed = dGradUCache.consumed;
     interPhase::mark("0 between steps (clock, write, downloads)");
+    poolStatsAt("loop end", true);
     // THE DEVICE POOL'S OWN ALLOCATIONS AFTER THE FIRST STEP. The pool hands a freed block to the next request of
     // EXACTLY its size, so a mesh that keeps its topology asks the driver for nothing once the first step is
     // done; a mesh that refines changes every size at every change. Charged here so the table shows what that

@@ -91,6 +91,90 @@ foreach(_case rhoBox damBreak shockTube)
                          LABELS default-path ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 endforeach()
 
+# THE SINGLE-GPU MEMORY SAVINGS, each the only path: one refined case per solver, every written file of the default run
+# byte for byte that of a run under the slab stress (BRAE_MEMX_ALLOC_SPLIT_STRESS=1, which the gate sets on its own arm:
+# every block given back filled with 0xff, extents moved), with each saving's controls, which also show its code runs on the
+# case. Each gate has a reference arm too, which runs only where BRAE_REFERENCE_BRAE names a brae built from an earlier tree
+# (tests/default_path_run.sh keeps that variable, which no brae source reads). ctest runs without it, so the reference arm
+# says NOT RUN.
+#
+# The device pool's slabs; CONTROL: extents cut short.
+foreach(_case pitzDaily pitzDailyT rhoBox damBreak corner)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_alloc_split_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_alloc_split_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_alloc_split_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# DeviceSimpleSolver's persistent buffers, and the cases a saving does not cover, which run the code it replaced there;
+# CONTROLS: boundary arrays shared by length alone, the plain deltaCoeffs released on an orthogonal laplacian.
+foreach(_case pitzDaily pitzDailyT rhoBox refusals)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_persist_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_persist_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_persist_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# The turbulence closures and the scalar transport hand their temporaries back at the last read; CONTROLS: one buffer released
+# before its last read, in the transport and in the closure.
+foreach(_case pitzDaily pitzDailySST pitzDailyT rhoBox)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_turb_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_turb_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_turb_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# The momentum assembly's temporaries, grad(p), the momentum matrix and an unread grad(U) go back at their last read; a
+# cyclicAMI pair keeps grad(p) where it was. CONTROLS: each releases a buffer too early.
+foreach(_case pitzDaily pitzDailyLim pitzDailyT rhoBox pipeCyclic)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_life_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_lifetimes_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_life_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# grad(U) made once a momentum assembly and held for its other sites of the same form, and under the check every taking
+# site's own gradient is the held one bit for bit. CONTROLS: the first assembly's tensor held across every later U; every
+# gradient family released before the loop that reads the held blocks.
+foreach(_case pitzDaily pitzDailyLim pitzDailyLV pitzDailyLap pitzDailyT chanDES pipeCyclic rhoBox)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_gradu_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_gradu_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_gradu_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# The pressure AMG-PCG's lean buffers, and the same AMG cache; CONTROL: the finest rows never filled again.
+foreach(_case pitzDaily pitzDailyT rhoBox damBreak)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_pressure_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_pressure_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_pressure_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
+# The old levels aged by a swap and released after their last reader, the all-zero boundary state arrays on one zero block
+# and the host heap trim, and a restart continues as the continuous run. CONTROLS: the second levels taken as absent,
+# released early, a nonzero write through a zero view, a corrupted zero block.
+foreach(_case backward euler crankNicolson simple rhoBox)
+    string(TOLOWER ${_case} _name)
+    add_test(NAME memory_oldlevels_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} ${PROJECT_SOURCE_DIR}/tests/memory_oldlevels_identity.sh
+                     $<TARGET_FILE:brae> ${_case})
+    set_tests_properties(memory_oldlevels_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                         LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+endforeach()
+
 # THE MESH CACHE ON A MAPPED MESH (tests/bc_rows/defx_mesh_cache.py): a row's case through `brae -case` twice, the mesh
 # cache cold (BRAE_MESH_CACHE=1 writes it) and then warm (the cache read in place of the ASCII mesh), every file written
 # byte-identical and each run within the row's own bound of OpenFOAM: a mappedPatch's offset (simpleFoam/mapped), a

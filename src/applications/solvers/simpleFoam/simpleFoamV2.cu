@@ -1288,7 +1288,7 @@ int runSimpleFoamV2(const std::string& caseDir)
     const DeviceMesh dm = buildDeviceMesh(m, g, fvp);
     // NOT const: the freestream family's per-face valueFraction is recomputed every iteration from the
     // flow angle, which writes into these (deviceUpdateMixedFreestream).
-    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+    DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g, false, nullptr, false);
     DeviceBoundary dbP = buildDeviceBoundary(f.p, fvp, g);
     DeviceBuffer<label>  dMrfUFaces;
     DeviceBuffer<scalar> dMrfUFrame[3];

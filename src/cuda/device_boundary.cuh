@@ -9,7 +9,6 @@
 #include "fv_geometry.cuh"
 #include "geometric_field.cuh"
 #include "device_buffer.cuh"
-#include "memx.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -146,6 +145,12 @@ public:
         const std::string& name)
     {
         field_ = name;
+        ownState_ = false;
+    }
+    // ...whose state arrays an updater writes that the builder's reading of the face types does not see: each its own
+    void ownState()
+    {
+        ownState_ = true;
     }
     // an array already on the device, as the owner a later upload with its bytes views
     void adopt(
@@ -187,7 +192,7 @@ public:
         bool written,
         const std::string& member)
     {
-        if (!written && zero_.size() != 0 && h.size() == zero_.size() && allPositiveZero(h))
+        if (!written && !ownState_ && zero_.size() != 0 && h.size() == zero_.size() && allPositiveZero(h))
         {
             dst = DeviceBuffer<scalar>::borrow(zero_, keep(field_ + "." + member + " (a view of the zero state block)"));
             zeroShared_ += 1;
@@ -207,7 +212,8 @@ private:
         DeviceBuffer<T> view;
         std::string name;
     };
-    // FNV-1a over the bytes
+    // FNV-1a over 8-byte words, then the tail bytes. Only a filter: put() confirms every match byte for byte. Byte by byte
+    // it took ~6 s of a 10M-cell aerofoil's start-up, whose empty patches hold 20M faces
     template <typename T>
     static std::uint64_t hashOf(
         const std::vector<T>& h)
@@ -215,7 +221,15 @@ private:
         std::uint64_t x = 1469598103934665603ULL;
         const unsigned char* b = reinterpret_cast<const unsigned char*>(h.data());
         const std::size_t n = h.size() * sizeof(T);
-        for (std::size_t i = 0; i < n; ++i)
+        const std::size_t words = n / sizeof(std::uint64_t);
+        for (std::size_t i = 0; i < words; ++i)
+        {
+            std::uint64_t w;
+            std::memcpy(&w, b + i * sizeof(std::uint64_t), sizeof(w));
+            x ^= w;
+            x *= 1099511628211ULL;
+        }
+        for (std::size_t i = words * sizeof(std::uint64_t); i < n; ++i)
         {
             x ^= b[i];
             x *= 1099511628211ULL;
@@ -239,11 +253,14 @@ private:
     {
         const std::string as = field_ + "." + member;
         const std::uint64_t k = hashOf(h);
+        // CONTROL BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE=1: an array views the first of its length, whatever its bytes
+        static const bool bySize = std::getenv("BRAE_CONTROL_UPLOAD_SHARE_BY_SIZE") != nullptr;
         for (const Entry<T>& e : entries)
         {
-            if (h.empty() || e.hash != k || e.view.size() != h.size()) continue;
+            if (h.empty() || e.view.size() != h.size()) continue;
+            if (!bySize && e.hash != k) continue;
             const std::vector<T> d = e.view.host();
-            if (std::memcmp(d.data(), h.data(), h.size() * sizeof(T)) != 0) continue;
+            if (!bySize && std::memcmp(d.data(), h.data(), h.size() * sizeof(T)) != 0) continue;
             dst = DeviceBuffer<T>::borrow(e.view, keep(as + " (a view of " + e.name + ")"));
             shared_ += 1;
             sharedBytes_ += h.size() * sizeof(T);
@@ -271,9 +288,27 @@ private:
     std::size_t shared_ = 0;
     std::size_t sharedBytes_ = 0;
     DeviceBuffer<scalar> zero_;
+    bool ownState_ = false;
     std::size_t zeroShared_ = 0;
     std::size_t zeroSharedBytes_ = 0;
 };
+
+// a host write of a boundary state array. On a view of the zero block a write that leaves its bytes as they are is
+// skipped; any other write to a view stays copyFrom's refusal
+inline void writeState(
+    DeviceBuffer<scalar>& b,
+    const std::vector<scalar>& h)
+{
+    if (b.borrowed() && h.size() == b.size())
+    {
+        const std::vector<scalar> d = b.host();
+        if (std::memcmp(d.data(), h.data(), h.size() * sizeof(scalar)) == 0)
+        {
+            return;
+        }
+    }
+    b.copyFrom(h);
+}
 
 // a state array from h, through the share's zero block when there is one (DeviceUploadShare::state)
 inline void uploadState(
@@ -1298,10 +1333,14 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
     return h;
 }
 
-// the upload half of buildDeviceVectorBoundary, from arrays already built
+// the upload half of buildDeviceVectorBoundary, from arrays already built. `wedgeSymComp0Only`: the wedge faces' faceT and
+// the symmetry faces' mirror normal on component 0 alone, and only where a face is a wedge or a symmetry face; false
+// uploads them to every component, the layout interFoam, rhoCentralFoam, the rebuilt simpleFoam and the rhoSimpleFoam
+// mirror keep (rhoCentralFoam's moving-mesh refresh writes every component's copy in place)
 inline DeviceVectorBoundary uploadDeviceVectorBoundary(
     const DeviceVectorBoundaryHost& h,
-    DeviceUploadShare* share = nullptr)   // as buildDeviceBoundary's
+    DeviceUploadShare* share = nullptr,   // as buildDeviceBoundary's
+    bool wedgeSymComp0Only = true)
 {
     const std::vector<label> (&ty)[3] = h.ty;
     const std::vector<label>& fc = h.fc;
@@ -1353,11 +1392,10 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(
             db.slipRef[k].copyFrom(h.sref[k]);
         }
     }
-    // BRAE_MEMX_FIELDS_BND_COMP0=1: the wedge faces' faceT (9 a face) and the symmetry faces' mirror normal (3 a face) uploaded to
-    // component 0 alone, and only when some face is a wedge or a symmetry face: every reader takes comp[0]'s, behind the face's
-    // own wedgeMask or gradSymMask (device_boundary_flow.cu, device_divdevreff.cu, device_maxwell.cu). The three copies of faceT
+    // wedgeSymComp0Only: the wedge faces' faceT (9 a face) and the symmetry faces' mirror normal (3 a face) on component 0
+    // alone, and only when some face is a wedge or a symmetry face: every reader takes comp[0]'s, behind the face's own
+    // wedgeMask or gradSymMask (device_boundary_flow.cu, device_divdevreff.cu, device_maxwell.cu). The three copies of faceT
     // are 216 bytes a boundary face; on a mesh with no wedge none of them is read, and comp[1] and comp[2]'s never are
-    static const bool comp0Only = brae::memx::on("BRAE_MEMX_FIELDS_BND_COMP0");
     const bool anyWedge = std::find_if(wdg.begin(), wdg.end(), [](label w) { return w != 0; }) != wdg.end();
     const bool anyGradSym = std::find_if(gsm.begin(), gsm.end(), [](label w) { return w != 0; }) != gsm.end();
     // what writes a component's state arrays after the build (as the scalar builder's): ioStored an inletOutlet / outletInlet
@@ -1381,12 +1419,12 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(
         uploadShared(share, db.comp[k].piovMask, pv, "piovMask");
         uploadShared(share, db.comp[k].symMask, sm, "symMask");
         uploadShared(share, db.comp[k].wedgeMask, wdg, "wedgeMask");
-        if (!comp0Only || (k == 0 && anyWedge))
+        if (!wedgeSymComp0Only || (k == 0 && anyWedge))
         {
             uploadShared(share, db.comp[k].wedgeT, wdgT, "wedgeT");
         }
         uploadShared(share, db.comp[k].gradSymMask, gsm, "gradSymMask");
-        if (!comp0Only || (k == 0 && anyGradSym))
+        if (!wedgeSymComp0Only || (k == 0 && anyGradSym))
         {
             uploadShared(share, db.comp[k].gradSymN, gsn, "gradSymN");
         }
@@ -1405,9 +1443,12 @@ inline DeviceVectorBoundary buildDeviceVectorBoundary(
     const std::vector<FvPatch>& fvp,
     const FvGeometry& g,
     bool storedIoSeed = false,   // as the scalar builder's
-    DeviceUploadShare* share = nullptr)
+    DeviceUploadShare* share = nullptr,
+    bool wedgeSymComp0Only = true)   // as uploadDeviceVectorBoundary's
 {
-    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed), share);
+    return uploadDeviceVectorBoundary(deviceVectorBoundaryArrays(f, fvp, g, storedIoSeed),
+                                      share,
+                                      wedgeSymComp0Only);
 }
 
 // THE GEOMETRY A MOVING MESH CHANGES in a built boundary, without building it again: every uncoupled patch's faces in

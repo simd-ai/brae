@@ -451,7 +451,9 @@ void deviceDivDevReff(
     scalar gradULimitK,
     bool gradULeastSq,
     const DeviceBuffer<scalar>* gradUGiven,
-    const DeviceBuffer<scalar>* gradBGiven)
+    const DeviceBuffer<scalar>* gradBGiven,
+    DeviceBuffer<scalar>* gradUHeld,
+    bool gradUHeldFormed)
 {
     const int nC = dm.nCells, nB = dm.nBndFaces;
     const DeviceBuffer<scalar>* Uc[3] = { &Ux, &Uy, &Uz };
@@ -468,10 +470,22 @@ void deviceDivDevReff(
         throw std::runtime_error(
             "deviceDivDevReff: a given grad(U) is carried on an uncoupled mesh with an unlimited Gauss grad(U) only, "
             "9 values per cell and per boundary face.");
+    const bool held = gradUHeld != nullptr;
+    const bool heldFormed = held && gradUHeldFormed;
+    if (held && (given || proc))
+    {
+        throw std::runtime_error("deviceDivDevReff: a held grad(U) is not carried beside a given grad(U) or a processor "
+                                 "interface.");
+    }
+    if (heldFormed && gradUHeld->size() != static_cast<std::size_t>(9) * nC)
+    {
+        throw std::runtime_error("deviceDivDevReff: the held grad(U) taken as formed holds " + std::to_string(gradUHeld->size())
+                                 + " values, not 9 per cell.");
+    }
 
     // gradU (packed 9*nC): row i = gaussGrad(U_i).
     DevReffWorkspace& ws = devReffWorkspace(dm);       // FP-10: persistent temporaries, see above
-    DeviceBuffer<scalar>& gradU = ws.gradU;
+    DeviceBuffer<scalar>& gradU = held ? *gradUHeld : ws.gradU;
     gradU.resize(static_cast<std::size_t>(9) * nC);
     // The boundary values ARE the per-component buffers below: this used to hold three more and take
     // ownership of them with std::move, which swapped their device pointers every call -- the one
@@ -484,7 +498,7 @@ void deviceDivDevReff(
     DeviceBuffer<scalar>& amiUNx = ws.amiUNx;
     DeviceBuffer<scalar>& amiUNy = ws.amiUNy;
     DeviceBuffer<scalar>& amiUNz = ws.amiUNz;
-    if (ami && ami->rotational)
+    if (ami && ami->rotational && !heldFormed)
         deviceAmiInterpolateVec(*ami, Ux, Uy, Uz, amiUNx, amiUNy, amiUNz);
     DeviceBuffer<scalar>* amiUN[3] = { &amiUNx, &amiUNy, &amiUNz };
 
@@ -526,15 +540,35 @@ void deviceDivDevReff(
         DeviceBuffer<scalar>* gxs = ws.gxs;
         DeviceBuffer<scalar>* gys = ws.gys;
         DeviceBuffer<scalar>* gzs = ws.gzs;
+        // a held tensor is formed in its own blocks, so the nine component fields and their copies are not made
+        DeviceBuffer<scalar> hxs[3];
+        DeviceBuffer<scalar> hys[3];
+        DeviceBuffer<scalar> hzs[3];
+        if (held && !heldFormed)
+        {
+            static const char* const as[9] = {"held grad(U) xx", "held grad(U) xy", "held grad(U) xz",
+                                              "held grad(U) yx", "held grad(U) yy", "held grad(U) yz",
+                                              "held grad(U) zx", "held grad(U) zy", "held grad(U) zz"};
+            for (int i = 0; i < 3; ++i)
+            {
+                hxs[i] = DeviceBuffer<scalar>::borrow(gradU, static_cast<std::size_t>(0 * 3 + i) * nC, nC, as[0 * 3 + i]);
+                hys[i] = DeviceBuffer<scalar>::borrow(gradU, static_cast<std::size_t>(1 * 3 + i) * nC, nC, as[1 * 3 + i]);
+                hzs[i] = DeviceBuffer<scalar>::borrow(gradU, static_cast<std::size_t>(2 * 3 + i) * nC, nC, as[2 * 3 + i]);
+            }
+            gxs = hxs;
+            gys = hys;
+            gzs = hzs;
+        }
         // fvc::grad(U) through the case's grad(U) entry (linearViscousStress.C's divDevRhoReff takes
         // dev2(T(fvc::grad(U)))): leastSquares where it resolves so, the host's gradULeastSq.
+        if (!heldFormed)
         {
             const DeviceBuffer<scalar>* vol[3] = {Uc[0], Uc[1], Uc[2]};
             const DeviceBuffer<scalar>* bv[3]  = {&bvals[0], &bvals[1], &bvals[2]};
             if (gradULeastSq) deviceLeastSquaresGradFused(dm, 3, vol, bv, gxs, gys, gzs);   // FP-3: one launch
             else              deviceGaussGradFused(dm, 3, vol, bv, gxs, gys, gzs);
         }
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 3 && !heldFormed; ++i)
         {
             DeviceBuffer<scalar>& bval = bvals[i];
             DeviceBuffer<scalar>& gx = gxs[i];
@@ -557,6 +591,10 @@ void deviceDivDevReff(
             // draining the queue and leaving the host to refill it, inside a phase measured at 59% GPU-busy
             // -- and a blocking copy is also what makes this function impossible to capture into a graph,
             // which is where FP-10's row is headed. Same bytes, same order, same bits.
+            if (held)
+            {
+                continue;
+            }
             cudaCheck(cudaMemcpyAsync(gradU.data() + (0*3+i)*nC, gx.data(), nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "ddr g");
             cudaCheck(cudaMemcpyAsync(gradU.data() + (1*3+i)*nC, gy.data(), nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "ddr g");
             cudaCheck(cudaMemcpyAsync(gradU.data() + (2*3+i)*nC, gz.data(), nC*sizeof(scalar), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "ddr g");
@@ -564,7 +602,7 @@ void deviceDivDevReff(
 
         // ...then LIMIT it, if the case named a limited grad(U). OF applies cellLimitedGrad to the base
         // Gauss gradient AFTER the coupled-patch contributions are in, which is exactly here.
-        if (gradULimitK > scalar(0))
+        if (gradULimitK > scalar(0) && !heldFormed)
         {
             deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami, limiterPatchValues(UbStored, nB));
         }
@@ -646,6 +684,34 @@ void deviceDivDevReff(
     cudaCheck(cudaGetLastError(), "ddr tensorDiv");
     if (cyc) interfaceAddTensorDiv(*cyc, sigmaC, nC, srcX, srcY, srcZ);   // + cyclic-face stress flux (V*fvc::div)
     if (ami) interfaceAddTensorDiv(*ami, sigmaC, nC, srcX, srcY, srcZ);      // + AMI-face stress flux
+}
+
+namespace
+{
+__global__
+void bitsDifferKernel(
+    std::size_t n,
+    const scalar* __restrict__ a,
+    const scalar* __restrict__ b,
+    unsigned long long* __restrict__ count)
+{
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (__double_as_longlong(a[i]) != __double_as_longlong(b[i])) atomicAdd(count, 1ULL);
+}
+}   // namespace
+
+unsigned long long deviceBitsDiffer(
+    const scalar* a,
+    const scalar* b,
+    std::size_t n)
+{
+    if (n == 0) return 0;
+    DeviceBuffer<unsigned long long> count(std::vector<unsigned long long>{0ULL});
+    bitsDifferKernel<<<static_cast<unsigned>((n + TPB - 1) / TPB), TPB, 0, cudaStreamPerThread>>>(n, a, b, count.data());
+    cudaCheck(cudaGetLastError(), "bits differ");
+    cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "bits differ");
+    return count.host()[0];
 }
 
 void deviceScaledDev2T(int n, const DeviceBuffer<scalar>& gradU, const DeviceBuffer<scalar>& nu,

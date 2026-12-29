@@ -11,6 +11,8 @@
 #include "device_buffer.cuh"
 #include "interface/cyclic_interface.cuh"
 #include "foam_dict.cuh"   // isCoupledInterfaceType
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace brae {
@@ -61,6 +63,27 @@ struct DeviceMesh
     // is the implicit deltaCoeffs; corrVec = n - delta*nonOrthDc the explicit deferred-correction vector.
     DeviceBuffer<scalar> nonOrthDc, corrVecX, corrVecY, corrVecZ;   // per internal face
 };
+
+// the coefficients of a laplacian or snGrad: nonOrthDeltaCoeffs, or the plain deltaCoeffs, which a solver releases where
+// it finds no reader (DeviceSimpleSolver, every coefficient of the case nonOrthDeltaCoeffs); a reader it missed stops here
+// by name
+inline const scalar* deviceMeshDeltaCoeffs(
+    const DeviceMesh& dm,
+    bool nonOrth,
+    const char* who)
+{
+    if (nonOrth)
+    {
+        return dm.nonOrthDc.data();
+    }
+    if (dm.dc.size() == 0 && dm.nInternalFaces > 0)
+    {
+        throw std::logic_error(std::string("brae: ") + who + " reads the device mesh's plain deltaCoeffs, which the "
+                               "solver released as unread (every laplacian and snGrad of the case reading "
+                               "nonOrthDeltaCoeffs): refused rather than read an empty buffer");
+    }
+    return dm.dc.data();
+}
 
 // The face-to-cell offsets of an internal face, Cf - C(owner) and Cf - C(neighbour), formed where a kernel
 // reads them (linearUpwind, the cell limiters, least squares) instead of stored per face. It is the one

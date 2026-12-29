@@ -18,6 +18,7 @@
 #include "brae_notice.cuh"   // never drop an input silently (the ddtCorr scheme gate)
 #include "stage_dump.cuh"   // Phase 0 stage harness (cudafoam/rhosimplefoam-restage-plan.md)
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
+#include "pressure_amg_lean.cuh"   // pressureAmgLeanBuffers: the pressure hierarchy's buffers between solves
 #include "foam_dict.cuh"   // compileFoamRegex: PIMPLE residualControl's patterns
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
@@ -29,6 +30,18 @@
 namespace brae {
 
 namespace {
+// how many entries of x are not +0.0, bit for bit (a -0.0 is one)
+__global__
+void stateZeroCountK(
+    long long n,
+    const unsigned long long* __restrict__ x,
+    unsigned long long* __restrict__ count)
+{
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (x[i] != 0ULL) atomicAdd(count, 1ULL);
+}
+
 // kLowReWallFunction's updateCoeffs on each of its faces (kLowReWallFunctionFvPatchScalarField.C:156-192, kLowReWallValue):
 // k's patch value from the face cell's k, y and nu_w, written where the fixedValue's value lives (refValue) and, when the
 // closure reads stored patch values for its gradients, there too (kEqn's gradients read the new value)
@@ -438,6 +451,14 @@ SimplecSnGrad simplecSnGrad(
     if (lapUnlimitedControl("simplec")) s.cap = scalar(1);
     return s;
 }
+
+// a level the step's state holds that is not on the device: read as absent it would change the scheme's form
+[[noreturn]] void refuseReleasedLevel(
+    const char* what)
+{
+    throw std::logic_error(std::string("brae: ") + what + " is held this step but is not on the device "
+                           "(the step release hands it back after its last reader): refused rather than read as absent");
+}
 }   // namespace
 
 
@@ -567,10 +588,10 @@ SimplecSnGrad simplecSnGrad(
                 st[j] = held[c][i];
                 fr[j] = 1;
             }
-            db.refGrad.copyFrom(g);
+            writeState(db.refGrad, g);
             db.refValue.copyFrom(r);
-            db.valueFraction.copyFrom(vf);
-            db.ioStored.copyFrom(st);
+            writeState(db.valueFraction, vf);
+            writeState(db.ioStored, st);
             db.ioFresh.copyFrom(fr);
         }
         return true;
@@ -612,7 +633,7 @@ SimplecSnGrad simplecSnGrad(
         const GeometricField<scalar>* ReThetat,
         const GeometricField<scalar>* gammaInt,
     bool                          phiWasRead)
-        : fvp_(fvp), ctl_(ctl), nC_(m.nCells()), nIf_(m.nInternalFaces())
+        : fvp_(fvp), ctl_(ctl), nC_(m.nCells()), nIf_(m.nInternalFaces()), ones_(deviceOnes(m.nCells()))
     {
         // Which momentum components OpenFOAM solves on this mesh. polyMesh::calcDirections knocks out
         // only the directions normal to a non-empty EMPTY patch (polyMesh.C:75-118); a wedge knocks out
@@ -707,6 +728,19 @@ SimplecSnGrad simplecSnGrad(
         ctorMark("enter");
         dm_   = buildDeviceMesh(m, g, fvp);
         dm_.scalarNonOrthCoeffs = ctl_.nonOrthCoeffs && !std::getenv("BRAE_CONTROL_SCALAR_ORTHOGONAL_DELTA");
+        // the plain deltaCoeffs have no reader when every laplacian and snGrad takes nonOrthDeltaCoeffs. A reader missed here
+        // finds the buffer empty and throws by name (deviceMeshDeltaCoeffs)
+        {
+            // CONTROL BRAE_CONTROL_MESH_NO_DC_ANY=1: released whatever reads it, so an orthogonal case meets the readers' refusal
+            const bool everyNonOrth = (ctl_.nonOrthCoeffs
+                                       && dm_.scalarNonOrthCoeffs
+                                       && (!ctl_.consistent || simplecSnGrad(ctl_).nonOrthCoeffs))
+                                   || std::getenv("BRAE_CONTROL_MESH_NO_DC_ANY") != nullptr;
+            if (everyNonOrth)
+            {
+                dm_.dc.release();
+            }
+        }
         ctorMark("deviceMesh built");
         cyc_  = buildDeviceCyclic(cyclics, g, fvp);
         ami_  = buildDeviceAMI(amis);
@@ -1018,8 +1052,57 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
-        dbU_  = buildDeviceVectorBoundary(U, fvp, g);
-        dbP_  = buildDeviceBoundary(p, fvp, g);
+        // the boundary arrays nothing writes after the build uploaded once by content, each later copy a view of the first
+        // (DeviceUploadShare). Not where a refresh writes them: a moving mesh (its refresh writes the boundary geometry), an
+        // opening baffle (its update writes the boundary areas); nor where no driver told the solver the case before its build
+        const SimpleSolverCase& solverCase = simpleSolverCase();
+        const bool staticBoundaries = solverCase.told
+                                      && !solverCase.moving
+                                      && activeBaffle::collect(fvp, g, U, cyclics).empty();
+        DeviceUploadShare shareStore;
+        DeviceUploadShare* share = nullptr;
+        if (staticBoundaries)
+        {
+            share = &shareStore;
+            share->adopt(dm_.bndCell, "dm_.bndCell");
+            share->adopt(dm_.bndIsEmpty, "dm_.bndIsEmpty");
+            persistAliased_ = true;
+        }
+        // all-zero state arrays nothing writes view one zero block, through the share above (checkStateZero checks it). Not
+        // with a coded or expression condition, whose snippet may write them
+        if (share != nullptr && !solverCase.coded)
+        {
+            std::size_t nb = 0;
+            for (const FvPatch& pt : fvp)
+            {
+                if (!isCoupledInterfaceType(pt.type))
+                {
+                    nb += static_cast<std::size_t>(pt.size);
+                }
+            }
+            if (nb > 0)
+            {
+                stateZero_.resize(nb);
+                cudaCheck(cudaMemset(stateZero_.data(), 0, nb * sizeof(scalar)), "state zero block");
+                share->zeroState(stateZero_);
+            }
+        }
+        // a held start value (U, p) and fluxCorrectedVelocity's stored value (U) are written into ioStored after the build,
+        // which the builder's reading of the face types does not see: those fields' state arrays are their own
+        bool uWritesState = false;
+        bool pWritesState = false;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            uWritesState = uWritesState || U.boundary[pi]->startHeldToEvaluate()
+                           || dynamic_cast<const FluxCorrectedVelocityPatchField*>(U.boundary[pi].get()) != nullptr;
+            pWritesState = pWritesState || p.boundary[pi]->startHeldToEvaluate();
+        }
+        if (share) share->field("dbU_");
+        if (share && uWritesState) share->ownState();
+        dbU_  = buildDeviceVectorBoundary(U, fvp, g, false, share);
+        if (share) share->field("dbP_");
+        if (share && pWritesState) share->ownState();
+        dbP_  = buildDeviceBoundary(p, fvp, g, false, share);
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
         mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
         // uniformFixedGradient and uniformMixed with a `value` on U or p: the file's value until the field's first evaluate,
@@ -1192,6 +1275,10 @@ SimplecSnGrad simplecSnGrad(
         // geometry with p's types thrown away, so it is built here beside dbP_ rather than derived at
         // the call site -- the two must see the same patch order or the flux correction lands on the
         // wrong faces.
+        // not built where correctPhi does not run, which it does only on a moving mesh (and built where no driver told the
+        // solver whether the mesh moves)
+        persistPcorr_ = solverCase.told && !solverCase.moving;
+        if (!persistPcorr_)
         {
             GeometricField<scalar> pc;
             pc.internal.assign(static_cast<std::size_t>(m.nCells()), scalar(0));
@@ -1204,10 +1291,30 @@ SimplecSnGrad simplecSnGrad(
                     pc.boundary.push_back(std::make_unique<ZeroGradientPatchField<scalar>>(fvp[pi]));
             }
             pc.evaluateBoundary();
-            dbPcorr_ = buildDeviceBoundary(pc, fvp, g);
+            if (share) share->field("dbPcorr_");
+            dbPcorr_ = buildDeviceBoundary(pc, fvp, g, false, share);
         }
         wall_ = buildDeviceWallData(m, g, fvp, U, ctl_.turbWallPatch);
         wall_.refreshUw = wallVelocityMovesWithCells(U, fvp);
+        // the wall weight is read only on a wall cell, where an absent one is 1 by the same expression, so it is not held where
+        // every wall cell's weight is exactly 1 (no partially covered wall, whose weight is read). A rebuild makes it again
+        if (wall_.wallW.size() != 0 && wall_.wallW.size() == wall_.isWallCell.size())
+        {
+            const std::vector<scalar> hw = wall_.wallW.host();
+            const std::vector<label> hi = wall_.isWallCell.host();
+            std::size_t notOne = 0;
+            for (std::size_t c = 0; c < hw.size(); ++c)
+            {
+                if (hi[c] != 0 && hw[c] != scalar(1))
+                {
+                    notOne += 1;
+                }
+            }
+            if (notOne == 0)
+            {
+                wall_.wallW.release();
+            }
+        }
         applyEpsilonWallCoeffs();
         // a patch whose nut carries a wall function: a `wall` whose 0/nut condition is one (DeviceSimpleControls::nutWallFnPatch;
         // the patch type alone when the caller gave no mask). Every other patch's nut takes its own condition, a wall's included:
@@ -1492,14 +1599,20 @@ SimplecSnGrad simplecSnGrad(
                     ms.push_back(g.magSf()[fvp[pi].start + i]);
                 }
             }
+            // every face is type 0 and every reader is deviceBCValue, whose type-0 branch reads bcType and faceCell alone. The
+            // rest is held only where the boundaries are not known static (staticBoundaries above): a refresh writes them
+            if (share) share->field("dbExtrap_");
             dbExtrap_.n = (int)ty.size();
             dbExtrap_.bcType.copyFrom(ty);
-            dbExtrap_.refValue.copyFrom(ref);
-            dbExtrap_.deltaCoeffs.copyFrom(dc);
-            dbExtrap_.magSf.copyFrom(ms);
-            dbExtrap_.faceCell.copyFrom(fc);
-            dbExtrap_.valueFraction.copyFrom(std::vector<scalar>(ty.size(), 0.0));
-            dbExtrap_.mixedMask.copyFrom(std::vector<label>(ty.size(), 0));
+            uploadShared(share, dbExtrap_.faceCell, fc, "faceCell");
+            if (!staticBoundaries)
+            {
+                dbExtrap_.refValue.copyFrom(ref);
+                uploadShared(share, dbExtrap_.deltaCoeffs, dc, "deltaCoeffs");
+                uploadShared(share, dbExtrap_.magSf, ms, "magSf");
+                dbExtrap_.valueFraction.copyFrom(std::vector<scalar>(ty.size(), 0.0));
+                uploadShared(share, dbExtrap_.mixedMask, std::vector<label>(ty.size(), 0), "mixedMask");
+            }
         }
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             if (U.boundary[pi]->wedgeFaceT())   // axisymmetric wedge: the value is the ROTATED cell value
@@ -2849,6 +2962,10 @@ SimplecSnGrad simplecSnGrad(
         }
         // flat boundary face centres (patch order, cyclic/cyclicAMI excluded) -- the absolute-position Cf indexing used
         // by the NVRTC coded-BC kernels (aligned to the DeviceBoundary refValue/faceCell order). Built once at setup.
+        // Not uploaded where the case has no coded condition, their only reader (and uploaded where no driver told the solver
+        // the case)
+        persistCodedCf_ = solverCase.told && !solverCase.coded;
+        if (!persistCodedCf_)
         {
             std::vector<scalar> bx, by, bz;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -3093,7 +3210,8 @@ SimplecSnGrad simplecSnGrad(
                 {
                     refuseHeldStart(*eps, fvp, ctl_.sst ? "omega" : "epsilon");
                 }
-                dbK_   = buildDeviceBoundary(*k, fvp, g);        // SA: the "k" slot holds nuTilda
+                if (share) share->field("dbK_");
+                dbK_   = buildDeviceBoundary(*k, fvp, g, false, share);   // SA: the "k" slot holds nuTilda
                 dk_.copyFrom(k->internal);
                 ioFreshCtor_[0] = ioFreshAtConstruction(*k, fvp);
                 mappedStartPending_[2] = collectMappedStart(*k, fvp, mappedStartIdx_[2], mappedStartVal_[2]);
@@ -3112,7 +3230,8 @@ SimplecSnGrad simplecSnGrad(
                     {
                         omegaFivMask_.copyFrom(fiv);
                     }
-                    dbEps_ = buildDeviceBoundary(*eps, fvp, g);
+                    if (share) share->field("dbEps_");
+                    dbEps_ = buildDeviceBoundary(*eps, fvp, g, false, share);
                     de_.copyFrom(eps->internal);   // 2nd scalar (omega/eps); SA has none
                     ioFreshCtor_[1] = ioFreshAtConstruction(*eps, fvp);
                     mappedStartPending_[3] = collectMappedStart(*eps, fvp, mappedStartIdx_[3], mappedStartVal_[3]);
@@ -3133,12 +3252,66 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         dnut_.copyFrom(nv);
-        nuConst_.copyFrom(std::vector<scalar>(nC_, ctl_.nu));
-        zeroSrc_.copyFrom(std::vector<scalar>(nC_, 0.0));
-        zeroBndU_.copyFrom(std::vector<scalar>(dbU_.n, 0.0));
-        ones_.copyFrom(std::vector<scalar>(nC_, 1.0));            // unit vector for the OF normFactor
+        // zeroSrc_ feeds only a source sum that is discarded; nuConst_, the uniform nu until thermo writes it, is not held where
+        // nothing reads it as a field (Maxwell's stress does), and addNuConst adds the uniform nu
+        if (ctl_.maxwell)
+        {
+            nuConst_.copyFrom(std::vector<scalar>(nC_, ctl_.nu));
+            zeroSrc_.copyFrom(std::vector<scalar>(nC_, 0.0));
+        }
+        // zeroBndU_ is read, never written: a view of the zero block where there is one
+        if (stateZero_.size() != 0 && stateZero_.size() == static_cast<std::size_t>(dbU_.n))
+        {
+            zeroBndU_ = DeviceBuffer<scalar>::borrow(stateZero_, "zeroBndU_ (a view of the zero state block)");
+        }
+        else
+        {
+            zeroBndU_.copyFrom(std::vector<scalar>(dbU_.n, 0.0));
+        }
+        if (stateZero_.size() != 0)
+        {
+            // CONTROL BRAE_CONTROL_STATE_ZERO_HOST_WRITE=1: a nonzero host write through the first view, which must be
+            // refused by name
+            static const bool hostWrite = std::getenv("BRAE_CONTROL_STATE_ZERO_HOST_WRITE") != nullptr;
+            if (hostWrite)
+            {
+                DeviceBuffer<scalar>* views[] = {&dbP_.p0, &dbP_.refGrad, &dbP_.ioStored, &dbU_.comp[0].refGrad,
+                                                 &dbU_.comp[0].ioStored};
+                for (DeviceBuffer<scalar>* v : views)
+                {
+                    if (v->borrowed())
+                    {
+                        writeState(*v, std::vector<scalar>(v->size(), scalar(1)));
+                    }
+                }
+                throw std::logic_error("brae: BRAE_CONTROL_STATE_ZERO_HOST_WRITE: no state array of p or U is a view of the "
+                                       "zero block here");
+            }
+        }
         if (stageDumpActive() && y_.size()) stageDump("stage_y", y_);   // wall distance (SST F1/F2)
         validateTurbulence();                                    // OF turbulenceModel ctor bound() + simpleFoam.C:92 validate()
+    }
+
+    void DeviceSimpleSolver::releaseGradPAfterPressure()
+    {
+        if (!gradPMadeLate_)
+        {
+            return;
+        }
+        gx.release();
+        gy.release();
+        gz.release();
+    }
+
+    void DeviceSimpleSolver::addNuConst(
+        DeviceBuffer<scalar>& nuEff) const
+    {
+        if (nuConst_.size() == 0)
+        {
+            deviceAxpy(ctl_.nu, ones_, nuEff);
+            return;
+        }
+        deviceAxpy(1.0, nuConst_, nuEff);
     }
 
     void DeviceSimpleSolver::addCodedBC(
@@ -3150,6 +3323,11 @@ SimplecSnGrad simplecSnGrad(
         bool mixed,
         const CodedBcExtras& extras)
     {
+        if (persistCodedCf_)
+        {
+            throw std::logic_error("brae: coded condition '" + name + "' on a solver built without the boundary face centres "
+                                   "its kernel reads: the driver told a case with no coded condition");
+        }
         SolverCodedBC cbc;
         const bool vec = (target == 0);   // U is vector; p/k/second are scalar
         cbc.kernel = mixed ? (vec ? compileCodedMixedVectorBc(name, code, extras) : compileCodedMixedScalarBc(name, code, extras))
@@ -3203,6 +3381,12 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::addExprBC(ExprPatchBC bc)
     {
+        if (persistCodedCf_)
+        {
+            throw std::logic_error("brae: expression condition on patch '" + bc.patch + "' on a solver built without the "
+                                   "boundary face centres its evaluation reads: the driver told a case with no coded or "
+                                   "expression condition");
+        }
         // an exprFixedValue p face is blended by p.relax() like the other p faces whose value an update moves
         // (relaxFacesP_; GeometricField::relax, operator==)
         if (bc.target == 1 && !bc.mixed)
@@ -4547,9 +4731,11 @@ SimplecSnGrad simplecSnGrad(
             const bool steadyDdt = (ddtScheme_ == DdtScheme::steadyState) && steadyTurbulenceDdtActive();
             const DdtCoeffs ddtc = steadyDdt ? ddtCoeffs(steadyTurbDdt_, steadyTurbDeltaT_, scalar(0))
                                              : ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
-            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            const DeviceBuffer<scalar>& kOld2 = levelIfHeld(kOld2_, old2_.k, "k.oldTime().oldTime()");
+            const DeviceBuffer<scalar>& e2Old2 = levelIfHeld(e2Old2_, old2_.e2, "epsilon|omega.oldTime().oldTime()");
+            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2.size()  ? &kOld2  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             DeviceBuffer<scalar> divUAbs;   // kEpsilon's and kOmegaSST's divU on a moving mesh (absoluteDivU)
-            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2.size() ? &e2Old2 : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr, oldVolumes(), oldOldVolumes() };   // kOmegaSSTLM
             const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             // The two-equation closures' gradients, each from its own fvSchemes entry (scheme_parse.cuh). A grad(k) or
@@ -5359,7 +5545,7 @@ SimplecSnGrad simplecSnGrad(
         if (!ctl_.turbulent || compressible_ || ctl_.maxwell || lag) return;
         DeviceBuffer<scalar> nuEff;
         deviceCopy(nuEff, dnut_);
-        deviceAxpy(1.0, nuConst_, nuEff);
+        addNuConst(nuEff);
         boundaryNuEff(nuEff, nuEffBndHeld_);
         nuEffBndHeldValid_ = true;
     }
@@ -5581,7 +5767,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> nuEff;
                 deviceCopy(nuEff, dnut_);
-                deviceAxpy(1.0, nuConst_, nuEff);
+                addNuConst(nuEff);
                 deviceBCValue(dbExtrap_, nuEff, nuEffB);
             }
         }
@@ -5739,7 +5925,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 h[static_cast<std::size_t>(idx[i])] = v[i];
             }
-            buf.copyFrom(h);
+            writeState(buf, h);
         };
         const int nComp = field == 0 ? 3 : 1;
         for (int c = 0; c < nComp; ++c)
@@ -6213,7 +6399,7 @@ SimplecSnGrad simplecSnGrad(
                     if (f >= 0 && f < (label)p0h.size()) p0h[f] = v;
                 }
             }
-            dbP_.p0.copyFrom(p0h);
+            writeState(dbP_.p0, p0h);
         }
         // fanPressure: the fan's operating point depends on the flow it is currently passing, so p0
         // has to be re-derived from THIS step's boundary flux before the total-pressure update runs.
@@ -6271,7 +6457,7 @@ SimplecSnGrad simplecSnGrad(
                     if (f >= 0 && f < (label)p0h.size()) p0h[f] = v;
                 }
             }
-            dbP_.p0.copyFrom(p0h);
+            writeState(dbP_.p0, p0h);
         }
         DeviceBuffer<scalar> ubx, uby, ubz;
         deviceBCValue(dbU_.comp[0], Uk_[0], ubx);
@@ -6374,6 +6560,84 @@ SimplecSnGrad simplecSnGrad(
                 deviceScatterCells(mrfUFrame_[k], mrfUFaces_, dbU_.comp[k].refValue);
             }
         }
+        // This function's temporaries go back to the pool at their last read.
+        // grad(p) is made at the top of the sources, its first reader, and released after the pressure phase; not across a
+        // coupled interface, whose terms the gradient adds
+        const bool gradPAtSources = !hasCyclic_ && !hasAMI_;
+        gradPMadeLate_ = gradPAtSources;
+        // every fvc::grad(U) of OpenFOAM's one UEqn matrix reads one U and its patch values (UEqn.H:5-12); the stress term
+        // forms it once and each site whose own form is the same bits takes it. Not on a mesh with a cyclic and a cyclicAMI
+        // (the grad(U) sites add their terms in different orders), under a leastSquares grad(U) (its fused and per-component
+        // fits are not held to each other bit for bit), nor under the control BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE (the
+        // stress term then limits on other patch values)
+        static const bool limiterEvaluateCtl = std::getenv("BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE") != nullptr;
+        const bool gradUOnce = !(hasCyclic_ && hasAMI_)
+                               && !ctl_.gradULeastSq
+                               && !limiterEvaluateCtl;
+        // the predictor's two families that can take it: the gradient linearUpwind names, where its limiter is grad(U)'s, and
+        // the non-orthogonal correction's, unless its control asks the unlimited base under a limited grad(U)
+        static const bool lapCorrDefaultCtl = std::getenv("BRAE_CONTROL_LAP_CORR_DEFAULT_GRAD") != nullptr;
+        const scalar luLimitK = ctl_.gradULULimitK > 0.0 ? ctl_.gradULULimitK : scalar(0);
+        const scalar uLimitK = ctl_.gradULimitK > 0.0 ? ctl_.gradULimitK : scalar(0);
+        const bool luTakes = gradUOnce && (ctl_.linearUpwind || ctl_.lust) && !ctl_.gradULULeastSq && luLimitK == uLimitK;
+        const bool noCanTake = gradUOnce && ctl_.nonOrth && (!lapCorrDefaultCtl || uLimitK == scalar(0));
+        // DEShybrid's factor from the held tensor
+        const bool desHeld = ctl_.desHybrid && gradUOnce;
+        // BRAE_GRADU_ONCE_CHECK=1: at every site that takes the held tensor its own gradient is made too and compared bit for
+        // bit, the run refused on a difference
+        static const bool gradUOnceCheck = []()
+        {
+            const char* e = std::getenv("BRAE_GRADU_ONCE_CHECK");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        // CONTROL BRAE_CONTROL_GRADU_ONCE_STALE=1, deliberately wrong: the first assembly's tensor held across every later U
+        static const bool gradUOnceStale = std::getenv("BRAE_CONTROL_GRADU_ONCE_STALE") != nullptr;
+        static DeviceBuffer<scalar>& staleHeldGradU = *new DeviceBuffer<scalar>();
+        static bool gradUOnceStaleSaid = false;
+        if (gradUOnce && gradUOnceStale && !gradUOnceStaleSaid)
+        {
+            gradUOnceStaleSaid = true;
+            std::printf("CONTROL BRAE_CONTROL_GRADU_ONCE_STALE INJECTED: the first assembly's grad(U) is held across every "
+                        "later velocity; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        DeviceBuffer<scalar> heldGradULocal;
+        DeviceBuffer<scalar>& heldGradU = gradUOnceStale ? staleHeldGradU : heldGradULocal;
+        const bool heldGradUFormed = gradUOnce && gradUOnceStale && staleHeldGradU.size() > 0;
+        // ...each site's own comparison against it
+        auto heldGradUCompare = [&](const char* site,
+                                    const scalar* taken,
+                                    const scalar* own,
+                                    std::size_t n)
+        {
+            const unsigned long long d = deviceBitsDiffer(taken, own, n);
+            if (d != 0)
+            {
+                throw std::runtime_error(std::string("brae: BRAE_GRADU_ONCE_CHECK: the held grad(U) ") + site + " takes is not "
+                                         "the one it makes: " + std::to_string(d) + " of " + std::to_string(n)
+                                         + " values differ: refused");
+            }
+            static std::set<std::string> said;
+            if (said.insert(site).second)
+            {
+                std::printf("brae: BRAE_GRADU_ONCE_CHECK: %s takes the held grad(U), the bits of its own\n", site);
+                std::fflush(stdout);
+            }
+        };
+        // a site's own grad(U) as it makes it without the held tensor: deviceGradU, the memo then handed back once the site has
+        // copied its gradient out (a cache: a later read of the same state makes it again from the same inputs), and the
+        // limiter of a cellLimited entry
+        auto ownGradU = [&](DeviceBuffer<scalar>& g)
+        {
+            deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], g, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr,
+                        ctl_.gradULeastSq);
+            deviceGradUSharedRelease(dm_);
+            if (ctl_.gradULimitK > 0.0)
+            {
+                deviceCellLimitGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], g, ctl_.gradULimitK,
+                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+            }
+        };
         // outletMachNumberPressure's old levels from the second iteration of the process on: p and U as the last iteration
         // left them, which UEqn's matrix (U) and constrainPressure (p) store before anything changes either (updateOutletMachP)
         updateOutletMachP(0);
@@ -6452,6 +6716,7 @@ SimplecSnGrad simplecSnGrad(
         // simple.loop()'s storePrevIterFields: p's prevIter, boundary included (pimpleControl.C:243, 259: once an outer
         // iteration, before the momentum predictor)
         deviceCopy(pPrevIter_, dp_);
+        pPrevIterHeld_ = true;
         if (freestreamStored())
         {
             deviceCopy(pbPrev_, pbStored_);
@@ -6600,7 +6865,7 @@ SimplecSnGrad simplecSnGrad(
             deviceHadamard(nuEff, th_.rho, dnut_);
         else
             deviceCopy(nuEff, dnut_);
-        deviceAxpy(1.0, nuConst_, nuEff);   // + nu (incompressible) / + mu (compressible, nuConst_ = th_.mu)
+        addNuConst(nuEff);   // + nu (incompressible) / + mu (compressible, nuConst_ = th_.mu)
         // Maxwell: the implicit laplacian coefficient is nu0 = nu + nuM (Maxwell.H:98). nut is identically
         // zero here -- it is a laminar model -- so this is the whole of the difference.
         if (ctl_.maxwell)
@@ -6762,12 +7027,58 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
+        // the stale control's tensor, taken as formed, against the one this U gives
+        if (heldGradUFormed && gradUOnceCheck)
+        {
+            DeviceBuffer<scalar> fresh;
+            DeviceBuffer<scalar> fx;
+            DeviceBuffer<scalar> fy;
+            DeviceBuffer<scalar> fz;
+            deviceDivDevReff(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], ddrNuCell, ctl_.maxwell ? ddrNuBnd : nuEffBnd,
+                             fx, fy, fz,
+                             hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, nullptr,
+                             gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK, ctl_.gradULeastSq,
+                             nullptr, nullptr, &fresh, false);
+            heldGradUCompare("the stress term", heldGradU.data(), fresh.data(), heldGradU.size());
+        }
         deviceDivDevReff(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], ddrNuCell, ctl_.maxwell ? ddrNuBnd : nuEffBnd,
                          ddrX, ddrY, ddrZ,
                          hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, nullptr,
                          // null without a freestream patch: this driver evaluates U's boundary before the
                          // assembly, so re-deriving it here is the same number. See the header (item 30).
-                         gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK, ctl_.gradULeastSq);
+                         gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK, ctl_.gradULeastSq,
+                         nullptr, nullptr, gradUOnce ? &heldGradU : nullptr, heldGradUFormed);
+        // the held tensor's nine blocks, d U_l / d x_d at block 3 d + l, as the per-component fields the later sites read
+        DeviceBuffer<scalar> heldGx[3];
+        DeviceBuffer<scalar> heldGy[3];
+        DeviceBuffer<scalar> heldGz[3];
+        if (gradUOnce)
+        {
+            static const char* const as[9] = {"held grad(U) d/dx Ux", "held grad(U) d/dx Uy", "held grad(U) d/dx Uz",
+                                              "held grad(U) d/dy Ux", "held grad(U) d/dy Uy", "held grad(U) d/dy Uz",
+                                              "held grad(U) d/dz Ux", "held grad(U) d/dz Uy", "held grad(U) d/dz Uz"};
+            for (int l = 0; l < 3; ++l)
+            {
+                heldGx[l] = DeviceBuffer<scalar>::borrow(heldGradU, static_cast<std::size_t>(0 * 3 + l) * nC_, nC_, as[0 * 3 + l]);
+                heldGy[l] = DeviceBuffer<scalar>::borrow(heldGradU, static_cast<std::size_t>(1 * 3 + l) * nC_, nC_, as[1 * 3 + l]);
+                heldGz[l] = DeviceBuffer<scalar>::borrow(heldGradU, static_cast<std::size_t>(2 * 3 + l) * nC_, nC_, as[2 * 3 + l]);
+            }
+        }
+        // The non-orthogonal correction takes the tensor only where another reader holds it through the matrix: alone, it
+        // kept 9 values a cell through mom:matrix to save one gradient (19.8M-cell TJunction: +310 MiB footprint, -0.8 % step)
+        const bool matrixTakes = gradUOnce && !gradUStored && (ctl_.maxwell || desHeld || ctl_.divULimitedV);
+        const bool lapEarlyCase = ctl_.nonOrth && lapLimit(ctl_, "u") < scalar(1) && !hasAMI_;
+        const bool noTakes = noCanTake && (luTakes || matrixTakes || lapEarlyCase);
+        if (gradUOnce && !luTakes && !matrixTakes && !noTakes && !gradUOnceStale)
+        {
+            for (int l = 0; l < 3; ++l)
+            {
+                heldGx[l].release();
+                heldGy[l].release();
+                heldGz[l].release();
+            }
+            heldGradU.release();
+        }
         // The stress term's workspace is dead from here to the next assembly, and this driver captures no
         // phase in a graph. Its nine gradient blocks are of the cell-field class, which peaks in mom:sources:
         // back in the pool they serve that part's own temporaries (the lifetime audit, 2026-10-17: dead at
@@ -6780,13 +7091,19 @@ SimplecSnGrad simplecSnGrad(
         // the momentum equation, and brae's ddr carries that sign already -- see the loop below).
         if (ctl_.maxwell)
         {
+            // its own form is the stress term's where both read the patch values re-derived
+            const bool takes = gradUOnce && !gradUStored;
             DeviceBuffer<scalar> gU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-            if (ctl_.gradULimitK > 0.0)
-                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, ctl_.gradULimitK,
-                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+            if (!takes || gradUOnceCheck)
+            {
+                ownGradU(gU);
+            }
+            if (takes && gradUOnceCheck)
+            {
+                heldGradUCompare("Maxwell's div(nuM*grad(U))", heldGradU.data(), gU.data(), heldGradU.size());
+            }
             DeviceBuffer<scalar> mX, mY, mZ;
-            deviceDivNuMGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, ctl_.maxwellNuM, mX, mY, mZ);
+            deviceDivNuMGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], takes ? heldGradU : gU, ctl_.maxwellNuM, mX, mY, mZ);
             deviceAxpy(-1.0, mX, ddrX);   // ddr holds -divDevReff's dev2 half; div(nuM*grad U) enters with the opposite sign
             deviceAxpy(-1.0, mY, ddrY);
             deviceAxpy(-1.0, mZ, ddrZ);
@@ -6808,16 +7125,24 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar>* ddr[3] = { &ddrX, &ddrY, &ddrZ };
         if (stageDumpActive() && stageDumpFirstOnly("ddr")) stageDump3("stage_divDevReff", ddrX, ddrY, ddrZ);
 
-        DeviceBuffer<scalar> pbv;
-        deviceBCValue(dbP_, dp_, pbv);
-        // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
-        if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
-        heldPressureFaces(pbv);   // ...and on the held faces what p.relax() left (setHeldPressureFaces)
-        // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
-        // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
-        deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
-        if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
+        // nothing from here to the sources writes p, its patch values or what they are read from
+        auto makeGradP = [&]()
+        {
+            DeviceBuffer<scalar> pbv;
+            deviceBCValue(dbP_, dp_, pbv);
+            // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
+            if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
+            heldPressureFaces(pbv);   // ...and on the held faces what p.relax() left (setHeldPressureFaces)
+            // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
+            // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
+            deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
+            if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
+            if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
+        };
+        if (!gradPAtSources)
+        {
+            makeGradP();
+        }
         // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
         // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
         // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
@@ -6840,11 +7165,17 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> desSigma;
         if (ctl_.desHybrid)
         {
+            // the held tensor, where the factor's own form re-derives the same patch values
+            const bool takes = desHeld && !gradUStored;
             DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-            if (ctl_.gradULimitK > 0.0)
-                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
-                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+            if (!takes || gradUOnceCheck)
+            {
+                ownGradU(gradU);
+            }
+            if (takes && gradUOnceCheck)
+            {
+                heldGradUCompare("DEShybrid's factor", heldGradU.data(), gradU.data(), heldGradU.size());
+            }
             // delta = the LES filter width the turbulence model itself uses (desHybridDelta); on a moving mesh the one
             // its last correction left (holdDesHybridWidth)
             const DeviceBuffer<scalar>* dd = desHybridDelta();
@@ -6860,7 +7191,7 @@ SimplecSnGrad simplecSnGrad(
                     dd = &desWidthHeld_;
                 }
             }
-            deviceDesHybridSigma(nC_, gradU, *desV, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
+            deviceDesHybridSigma(nC_, takes ? heldGradU : gradU, *desV, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
         }
         // bf on a coupled interface's faces, fvc::interpolate(sigma) across the pair: its implicit weights and its share of
         // the linearUpwind correction
@@ -6892,14 +7223,21 @@ SimplecSnGrad simplecSnGrad(
         // to build its own limiter, because a coupled face is limited by OF exactly as an internal one is
         // (LimitedScheme::calcLimiter has a coupled() branch; only an UNCOUPLED patch gets limiter 1).
         DeviceBuffer<scalar> gradUlv;
+        // the limiter's gradient: the held tensor where its own form re-derives the same patch values
+        const bool lvTakes = gradUOnce && ctl_.divULimitedV && !gradUStored;
+        const DeviceBuffer<scalar>& lvGrad = lvTakes ? heldGradU : gradUlv;
         if (ctl_.divULinear) deviceDivCentralCoeffs(dm, phiInt_, mDiag, mUp, mLo);
         else if (ctl_.divULimitedV)
         {
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUlv, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-            if (ctl_.gradULimitK > 0.0)
-                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUlv, ctl_.gradULimitK,
-                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
-            deviceDivLimitedVCoeffs(dm, phiInt_, Uk_, gradUlv, ctl_.divUTwoBykV, mDiag, mUp, mLo);
+            if (!lvTakes || gradUOnceCheck)
+            {
+                ownGradU(gradUlv);
+            }
+            if (lvTakes && gradUOnceCheck)
+            {
+                heldGradUCompare("limitedLinearV's limiter", heldGradU.data(), gradUlv.data(), heldGradU.size());
+            }
+            deviceDivLimitedVCoeffs(dm, phiInt_, Uk_, lvGrad, ctl_.divUTwoBykV, mDiag, mUp, mLo);
         }
         else if (ctl_.lust)
         {
@@ -6948,6 +7286,35 @@ SimplecSnGrad simplecSnGrad(
         lD.resize(0);
         lU.resize(0);
         lL.resize(0);
+        // the capped correction's face fluxes made here, where the laplacian's coefficients have gone, and folded at once
+        // into the cell sources the loop adds; the same kernels on the same doubles. Only where the non-orthogonal
+        // correction takes the held grad(U)
+        const scalar lapLimitEarly = lapLimit(ctl_, "u");
+        DeviceBuffer<scalar> lapEarlySrc[3];
+        const bool lapEarly = ctl_.nonOrth && lapLimitEarly < scalar(1) && !hasAMI_ && noTakes;
+        // a family past the matrix that reads the held tensor
+        const bool heldAfterMatrix = luTakes || (noTakes && !lapEarly);
+        if (lapEarly)
+        {
+            DeviceBuffer<scalar> ffc[3];
+            DeviceBuffer<scalar> ffcCyc[3];
+            deviceLaplacianCorrFluxLimitedVec(dm, nuEff_f, Uk_[0], Uk_[1], Uk_[2], heldGx, heldGy, heldGz, lapLimitEarly, ffc);
+            if (hasCyclic_ && lapLimitEarly > scalar(0))
+            {
+                const DeviceBuffer<scalar>* Up[3] = {&Uk_[0], &Uk_[1], &Uk_[2]};
+                deviceCyclicLapCorrFluxVec(cyc_, nuEff, Up, heldGx, heldGy, heldGz, lapLimitEarly, ffcCyc);
+            }
+            for (int kk = 0; kk < 3; ++kk)
+            {
+                deviceFaceDivSource(dm, ffc[kk], lapEarlySrc[kk]);
+                if (hasCyclic_ && ffcCyc[kk].size())
+                {
+                    deviceCyclicAddToOwner(cyc_, ffcCyc[kk], -1.0, lapEarlySrc[kk]);
+                }
+                ffc[kk].release();
+                ffcCyc[kk].release();
+            }
+        }
         // bounded Gauss upwind: - fvm::Sp(fvc::div(phi), U). mDiag -= V*div(phi). Stabilises the rest-start
         // transient (vanishes at convergence); matches OF's bounded scheme + the CPU simpleStep.
         // div(phi) MUST include the cyclic-face flux (OF's fvc::div sums ALL faces). Without it the cyclic cells
@@ -6980,9 +7347,9 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.divULimitedV)
         {
             if (hasCyclic_)
-                deviceCyclicLimitedVWeights(cyc_, Uk_[0], Uk_[1], Uk_[2], gradUlv, nC_, ctl_.divUTwoBykV, cycWsch);
+                deviceCyclicLimitedVWeights(cyc_, Uk_[0], Uk_[1], Uk_[2], lvGrad, nC_, ctl_.divUTwoBykV, cycWsch);
             if (hasAMI_)
-                deviceAmiLimitedVWeights(ami_, Uk_[0], Uk_[1], Uk_[2], gradUlv, nC_, ctl_.divUTwoBykV, amiWsch);
+                deviceAmiLimitedVWeights(ami_, Uk_[0], Uk_[1], Uk_[2], lvGrad, nC_, ctl_.divUTwoBykV, amiWsch);
         }
         // `Gauss linear` -- CENTRAL differencing, and at a coupled face there is nothing to compute: OF's
         // linear scheme returns mesh.surfaceInterpolation::weights() (linear.H:106), whose boundary field
@@ -7034,6 +7401,20 @@ SimplecSnGrad simplecSnGrad(
             amiSumOff.copyFrom(std::vector<scalar>(nC_, 0.0));
             interfaceOffDiagSum(ami_, amiSumOff);
             if (ami_.rotational) interfaceScaleImplicit(ami_);   // per-component ifCoeffC[kk] = ifCoeff*forwardT[kk][kk]
+        }
+        gradUlv.release();
+        cycWsch.release();
+        amiWsch.release();
+        // the held tensor's last reader was above unless a predictor family takes it (the check compares them there)
+        if (gradUOnce && !heldAfterMatrix && !gradUOnceCheck && !gradUOnceStale)
+        {
+            for (int l = 0; l < 3; ++l)
+            {
+                heldGx[l].release();
+                heldGy[l].release();
+                heldGz[l].release();
+            }
+            heldGradU.release();
         }
         // KEEP THE MOMENTUM INTERFACE COEFFICIENT. cyc_/ami_.ifCoeff is ONE buffer written by two different
         // assemblies: interfaceAssembleMomentum here, and interfaceAssembleLaplacian for the pressure in
@@ -7115,6 +7496,11 @@ SimplecSnGrad simplecSnGrad(
             stageDump("stage_mDiag0", mDiag);     // assembled momentum diagonal BEFORE relax (OF D0)
             stageDump("stage_mDiagR", mDiagR);    // ... and AFTER relax (OF D)
         }
+        // the assembled diagonal and the relaxation's operands have no reader past the relaxed diagonal and delta
+        for (DeviceBuffer<scalar>* b : {&mDiag, &r0IC, &r0BC, &r0lIC, &r0lBC, &iCmaxMag, &iCmin, &cycSumOff, &amiSumOff})
+        {
+            b->release();
+        }
         // velocityDampingConstraint: OF fvOptions.constrain(UEqn) runs AFTER UEqn.relax() and adds an implicit diagonal
         // sink (no source) where |U|>UMax. Add to the relaxed diagonal so it feeds the predictor AND rAU/HbyA (= OF A()).
         if (vdcActive_) deviceFvoVelocityDamping(vdcCells_, vdcUMax_, vdcC_, dm.V, Uk_[0], Uk_[1], Uk_[2], mDiagR);
@@ -7168,16 +7554,36 @@ SimplecSnGrad simplecSnGrad(
         const bool ownNO = limitNO && !sharedNO;
         // the Gauss gradient where a consumer takes it, which is every case that names no leastSquares
         const bool gaussU = ((ctl_.linearUpwind || ctl_.lust) && !luLsq) || (ctl_.nonOrth && !noLsq);
+        // the held grad(U): a taking family is the stress term's own form (the same Gauss kernel, patch values, interface
+        // order and per-component limiter)
+        const bool luInLoopAll = ctl_.linearUpwind || ctl_.lust;
+        // ...and the families still made here: those the held tensor does not stand in for, or every one under the check
+        bool buildGauss = gaussU;
+        bool buildLsq = luLsq || noLsq;
+        bool buildLimLU = limitLU;
+        bool buildOwnNO = ownNO;
+        if (gradUOnce && !gradUOnceCheck)
+        {
+            const bool needLU = luInLoopAll && !luTakes;
+            const bool needNO = ctl_.nonOrth && !noTakes;
+            buildLimLU = limitLU && (needLU || (needNO && sharedNO));
+            buildOwnNO = ownNO && needNO;
+            buildGauss = (needLU && !luLsq) || (needNO && !noLsq);
+            buildLsq = (needLU && luLsq) || (needNO && noLsq);
+        }
+        const bool buildAny = (ctl_.linearUpwind || ctl_.lust || ctl_.nonOrth)
+                           && (buildGauss || buildLsq || buildLimLU || buildOwnNO);
+        // the taking families read the held tensor's blocks (heldGx/heldGy/heldGz) in place
         DeviceBuffer<scalar> amiURot[3];   // rotated AMI-interp of the CURRENT U (gradient face value + linearUpwind/non-orth nbr)
-        if ((ctl_.linearUpwind || ctl_.lust || ctl_.nonOrth) && hasAMI_ && ami_.rotational)
+        if (buildAny && hasAMI_ && ami_.rotational)
             deviceAmiInterpolateVec(ami_, Uk_[0], Uk_[1], Uk_[2], amiURot[0], amiURot[1], amiURot[2]);
-        if (ctl_.linearUpwind || ctl_.lust || ctl_.nonOrth)
+        if (buildAny)
             for (int l = 0; l < 3; ++l)
             {
                 DeviceBuffer<scalar> ubv;
                 if (gradUStored) deviceCopy(ubv, gradUBnd[l]);   // the stored freestream and inletOutlet values, as above
                 else                    deviceBCValue(dbU_.comp[l], Uk_[l], ubv);
-                if (gaussU)
+                if (buildGauss)
                 {
                     deviceGaussGrad(dm, Uk_[l], ubv, gUx[l], gUy[l], gUz[l]);
                     if (hasCyclic_)
@@ -7194,7 +7600,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 // the same boundary values; no coupled interface here (the constructor refuses one beside a leastSquares
                 // entry)
-                if (luLsq || noLsq)
+                if (buildLsq)
                 {
                     deviceLeastSquaresGrad(dm, Uk_[l], ubv, gSx[l], gSy[l], gSz[l]);
                 }
@@ -7209,7 +7615,7 @@ SimplecSnGrad simplecSnGrad(
                 // unlimited was wrong for linearUpwind (the converged squareBendLiq U was 24x off), and
                 // limiting it in place then fed an over-limited gradient into the non-orth correction and
                 // produced a transient nut excursion. Keeping them apart is the only way both match OF.
-                if (limitLU || ownNO)
+                if (buildLimLU || buildOwnNO)
                 {
                     // ...and the limiter has to SEE the interface. A coupled face is invisible to brae's
                     // boundary addressing but internal to OF's cellLimitedGrad, so without this an
@@ -7238,7 +7644,7 @@ SimplecSnGrad simplecSnGrad(
                         ifs[nIfs++] = { ami_.n, ami_.ownCell.data(), amiNbr[l].data(),
                                         ami_.dOwnX.data(), ami_.dOwnY.data(), ami_.dOwnZ.data() };
                     }
-                    if (limitLU)
+                    if (buildLimLU)
                     {
                         deviceCopy(gLUx[l], luLsq ? gSx[l] : gUx[l]);
                         deviceCopy(gLUy[l], luLsq ? gSy[l] : gUy[l]);
@@ -7246,7 +7652,7 @@ SimplecSnGrad simplecSnGrad(
                         deviceCellLimitGrad(dm, Uk_[l], ubv, gLUx[l], gLUy[l], gLUz[l], ctl_.gradULULimitK,
                                             ifs, nIfs);
                     }
-                    if (ownNO)
+                    if (buildOwnNO)
                     {
                         deviceCopy(gNOx[l], noLsq ? gSx[l] : gUx[l]);
                         deviceCopy(gNOy[l], noLsq ? gSy[l] : gUy[l]);
@@ -7274,13 +7680,39 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> corrV[3];
         // The linearUpwind family reads the NAMED (possibly limited) gradient; the non-orth laplacian
         // correction below keeps gU* (gradSchemes `default`). See the split at the gradient build above.
-        const DeviceBuffer<scalar>* LUx = limitLU ? gLUx : (luLsq ? gSx : gUx);
-        const DeviceBuffer<scalar>* LUy = limitLU ? gLUy : (luLsq ? gSy : gUy);
-        const DeviceBuffer<scalar>* LUz = limitLU ? gLUz : (luLsq ? gSz : gUz);
+        const DeviceBuffer<scalar>* ownLUx = limitLU ? gLUx : (luLsq ? gSx : gUx);
+        const DeviceBuffer<scalar>* ownLUy = limitLU ? gLUy : (luLsq ? gSy : gUy);
+        const DeviceBuffer<scalar>* ownLUz = limitLU ? gLUz : (luLsq ? gSz : gUz);
+        const DeviceBuffer<scalar>* LUx = luTakes ? heldGx : ownLUx;
+        const DeviceBuffer<scalar>* LUy = luTakes ? heldGy : ownLUy;
+        const DeviceBuffer<scalar>* LUz = luTakes ? heldGz : ownLUz;
         // ...and the non-orthogonal correction's: the limited buffer it shares or owns, else grad(U)'s base
-        DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : (noLsq ? gSx : gUx);
-        DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : (noLsq ? gSy : gUy);
-        DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : (noLsq ? gSz : gUz);
+        DeviceBuffer<scalar>* ownNOx = sharedNO ? gLUx : ownNO ? gNOx : (noLsq ? gSx : gUx);
+        DeviceBuffer<scalar>* ownNOy = sharedNO ? gLUy : ownNO ? gNOy : (noLsq ? gSy : gUy);
+        DeviceBuffer<scalar>* ownNOz = sharedNO ? gLUz : ownNO ? gNOz : (noLsq ? gSz : gUz);
+        DeviceBuffer<scalar>* NOx = noTakes ? heldGx : ownNOx;
+        DeviceBuffer<scalar>* NOy = noTakes ? heldGy : ownNOy;
+        DeviceBuffer<scalar>* NOz = noTakes ? heldGz : ownNOz;
+        if (gradUOnceCheck)
+        {
+            for (int l = 0; l < 3; ++l)
+            {
+                const DeviceBuffer<scalar>* taken[3] = {&heldGx[l], &heldGy[l], &heldGz[l]};
+                const DeviceBuffer<scalar>* ownLU[3] = {&ownLUx[l], &ownLUy[l], &ownLUz[l]};
+                const DeviceBuffer<scalar>* ownNOl[3] = {&ownNOx[l], &ownNOy[l], &ownNOz[l]};
+                for (int d = 0; d < 3; ++d)
+                {
+                    if (luTakes)
+                    {
+                        heldGradUCompare("the predictor's linearUpwind gradient", taken[d]->data(), ownLU[d]->data(), nC_);
+                    }
+                    if (noTakes)
+                    {
+                        heldGradUCompare("the predictor's non-orthogonal correction", taken[d]->data(), ownNOl[d]->data(), nC_);
+                    }
+                }
+            }
+        }
         if (ctl_.linearUpwindV) deviceLinearUpwindVCorr(dm, phiInt_, LUx, LUy, LUz, Uk_[0], Uk_[1], Uk_[2], corrV[0], corrV[1], corrV[2]);
         // THE COLOUR RULE's systems (colourU_): each solved component's folded diagonal, source, view and
         // normFactor, kept until the loop has assembled all three and then solved in ONE fused colour sweep
@@ -7302,7 +7734,7 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> lapFfcCycU[3];
         const scalar lapLimitU = lapLimit(ctl_, "u");
         const bool lapLimitedU = ctl_.nonOrth && lapLimitU < scalar(1);
-        if (lapLimitedU)
+        if (lapLimitedU && !lapEarly)
         {
             if (hasAMI_)
                 throw std::runtime_error("brae: laplacianSchemes `limited corrected " + std::to_string(lapLimitU)
@@ -7317,7 +7749,88 @@ SimplecSnGrad simplecSnGrad(
                 deviceCyclicLapCorrFluxVec(cyc_, nuEff, Up, NOx, NOy, NOz, lapLimitU, lapFfcCycU);
             }
         }
+        // a gradient family the loop's corrections do not read goes back before the loop. The loop reads the linearUpwind
+        // family's (LU) and, unless capped above, the non-orthogonal correction's (NO)
+        {
+            // a family the held tensor stands in for is not read in the loop
+            const bool luInLoop = (ctl_.linearUpwind || ctl_.lust) && !luTakes;
+            const bool noInLoop = ctl_.nonOrth && !lapLimitedU && !noTakes;
+            const bool noBase = noInLoop && !sharedNO && !ownNO;
+            const bool luBase = luInLoop && !limitLU;
+            // CONTROL BRAE_CONTROL_PSTEP_GRADU_ALL=1: every family released, those the loop reads included
+            static const bool gradUAll = std::getenv("BRAE_CONTROL_PSTEP_GRADU_ALL") != nullptr;
+            struct Family
+            {
+                bool keep;
+                DeviceBuffer<scalar>* x;
+                DeviceBuffer<scalar>* y;
+                DeviceBuffer<scalar>* z;
+            };
+            const Family families[4] = {
+                {(luBase && !luLsq) || (noBase && !noLsq), gUx, gUy, gUz},
+                {(luBase && luLsq) || (noBase && noLsq), gSx, gSy, gSz},
+                {(luInLoop && limitLU) || (noInLoop && sharedNO), gLUx, gLUy, gLUz},
+                {noInLoop && ownNO, gNOx, gNOy, gNOz},
+            };
+            for (const Family& f : families)
+            {
+                if (f.keep && !gradUAll)
+                {
+                    continue;
+                }
+                for (int l = 0; l < 3; ++l)
+                {
+                    f.x[l].release();
+                    f.y[l].release();
+                    f.z[l].release();
+                }
+            }
+            // ...the control takes the held tensor too, which the loop reads where a family takes it
+            if (gradUAll && gradUOnce && heldGradU.size() > 0)
+            {
+                for (int l = 0; l < 3; ++l)
+                {
+                    heldGx[l].release();
+                    heldGy[l].release();
+                    heldGz[l].release();
+                }
+                if (!gradUOnceStale)
+                {
+                    heldGradU.release();
+                }
+            }
+        }
+        // the held tensor: read in the loop where a family takes its views, else back to the pool here (the stale control keeps
+        // it)
+        const bool heldBlockInLoop = (luTakes && luInLoopAll) || (noTakes && !lapLimitedU);
+        if (gradUOnce && !heldBlockInLoop && !gradUOnceStale)
+        {
+            for (int l = 0; l < 3; ++l)
+            {
+                heldGx[l].release();
+                heldGy[l].release();
+                heldGz[l].release();
+            }
+            heldGradU.release();
+        }
+        // the loop's unlimited non-orthogonal correction reads the face diffusivity, and across an interface nuEff too
+        const bool nuEffFInLoop = ctl_.nonOrth && !lapLimitedU;
+        const bool nuEffInLoop = nuEffFInLoop && (hasCyclic_ || hasAMI_);
+        if (!nuEffFInLoop)
+        {
+            nuEff_f.release();
+        }
+        if (!nuEffInLoop)
+        {
+            nuEff.release();
+        }
         detail::devicePool().phase("mom:sources");
+        // CONTROL BRAE_CONTROL_MOM3_GRADP_LATE=1: grad(p) made after the loop that reads it
+        static const bool gradPLate = std::getenv("BRAE_CONTROL_MOM3_GRADP_LATE") != nullptr;
+        if (gradPAtSources && !gradPLate)
+        {
+            makeGradP();
+        }
         // MRF.DDt(U) is one explicit field of U as the assembly finds it (UEqn.H:8), while this loop solves each
         // component before it assembles the next: the zones' Coriolis reads U from before the first solve
         DeviceBuffer<scalar> mrfU[3];
@@ -7362,8 +7875,19 @@ SimplecSnGrad simplecSnGrad(
                 { DeviceBuffer<scalar> ubv; deviceBCValue(dbU_.comp[kk], Uk_[kk], ubv);
                   stageDump(std::string("stage_Ubnd") + char('0' + kk), ubv); }
             }
+            // CONTROL BRAE_CONTROL_MOM_LIFE_EARLY=1: delta released before the last component reads it
+            static const bool lifeEarly = std::getenv("BRAE_CONTROL_MOM_LIFE_EARLY") != nullptr;
+            if (lifeEarly && kk == 2)
+            {
+                delta.release();
+            }
             deviceHadamard(relaxSrc[kk], delta, Uk_[kk]);
             deviceAxpy(1.0, *ddr[kk], relaxSrc[kk]);                                  // += explicit divDevReff stress
+            ddr[kk]->release();
+            if (kk == 2)
+            {
+                delta.release();
+            }
             // + fvm::ddt(U) SOURCE for this component: rDeltaT*V*(coefft0*Uold - coefft00*Uold2). Into relaxSrc so it
             // feeds BOTH the predictor solve AND H()/HbyA (OF's UEqn.H() includes the ddt source). No-op for SIMPLE.
             // V^{n-1} on the SOURCE, V^n on the diagonal (OF EulerDdtScheme.C:383-388). That pairing
@@ -7373,7 +7897,7 @@ SimplecSnGrad simplecSnGrad(
                                ddtc,
                                1.0,
                                Uold_[kk],
-                               Uold2_[kk],
+                               levelIfHeld(Uold2_[kk], old2_.U, "U.oldTime().oldTime()"),
                                relaxSrc[kk],
                                ddtc.cn ? &Uddt0_[kk] : nullptr,
                                oldOldVolumes());
@@ -7410,7 +7934,11 @@ SimplecSnGrad simplecSnGrad(
                 // MEASURED: this took the unlimited gradient under `grad(U) cellLimited`, and the source then differed in
                 // 84,098 of 307,645 interior cells of the tutorial's coarse motorBike (JUPITER job 2641827). The gradient
                 // is NOx/NOy/NOz, chosen before the loop.
-                if (lapLimitedU)
+                if (lapEarly)
+                {
+                    lc = std::move(lapEarlySrc[kk]);
+                }
+                else if (lapLimitedU)
                 {
                     // the capped face fluxes made before the loop, a cyclic face's one-sided as interfaceAddLapCorr's
                     deviceFaceDivSource(dm, lapFfcU[kk], lc);
@@ -7423,6 +7951,17 @@ SimplecSnGrad simplecSnGrad(
                     if (hasAMI_)    interfaceAddLapCorr(ami_, kk, nuEff, NOx, NOy, NOz, lc);       // + AMI-face non-orth (rotated tensor stencil)
                 }
                 deviceAxpy(-nonOrthRelaxU, lc, relaxSrc[kk]);
+            }
+            // the corrections read component kk's capped fluxes last, and at the last component DEShybrid's factor
+            // and the face diffusivity
+            lapFfcU[kk].release();
+            lapFfcCycU[kk].release();
+            if (kk == 2)
+            {
+                for (DeviceBuffer<scalar>* b : {&desSigma, &desCycBf, &desAmiBf, &nuEff_f, &nuEff})
+                {
+                    b->release();
+                }
             }
             // Component kk's gradients have no reader past its two corrections above unless an interface term reads
             // every component's (cyclic, AMI). Back in the pool here, they serve the next components' assembly, and
@@ -7442,6 +7981,13 @@ SimplecSnGrad simplecSnGrad(
                 gSx[kk].resize(0);
                 gSy[kk].resize(0);
                 gSz[kk].resize(0);
+                heldGx[kk].resize(0);
+                heldGy[kk].resize(0);
+                heldGz[kk].resize(0);
+                if (kk == 2 && heldBlockInLoop && !gradUOnceStale)
+                {
+                    heldGradU.release();
+                }
             }
             // constant body force (drives periodic channels) is an explicit momentum SOURCE: it must go into relaxSrc
             // so it feeds BOTH the predictor AND H()/HbyA (OF UEqn.H() includes fvOptions sources). Adding it only to
@@ -7609,6 +8155,10 @@ SimplecSnGrad simplecSnGrad(
             else              { res.Uz = ur; res.UzFinal = uperf.finalResidual; res.UzIters = uperf.nIterations; }
             res.solvedU[kk] = 1;
         }
+        if (gradPAtSources && gradPLate)
+        {
+            makeGradP();
+        }
         // ...and with an interface, every component's after the loop: nothing past it reads them (the solve, the
         // boundary correction and the pressure phase read grad(p)), and they were alive through the solve for nothing.
         for (int l = 0; l < 3; ++l)
@@ -7625,6 +8175,13 @@ SimplecSnGrad simplecSnGrad(
             gSx[l].resize(0);
             gSy[l].resize(0);
             gSz[l].resize(0);
+            heldGx[l].resize(0);
+            heldGy[l].resize(0);
+            heldGz[l].resize(0);
+        }
+        if (!gradUOnceStale)
+        {
+            heldGradU.release();
         }
         if (nColour > 0)
         {
@@ -7738,7 +8295,7 @@ SimplecSnGrad simplecSnGrad(
                 deviceScale(cmptAvIC, 1.0/3.0);
             }
             DeviceBuffer<scalar> diagA, dumb, rAU;
-            deviceFold(dm_, mDiagR, zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_, diagA, dumb);
+            deviceFold(dm_, mDiagR, zeroSrc_.size() ? zeroSrc_ : ones_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_, diagA, dumb);
             deviceReciprocalV(dm_, diagA, rAU);
             mvfCorrect(rAU);
         }
@@ -7853,6 +8410,17 @@ SimplecSnGrad simplecSnGrad(
         DeviceSimpleResidual& res,
         bool releaseMomentumMatrix)
     {
+        // CONTROL BRAE_CONTROL_PSTEP_MOMREL_EARLY=1: the relaxed diagonal released before the fold and H() read it
+        static const bool momRelEarly = std::getenv("BRAE_CONTROL_PSTEP_MOMREL_EARLY") != nullptr;
+        if (momRelEarly && releaseMomentumMatrix)
+        {
+            mDiagR.release();
+        }
+        if (gradPMadeLate_ && gx.size() == 0)
+        {
+            throw std::logic_error("brae: the pressure phase reads grad(p), which was released after the last pressure phase "
+                                   "and which no momentum assembly has made again: refused rather than read an empty buffer");
+        }
         // Put the momentum interface coefficient back before H() is built: a previous corrector's pressure
         // assembly leaves the LAPLACIAN coefficient in the same buffer (see solveMomentumPredictor).
         if (hasCyclic_ && cycIfCoeffMom_.size() == cyc_.ifCoeff.size()) deviceCopy(cyc_.ifCoeff, cycIfCoeffMom_);
@@ -7915,7 +8483,7 @@ SimplecSnGrad simplecSnGrad(
             deviceScale(cmptAvIC, 1.0/3.0);
         }
         DeviceBuffer<scalar> diagA,dumb,rAU;
-        deviceFold(dm,mDiagR,zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_,diagA,dumb);
+        deviceFold(dm,mDiagR,zeroSrc_.size() ? zeroSrc_ : ones_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_,diagA,dumb);
         deviceReciprocalV(dm,diagA,rAU);
         // SIMPLEC: rAtU = 1/(1/rAU - H1) = V/max(A*1, 0.1*diagA) (A*1 = row sum = deviceAmul with ones). drAtU = rAtU - rAU.
         // The pressure's boundary diffusivities take rho's PATCH value, as OpenFOAM's do: `fvm::laplacian(rhorAtU, p)` with
@@ -8037,6 +8605,16 @@ SimplecSnGrad simplecSnGrad(
             for (int kk = 0; kk < 3; ++kk)
             {
                 relaxSrc[kk].resize(0);
+            }
+        }
+        // ...and the diagonal and the boundary coefficients, which rAU's fold and H() read last
+        if (releaseMomentumMatrix)
+        {
+            mDiagR.release();
+            for (int kk = 0; kk < 3; ++kk)
+            {
+                iC[kk].release();
+                bCb[kk].release();
             }
         }
         // Phase 0 stage harness: the MOMENTUM stage's outputs, at the same point OF's pcEqn.H writes them
@@ -8345,8 +8923,8 @@ SimplecSnGrad simplecSnGrad(
             // select `backward`, and brae omitted this term for every one of them.
             const bool backwardCorr = (ddtScheme_ == DdtScheme::backward)
                                    && ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_).coefft00 > scalar(0)
-                                   && phiOld2Int_.size() == phiOldInt_.size()
-                                   && Uold2_[0].size() == Uold_[0].size();
+                                   && levelExists(phiOld2Int_, old2_.phi, phiOldInt_.size(), "phi.oldTime().oldTime()")
+                                   && levelExists(Uold2_[0], old2_.U, Uold_[0].size(), "U.oldTime().oldTime()");
             // backward on its first step takes EULER's correction, as OpenFOAM computes it: backwardDdtScheme::deltaT0_(vf)
             // is GREAT while runTime.timeIndex() < 2 (backwardDdtScheme.C:62-71), so fvcDdtPhiCorr's coefft0 is 1 and its
             // coefft00 about 1e-36, and the term is ddtCouplingCoeff*rDeltaT*(phi.oldTime() - (Sf & interpolate(U.oldTime())))
@@ -9377,7 +9955,7 @@ SimplecSnGrad simplecSnGrad(
         // first keeps the corrector's own p. CONTROL BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE=1: that baseline everywhere
         static const bool pRelaxCorrectorBaseline = std::getenv("BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE") != nullptr;
         DeviceBuffer<scalar> pPrev;
-        if (!pRelaxCorrectorBaseline && pPrevIter_.size() == dp_.size())
+        if (!pRelaxCorrectorBaseline && levelExists(pPrevIter_, pPrevIterHeld_, dp_.size(), "p's prevIter"))
         {
             deviceCopy(pPrev, pPrevIter_);
         }
@@ -9963,6 +10541,13 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(phiInt_, phiHi);
         deviceAxpy(-1.0, pfi, phiInt_);
         if (ctl_.nonOrth) deviceAxpy(-1.0, ffcP, phiInt_);   // phi -= faceFluxCorrection (continuity on non-orth faces)
+        // the flux was the pressure matrix's last reader, and the next corrector assembles all of it again. The PCG graph that
+        // reads these in place is rewritten where they come back elsewhere
+        pD_.park();
+        pU_.park();
+        pL_.park();
+        diagCp_.park();
+        bp_.park();
         DeviceBuffer<scalar> pfb;
         deviceMatrixFluxBoundary(dbP_, pIC, pBC, dp_, pfb);
         deviceCopy(phiBnd_, phiHb);
@@ -10567,6 +11152,7 @@ SimplecSnGrad simplecSnGrad(
         // stop counting toward the pressure phase's peak too. The stress term's workspace goes back at its last use,
         // in the momentum phase.
         correctPressureVelocity(res, /*releaseMomentumMatrix*/ true);
+        releaseGradPAfterPressure();
         const double msP = phaseTime ? phaseMs() : 0.0;
         detail::devicePool().phase("turbulence");
         // The turbulence fields' old levels for their Euler derivative (setSteadyTurbulenceDdt): the fields as the iteration
@@ -10629,6 +11215,7 @@ SimplecSnGrad simplecSnGrad(
             res.contLocal  = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 
@@ -10644,6 +11231,13 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<vector>& newPoints,
         scalar deltaT)
     {
+        if (persistAliased_ || persistPcorr_)
+        {
+            throw std::logic_error(std::string("brae: the mesh moves on a solver built for a static one, ")
+                                   + (persistAliased_ ? "its boundary arrays views of one upload, which the refresh writes"
+                                                      : "without the pcorr boundary its correctPhi reads")
+                                   + ": the driver told a static mesh");
+        }
         // an opening baffle's starting areas are the mesh's at its construction; on a moving mesh
         // activePressureForceBaffleVelocity takes them again at every update (.C:325-337) and activeBaffleVelocity does not
         if (!activeBaffles_.empty())
@@ -11576,6 +12170,11 @@ SimplecSnGrad simplecSnGrad(
     // solver refuses to run the projection unless Uf is being maintained.
     scalar DeviceSimpleSolver::correctPhi(const std::vector<FvPatch>& fvp, int nNonOrth)
     {
+        if (persistPcorr_)
+        {
+            throw std::logic_error("brae: correctPhi on a solver built without the pcorr boundary it reads: the driver told a "
+                                   "static mesh");
+        }
         const DeviceMesh& dm = dm_;
         if (!ufActive_ || dm.nCells <= 0) return 0;
         // pcorr takes p's patch types (CorrectPhi.C:56-70), so a fan pair's pcorr is a jump cyclic too; this path builds it
@@ -12866,9 +13465,13 @@ SimplecSnGrad simplecSnGrad(
                     cudaCheck(cudaMemcpy(b.refValue.data() + e.offset, hc[k].data(), n*sizeof(scalar),
                                          cudaMemcpyHostToDevice),
                               "mappedMixed refValue");
-                    cudaCheck(cudaMemcpy(b.refGrad.data() + e.offset, zero.data(), n*sizeof(scalar),
-                                         cudaMemcpyHostToDevice),
-                              "mappedMixed refGrad");
+                    // zeros: on a view of the zero block nothing to write
+                    if (!b.refGrad.borrowed())
+                    {
+                        cudaCheck(cudaMemcpy(b.refGrad.data() + e.offset, zero.data(), n*sizeof(scalar),
+                                             cudaMemcpyHostToDevice),
+                                  "mappedMixed refGrad");
+                    }
                     cudaCheck(cudaMemcpy(b.valueFraction.data() + e.offset, vf.data(), n*sizeof(scalar),
                                          cudaMemcpyHostToDevice),
                               "mappedMixed valueFraction");
@@ -13564,7 +14167,7 @@ SimplecSnGrad simplecSnGrad(
                         fr[i] = 1;
                     }
                 }
-                db.ioStored.copyFrom(st);
+                writeState(db.ioStored, st);
                 db.ioFresh.copyFrom(fr);
             }
         }
@@ -14890,12 +15493,122 @@ SimplecSnGrad simplecSnGrad(
         };
         pairFlux(Uold_);
         deviceCopy(cycFluxUold_, cyc_.phi);
-        if (Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
+        if (Uold_[0].size() > 0 && levelExists(Uold2_[0], old2_.U, Uold_[0].size(), "U.oldTime().oldTime()"))
         {
             pairFlux(Uold2_);
             deviceCopy(cycFluxUold2_, cyc_.phi);
         }
         deviceCopy(cyc_.phi, keep);
+    }
+
+    void DeviceSimpleSolver::checkStateZero()
+    {
+        if (stateZero_.size() == 0)
+        {
+            return;
+        }
+        // CONTROL BRAE_CONTROL_STATE_ZERO_CORRUPT=1: one entry of the block made nonzero at the second step's end, as a
+        // kernel writing through a view would
+        static const bool corrupt = std::getenv("BRAE_CONTROL_STATE_ZERO_CORRUPT") != nullptr;
+        static int checks = 0;
+        ++checks;
+        if (corrupt && checks == 2)
+        {
+            const scalar one = 1;
+            cudaCheck(cudaMemcpy(stateZero_.data() + stateZero_.size() / 2, &one, sizeof(scalar), cudaMemcpyHostToDevice),
+                      "state zero control");
+        }
+        DeviceBuffer<unsigned long long> count(1);
+        cudaCheck(cudaMemsetAsync(count.data(), 0, sizeof(unsigned long long), cudaStreamPerThread), "state zero check");
+        const long long n = static_cast<long long>(stateZero_.size());
+        stateZeroCountK<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, cudaStreamPerThread>>>(
+            n,
+            reinterpret_cast<const unsigned long long*>(stateZero_.data()),
+            count.data());
+        cudaCheck(cudaGetLastError(), "state zero check");
+        unsigned long long h = 0;
+        cudaCheck(cudaMemcpyAsync(&h, count.data(), sizeof(h), cudaMemcpyDeviceToHost, cudaStreamPerThread),
+                  "state zero check");
+        cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "state zero check");
+        if (h != 0)
+        {
+            throw std::runtime_error("brae: " + std::to_string(h) + " entries of the zero block the boundaries' unwritten state "
+                                     "arrays view are no longer +0.0: a kernel wrote through a view. Refused rather than run "
+                                     "on");
+        }
+    }
+
+    bool DeviceSimpleSolver::levelExists(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        std::size_t n,
+        const char* what) const
+    {
+        if (!held)
+        {
+            return false;
+        }
+        if (level.size() == 0 && n > 0)
+        {
+            refuseReleasedLevel(what);
+        }
+        return level.size() == n;
+    }
+
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::levelIfHeld(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        const char* what) const
+    {
+        static const DeviceBuffer<scalar> none;
+        if (!held)
+        {
+            return none;
+        }
+        if (level.size() == 0)
+        {
+            refuseReleasedLevel(what);
+        }
+        return level;
+    }
+
+    void DeviceSimpleSolver::ageLevel(
+        DeviceBuffer<scalar>& older,
+        DeviceBuffer<scalar>& old)
+    {
+        std::swap(older, old);
+    }
+
+    bool DeviceSimpleSolver::stepReleaseTaken()
+    {
+        if (stepRelease_ >= 0)
+        {
+            return stepRelease_ == 1;
+        }
+        // not on a moving mesh, whose old fluxes and volumes carry levels of their own, nor where no driver told the solver
+        // whether the mesh moves; not under CrankNicolson, whose ddt0 recurrence is not covered
+        const SimpleSolverCase& solverCase = simpleSolverCase();
+        const bool moving = !solverCase.told || solverCase.moving || ufActive_ || Vold_.size() != 0;
+        const bool taken = !moving && ddtScheme_ != DdtScheme::CrankNicolson;
+        stepRelease_ = taken ? 1 : 0;
+        return taken;
+    }
+
+    void DeviceSimpleSolver::releaseStepFlowLevels()
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            Uold2_[k].release();
+        }
+        phiOld2Int_.release();
+        phiOld2Bnd_.release();
+        pPrevIter_.release();
+    }
+
+    void DeviceSimpleSolver::releaseStepTurbulenceLevels()
+    {
+        kOld2_.release();
+        e2Old2_.release();
     }
 
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
@@ -15013,9 +15726,13 @@ SimplecSnGrad simplecSnGrad(
         }
         for (int k = 0; k < 3; ++k)
         {
-            if (two && Uold_[k].size()) deviceCopy(Uold2_[k], Uold_[k]);   // t-2 <- t-1  (once t-1 exists)
+            if (two && Uold_[k].size()) ageLevel(Uold2_[k], Uold_[k]);     // t-2 <- t-1  (once t-1 exists)
             deviceCopy(Uold_[k], Uk_[k]);                                  // t-1 <- current
         }
+        // the levels this step holds outlive a release. CONTROL BRAE_CONTROL_FIELDS_OLD2_UNHELD=1: none held while their
+        // buffers are, so every reader takes the first step's form
+        static const bool old2Unheld = std::getenv("BRAE_CONTROL_FIELDS_OLD2_UNHELD") != nullptr;
+        old2_.U = Uold2_[0].size() > 0 && !old2Unheld;
         if (ctl_.maxwell && sig_[0].size())   // fvm::ddt(sigma): the stress carries its own old levels
         {
             for (int k = 0; k < 6; ++k)
@@ -15026,11 +15743,11 @@ SimplecSnGrad simplecSnGrad(
         }
         if (ctl_.turbulent && !ctl_.les)   // turbulence old-time levels for fvm::ddt(k/eps): dk_ = k (or nuTilda), de_ = epsilon|omega. Pure LES nut is algebraic -> no ddt.
         {
-            if (two && kOld_.size()) deviceCopy(kOld2_, kOld_);
+            if (two && kOld_.size()) ageLevel(kOld2_, kOld_);
             deviceCopy(kOld_, dk_);
             if (!ctl_.sa)   // SA is one-equation (no second scalar)
             {
-                if (two && e2Old_.size()) deviceCopy(e2Old2_, e2Old_);
+                if (two && e2Old_.size()) ageLevel(e2Old2_, e2Old_);
                 deviceCopy(e2Old_, de_);
             }
             if (ctl_.lm)   // kOmegaSSTLM transition fields (ReThetat, gammaInt)
@@ -15041,6 +15758,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceCopy(gammaIntOld_, gammaInt_);
             }
         }
+        old2_.k = kOld2_.size() > 0 && !old2Unheld;
+        old2_.e2 = e2Old2_.size() > 0 && !old2Unheld;
         if (cn)   // CrankNicolson: update each transported variable's stored old ddt (ddt0) from the just-rotated old levels.
         {         // deltaT0 = the PREVIOUS deltaT (deltaT_ not yet overwritten); no-op on the first step (no oldTime.oldTime).
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT, deltaT_, ocCoeff_, cnWarm_);
@@ -15063,12 +15782,19 @@ SimplecSnGrad simplecSnGrad(
                     deviceFvmDdtUpdateDdt0(ddtc, gammaIntOld_, gammaIntOld2_, gammaIntddt0_, V0, V00);
                 }
             }
-            if (ddtc.cn && Uold2_[0].size()) cnWarm_ = true;   // first (Euler-startup) ddt0 update done -> subsequent updates use 1+oc
+            if (ddtc.cn && old2_.U) cnWarm_ = true;   // first (Euler-startup) ddt0 update done -> subsequent updates use 1+oc
         }
         // phi.oldTime(): the flux at the PREVIOUS time level, which fvc::ddtCorr reads. OF ages it at
         // runTime++ along with every other field, so it is fixed for the whole step -- all of the step's
         // pressure correctors see the same one, not each other's output.
-        if (phiOldInt_.size()) { deviceCopy(phiOld2Int_, phiOldInt_); deviceCopy(phiOld2Bnd_, phiOldBnd_); }
+        // phi's second level is read by backward's and CrankNicolson's ddtCorr alone: under Euler, where the step release is
+        // taken, it is not aged at all
+        const bool phiOld2Read = two || !stepReleaseTaken();
+        if (phiOldInt_.size() && phiOld2Read)
+        {
+            ageLevel(phiOld2Int_, phiOldInt_);
+            ageLevel(phiOld2Bnd_, phiOldBnd_);
+        }
         deviceCopy(phiOldInt_, phiInt_);
         deviceCopy(phiOldBnd_, phiBnd_);
         // The interface's phi.oldTime(), and flux(U.oldTime()) across it. Both are fixed for the step, so
@@ -15130,6 +15856,7 @@ SimplecSnGrad simplecSnGrad(
             oldFluxesFromFaceVelocity();
             oldFluxIndex_ = timeIndex_;
         }
+        old2_.phi = phiOld2Int_.size() > 0 && !old2Unheld;
         // a backward restart's first step takes runTime.deltaT0() from setOldLevelsRestart (deltaT_ is still 0 there)
         deltaT0_ = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
         deltaT_  = deltaT;
@@ -15140,11 +15867,11 @@ SimplecSnGrad simplecSnGrad(
             stageDump("stage_adv_dt" + at, std::vector<scalar>{deltaT_, deltaT0_});
             stageDump("stage_adv_phiOld" + at, phiOldInt_);
             stageDump("stage_adv_Uoldx" + at, Uold_[0]);
-            if (Uold2_[0].size())
+            if (old2_.U)
             {
                 stageDump("stage_adv_Uold2x" + at, Uold2_[0]);
             }
-            if (phiOld2Int_.size())
+            if (old2_.phi)
             {
                 stageDump("stage_adv_phiOld2" + at, phiOld2Int_);
             }
@@ -17526,7 +18253,9 @@ SimplecSnGrad simplecSnGrad(
             }
         }
 
-        correctPressureVelocity(res);
+        // the momentum matrix back after H(), as step() hands it back; the next H() is the next assembly's
+        correctPressureVelocity(res, true);
+        releaseGradPAfterPressure();
 
         // P6: p as pressureControl sees it, before any clamping. Dumped unconditionally (not inside the
         // limiter branch) so the trace has the same six stages whether or not limits are configured.
@@ -17697,6 +18426,8 @@ SimplecSnGrad simplecSnGrad(
         }
         correctTurbulence();
         refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
+        // the grad(U) memo the closure read, back to the pool, as pimpleStep's
+        deviceGradUSharedRelease(dm);
         // correctNut's alphat_.correctBoundaryConditions() on alphat's thermal conditions, after the patch nut it reads
         if (alphatThermalValidated_ && ctl_.turbulenceOn)
         {
@@ -17725,6 +18456,7 @@ SimplecSnGrad simplecSnGrad(
             res.contLocal = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 
@@ -18048,6 +18780,11 @@ SimplecSnGrad simplecSnGrad(
         // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
         // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
         amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
+        // diagCp_, pU_, pL_ and bp_ are members, so the PCG graph may read them in place; the solve runs amgGalerkin first
+        pressureAmgLeanBuffers(amg_,
+                               true,
+                               ctl_.corrScaling,
+                               true);
     }
 
 
@@ -18132,6 +18869,10 @@ SimplecSnGrad simplecSnGrad(
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();
+        // the step release: the second levels and prevIter go after their last reader in the final iteration.
+        // CONTROL BRAE_CONTROL_FIELDS_RELEASE_EARLY=1: released at that iteration's top, before its readers
+        const bool stepRelease = stepReleaseTaken();
+        static const bool releaseEarly = std::getenv("BRAE_CONTROL_FIELDS_RELEASE_EARLY") != nullptr;
         DeviceSimpleResidual res;
         for (int oc = 0; oc < nOuter; ++oc)
         {
@@ -18159,6 +18900,11 @@ SimplecSnGrad simplecSnGrad(
             }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
             outerPass_ = oc;
+            if (ctl_.finalIter && stepRelease && releaseEarly)
+            {
+                releaseStepFlowLevels();
+                releaseStepTurbulenceLevels();
+            }
             if (ctl_.solveFlow)
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt
@@ -18190,9 +18936,22 @@ SimplecSnGrad simplecSnGrad(
                 // correctPressureVelocity, which owns that loop.
                 ctl_.finalInner = (pc == nCorr - 1) && (!ctl_.finalOnLastPimpleIterOnly || ctl_.finalIter);
                 ctl_.innerCorrector = pc;   // the flux-conditional patches' lag -- see correctPressureVelocity
-                correctPressureVelocity(res);
+                // the outer iteration's last corrector hands the momentum matrix back after H(); the next H() is the next
+                // assembly's
+                const bool lastCorrector = pc == nCorr - 1;
+                correctPressureVelocity(res, lastCorrector);
+                if (lastCorrector)
+                {
+                    releaseGradPAfterPressure();
+                }
             }
             }   // solveFlow
+            // the momentum ddt source, ddtCorr and p.relax were the flow's second levels' and prevIter's readers; the
+            // turbulence correction reads neither, and the write takes the first old level alone
+            if (ctl_.finalIter && stepRelease)
+            {
+                releaseStepFlowLevels();
+            }
             // OF pimpleFoam.C: `if (pimple.turbCorr()) { laminarTransport.correct(); turbulence->correct(); }`
             // with turbCorr() = !turbOnFinalIterOnly || finalIter(). The outer loop iterates the
             // pressure-velocity coupling; the turbulence transport is advanced ONCE per time step unless
@@ -18204,6 +18963,14 @@ SimplecSnGrad simplecSnGrad(
                 correctTurbulence();
                 refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
                 ++turbCorrections_;
+                // the grad(U) memo the closure read, back to the pool through the momentum phase, where the cell-field class
+                // peaks; a later read of this U makes it again
+                deviceGradUSharedRelease(dm);
+            }
+            // ...and the turbulence fields' second levels after their last fvm::ddt
+            if (ctl_.finalIter && stepRelease)
+            {
+                releaseStepTurbulenceLevels();
             }
             nRan = oc + 1;
             if (ctl_.finalIter) break;   // OF leaves the loop after running the final iteration
@@ -18230,6 +18997,7 @@ SimplecSnGrad simplecSnGrad(
             res.contLocal  = deviceSumMag(R) / sumV;
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
+        checkStateZero();
         return res;
     }
 

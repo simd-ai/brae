@@ -10,6 +10,7 @@
 #include "device_mesh.cuh"   // the limiter selectors
 #include "device_ldu.cuh"    // setDeviceResidualFused
 #include "purge_write.cuh"
+#include "pool_steps.cuh"   // the pool's step end and census, the host heap trim
 #include "run_clock.cuh"
 #include "time_dict_writer.cuh"
 #include "time_controls.cuh"
@@ -764,6 +765,8 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     // (milestone I): no setDeltaT.H -- runTime advances by the deltaT it holds (controlDict's, or the start time's
     // uniform/time) -- and ++runTime after setRDeltaT.H, :186-190; nothing in the step reads the time between
     interPhase::start();
+    poolStatsAt("start-up", false);
+    hostTrim();
     while (clock.run())
     {
         if (tc.adjustTimeStep && !cs.lts)
@@ -794,10 +797,12 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             interPhase::mark("loop: mesh.update()");
         }
         const auto t0 = std::chrono::steady_clock::now();
+        poolPhase("step");
         arm->setTime(clock.value());
         arm->step(clock.deltaT());
         stepSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         interPhase::mark("loop: the step");
+        poolPhase("output");
         ++steps;
         const bool write = clock.writeTime();
         if (tc.adjustTimeStep || write || arm->pending() >= arm->window() || !clock.run()) flushArm();
@@ -825,8 +830,12 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             std::printf("written %s\n", clock.timeName().c_str());
             interPhase::mark("loop: write");
         }
+        poolStatsAtStepEnd(steps);
+        poolStepEnd();
+        hostTrimAfterFirstStep();
     }
     flushArm();
+    poolStatsAt("loop end", true);
     time.end();
     // no write here: rhoCentralFoam.C writes only through runTime.write(), on write steps
     arm->download(s);

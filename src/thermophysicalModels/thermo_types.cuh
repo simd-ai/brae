@@ -14,6 +14,8 @@
 #include "cf_types.cuh"
 #include "device_buffer.cuh"
 
+#include <cstdlib>
+
 namespace brae {
 
 // Which property model the case selected. The perfectGas path is the ONLY one the scalar coefficients
@@ -166,6 +168,14 @@ struct DeviceThermo
         rhoThermo.resize(n);
         alphat.resize(n);
         rhoPrev.resize(n);
+        // a laminar run never writes alphat (deviceAlphat) and alphaEff reads it: zero, not what the block held.
+        // CONTROL BRAE_CONTROL_THERMO_ALPHAT_UNSET=1: left unset, as before
+        static const bool alphatUnset = std::getenv("BRAE_CONTROL_THERMO_ALPHAT_UNSET") != nullptr;
+        if (n > 0 && !alphatUnset)
+        {
+            cudaCheck(cudaMemsetAsync(alphat.data(), 0, sizeof(scalar)*static_cast<std::size_t>(n), cudaStreamPerThread),
+                      "alphat zero");
+        }
     }
 
     // Called only when the case selected a liquid. Separate from allocate() so the gas path cannot

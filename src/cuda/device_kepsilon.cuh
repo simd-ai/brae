@@ -199,10 +199,9 @@ struct DeviceWallData
     // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
     mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
     bool                 refreshUw = false;
-    // 1/(the wall faces of a cell), the wall functions' corner weight. A cell array, read at the wall cells alone (the
-    // wall-cell kernels' invNw[wcCell[i]]); under BRAE_MEMX_MESH_INVNW_WALLCELL (memory profile m5, or =1) one entry a
-    // WALL CELL, invNw[i] for wcCell[i], and invNwByWallCell set: the same doubles, nWC of them where there were nCells
-    // (128 MiB at 16.7 M cells)
+    // 1/(the wall faces of a cell), the wall functions' corner weight, read at the wall cells alone. With invNwByWallCell
+    // one entry a WALL CELL, invNw[i] for wcCell[i]: the same doubles, nWC of them where a cell array has nCells (128 MiB
+    // at 16.7 M cells); else a cell array, read as invNw[wcCell[i]]
     DeviceBuffer<scalar> invNw;
     bool                 invNwByWallCell = false;
     // epsilonWallFunction's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per WALL face (from the
@@ -392,22 +391,14 @@ inline DeviceWallData buildDeviceWallData(
     w.wfUwx.copyFrom(wux);
     w.wfUwy.copyFrom(wuy);
     w.wfUwz.copyFrom(wuz);
-    // every reader of invNw indexes it by invNwByWallCell, so the form covers every case
-    static const bool invNwByWallCell = memx::on("BRAE_MEMX_MESH_INVNW_WALLCELL");
-    if (invNwByWallCell)
+    // the corner weight one entry a wall cell: every reader of invNw indexes it by invNwByWallCell
+    std::vector<scalar> invNwWc(wcCell.size());
+    for (std::size_t i = 0; i < wcCell.size(); ++i)
     {
-        std::vector<scalar> invNwWc(wcCell.size());
-        for (std::size_t i = 0; i < wcCell.size(); ++i)
-        {
-            invNwWc[i] = invNw[static_cast<std::size_t>(wcCell[i])];
-        }
-        w.invNw.copyFrom(invNwWc);
-        w.invNwByWallCell = true;
+        invNwWc[i] = invNw[static_cast<std::size_t>(wcCell[i])];
     }
-    else
-    {
-        w.invNw.copyFrom(invNw);
-    }
+    w.invNw.copyFrom(invNwWc);
+    w.invNwByWallCell = true;
     w.isWallCell.copyFrom(isW);
     w.wallW.copyFrom(wallW);
     {
@@ -456,7 +447,12 @@ inline DeviceWallData buildDeviceWallData(
         const fvPatchField<vector>& pf = *U.boundary[pi];
         wallU[pi] = pf.startPending() ? pf.firstUpdateValues() : pf.value();
     }
-    return buildDeviceWallData(m, g, fvp, wallU, wfPatch);
+    return buildDeviceWallData(m,
+                               g,
+                               fvp,
+                               wallU,
+                               wfPatch,
+                               nullptr);
 }
 
 // Each epsilonWallFunction patch's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per wall face, in buildDeviceWallData's

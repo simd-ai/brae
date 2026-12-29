@@ -437,7 +437,7 @@ void DeviceP1::calculate(
     // corrected and uncorrected take nonOrthDeltaCoeffs, orthogonal deltaCoeffs (the snGrad scheme's deltaCoeffs)
     upperK<<<blocksOf(nIf_), kTPB>>>(
         nIf_,
-        numerics_.nonOrthCoeffs ? dm.nonOrthDc.data() : dm.dc.data(),
+        deviceMeshDeltaCoeffs(dm, numerics_.nonOrthCoeffs, "the P1 radiation's G laplacian"),
         dm.magSf.data(),
         gamma_,
         upper_.data());

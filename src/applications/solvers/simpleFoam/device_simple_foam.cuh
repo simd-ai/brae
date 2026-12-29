@@ -104,6 +104,25 @@ class DeviceP1;
 struct P1Model;
 }
 
+// What the solver's build decides which buffers to hold on, told by the driver before it builds the solver. A solver built
+// untold holds every one a moving mesh or a coded condition reads.
+struct SimpleSolverCase
+{
+    bool told = false;
+    // pimpleStep, not step
+    bool transient = false;
+    // a mesh that moves or a cyclicACMI whose scale changes in time: the geometry refresh writes the boundary arrays
+    bool moving = false;
+    // a coded or expression condition on a field the solver carries, whose kernel reads the boundary face centres
+    bool coded = false;
+};
+
+inline SimpleSolverCase& simpleSolverCase()
+{
+    static SimpleSolverCase c;
+    return c;
+}
+
 class DeviceSimpleSolver
 {
 public:
@@ -1736,6 +1755,36 @@ private:
     DeviceBuffer<scalar> Uold_[3], Uold2_[3];
     // Turbulence old-time levels for the URANS fvm::ddt(k/eps/omega/nuTilda): dk_ (k or nuTilda) + de_ (epsilon or omega).
     DeviceBuffer<scalar> kOld_, kOld2_, e2Old_, e2Old2_;
+    // whether each second old level exists this step, set where advanceTime ages one into place. It is kept apart from the
+    // buffer, which the step release hands back after the level's last reader and the next ageing takes again
+    struct OldOldLevels
+    {
+        bool U = false;
+        bool phi = false;
+        bool k = false;
+        bool e2 = false;
+    };
+    OldOldLevels old2_;
+    // ...and whether p's prevIter has been stored (each outer iteration's momentum predictor)
+    bool pPrevIterHeld_ = false;
+    // whether a held level exists with n entries (its first level's). One the state holds and the release handed back is
+    // refused by name: a reader after the release would otherwise take the level as absent
+    bool levelExists(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        std::size_t n,
+        const char* what) const;
+    // the level where it is held, else an empty buffer; refused by name as levelExists
+    const DeviceBuffer<scalar>& levelIfHeld(
+        const DeviceBuffer<scalar>& level,
+        bool held,
+        const char* what) const;
+    // the step release (a static mesh, not CrankNicolson): the flow's levels go after the final iteration's last corrector,
+    // the turbulence fields' after its correction
+    bool stepReleaseTaken();
+    int stepRelease_ = -1;   // decided at the first step: -1 not yet, 0 not taken, 1 taken
+    void releaseStepFlowLevels();
+    void releaseStepTurbulenceLevels();
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
@@ -2121,6 +2170,11 @@ private:
     // setOldLevelsRestart was called and the first advanceTime has not run: a level it was not given is copied from the field
     // there
     bool   restartSeedPending_ = false;
+    // ages `older` from `old` by swapping the buffers: the same doubles with one copy fewer, `old` then left for its own
+    // copy from the field
+    void ageLevel(
+        DeviceBuffer<scalar>& older,
+        DeviceBuffer<scalar>& old);
     DeviceBuffer<scalar> ReThetatOld_, ReThetatOld2_, gammaIntOld_, gammaIntOld2_;   // kOmegaSSTLM transition old-time
     DeviceBuffer<scalar> Uddt0_[3], kddt0_, e2ddt0_, ReThetatddt0_, gammaIntddt0_;   // CrankNicolson stored old ddt (per variable); allocated only for CN
     // Momentum-predictor outputs, shared with the pressure-velocity phase (PIMPLE foundation: solveMomentumPredictor()
@@ -2130,9 +2184,26 @@ private:
     DeviceBuffer<scalar> mDiagR, mUp, mLo;
     DeviceBuffer<scalar> iC[3], bCb[3], relaxSrc[3];
     DeviceBuffer<scalar> gx, gy, gz;   // gradient workspace: grad(U) in the predictor, reused as grad(p) in the pressure phase
+    // this assembly made grad(p) at the sources (no coupled interface), and it goes back after the pressure phase
+    bool gradPMadeLate_ = false;
+    void releaseGradPAfterPressure();
     DeviceBuffer<scalar> ReThetat_, gammaInt_, gammaIntEff_;                   // kOmegaSSTLM transition fields
     DeviceBuffer<scalar> dnutBndWall_;                                          // persistent Spalding wall-nut (SA warm seed)
-    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_, ones_;
+    DeviceBuffer<scalar> nuConst_, zeroSrc_, zeroBndU_;
+    // the unit cell vector: deviceOnes' cached one, which the turbulence solves take too
+    const DeviceBuffer<scalar>& ones_;
+    // nuEff += nu: nuConst_, or the uniform nu while it is not held
+    void addNuConst(
+        DeviceBuffer<scalar>& nuEff) const;
+    // the block of zeros the unwritten all-zero boundary state arrays and zeroBndU_ view, and the check at every step's end
+    // that it still holds zeros: a kernel that wrote through a view stops the run by name
+    DeviceBuffer<scalar> stateZero_;
+    void checkStateZero();
+    // what the build shared or left out: the boundary arrays as views of one upload, pcorr's boundary, the boundary face
+    // centres
+    bool persistAliased_ = false;
+    bool persistPcorr_ = false;
+    bool persistCodedCf_ = false;
 
     // Compressible state (rhoSimpleFoam). compressible_ stays false for every incompressible case, so
     // none of this is reachable from the existing solvers and the steady/PIMPLE paths are untouched.

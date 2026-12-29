@@ -316,7 +316,7 @@ void deviceLaplacianCoeffs(
     lower.resize(nIf);
     diag.resize(nC);
     // corrected scheme uses nonOrthDeltaCoeffs = 1/max(n.delta, 0.05|delta|) for the implicit part.
-    const scalar* dcPtr = nonOrth ? dm.nonOrthDc.data() : dm.dc.data();
+    const scalar* dcPtr = deviceMeshDeltaCoeffs(dm, nonOrth, "deviceLaplacianCoeffs");
     lapFaceKernel<<<nBlocks(nIf), TPB>>>(nIf, dcPtr, gammafInt.data(), dm.magSf.data(), upper.data(), lower.data());
     cudaCheck(cudaGetLastError(), "lapFace");
     diagGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.ownerStart.data(), dm.losort.data(), dm.losortStart.data(), upper.data(), lower.data(), diag.data());
@@ -339,7 +339,7 @@ void deviceLaplacianGammaMagSf(const DeviceMesh& dm, const DeviceBuffer<scalar>&
     const int nIf = dm.nInternalFaces, nC = dm.nCells;
     upper.resize(nIf);
     diag.resize(nC);
-    lapGammaMagSfKernel<<<nBlocks(nIf), TPB>>>(nIf, nonOrth ? dm.nonOrthDc.data() : dm.dc.data(), gammaMagSf.data(),
+    lapGammaMagSfKernel<<<nBlocks(nIf), TPB>>>(nIf, deviceMeshDeltaCoeffs(dm, nonOrth, "deviceLaplacianGammaMagSf"), gammaMagSf.data(),
                                                upper.data());
     cudaCheck(cudaGetLastError(), "lapGammaMagSf");
     diagGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.ownerStart.data(), dm.losort.data(), dm.losortStart.data(),
@@ -358,7 +358,7 @@ void deviceLaplacianCoeffsSymmetric(
     const int nIf = dm.nInternalFaces, nC = dm.nCells;
     upper.resize(nIf);
     diag.resize(nC);
-    const scalar* dcPtr = nonOrth ? dm.nonOrthDc.data() : dm.dc.data();
+    const scalar* dcPtr = deviceMeshDeltaCoeffs(dm, nonOrth, "deviceLaplacianCoeffsSymmetric");
     lapFaceKernel<<<nBlocks(nIf), TPB>>>(nIf, dcPtr, gammafInt.data(), dm.magSf.data(), upper.data(), nullptr);
     cudaCheck(cudaGetLastError(), "lapFace");
     // upper as the lower too: the values deviceLaplacianCoeffs would have gathered, read from one copy

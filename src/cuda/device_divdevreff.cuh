@@ -82,7 +82,16 @@ void deviceDivDevReff(const DeviceMesh& dm, const DeviceVectorBoundary& dbU,
                       // beside a coupled interface, a limited or least-squares grad(U) (the given field already
                       // carries whatever the scheme did). Null forms it here, as every other caller does.
                       const DeviceBuffer<scalar>* gradUGiven = nullptr,
-                      const DeviceBuffer<scalar>* gradBGiven = nullptr);
+                      const DeviceBuffer<scalar>* gradBGiven = nullptr,
+                      // the caller's held grad(U), 9*nC: formed into it in place, or taken as this U's when formed;
+                      // not beside a processor interface or a given grad(U)
+                      DeviceBuffer<scalar>* gradUHeld = nullptr,
+                      bool gradUHeldFormed = false);
+// The number of the n entries whose bits differ between a and b (a NaN is compared by its bits too); one host sync
+unsigned long long deviceBitsDiffer(
+    const scalar* a,
+    const scalar* b,
+    std::size_t n);
 // Hands the stress term's persistent temporaries (two 9*nCells tensors among them) back to the pool until
 // the next call re-takes them. They persist so that a CAPTURED assembly replays on stable addresses
 // (DevReffWorkspace, device_divdevreff.cu), so only a caller that captures none may call this between

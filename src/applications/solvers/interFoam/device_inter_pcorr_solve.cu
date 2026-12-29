@@ -1,6 +1,7 @@
 #include "inter_phase_time.cuh"
 #include "device_inter_pcorr_solve.cuh"
 #include "device_inter_pressure_step.cuh"   // deviceAmgPcgHierarchy
+#include "pressure_amg_lean.cuh"   // pressureAmgLeanBuffers
 #include "device_blas.cuh"
 #include "device_amg_split.cuh"
 #include "device_ldu.cuh"
@@ -147,6 +148,12 @@ void DevicePcorrSolver::prepare(
         {
             amg = deviceAmgPcgHierarchy(m, g, caseDir, firstBuild, amgMemo);
         }
+        // interFoam's finest rows keep their source list (AMGData::fineRowsKeepSource)
+        amg.fineRowsKeepSource = true;
+        // pcorr's source is new at every solve
+        pressureAmgLeanBuffers(amg,
+                               false,
+                               amgPcgKnobs().corrScaling);
     }
     preparePart.emplace("pcorr prepare: the boundary slots");
     // correct()'s boundary: a slot a face of the patches that are neither empty nor coupled, in patch order, and

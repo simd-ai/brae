@@ -72,6 +72,7 @@
 #include <utility>
 #include <vector>
 #include "case_renumbering.cuh"   // BRAE_RENUMBER
+#include "pool_steps.cuh"   // what the loop tells the device pool and the host heap; the pool census
 
 using namespace brae;
 
@@ -912,6 +913,7 @@ try
         stageDump("stage_geom_magSf", g.magSf());
         stageDump("stage_geom_weights", g.weights());
     }
+    tellSimpleSolverCase(true, meshMotion.active || vclMotion.active || hasACMITimeScale(m), fieldDir, ctl, secondName);
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
@@ -2225,6 +2227,9 @@ try
         if (timingMaster) std::printf("brae-timing startup %.6f\n", RunTiming::sinceProcessStart());
     }
     interPhase::start();
+    poolStatsAt("start-up", false);
+    // the host heap's free pages back to the kernel at the loop's start, and after its first step
+    hostTrim();
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2502,6 +2507,7 @@ try
         }
         const DeviceSimpleResidual r =
             solver.pimpleStep(deltaT, nOuter, nCorr, anyMotion ? meshUpdate : std::function<void(int)>());
+        poolPhase("output");
         const std::string tn = clock ? clock->timeName() : timeName(t);
         std::printf("Time = %s\n  Ux %.3e  Uy %.3e  Uz %.3e  p %.3e  contLocal %.3e  contGlobal %.3e\n",
                     tn.c_str(), r.Ux, r.Uy, r.Uz, r.p, r.contLocal, r.contGlobal);
@@ -2523,6 +2529,9 @@ try
         }
         const bool isWrite = stepWrites;   // taken before the step; indexDone == startIndex + timeIndex here
         if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
+        poolStatsAtStepEnd(static_cast<long>(timeIndex));
+        poolStepEnd();
+        hostTrimAfterFirstStep();
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is
@@ -2541,6 +2550,7 @@ try
     }
     // ...only once a step has been taken: a run that took none writes nothing, as OpenFOAM's
     if (timeIndex > 0 && finalName != lastWritten) writeTimeDir(finalName, true);
+    poolStatsAt("loop end", true);
     return 0;
 }
 catch (const std::exception& e)

@@ -9,6 +9,7 @@
 #include "device_buffer.cuh"
 #include "device_ldu.cuh"
 #include "device_pcg.cuh"   // DeviceSolverPerf
+#include "graph_relocate.cuh"
 #include <vector>
 #include <memory>
 #include <string>
@@ -112,6 +113,14 @@ struct PCGGraphCache {
     // serial graph: entries that differ in them -- interFoam's p_rgh and p_rghFinal, relTol 0.01 and 0 -- then
     // share one captured graph instead of re-capturing at every solve.
     DeviceBuffer<scalar> sCtl;
+    // AMGData::pcgFeed: the graph reads the caller's matrix and source, whose addresses are in `held`
+    bool keyFeed = false;
+    bool keyOneOff = false;
+    // the WHILE node's body, owned by the graph, and the buffers the graph names that may move between solves: a moved one is
+    // rewritten in place (graphRelocate) instead of captured again
+    cudaGraph_t body = nullptr;
+    GraphBuffers held;
+    long captures = 0;
     ~PCGGraphCache();
 };
 
@@ -386,11 +395,33 @@ struct AMGData {
     int csr64FineCells = 0;
     int csr64FineFaces = 0;
     bool csr64FineFilled = false;
-    // BRAE_MEMX_PRESS_FINE_SRC: the finest grid keeps no csr64Src; each row's walk of its faces fills it
+    // the finest grid keeps no csr64Src: each row's walk of its faces fills it. Not for a view with no losort or losortStart to
+    // walk, nor where the caller keeps the source list (fineRowsKeepSource)
     bool csr64FineMerged = false;
+    // the caller's choice: the finest rows keep their csr64Src and gather from it. interFoam's, whose 20M-cell step took 2.6 ms
+    // longer for the 0.9 GiB without it
+    bool fineRowsKeepSource = false;
     // amgReleaseValues: the values are with the pool, and the sizes to take them again at, in amgForEachValue's order
     bool valuesReleased = false;
     std::vector<std::size_t> releasedSizes;
+    // the caller's matrix and right-hand side keep their addresses, so the PCG graph reads them in place
+    bool pcgFeed = false;
+    // which cycle's work vectors amgReleasePcgUnreadScratch kept
+    enum class ScratchKept
+    {
+        all,
+        doubleCycle,
+        singleCycle
+    };
+    ScratchKept scratchKept = ScratchKept::all;
+    // the single-precision cycle forms each residual in vAxF: no vRF is made
+    bool residualInProduct = false;
+    // parkValues: the cycle's values go back to the pool after each solve (amgParkSolveValues) and amgGalerkin takes them again;
+    // parkKrylov: the PCG's pA, Ax, wA and rA the same way. The sizes they were handed back at
+    bool parkValues = false;
+    bool parkKrylov = false;
+    bool valuesParked = false;
+    std::vector<std::size_t> parkedSizes;
     std::unique_ptr<AMGGraphCache> gcache;                      // cached V-cycle graph (capture once, replay)
     std::unique_ptr<AMGGraphCache> gcacheF;                     // cached FP32 V-cycle graph (#7 mixed precision)
     std::unique_ptr<PCGGraphCache> pcgCache;                    // cached device-resident PCG WHILE-body graph (#6); per-solver lifetime
@@ -645,6 +676,19 @@ void amgFillFineCsr64From(
 // handed back, 0 (nothing released) where a form in force reads vR or vAx after the restriction: the scaled coarse correction, the
 // Chebyshev spectrum estimate, the fused level products, the single-precision cycle
 std::size_t amgReleaseResidualScratch(AMGData& amg);
+// Before the first solve: release the work vectors neither the cycle in force nor deviceAMGPCG reads, and form each grid's
+// residual in its product's vector. Returns the bytes, 0 where amgPcgScratchReleasable says no; a cycle that reads a released
+// vector throws
+bool amgPcgScratchReleasable(
+    const AMGData& amg,
+    bool corrScaling);
+std::size_t amgReleasePcgUnreadScratch(
+    AMGData& amg,
+    bool corrScaling);
+// Once the disk cache is written: release faceRestrict and faceFlip, which only the cache writer and the clone read.
+// Returns the bytes, 0 for a smoothed hierarchy
+std::size_t amgReleaseFaceRestrict(
+    AMGData& amg);
 // THE VALUES BETWEEN TWO SYSTEMS (device_amg_vcycle.cu), for a caller that, for every system, takes them again (amgTakeValues), runs
 // amgGalerkin and fills the finest rows before any cycle, and keys any graph it captures on amgValueKey: every coarse grid's matrix
 // (cDiag, cUpper, cLower), every grid's rows' values (csr64Val) and every grid's V-cycle work vectors (vAx, vR, vX, vB, vD, vPc), each
@@ -667,6 +711,19 @@ bool amgCoarseRowsOn();
 void amgValueKey(
     const AMGData& amg,
     std::vector<const void*>& key);
+// AMGData::parkValues: the values and work vectors each solve writes whole go back to the pool after it, and amgGalerkin takes
+// them again; not for the forms that keep values across solves
+bool amgSolveValuesParkable(
+    const AMGData& amg,
+    bool corrScaling);
+std::size_t amgParkSolveValues(
+    AMGData& amg);
+void amgTakeSolveValues(
+    AMGData& amg);
+// the buffers a captured cycle of this hierarchy reads that a solve may find at another address, in a fixed order
+void amgMovableBuffers(
+    const AMGData& amg,
+    GraphBuffers& out);
 
 // FUSED LEVEL PRODUCTS in the double weighted-Jacobi cycle (device_amg_vcycle.cu), set by a caller before it captures a cycle:
 // 0 off (the default, and every caller's here), 1 on (the same arithmetic, the product's row sum not written out), 2 the CONTROL,
@@ -798,6 +855,7 @@ bool deviceGaussSeidelUsesHostSmoother(const DeviceLduView& A);
 // ...and for every matrix with a coupled pair, which needs no matrix to answer: the host unless
 // BRAE_GS_HOST_SMOOTHER=0.
 bool deviceGaussSeidelCoupledUsesHostSmoother();
+
 
 // The components of ONE vector matrix, solved together (item 60a): their systems share topology, upper
 // and lower; each has its own folded diagonal, source, normFactor, residual, sweep count and stop. One

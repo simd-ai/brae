@@ -53,6 +53,7 @@
 #include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "fan_pressure.cuh"           // collectFanPressure: fanPressure's curve and direction (shared with gpuSimpleFoam)
+#include "pool_steps.cuh"   // what the loop tells the device pool and the host heap; the pool census
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -297,7 +298,10 @@ int main(int argc, char** argv)
         {
             const std::string sel(mirror);
             if (sel == "1" || sel == "cpu")  return cpu::rhoSimple::runMirror(caseDir);
-            if (sel == "cuda" || sel == "2") return gpu::rhoSimple::runMirrorCuda(caseDir);
+            if (sel == "cuda" || sel == "2")
+            {
+                return gpu::rhoSimple::runMirrorCuda(caseDir);
+            }
             if (!sel.empty())
                 throw std::runtime_error(
                     "BRAE_RHOSIMPLEFOAM_MIRROR is '" + sel + "'; it selects which OF-mirror arm runs "
@@ -1280,6 +1284,7 @@ int main(int argc, char** argv)
         const int endTime = static_cast<int>(controlDict.scalarOr("endTime", 1000));
 
         mark__("fields+controls read");
+        tellSimpleSolverCase(false, false, t0, ctl, second);
         DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                                   ctl.turbulent ? &tf.k : nullptr,
                                   ctl.turbulent ? &tf.eps : nullptr,
@@ -2295,6 +2300,9 @@ int main(int argc, char** argv)
         scalar cumulativeCont = 0;   // OF's "cumulative =" in the continuity-error line
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("rhoSimpleFoam")) return 0;
+        poolStatsAt("start-up", false);
+        // the host heap's free pages back to the kernel at the loop's start, and after its first step
+        hostTrim();
         // runTime.timeIndex() as OpenFOAM carries it across a restart, which the radiation model's solverFreq counts
         // (radiationModel.C:235): the start's index (startIndex above) plus the iterations run. brae's time.timeIndex()
         // counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and 19 where
@@ -2355,6 +2363,10 @@ int main(int argc, char** argv)
                     throw std::runtime_error(e.line("rhoSimpleFoam", "Time = " + time.timeName(), timePrecision));
                 }
             }();
+            poolPhase("output");
+            poolStatsAtStepEnd(static_cast<long>(iter));
+            poolStepCount();
+            hostTrimAfterFirstStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
             printOfResidualLog(iter, r, cumulativeCont);   // no-op unless BRAE_OF_LOG=1
@@ -2399,6 +2411,7 @@ int main(int argc, char** argv)
             }
         }
         time.end();   // OF Time.C:801 -- final time step
+        poolStatsAt("loop end", true);
         std::printf(converged ? "SIMPLE solution converged in %d iterations\n"
                               : "SIMPLE reached endTime (%d iterations)\n", nIter);
 

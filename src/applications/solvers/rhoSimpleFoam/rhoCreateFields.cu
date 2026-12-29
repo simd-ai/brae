@@ -133,7 +133,7 @@ RhoDeviceFields createDeviceFields(
     // was the PRE-MIRROR driver (that gate runs it) under the outletInlet/freestreamPressure seed, which
     // buildDeviceBoundary no longer takes for any field. The hatch stays as the control.
     const bool solverIoSeed = std::getenv("BRAE_IO_STORED_SOLVER") && std::string(std::getenv("BRAE_IO_STORED_SOLVER")) == "1";
-    d.dbU  = buildDeviceVectorBoundary(hf.U, patches, g, solverIoSeed);
+    d.dbU  = buildDeviceVectorBoundary(hf.U, patches, g, solverIoSeed, nullptr, false);
     d.dbP  = buildDeviceBoundary(hf.p, patches, g, solverIoSeed);
     d.dbHe = buildDeviceBoundary(hf.he, patches, g, solverIoSeed);
     d.dbT  = buildDeviceBoundary(hf.T, patches, g, solverIoSeed);

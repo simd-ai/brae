@@ -206,6 +206,7 @@ add_library(brae_core STATIC
     matrices/lduMatrix/solvers/PCG/device_amg_pcg.cu
     matrices/lduMatrix/solvers/GAMG/device_gamg_solver.cu
     cuda/device_cluster.cu
+    cuda/graph_relocate.cu
     cuda/device_cyclic.cu
     cuda/device_ami.cu
     applications/solvers/simpleFoam/device_simple_foam.cu
