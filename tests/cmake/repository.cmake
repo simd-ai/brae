@@ -59,6 +59,13 @@ add_test(NAME of_refs_integrity
          COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_refs/test_ofrefs.py --require-tools)
 set_tests_properties(of_refs_integrity PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
+# tools/dist: the coordinator accepts exactly one result per frozen test and reruns what a lost machine held; a worker
+# whose GPU stops answering reports its failures as errors and stops. Stand-in tests and machines, no GPU.
+add_test(NAME dist_coordinator_worker
+         COMMAND python3 -B -m unittest -q test_coord test_worker
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tools/dist)
+set_tests_properties(dist_coordinator_worker PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # tools/of_manifest.py takes its OpenFOAM tree from FOAM_ROOT, else WM_PROJECT_DIR, else the default install; a tree
 # that does not hold the curated paths must still stop the check (exit 2, PROVENANCE ERROR), not skip or pass.
 add_test(NAME manifest_root_missing_refused
