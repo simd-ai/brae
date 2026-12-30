@@ -317,42 +317,6 @@ void requireAlphaName(
 }
 
 
-namespace {
-
-// dictionary::merge (dictionary.C:806-848) on brae's dictionary: every entry of the override REPLACES the
-// one it finds and adds the one it does not, and a sub-dictionary present in both merges RECURSIVELY.
-// Applied to a COPY of the stored dictionary, so the base is what was read off disk and the override is
-// the case's. Local to this file because waveModel is the ONE class in interFoam's tree that merges two
-// dictionaries; a general FoamDict::merge would be a shared-code change with no second caller.
-void mergeInto(
-    FoamDict& base,
-    const FoamDict& over)
-{
-    for (const auto& l : over.leaves)
-    {
-        bool replaced = false;
-        for (auto& b : base.leaves)
-        {
-            if (b.first != l.first) continue;
-            b.second = l.second;
-            replaced = true;
-        }
-        if (!replaced) base.leaves.push_back(l);
-    }
-    for (const auto& s : over.subs)
-    {
-        bool merged = false;
-        for (auto& b : base.subs)
-        {
-            if (b.first != s.first) continue;
-            mergeInto(b.second, s.second);
-            merged = true;
-        }
-        if (!merged) base.subs.push_back(s);
-    }
-}
-
-}   // namespace
 
 
 std::unique_ptr<WaveModel> WaveModel::New(
@@ -413,8 +377,9 @@ std::unique_ptr<WaveModel> WaveModel::New(
     // alone, which is why the selection above happens before the merge, as OpenFOAM has it.
     if (stored)
     {
+        // dictionary::merge (dictionary.C:806-848), the entries' quoting carried: a quoted keyword stays a pattern
         FoamDict eff = *stored;
-        mergeInto(eff, *pd);
+        eff.mergeIn(*pd);
         w->dict_ = eff;
         w->readDict(eff, alphaInternal);
     }
