@@ -613,6 +613,10 @@ def run_test(slot_dir, n, env, junit, log):
     return st, secs, rc, raw
 
 
+def no_mps(env):
+    return {e: v for e, v in env.items() if not e.startswith('CUDA_MPS_')}
+
+
 def run_batch(a, slot_dir, bid, spec):
     out = os.path.join(a.dir, 'done', bid + '.d')
     os.makedirs(out, exist_ok=True)
@@ -620,9 +624,10 @@ def run_batch(a, slot_dir, bid, spec):
     faults = getattr(a, 'mps_faults', None)
     guard = getattr(a, 'mps_guard', None)
     res = {}
+    own = set(spec.get('no_mps') or [])
     for k, n in enumerate(spec['tests']):
         if guard:                       # the daemon of the moment, or none while it recovers
-            env = dict({e: v for e, v in env.items() if not e.startswith('CUDA_MPS_')}, **guard.env)
+            env = dict(no_mps(env), **guard.env)
         junit, log = os.path.join(out, 't%03d.xml' % k), os.path.join(out, 't%03d.log' % k)
         t0 = time.time()
         if env.get('BRAE_OF_REFS'):
@@ -630,10 +635,11 @@ def run_batch(a, slot_dir, bid, spec):
         if getattr(a, 'lanes_bin', None) and os.path.exists(os.path.join(a.lanes_root, 'waits', n + '.log')):
             os.unlink(os.path.join(a.lanes_root, 'waits', n + '.log'))     # a test run here before: this run's only
         before = faults.count() if faults else 0
-        st, secs, rc, raw = run_test(slot_dir, n, env, junit, log)
+        # a fatal GPU error it causes on purpose would end every client of the server
+        st, secs, rc, raw = run_test(slot_dir, n, no_mps(env) if n in own else env, junit, log)
         shared_fault = ''
         refused = mps_refused(log) if faults else ''
-        if faults and (faults.count() > before or refused):
+        if faults and n not in own and (faults.count() > before or refused):
             # a fatal GPU error on the shared server while it ran, its own or another test's, or the server refused it:
             # this result is not the test's, whatever it says (a test meant to fail would pass on a torn-down brae).
             # Its own context decides.
@@ -643,10 +649,11 @@ def run_batch(a, slot_dir, bid, spec):
                     os.rename(f, f[:-4] + '.mpsfault' + f[-4:])
             if env.get('BRAE_OF_REFS'):
                 env['BRAE_OF_REFS_LOG'] = os.path.join(out, 't%03d.rerun.refs.jsonl' % k)
-            st, secs, rc, raw = run_test(slot_dir, n, {e: v for e, v in env.items() if not e.startswith('CUDA_MPS_')},
-                                         junit, log)
+            st, secs, rc, raw = run_test(slot_dir, n, no_mps(env), junit, log)
         res[n] = {'status': st, 'secs': secs, 'ctest_rc': rc, 'wall': round(time.time() - t0, 3),
                   'started': round(t0, 3), 'junit_status': raw}
+        if n in own:
+            res[n]['mps'] = 'off'
         if shared_fault:
             res[n]['mps_fault'] = shared_fault          # the first run's status; the run without MPS gave the verdict
             if refused:

@@ -2,7 +2,8 @@
  "why": {
   "units": "CPUs a test keeps busy beyond its ctest PROCESSORS: its MPI ranks, and the OpenFOAM runs a gate starts at once (BRAE_GATE_JOBS defaults)",
   "locks": "a fixed scratch path more than one test writes: those tests never run at once on one machine",
-  "mps_share": "locks more than one batch may hold at once on a machine whose tests share one MPS server (worker.py --lock-share), each measured first"
+  "mps_share": "locks more than one batch may hold at once on a machine whose tests share one MPS server (worker.py --lock-share), each measured first",
+  "no_mps": "a test that ends a GPU run on an illegal memory access on purpose: under MPS that error ends every client of the server, so it runs on a context of its own"
  },
  "units": {
   "decompose_exchange_np2": 2,
@@ -63,5 +64,9 @@
    "path:/tmp/brae_restart_vs_of"
   ]
  },
- "mps_share": {}
+ "mps_share": {},
+ "no_mps": {
+  "interfoam_write_core_prev_corr_switch": "its control ends the GPU loop on an illegal memory access",
+  "interfoam_write_ami_bicg_graph_pair": "its control ends on an illegal memory access on sm_121"
+ }
 }

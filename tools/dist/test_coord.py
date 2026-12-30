@@ -238,6 +238,48 @@ class ReleaseIdle(unittest.TestCase):
 
 
 
+class NoMps(unittest.TestCase):
+    """resources.json no_mps: the batch that holds such a test names it, for the worker to keep it off MPS"""
+
+    def test_the_batch_names_its_no_mps_tests(self):
+        names = ['a', 'own', 'b']
+        with tempfile.TemporaryDirectory(prefix='dist-nomps-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(*[(n, []) for n in names]), open(path, 'w'))
+            res = os.path.join(d, 'resources.json')
+            json.dump({'no_mps': {'own': 'ends its GPU run on purpose'}}, open(res, 'w'))
+            m = os.path.join(d, 'pool', 'm1')
+            os.makedirs(os.path.join(m, 'queue'))
+            os.makedirs(os.path.join(m, 'done'))
+            json.dump({'tests': names, 'slots': 1}, open(os.path.join(m, 'identity.json'), 'w'))
+            stop = threading.Event()
+            specs = {}
+
+            def machine():
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    for q in os.listdir(os.path.join(m, 'queue')):
+                        if q.endswith('.json') and not q.startswith('.') and q not in specs:
+                            spec = specs[q] = json.load(open(os.path.join(m, 'queue', q)))
+                            res = {'id': spec['id'], 'wall': 0.1,
+                                   'tests': {n: {'status': 'passed', 'secs': 0.1} for n in spec['tests']}}
+                            json.dump(res, open(os.path.join(m, 'done', '.tmp'), 'w'))
+                            os.rename(os.path.join(m, 'done', '.tmp'), os.path.join(m, 'done', q))
+                    time.sleep(0.02)
+            th = threading.Thread(target=machine, daemon=True)
+            th.start()
+            p = subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                                '--pool', os.path.join(d, 'pool') + ':x86', '--resources', res,
+                                '--deadline', '60', '--poll', '0.05'], capture_output=True, text=True, timeout=90)
+            stop.set()
+            th.join(5)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        by_test = {n: s.get('no_mps') for s in specs.values() for n in s['tests']}
+        self.assertEqual(sorted(by_test), sorted(names))
+        for n, own in by_test.items():
+            self.assertEqual(own, ['own'] if n == 'own' else None, n)
+
+
 class LongPerMachine(unittest.TestCase):
     """--long-per-machine K: a machine runs at most K long tests at once, whatever its free slots, and fills the rest
     with short ones"""

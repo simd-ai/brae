@@ -100,6 +100,7 @@ class Test:
         self.locks = set(props.get('RESOURCE_LOCK') or [])
         self.units = int(props.get('PROCESSORS') or 1)
         self.exclusive = bool(props.get('RUN_SERIAL'))
+        self.no_mps = False         # runs on a GPU context of its own, never a shared MPS server (resources.json)
         self.depends = list(props.get('DEPENDS') or [])
         self.kinds = None           # the kinds that may judge it (placement)
         self.est = {}
@@ -208,6 +209,7 @@ class Coordinator:
         for n, t in self.tests.items():
             t.units = max(t.units, int((res.get('units') or {}).get(n) or 1))
             t.locks |= set((res.get('locks') or {}).get(n) or [])
+            t.no_mps = n in (res.get('no_mps') or {})
         for t in self.tests.values():
             ks = set(self.kinds)
             for k, ns in only.items():
@@ -326,6 +328,8 @@ class Coordinator:
         self.batches[bid] = b
         m.inflight[bid] = b
         spec = {k: b[k] for k in ('id', 'tests', 'units', 'exclusive', 'locks')}
+        if any(t.no_mps for t in batch):
+            spec['no_mps'] = [t.name for t in batch if t.no_mps]
         if self.a.refs:
             spec['refs'] = self.a.refs
             if self.a.refs == 'generate':

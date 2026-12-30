@@ -405,7 +405,8 @@ class GpuMps(unittest.TestCase):
 FAKE_CTEST_MPS = r'''#!/bin/bash
 # a ctest whose test hit_* logs a fatal GPU error on the MPS server while it runs under MPS. Under MPS, hit_pass
 # passes (a test meant to fail, on a torn-down brae) and hit_fail fails (another test's fault); without MPS each gives
-# its own verdict: hit_pass fails, hit_fail passes. refused_* is refused by the server under MPS (CUDA's error 807, no
+# its own verdict: hit_pass fails, hit_fail passes. bystander_* passes and, while it runs, another client's fault is
+# logged on the server, MPS or not. refused_* is refused by the server under MPS (CUDA's error 807, no
 # fault logged) and passes without it; says_mps prints a line about MPS that is no refusal. ok always passes. Each
 # run's MPS pipe is logged.
 for a; do [ "$prev" = --output-junit ] && j=$a; prev=$a; done
@@ -417,6 +418,7 @@ case "$BRAE_TEST_NAME" in
            else
                [ "$BRAE_TEST_NAME" = hit_fail ] && ok=1 || ok=0
            fi;;
+    bystander_*) printf '[t] Client {PID: 2, Context: 1} encountered a fatal GPU error.\n' >> "$FAKE_SERVER_LOG"; ok=1;;
     refused_*) if [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ]; then
                    echo "CUDA wait mode: spin could not be set (MPS server is not ready to accept new MPS client requests)"
                    ok=0
@@ -458,10 +460,32 @@ class MpsFaultRerun(unittest.TestCase):
         os.environ.update(self.saved)
         shutil.rmtree(self.d, ignore_errors=True)
 
-    def batch(self, tests):
+    def batch(self, tests, no_mps=None):
         a = argparse.Namespace(dir=self.d, refs=None, lanes_bin=None, mps_faults=worker.MpsFaults(self.log_dir))
         os.makedirs(os.path.join(a.dir, 'done'), exist_ok=True)
-        return worker.run_batch(a, os.path.join(self.d, 'slot'), 'b00001', {'tests': tests})
+        spec = {'tests': tests}
+        if no_mps:
+            spec['no_mps'] = no_mps
+        return worker.run_batch(a, os.path.join(self.d, 'slot'), 'b00001', spec)
+
+    def test_a_test_named_no_mps_runs_once_on_its_own_context(self):
+        """its own fatal error under MPS would end every client: it never joins the server, and a fault there while
+        it runs is not its own; the tests beside it keep MPS"""
+        res = self.batch(['ok', 'hit_fail', 'bystander_a', 'ok2'], no_mps=['hit_fail', 'bystander_a'])
+        self.assertEqual({n: r['status'] for n, r in res.items()},
+                         {'ok': 'passed', 'hit_fail': 'passed', 'bystander_a': 'passed', 'ok2': 'passed'})
+        self.assertEqual({n: (r.get('mps'), r.get('mps_fault')) for n, r in res.items()},
+                         {'ok': (None, None), 'hit_fail': ('off', None), 'bystander_a': ('off', None),
+                          'ok2': (None, None)})
+        self.assertEqual(open(self.runs).read().split('\n')[:-1],
+                         ['ok mps=/tmp/brae-mps.x', 'hit_fail mps=none', 'bystander_a mps=none',
+                          'ok2 mps=/tmp/brae-mps.x'])
+
+    def test_without_the_name_a_fault_while_it_runs_runs_it_again(self):
+        res = self.batch(['bystander_b'])
+        self.assertEqual(res['bystander_b']['mps_fault'], 'passed')
+        self.assertEqual(open(self.runs).read().split('\n')[:-1],
+                         ['bystander_b mps=/tmp/brae-mps.x', 'bystander_b mps=none'])
 
     def test_the_run_without_mps_decides(self):
         res = self.batch(['ok', 'hit_pass', 'hit_fail', 'ok2'])
