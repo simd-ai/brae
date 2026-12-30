@@ -18,6 +18,7 @@
 //   mappedPatchBase)
 #include "thermal_patch_fields.cuh"
 #include "mapped_patch_sampling.cuh"
+#include "fv_patch.cuh"          // lookupGroups
 
 #include <algorithm>
 #include <stdexcept>
@@ -85,9 +86,12 @@ inline void resolveThermalPairs(
         if (!group.empty() && (sample.mappedSampleRegion.empty() || samplePatch.empty()))
         {
             std::vector<std::size_t> members;
+            // the group's patches as groupPatchIDs holds them: a group that is also a patch's name dropped
+            // (coupleGroupIdentifier.C:52-66, polyBoundaryMesh.C:93-103), so a patch then is in no such group
             for (std::size_t q = 0; q < infos.size(); ++q)
             {
-                if (std::find(infos[q].inGroups.begin(), infos[q].inGroups.end(), group) != infos[q].inGroups.end())
+                const std::vector<std::string> gs = lookupGroups(infos, infos[q]);
+                if (std::find(gs.begin(), gs.end(), group) != gs.end())
                 {
                     members.push_back(q);
                 }

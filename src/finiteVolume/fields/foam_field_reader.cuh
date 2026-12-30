@@ -4234,6 +4234,7 @@ inline FieldData<T> readField(const std::string& path)
         else if (t == "boundaryField")
         {
             ts.expect("{");
+            std::set<std::string> values;   // the keywords written as values here
             while (ts.peek() != "}")
             {
                 // a quoted keyword is a pattern; one holding a `/` is a scoped name instead (entryIO.C:295-305), as
@@ -4250,9 +4251,27 @@ inline FieldData<T> readField(const std::string& path)
                     // #include'd ABLConditions/initialConditions at that scope (e.g. "Uref 10.0;", referenced later
                     // via $z0 -- turbineSiting). OpenFOAM keeps these as dict variables; brae's $-expansion has already
                     // resolved the references, so skip the definition to its ';'. Real patches are always "name { ... }".
+                    // A value written for a keyword a block was written for replaces the block (dictionary.C:653-666),
+                    // which then names no patch: brae keeps the block, so it refuses
+                    if (std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                    [&](const PatchFieldData<T>& e) { return e.name == pname; }))
+                    {
+                        checks.refuse("boundaryField/" + pname + " written as a block and then as a value, which "
+                                      "replaces the block (dictionary.C:653-666)");
+                    }
+                    values.insert(pname);
                     skipToSemicolon(ts);
                     ts.expect(";");
                     continue;
+                }
+                // a block written for a literal keyword a value was written for replaces it in the value's place in the
+                // list (dictionary.C:653-666), where the group pass takes the last group entry in that order
+                // (GeometricBoundaryField.C:240-268); brae lists the block where it is read, so it refuses. A pattern
+                // replaced so is tried first, as the block's place here gives it (dictionary.C:661-666)
+                if (!quoted && values.count(pname))
+                {
+                    checks.refuse("boundaryField/" + pname + " written as a value and then as a block, which replaces "
+                                  "the value in its place (dictionary.C:653-666)");
                 }
                 PatchFieldData<T> p;
                 p.name = pname;

@@ -25,6 +25,7 @@
 
 #include "foam_dict.cuh"   // compileFoamRegex ((?i) flag support)
 #include "fv_patch.cuh"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <regex>
@@ -86,15 +87,16 @@ inline bool isPatternEntry(const Entry& e)
     return patchKeyChars() ? isPatternKeyword(e.name) : e.pattern;
 }
 
-// The groups OpenFOAM gives a patch: those its boundary entry lists, and its own type when that is a constraint type
-// (polyPatch.C:100-103 and :152-155, addGroup(patchType)), so a mesh whose boundary file leaves `inGroups` out still
-// takes setConstraintTypes' `symmetryPlane { type symmetryPlane; }` by group.
+// Whether `g` finds the patch by group: one of the groups it is looked up by (lookupGroups, fv_patch.cuh: those its
+// boundary entry lists and its own type's, polyPatch.C:100-103, less a group that is also a patch's name,
+// polyBoundaryMesh.C:93-103), so a mesh whose boundary file leaves `inGroups` out still takes setConstraintTypes'
+// `symmetryPlane { type symmetryPlane; }` by group, and a dropped group finds nothing.
 template <typename Patch>
 inline bool patchInGroup(const Patch& p, const std::string& g)
 {
     for (const std::string& x : p.inGroups)
         if (x == g) return true;
-    return g == p.type && isConstraintPatchType(p.type);
+    return false;
 }
 
 // OpenFOAM's first two passes (GeometricBoundaryField.C:206-268): the literal keyword that is the patch's name, else
@@ -149,11 +151,35 @@ inline const Entry* findPatchEntry(const std::vector<Entry>& entries, const Patc
     return hit;
 }
 
+// A point field's entry for a patch: the passes a field's take (findPatchEntry), as pointPatchField::New reads its
+// boundaryField through the same GeometricBoundaryField::readField (GeometricBoundaryField.C:206-308).
+// CONTROL BRAE_CONTROL_POINT_PATCH_BY_NAME=1: the entry written under the patch's name, else under one of its groups,
+// patterns left out, as before
+template <typename Entry, typename Patch>
+inline const Entry* findPointPatchEntry(const std::vector<Entry>& entries, const Patch& p)
+{
+    if (dictControl("BRAE_CONTROL_POINT_PATCH_BY_NAME", "a point field's entry is found by the patch's name, then its "
+                    "groups"))
+    {
+        for (const Entry& e : entries)
+            if (e.name == p.name) return &e;
+        for (const std::string& g : p.inGroups)
+            for (const Entry& e : entries)
+                if (e.name == g) return &e;
+        return nullptr;
+    }
+    return findPatchEntry(entries, p);
+}
+
 // The patch's entry in a boundaryField dictionary by the same passes (findPatchEntry), for code that reads a patch's
 // entry again from its file: its coefficients then come from the entry its type came from (GeometricBoundaryField.C:
 // 206-308), never from a keyword written as the patch's name that a literal one or a group entry shadows. Null where
-// none applies, and for an empty patch that no literal keyword names. CONTROL BRAE_CONTROL_PATCH_REREAD_BY_NAME=1: the
-// entry found by the patch's name alone (FoamDict::subDict), as before
+// none applies, and for an empty patch that no literal keyword names. The literal keywords in the dictionary's order
+// (the group pass, :240-268); the patterns in the order the field's own dictionary tries them, read in place
+// (GeometricField.C:79-99, localIOdictionary.C:117, dictionary.C:860-869): the newest first, a pattern replaced by a
+// block again first (dictionary.C:653-666), as the field read's entries are (foam_field_reader.cuh readField).
+// CONTROL BRAE_CONTROL_PATCH_REREAD_BY_NAME=1: the entry found by the patch's name alone (FoamDict::subDict), as before.
+// CONTROL BRAE_CONTROL_PATCH_PATTERN_LISTED=1: the patterns tried in the dictionary's order
 template <typename Patch>
 inline const FoamDict* findPatchDict(const FoamDict& boundary, const Patch& p)
 {
@@ -184,6 +210,20 @@ inline const FoamDict* findPatchDict(const FoamDict& boundary, const Patch& p)
     for (const auto& s : boundary.subs)
     {
         keys.push_back({s.first, std::string(), boundary.isPatternKey(s.first), &s.second});
+    }
+    // findPatchEntry takes the last pattern that matches: the patterns ordered by when each was added or last replaced
+    if (!dictControl("BRAE_CONTROL_PATCH_PATTERN_LISTED", "a patch's entry read again tries the patterns in the "
+                     "dictionary's order"))
+    {
+        std::vector<Key> patterns;
+        for (const Key& k : keys)
+            if (k.pattern) patterns.push_back(k);
+        std::stable_sort(patterns.begin(), patterns.end(), [&](const Key& a, const Key& b) {
+            return boundary.pushedAt(a.name) < boundary.pushedAt(b.name);
+        });
+        std::size_t next = 0;
+        for (Key& k : keys)
+            if (k.pattern) k = patterns[next++];
     }
     const Key* k = findPatchEntry(keys, p);
     return k ? k->dict : nullptr;

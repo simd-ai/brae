@@ -1433,9 +1433,11 @@ Case readRhoCentralCase(const std::string& caseDir)
         if (v.size() != 3) refuse(what + ": `" + key + "` must be `uniform (x y z)` here (nonuniform walls are not ported).");
         return vector{v[0], v[1], v[2]};
     };
-    auto patchDict = [&](const std::optional<FoamDict>& f, const std::string& name) -> const FoamDict* {
+    // the patch's entry by the passes its type came from (findPatchEntry): its name, a group, then a pattern
+    // (GeometricBoundaryField.C:206-308)
+    auto patchDict = [&](const std::optional<FoamDict>& f, const FvPatch& p) -> const FoamDict* {
         const FoamDict* bf = f ? f->subDict("boundaryField") : nullptr;
-        return bf ? bf->subDict(name) : nullptr;
+        return bf ? findPatchDict(*bf, p) : nullptr;
     };
 
     // ---- the transform patches, face by face (rhoCentralPatchUpdate.cuh) -----------------------------------------------
@@ -1642,7 +1644,7 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (Ut == "maxwellSlipU")
             {
                 const std::string w = "U patch '" + p.name + "' is `maxwellSlipU`";
-                const FoamDict* d = patchDict(Udict, p.name);
+                const FoamDict* d = patchDict(Udict, p);
                 const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
                 if (!d || !fd) refuse(w + ": its dictionary could not be read.");
                 // an array of one type, not a braced list: CUDA 12.8's nvcc cannot deduce a list whose later entries are bare
@@ -1679,7 +1681,7 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (Ttypes[pi] == "smoluchowskiJumpT")
             {
                 const std::string w = "T patch '" + p.name + "' is `smoluchowskiJumpT`";
-                const FoamDict* d = patchDict(Tdict, p.name);
+                const FoamDict* d = patchDict(Tdict, p);
                 if (!d) refuse(w + ": its dictionary could not be read.");
                 // an array of one type, as maxwellSlipU's above (CUDA 12.8)
                 const std::pair<const char*, const char*> names[] = {{"U", "U"}, {"rho", "rho"}, {"psi", "thermo:psi"},

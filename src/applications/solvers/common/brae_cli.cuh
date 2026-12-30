@@ -1119,7 +1119,10 @@ inline int checkCommand(int argc, char** argv)
                     const auto* b = findPatchEntry(boundary, mp);
                     if (!b)
                     {
-                        refused.push_back(field + " " + mp.name + ": no boundaryField entry covers this patch");
+                        refused.push_back(field + " " + mp.name + ": no boundaryField entry covers this patch, where OpenFOAM "
+                                          "stops: \"Cannot find patchField entry for " + (mp.type == "cyclic" ? "cyclic " : "")
+                                          + mp.name + "\" "
+                                          "(GeometricBoundaryField.C:313-337)");
                         continue;
                     }
                     if (taken.insert(static_cast<const void*>(b)).second) types.emplace_back(b->name, b->type);

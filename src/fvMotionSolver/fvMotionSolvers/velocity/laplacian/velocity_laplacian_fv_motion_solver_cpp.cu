@@ -252,7 +252,7 @@ void VelocityLaplacianFvMotionSolver::attach(
 
     // the entry OpenFOAM's passes give the patch (findPatchEntry), patterns included
     auto entryFor = [&](const FvPatch& p) -> const PatchFieldData<vector>* {
-        return findPatchEntry(pfd.boundary, p);
+        return findPointPatchEntry(pfd.boundary, p);
     };
 
     pointPatches_.clear();

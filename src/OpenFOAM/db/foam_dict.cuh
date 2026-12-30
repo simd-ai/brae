@@ -2510,7 +2510,9 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
     // under merge, and becomes the block read under that mode. True where brae does not follow it: protect where it
     // keeps another entry, warn and error, which stop on the repeat, or modes that read it differently where brae
     // cannot tell which was in force
-    const auto spliceModeChanges = [&](const std::string* path, int pass, const std::string& body, std::string& once)
+    // `why` the mode that stops brae, and what OpenFOAM does under it
+    const auto spliceModeChanges = [&](const std::string* path, int pass, const std::string& body, std::string& once,
+                                       std::string& why)
     {
         std::set<std::string> modes;
         const auto w = path && pass == 0 ? written.find(*path) : written.end();
@@ -2531,23 +2533,38 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
         {
             static const std::regex modeRe("(^|[\\s{};])#(inputMode|default|merge|overwrite|warn|error)\\b");
             std::string kept, replaced;
+            why = "a file that sets a mode";
             return std::regex_search(raw, modeRe)
                    && (!dictEntries::readOnce(body, kept, "protect") || !dictEntries::readOnce(body, replaced, "overwrite")
                        || kept != once || replaced != once);
         }
         std::string read;
+        std::string before;
         bool first = true;
         for (const std::string& m : modes)
         {
             // warn and error stop where a keyword repeats (entryIO.C:339-344, dictionary.C:700-707), and read as merge
             // where none does
             std::string r;
-            if (!dictEntries::readOnce(body, r, m == "warn" ? "error" : m) || (m == "protect" && r != once)
-                || (!first && r != read))
+            const bool read1 = dictEntries::readOnce(body, r, m == "warn" ? "error" : m);
+            if (!read1 || (m == "protect" && r != once))
             {
+                why = m == "protect" ? std::string("#inputMode protect, which keeps the entry written first "
+                                                   "(entryIO.C:317-335)")
+                    : m == "warn"    ? std::string("#inputMode warn, whose failed add of the repeat ends the block's "
+                                                   "read and stops OpenFOAM at its `}` (dictionary.C:700-707, "
+                                                   "entryIO.C:152-158)")
+                                     : "#inputMode " + m + ", which stops on it, \"duplicate entry\" (entryIO.C:339-344)";
+                return true;
+            }
+            if (!first && r != read)
+            {
+                why = "#inputMode " + before + " or " + m + ", which read it differently, where brae cannot tell which "
+                      "is in force";
                 return true;
             }
             read = r;
+            before = m;
             first = false;
         }
         once = read;
@@ -5067,16 +5084,16 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         // the repeat resolved under the #inputMode in force where the dictionary is written (entryIO.C:
                         // 317-360, inputMode.C:101-107), which brae reads as merge: refused where that mode reads it
                         // otherwise (protect keeps the value; warn and error stop on the repeat)
-                        if (!dictSpliceTwiceMerged() && spliceModeChanges(hitPath, pass, body, once))
+                        std::string why;
+                        if (!dictSpliceTwiceMerged() && spliceModeChanges(hitPath, pass, body, once, why))
                         {
                             throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? std::string("a dictionary")
                                                                                          : refuseRepeatsIn)
                                                      + ": `" + text.substr(i, j - i) + "` substitutes a dictionary that "
                                                      "writes `" + twice + "` as a value and then as a block, written "
-                                                     "under #inputMode protect, warn or error. OpenFOAM resolves the "
-                                                     "repeat under the mode in force where the dictionary is written, "
-                                                     "keeping the value or stopping (entryIO.C:317-360, inputMode.C:101-"
-                                                     "107); brae does not follow it. Refused.");
+                                                     "under " + why + ". OpenFOAM resolves the repeat under the mode in "
+                                                     "force where the dictionary is written (entryIO.C:317-360, "
+                                                     "inputMode.C:101-107); brae does not follow it. Refused.");
                         }
                         body = once;
                     }
@@ -5099,15 +5116,15 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         }
                         // its repeats resolved under the #inputMode in force where it is written (entryIO.C:317-360,
                         // inputMode.C:101-107), which brae reads as merge: refused where that mode reads them otherwise
-                        if (!dictSpliceRemoveMerged() && spliceModeChanges(hitPath, pass, body, once))
+                        std::string why;
+                        if (!dictSpliceRemoveMerged() && spliceModeChanges(hitPath, pass, body, once, why))
                         {
                             throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? scopedFile : refuseRepeatsIn)
                                                      + ": `" + text.substr(i, j - i) + "` substitutes a dictionary "
-                                                     "holding a `#remove` and a keyword written twice, under #inputMode "
-                                                     "protect, warn or error. OpenFOAM resolves the repeat under the mode "
-                                                     "in force where the dictionary is written, keeping the entry there "
-                                                     "or stopping (entryIO.C:317-360, inputMode.C:101-107); brae does not "
-                                                     "follow it. Refused.");
+                                                     "holding a `#remove` and a keyword written twice, under " + why
+                                                     + ". OpenFOAM resolves the repeat under the mode in force where the "
+                                                     "dictionary is written (entryIO.C:317-360, inputMode.C:101-107); "
+                                                     "brae does not follow it. Refused.");
                         }
                         body = once;
                     }
