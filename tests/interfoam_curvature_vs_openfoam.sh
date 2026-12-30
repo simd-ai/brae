@@ -52,6 +52,10 @@ rc=0
 for N in 1 2 3 4; do
     ( cd "$W/case" && BRAE_K_PASSES=$((N-1)) dumpInterfaceK > log.dumpK 2>&1 ) \
         || { echo "FAIL: dumpInterfaceK"; tail -20 "$W/case/log.dumpK"; exit 1; }
+    # the oracle prints its own pass count: another count compares brae with a different OpenFOAM state
+    grep -q "^calculateK passes: $N " "$W/case/log.dumpK" || {
+        echo "FAIL: dumpInterfaceK did not run $N pass(es): $(grep -o 'calculateK passes: [0-9]*' "$W/case/log.dumpK" || echo 'it printed no pass count')"
+        exit 1; }
     "$BIN" "$W/case" "$W/case/0" "$N" || rc=1
 done
 exit $rc
