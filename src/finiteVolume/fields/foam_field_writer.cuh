@@ -7,6 +7,7 @@
 #include "cf_types.cuh"
 #include "foam_field_reader.cuh"   // readField -> FieldData/PatchFieldData (resolves includes/macros/$internalField)
 #include "foam_dict.cuh"           // compileFoamRegex, isConstraintPatchType (same matching as buildField)
+#include "patch_entry_lookup.cuh"   // findPatchEntry: the entry each patch takes, as buildField
 #include "foam_token_reader.cuh"   // gzSlurp: the template field may be gzipped (OF writeCompression on)
 #include "fv_patch.cuh"            // FvPatch (name / type / inGroups)
 #include "field_write_format.cuh"   // FieldWriteFormat: binary, fast
@@ -2735,6 +2736,21 @@ std::string patchMeshType(const Patch& p)
     return patchMeshTypeImpl(p, 0);
 }
 
+// CONTROL BRAE_CONTROL_PATCH_WRITER_OWN_MATCH=1: a written field's patch entry found by the writer's own match, the last
+// group or pattern entry, as before
+inline bool writerOwnMatch()
+{
+    static const bool on = [] {
+        const char* v = std::getenv("BRAE_CONTROL_PATCH_WRITER_OWN_MATCH");
+        const bool set = v && *v && std::string(v) != "0";
+        if (set)
+            std::fprintf(stderr, "CONTROL BRAE_CONTROL_PATCH_WRITER_OWN_MATCH INJECTED: a written field's patch entry is "
+                                 "the last group or pattern entry; this run's numbers are deliberately wrong\n");
+        return set;
+    }();
+    return on;
+}
+
 template <typename T, typename Patch>
 inline void writeVolField(
     const std::string& origPath,
@@ -2841,41 +2857,35 @@ inline void writeVolField(
     std::size_t bndOff = 0;   // index into computedBoundary (coupled patches excluded)
     for (const Patch& p : patches)   // per mesh patch, matched like buildField
     {
-        const PatchFieldData<T>* d = nullptr;
-        for (const auto& b : fd.boundary)   // pass 1: exact name
-            if (b.name == p.name)
-            {
-                d = &b;
-                break;
-            }
-        if (!d)
-            for (const auto& b : fd.boundary)   // pass 2: group / regex
-            {
-                bool hit = false;
-                for (const auto& g : p.inGroups)
-                    if (b.name == g)
-                    {
-                        hit = true;
-                        break;
-                    }
-                if (!hit)
+        // the entry OpenFOAM's passes give the patch (findPatchEntry); an empty patch none names is written as its own type
+        const PatchFieldData<T>* d = findPatchEntry(fd.boundary, p);
+        if (d == &emptyPatchEntry<PatchFieldData<T>>()) d = nullptr;
+        if (writerOwnMatch())
+        {
+            d = nullptr;
+            for (const auto& b : fd.boundary)
+                if (b.name == p.name)
                 {
+                    d = &b;
+                    break;
+                }
+            if (!d)
+                for (const auto& b : fd.boundary)   // the last group or pattern hit, a pattern tried on the groups too
+                {
+                    bool hit = false;
+                    for (const auto& g : p.inGroups)
+                        if (b.name == g) hit = true;
                     try
                     {
                         const FoamRegex re = compileFoamRegex(b.name);
-                        if (re.match(p.name)) hit = true;
-                        else
-                            for (const auto& g : p.inGroups)
-                                if (re.match(g))
-                                {
-                                    hit = true;
-                                    break;
-                                }
+                        hit = hit || re.match(p.name);
+                        for (const auto& g : p.inGroups)
+                            hit = hit || re.match(g);
                     }
                     catch (const std::exception&) {}
+                    if (hit) d = &b;
                 }
-                if (hit) d = &b;
-            }
+        }
         PatchFieldData<T> synth;                                                     // constraint patch (empty/cyclic/...) or safety
         if (!d || derived)
         {
