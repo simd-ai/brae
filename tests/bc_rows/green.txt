@@ -743,6 +743,7 @@ pimpleFoam/transportProperties-numberMalformed	job 7541718 on c05863c0: brae sto
 pimpleFoam/transportProperties-quotedNumber	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
 pimpleFoam/transportProperties-removePattern	job 7541718 on c05863c0: gate 8.736e-12 (p internal), brae stops with OpenFOAM's "Failed to compile regular expression 'n\d+'", brae stops with OpenFOAM's "Failed to compile regular expression '(?:nu)+'"
 pimpleFoam/transportProperties-removeRead	job 7531018 on 69be6523: gate 1.698e-11 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name nuS"
+pimpleFoam/transportProperties-repeatQuoting	job 7614638 on 6a9b6ffc: gate 8.736e-12 (p internal)
 pimpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 1.698e-11 (p internal) (worst of 6 arms)
 pimpleFoam/transportProperties-signApart	job 7533263 on bec718eb: gate 1.698e-11 (p internal) (worst of 4 arms), brae stops with OpenFOAM's "ill defined primitiveEntry"
 pimpleFoam/transportProperties-spliceRemove	job 7611688 on d504b3ca: gate 8.736e-12 (p internal) (worst of 3 arms)
@@ -1263,6 +1264,7 @@ rhoSimpleFoam/fvSchemes-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.393e-13 (k
 rhoSimpleFoam/fvSchemes-repeatedKeyword	job 7289964 on 76d4ab4d: gate 1.393e-13 (k internal)
 rhoSimpleFoam/fvSchemes-select	job 7527564 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 1.099e-02 (job 7507995 on f08b471e)
 rhoSimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
+rhoSimpleFoam/fvSolution-quotedResidual	job 7614638 on 6a9b6ffc: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
 rhoSimpleFoam/fvSolution-relaxationFunction1	job 7361071 on 933024f1: gate 2.604e-13 (U internal) (worst of 3 arms)
 rhoSimpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 9.267e-14 (k internal) (worst of 2 arms)
 rhoSimpleFoam/fvSolution-select	job 7527558 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); OpenFOAM's sub-dictionary against the top level 9.478e-02 (job 7507995 on f08b471e)
@@ -1705,6 +1707,7 @@ simpleFoam/fvSolution-oneEntryInclude	job 7330637 on ffe05061: gate 1.324e-11 (p
 simpleFoam/fvSolution-oneEntrySemicolon	job 7313294 on b22060e4: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Unexpected '}' while reading dictionary entry"
 simpleFoam/fvSolution-patternRepeat	job 7479368 on 68bb4e42: gate 1.436e-11 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-quotedName	job 7531018 on 69be6523: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (the string "$_mp")
+simpleFoam/fvSolution-quotedResidual	job 7614638 on 6a9b6ffc: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
 simpleFoam/fvSolution-relaxationFunction1	job 7361071 on 933024f1: gate 8.176e-12 (p internal) (worst of 3 arms), 1 refusal arm, brae stops and names it
 simpleFoam/fvSolution-relaxationOrder	job 7474657 on 1b7c065c: gate 7.893e-12 (p internal) (worst of 4 arms)
 simpleFoam/fvSolution-repeatedBlock	job 7289964 on 76d4ab4d: gate 1.683e-12 (p internal) (worst of 2 arms)
@@ -1718,6 +1721,7 @@ simpleFoam/fvSolution-select	job 7527566 on da6ad29b: 2 refusal arms name the se
 simpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (punctuation '-' and '+')
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-spliceRemove	job 7612153 on 7f2c44ab: gate 7.893e-12 (p internal) (worst of 2 arms)
+simpleFoam/fvSolution-spliceRemoveMode	job 7614638 on 6a9b6ffc: brae stops and says "substitutes a dictionary holding a `#remove` and a keyword written twice, in a file that sets an #inputMode"
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
@@ -1932,6 +1936,7 @@ simpleFoam/transportProperties-numberMalformed	job 7541718 on c05863c0: brae sto
 simpleFoam/transportProperties-quotedNumber	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
 simpleFoam/transportProperties-removePattern	job 7541718 on c05863c0: gate 4.874e-12 (p internal), brae stops with OpenFOAM's "Failed to compile regular expression 'n\d+'", brae stops with OpenFOAM's "Failed to compile regular expression '(?:nu)+'"
 simpleFoam/transportProperties-removeRead	job 7531018 on 69be6523: gate 7.893e-12 (p internal) (worst of 3 arms), brae stops with OpenFOAM's "Illegal dictionary entry or environment variable name nuS"
+simpleFoam/transportProperties-repeatQuoting	job 7614638 on 6a9b6ffc: gate 4.874e-12 (p internal)
 simpleFoam/transportProperties-scopedValue	job 7511769 on 66d85a2d: gate 7.893e-12 (p internal) (worst of 6 arms)
 simpleFoam/transportProperties-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 4 arms), brae stops with OpenFOAM's "ill defined primitiveEntry"
 simpleFoam/transportProperties-spliceRemove	job 7611688 on d504b3ca: gate 4.874e-12 (p internal) (worst of 3 arms)
