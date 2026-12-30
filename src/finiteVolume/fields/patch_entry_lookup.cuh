@@ -148,4 +148,44 @@ inline const Entry* findPatchEntry(const std::vector<Entry>& entries, const Patc
     return hit;
 }
 
+// The patch's entry in a boundaryField dictionary by the same passes (findPatchEntry), for code that reads a patch's
+// entry again from its file: its coefficients then come from the entry its type came from (GeometricBoundaryField.C:
+// 206-308), never from a keyword written as the patch's name that a literal one or a group entry shadows. Null where
+// none applies, and for an empty patch that no literal keyword names. CONTROL BRAE_CONTROL_PATCH_REREAD_BY_NAME=1: the
+// entry found by the patch's name alone (FoamDict::subDict), as before
+template <typename Patch>
+inline const FoamDict* findPatchDict(const FoamDict& boundary, const Patch& p)
+{
+    static const bool byName = [] {
+        const char* v = std::getenv("BRAE_CONTROL_PATCH_REREAD_BY_NAME");
+        const bool c = v && *v && std::string(v) != "0";
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_PATCH_REREAD_BY_NAME INJECTED: a patch's entry read again is found by its "
+                        "name alone; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    if (byName)
+    {
+        return boundary.subDict(p.name);
+    }
+    struct Key
+    {
+        std::string     name;
+        std::string     type;
+        bool            pattern = false;
+        const FoamDict* dict = nullptr;
+    };
+    std::vector<Key> keys;
+    keys.reserve(boundary.subs.size());
+    for (const auto& s : boundary.subs)
+    {
+        keys.push_back({s.first, std::string(), boundary.isPatternKey(s.first), &s.second});
+    }
+    const Key* k = findPatchEntry(keys, p);
+    return k ? k->dict : nullptr;
+}
+
 }   // namespace brae

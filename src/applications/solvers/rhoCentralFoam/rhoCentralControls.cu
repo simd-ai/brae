@@ -1554,7 +1554,7 @@ Case readRhoCentralCase(const std::string& caseDir)
                     r.Cf.assign(p.Cf.begin(), p.Cf.begin() + p.size);
                     try
                     {
-                        r.omega = VectorFunction1::read(patchEntryDict(d->sourcePath, p.name, who), "omega", who);
+                        r.omega = VectorFunction1::read(patchEntryDict(d->sourcePath, p, who), "omega", who);
                     }
                     catch (const std::exception& e)
                     {
@@ -1914,7 +1914,7 @@ Case readRhoCentralCase(const std::string& caseDir)
             const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
             const FoamDict ud = readDict(dir + "/U");
             const FoamDict* bf = ud.subDict("boundaryField");
-            const FoamDict* pd = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* pd = bf ? findPatchDict(*bf, p) : nullptr;
             const std::string rhoName = pd ? pd->wordOr("rho", "none") : std::string("none");
             if (rhoName != "rho")
                 refuse("U patch '" + p.name + "' is `pressurePIDControlInletVelocity` with `rho " + rhoName + "`; under "

@@ -214,10 +214,10 @@ inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
             continue;
         }
         const std::string who = "brae interFoam: U patch `" + patches[pi].name + "` is uniformFixedValue over a table";
-        const FoamDict* pd = bf ? bf->subDict(patches[pi].name) : nullptr;
+        const FoamDict* pd = bf ? findPatchDict(*bf, patches[pi]) : nullptr;
         if (!pd)
         {
-            throw std::runtime_error(who + " under a key brae cannot look up by the patch's name.");
+            throw std::runtime_error(who + " under a key brae cannot look up again.");
         }
         // the three spellings: inline, `table;` + uniformValueCoeffs, a dictionary
         const FoamDict* coeffs = pd->subDict("uniformValue");
