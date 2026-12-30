@@ -579,8 +579,15 @@ void readerLegs()
     const std::string carried = caseWith("p32", {{"fvSolution", SOLUTION
         + "_defaults { equations { k 0.5; } #remove equations }\n"
           "relaxationFactors { equations { U 0.5; } $_defaults; }\n"}});
-    refused("p32 `$_defaults` holding `#remove`, after the dictionary's own entries",
-            [&]() { readDict(carried + "/system/fvSolution"); }, "substitutes a block whose body holds a directive, after");
+    // the block's `#remove` ran where it was read, so it adds nothing here (removeEntry.C:53-90, dictionary.C:415-444);
+    // foamDictionary: equations U 0.5, ".*" 0.9
+    guardedTagged("p32 `$_defaults` holding `#remove`, after the dictionary's own entries",
+                  "BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN", [&]()
+    {
+        const FoamDict d = readDict(carried + "/system/fvSolution");
+        const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
+        return eq && eq->scalarOr("U", -1) == 0.5 && eq->scalarOr("k", -1) == 0.9;
+    });
     const std::string first = caseWith("p32b", {{"fvSolution", SOLUTION
         + "_defaults { equations { k 0.5; } #remove equations }\nrelaxationFactors { $_defaults; }\n"}});
     guarded("p32b `$_defaults` holding `#remove`, first in a repeated block", false, [&]()
