@@ -50,9 +50,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             unexpanded: `relaxationFactors { ${_${solverName}}; }` beside `solverName simpleFoam;` and a
                             `_simpleFoam` block, which OpenFOAM expands from the dictionary and merges in (entryIO.C:220-
                             236). removed: `$_defaults` after `#remove _defaults`, which OpenFOAM drops as a keyword it
-                            cannot find (removeEntry.C:54-87, entryIO.C:274). carried: `$_defaults` holding `#remove
-                            equations`, which OpenFOAM ran inside the block, after relaxationFactors' own equations, which
-                            the copy would drop. overwrite: `$_defaults` holding equations, after relaxationFactors' own,
+                            cannot find (removeEntry.C:54-87, entryIO.C:274). overwrite: `$_defaults` holding equations,
+                            after relaxationFactors' own,
                             under #inputMode overwrite, where OpenFOAM merges the two (entryIO.C:265-274). warnInclude:
                             `#inputMode warn` and a second relaxationFactors in an #included file, where OpenFOAM's stop
                             ends the included file's read only (includeEntry.C:166). patternTwice: `"(k|epsilon)"` written
@@ -573,9 +572,6 @@ def b_unfollowed_refused(fx, base):
             refusal_arm('removed', {'fvSolution': v + '_defaults { equations { U 0.5; } }\n#remove _defaults\n'
                                                      'relaxationFactors { $_defaults; }\n'},
                         r'`\$_defaults` names _defaults, which `#remove _defaults` drops before the reference'),
-            refusal_arm('carried', {'fvSolution': v + '_defaults { equations { k 1; } #remove equations }\n'
-                                                     'relaxationFactors { equations { ".*" 0.5; } $_defaults; }\n'},
-                        r'`\$_defaults` substitutes a block whose body holds a directive, after entries'),
             refusal_arm('overwrite', {'fvSolution': v + '#inputMode overwrite\n_defaults { equations { ".*" 0.5; } }\n'
                                                        'relaxationFactors { equations { U 0.9; } $_defaults; }\n'},
                         r'`\$_defaults` substitutes a block whose dictionary equations the dictionary it is copied '

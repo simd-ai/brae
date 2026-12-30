@@ -15,6 +15,10 @@ name, and steady endTime (unit DICTQUEUE).
   transportProperties-spliceRemove  `$_b;` adds the entries of `_b` as read, its own `#remove` already run
                             (removeEntry.C:53-90, dictionary.C:415-444): nu 2e-05 stays. Wrong: 1e-05. brae ran the
                             `#remove` again at the keyword, dropped the nu before it and stopped, "no nu entry"
+  fvSolution-spliceRemove   ...and in fvSolution, which brae refused: carried, `$_defaults` whose `#remove equations` ran
+                            inside it, after relaxationFactors' own equations, which stay. Wrong: the second
+                            relaxationFactors left out. consistent, `$_b;` in SIMPLE whose `_b` holds `#remove
+                            consistent`: SIMPLEC. Wrong: consistent no
   transportProperties-evalSplice  `#eval{ $nuS }` after `$_b;` replaced nuS: the value read so far, 1e-05 (evalEntry.C:105,
                             primitiveEntry.C:127-167). Wrong: 2e-05, the write before the substitution, which brae read
                             for the body's first name, taken as a keyword
@@ -99,6 +103,19 @@ def b_transport_splice_remove(fx, base):
             for n, t in cases]
 
 
+def b_solution_splice_remove(fx, base):
+    """a substituted block's #remove run where it was read, in fvSolution: relaxationFactors' equations and SIMPLE's
+    consistent stay. Wrong: the substitution's block left out, and consistent no"""
+    v = fixtures.solution(fx, None)
+    simple = 'SIMPLE { nNonOrthogonalCorrectors 0; consistent yes; pRefCell 0; pRefValue 0; }'
+    carried = (v + '_defaults { equations { k 1; } #remove equations }\n'
+               'relaxationFactors { equations { ".*" 0.5; } $_defaults; }\n')
+    consistent = rows_dictfix.one(v, simple, '_b { #remove consistent; }\n' + simple.replace(' }', ' $_b; }'))
+    return [rows_dictdup.system_arm('carried', 'U', {'fvSolution': carried}, {'fvSolution': v}),
+            rows_dictdup.system_arm('consistent', 'U', {'fvSolution': consistent},
+                                    {'fvSolution': rows_dictfix.one(v, 'consistent yes;', 'consistent no;')})]
+
+
 def b_transport_eval_splice(fx, base):
     """`#eval{ $nuS }` after `$_b;` replaced nuS: 1e-05. Wrong: 2e-05"""
     wrong = {'transportProperties': rows_dictscope.transport('nu 2e-05;\n')}
@@ -131,6 +148,7 @@ TYPES = {
     'fvSolution-quotedLabel': ('lam', b_solution_quoted_label, 'pimpleFoam', False),
     'U-numberPrefix': ('any', b_u_number_prefix, 'simpleFoam pimpleFoam', False),
     'transportProperties-spliceRemove': ('any', b_transport_splice_remove, 'simpleFoam pimpleFoam', False),
+    'fvSolution-spliceRemove': ('any', b_solution_splice_remove, 'simpleFoam', False),
     'transportProperties-evalSplice': ('any', b_transport_eval_splice, 'simpleFoam pimpleFoam', False),
     'controlDict-endTimeScalar': ('any', b_control_end_scalar, 'simpleFoam', False),
     'controlDict-endTimeFraction': ('any', b_control_end_fraction, 'simpleFoam rhoSimpleFoam', False),
