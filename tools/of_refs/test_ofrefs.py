@@ -28,6 +28,7 @@ FAKE_SOLVER = r'''#!/usr/bin/env python3
 import os, sys, time
 case = sys.argv[sys.argv.index('-case') + 1] if '-case' in sys.argv else '.'
 v = float(open(os.path.join(case, '0', 'U')).read().split('value')[1].split(';')[0])
+v += int(os.environ.get('BRAE_FAKE_PASSES', '0'))   # read from the environment, as brae's dump tools read theirs
 opt = os.path.join(case, 'system', 'fvOptions')   # optional, as OpenFOAM's: absent here
 if os.path.exists(opt):
     v += 0.5
@@ -86,8 +87,8 @@ class Env:
         open(os.path.join(d, '0', 'U'), 'w').write('boundary { inlet { type fixedValue; value %s; } }\n' % value)
         return d
 
-    def run(self, case, mode, store, manifest=None, test=None, log=None):
-        env = dict(self.base, BRAE_OF_REFS=mode, BRAE_OF_REFS_STORE=store)
+    def run(self, case, mode, store, manifest=None, test=None, log=None, extra=None):
+        env = dict(self.base, BRAE_OF_REFS=mode, BRAE_OF_REFS_STORE=store, **(extra or {}))
         if manifest:
             env['BRAE_OF_REFS_MANIFEST'] = manifest
         if test:
@@ -158,6 +159,26 @@ class Refs(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertEqual(solution(c), self.fresh[c])
         self.assertNotEqual(self.fresh[self.right], self.fresh[self.wrong])
+
+    def test_a_brae_variable_the_program_reads_is_in_the_key(self):
+        """the same case run with another BRAE_* value is a new run, in generate as in replay"""
+        c = self.e.case('passes', '1')
+        outs = []
+        for n in ('1', '2'):
+            shutil.rmtree(os.path.join(c, '1'), ignore_errors=True)
+            rc, out, err = self.e.run(c, 'generate', self.staging, log=self.log, extra={'BRAE_FAKE_PASSES': n})
+            self.assertEqual(rc, 0, err)
+            outs.append(solution(c))
+        self.assertNotEqual(outs[0], outs[1], 'the second run is not the first one replayed')
+        rc, out = self.e.tool('publish', self.staging, self.store, self.manifest)
+        self.assertEqual(rc, 0, out)
+        for n, want in (('2', outs[1]), ('1', outs[0])):
+            shutil.rmtree(os.path.join(c, '1'), ignore_errors=True)
+            rc, out, err = self.e.run(c, 'strict', self.store, self.manifest, extra={'BRAE_FAKE_PASSES': n})
+            self.assertEqual((rc, solution(c)), (0, want), err)
+        shutil.rmtree(os.path.join(c, '1'), ignore_errors=True)
+        rc, out, err = self.e.run(c, 'strict', self.store, self.manifest, extra={'BRAE_FAKE_PASSES': '3'})
+        self.assertEqual(rc, 3, 'no record for a value never run')
 
     def test_a_miss_says_why(self):
         """a replay that runs OpenFOAM fresh says why no record matched: the input that differs from the nearest
@@ -662,6 +683,27 @@ class Refs(unittest.TestCase):
         finally:
             del os.environ['FOAM_APPBIN']
         self.assertFalse(os.path.exists(os.path.join(self.e.shims, 'brae-like')))
+
+
+class EnvKey(unittest.TestCase):
+    def test_brae_variables_are_keyed_but_this_layers_own(self):
+        places = mock.Mock(text=lambda v: v)
+        env = {'BRAE_K_PASSES': '3', 'BRAE_DUMP_ITER': '5', 'BRAE_TEST_NAME': 't', 'BRAE_OF_REFS_LOG': '/x',
+               'BRAE_DIST_RUN': '/r', 'BRAE_GPU_LOCK': '/l', 'GITHUB_RUN_ID': '1', 'FOAM_APPBIN': '/a'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(sorted(ofrefs.env_key(places)), ['BRAE_DUMP_ITER', 'BRAE_K_PASSES', 'FOAM_APPBIN'])
+
+    def test_no_openfoam_side_source_reads_a_variable_left_out_of_the_key(self):
+        import re
+        root = os.path.dirname(os.path.dirname(HERE))
+        read = set()
+        for d, _, files in os.walk(os.path.join(root, 'tools')):
+            for f in files:
+                if f.endswith(('.C', '.H', '.cpp', '.h')):
+                    text = open(os.path.join(d, f), errors='replace').read()
+                    read |= set(re.findall(r'(?:getenv|getEnv)\s*\(\s*"(BRAE_[A-Z0-9_]+)"', text))
+        self.assertTrue({'BRAE_K_PASSES', 'BRAE_DUMP_ITER'} <= read, read)
+        self.assertEqual(sorted(n for n in read if not ofrefs.keyed_brae(n)), [])
 
 
 class MissWhy(unittest.TestCase):
