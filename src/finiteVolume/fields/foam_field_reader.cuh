@@ -4261,7 +4261,16 @@ inline FieldData<T> readField(const std::string& path)
                 const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);
                 checks.patch(pname, ts, from);
-                fd.boundary.push_back(std::move(p));
+                // a keyword written again is the entry written first, which keeps its keyword, quoted or not
+                // (entryIO.C:313-315, dictionary.C:641-648): the repeat, the same entry (checks.patch), adds none of its
+                // own. CONTROL BRAE_CONTROL_FIELD_REPEAT_QUOTING_OWN=1: each write kept with its own quoting, as before
+                const bool again = std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                               [&](const PatchFieldData<T>& e) { return e.name == pname; });
+                if (!again || dictControl("BRAE_CONTROL_FIELD_REPEAT_QUOTING_OWN", "a boundaryField keyword written "
+                                          "twice keeps each write's quoting"))
+                {
+                    fd.boundary.push_back(std::move(p));
+                }
             }
             ts.expect("}");
         }
