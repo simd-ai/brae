@@ -52,7 +52,7 @@ inline std::vector<label> readCellSet(const std::string& polyMeshDir, const std:
             {
                 const std::string v = ts.next();
                 if (v == ")" || v.empty()) break;
-                cells.push_back(static_cast<label>(std::strtol(v.c_str(), nullptr, 10)));
+                cells.push_back(static_cast<label>(foamListLabel(v)));   // int32IO.C:74-149, as OpenFOAM reads each
             }
             break;
         }
@@ -68,7 +68,7 @@ inline std::vector<label> readCellSet(const std::string& polyMeshDir, const std:
                 {
                     const std::string v = ts.next();
                     if (v == ")" || v.empty()) break;
-                    cells.push_back(static_cast<label>(std::strtol(v.c_str(), nullptr, 10)));
+                    cells.push_back(static_cast<label>(foamListLabel(v)));   // int32IO.C:74-149, as OpenFOAM reads each
                 }
                 break;
             }

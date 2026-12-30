@@ -144,6 +144,18 @@ inline int foamReadLabel(const std::string& token)
     return static_cast<int>(parsed);
 }
 
+// foamReadLabel with strtol's speed on a token that is one label whole, for the list readers
+inline int foamListLabel(const std::string& token)
+{
+    char* end = nullptr;
+    const long v = std::strtol(token.c_str(), &end, 10);
+    if (end != token.c_str() && *end == '\0' && v >= -2147483648L && v <= 2147483647L)
+    {
+        return static_cast<int>(v);
+    }
+    return foamReadLabel(token);
+}
+
 // Slurp a whole file, transparently handling gzip and resolving <base> -> <base>.gz when <base> is absent
 // (OF writeCompression). maxBytes>0 stops early (header sniffing). Throws "cannot open" if neither exists.
 std::vector<char> gzSlurp(const std::string& base, std::size_t maxBytes = 0);

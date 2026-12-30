@@ -579,7 +579,8 @@ inline scalar csvScalar(
     const char* b = s.c_str();
     char* e = nullptr;
     const double d = std::strtod(b, &e);
-    bool bad = e == b;
+    // past VGREAT (1e300) readScalar fails too (Scalar.C:98-118, doubleScalar.H:60)
+    bool bad = e == b || d > 1.0e+300 || d < -1.0e+300;
     for (const char* p = e; !bad && *p; ++p)
     {
         bad = !std::isspace(static_cast<unsigned char>(*p));

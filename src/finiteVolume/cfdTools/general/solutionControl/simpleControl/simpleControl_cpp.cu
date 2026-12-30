@@ -42,7 +42,7 @@ SimpleControlDict readSimpleControl(const FoamDict& fvSolution)
         {
             if (leaf.second.empty()) continue;
             rc->queried.insert(leaf.first);      // consumed, so the unread-key audit does not flag it
-            c.residualControl.emplace_back(leaf.first, std::stod(leaf.second.back()));
+            c.residualControl.emplace_back(leaf.first, rc->scalarOr(leaf.first, 0));   // get<scalar> (simpleControl.C)
         }
     }
     return c;
