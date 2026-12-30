@@ -34,6 +34,14 @@ namespace brae {
 inline long openFoamNSteps(double startTime, double endTime, double deltaT)
 {
     if (deltaT <= 0.0) return 0;
+    // the drivers count their steps in an int: a run of more is refused by name, not wrapped
+    if ((endTime - startTime) / deltaT > 2147483646.0)
+    {
+        char b[160];
+        std::snprintf(b, sizeof b, "brae: controlDict endTime %g from the start time %g in steps of %g is more than "
+                      "2147483646 steps, past what brae counts. Refused.", endTime, startTime, deltaT);
+        throw std::runtime_error(b);
+    }
     long n = 0;
     for (double t = startTime; t < endTime - 0.5 * deltaT; t += deltaT)
     {

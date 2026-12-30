@@ -275,6 +275,12 @@ struct FoamDict
     std::set<std::string> quotedValues;
     // The leaves whose first token is a number written with its sign apart (`- 1`, `+1`), and that sign (Switch.C:74-77)
     std::map<std::string, char> signedValues;
+    // The leaves whose last token, the one a number is read from, was a quoted string: a string token, which OpenFOAM's
+    // scalar and label reads stop on (Scalar.C:158-172, int32IO.C:157-170)
+    std::set<std::string> quotedLast;
+    // The keywords written quoted: a string token, which OpenFOAM makes a pattern (keyTypeI.H:198-209, entryIO.C:57-68). A
+    // keyword written as a word is a literal, whatever characters it holds
+    std::set<std::string> patternKeys;
 
     // Every key this dict was ever ASKED for. The point is the complement: a key that is in the file but
     // never in here is an input brae read off disk and then ignored -- the single failure mode that has
@@ -300,12 +306,38 @@ struct FoamDict
         return ++n;
     }
 
-    // whether the pattern keyword `key` matches `name`, as find() and subDict() try every other key
-    static bool patternMatches(
-        const std::string& key,
-        const std::string& name)
+    // CONTROL BRAE_CONTROL_DICT_UNQUOTED_PATTERN=1: every keyword is tried as a pattern, quoted or not, as before
+    static bool unquotedPatterns()
     {
-        if (key == name)
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_UNQUOTED_PATTERN") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_UNQUOTED_PATTERN INJECTED: a keyword written as a word is tried as "
+                            "a pattern; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+    // whether `key` is a pattern here: written quoted (keyType::isPattern, keyTypeI.H:104-107)
+    bool isPatternKey(const std::string& key) const
+    {
+        return patternKeys.count(key) > 0 || unquotedPatterns();
+    }
+    // whether an entry, value or block, is written under `key` here
+    bool writes(const std::string& key) const
+    {
+        return std::any_of(leaves.begin(), leaves.end(), [&](const auto& l) { return l.first == key; })
+            || std::any_of(subs.begin(), subs.end(), [&](const auto& b) { return b.first == key; });
+    }
+    // whether the pattern keyword `key` matches `name`, as find() and subDict() try every other key
+    bool patternMatches(
+        const std::string& key,
+        const std::string& name) const
+    {
+        if (key == name || !isPatternKey(key))
         {
             return false;
         }
@@ -441,8 +473,17 @@ struct FoamDict
         bool uniform,
         bool merging = false,
         bool quoted = false,
-        char sign = 0)
+        char sign = 0,
+        bool lastQuoted = false)
     {
+        if (lastQuoted)
+        {
+            quotedLast.insert(key);
+        }
+        else
+        {
+            quotedLast.erase(key);
+        }
         if (sign)
         {
             signedValues[key] = sign;
@@ -556,11 +597,31 @@ struct FoamDict
                 auto& l = from.leaves[static_cast<std::size_t>(o.second)];
                 const auto sign = from.signedValues.find(l.first);
                 putLeaf(l.first, std::move(l.second), from.uniformLists.count(l.first) > 0, true,
-                        from.quotedValues.count(l.first) > 0, sign == from.signedValues.end() ? 0 : sign->second);
+                        from.quotedValues.count(l.first) > 0, sign == from.signedValues.end() ? 0 : sign->second,
+                        from.quotedLast.count(l.first) > 0);
+                if (from.patternKeys.count(l.first))
+                {
+                    patternKeys.insert(l.first);
+                }
+                else
+                {
+                    patternKeys.erase(l.first);
+                }
             }
             else
             {
+                // a block merged into a block keeps that one's keyword; one replacing a value brings its own
+                // (dictionary.C:641-670, :826-836)
                 auto& b = from.subs[static_cast<std::size_t>(-1 - o.second)];
+                const bool intoBlock = std::any_of(subs.begin(), subs.end(), [&](const auto& x) { return x.first == b.first; });
+                if (!intoBlock && from.patternKeys.count(b.first))
+                {
+                    patternKeys.insert(b.first);
+                }
+                else if (!intoBlock)
+                {
+                    patternKeys.erase(b.first);
+                }
                 putBlock(b.first, std::move(b.second), true);
             }
         }
@@ -646,7 +707,7 @@ struct FoamDict
         std::string newest;
         for (const auto& s : subs)                                              // else last regex match
         {
-            if (s.first == key) continue;
+            if (s.first == key || !isPatternKey(s.first)) continue;
             try
             {
                 if (foamRegexMatch(key, compileFoamRegex(s.first)))
@@ -689,7 +750,7 @@ struct FoamDict
         std::string newest;
         for (const auto& l : leaves)                                                // else last regex match
         {
-            if (l.first == name) continue;
+            if (l.first == name || !isPatternKey(l.first)) continue;
             try
             {
                 // A regex key that MATCHED counts as consumed -- `"(k|omega|e)" 1e-4` is one entry
@@ -770,17 +831,56 @@ struct FoamDict
         return on;
     }
 
+    // CONTROL BRAE_CONTROL_DICT_QUOTED_NUMBER=1: a quoted number is read as the number, as before
+    static bool quotedNumbersRead()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_QUOTED_NUMBER") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_QUOTED_NUMBER INJECTED: a quoted number is read as the number; "
+                            "this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+    // a number read from `v`'s last token, a quoted string: OpenFOAM's read stops on a string token (`what`, its message)
+    void refuseQuotedNumber(const std::string& name, const std::vector<std::string>* v, const char* what) const
+    {
+        if (quotedNumbersRead())
+        {
+            return;
+        }
+        for (const auto& l : leaves)
+        {
+            if (&l.second == v && quotedLast.count(l.first))
+            {
+                throw std::runtime_error("brae: dictionary entry `" + name + "` gives the quoted string \"" + v->back()
+                                         + "\" where a number is read: OpenFOAM stops, \"" + what + "string\". Refused.");
+            }
+        }
+    }
     // Value extraction: scalar/int is the LAST value token (handles `key [dims] value`); word is first.
     scalar scalarOr(const std::string& name, scalar def) const
     {
         refuseBlockValue(name);
         const auto* v = find(name);
+        if (v && !v->empty())
+        {
+            refuseQuotedNumber(name, v, "Wrong token type - expected scalar value, found ... ");   // Scalar.C:158-172
+        }
         return (v && !v->empty()) ? foamReadScalar(v->back()) : def;
     }
     int intOr(const std::string& name, int def) const
     {
         refuseBlockValue(name);
         const auto* v = find(name);
+        if (v && !v->empty())
+        {
+            refuseQuotedNumber(name, v, "Wrong token type - expected label (int32), found ... ");   // int32IO.C:157-170
+        }
         return (v && !v->empty()) ? foamReadLabel(v->back()) : def;
     }
     std::string wordOr(const std::string& name, const std::string& def) const
@@ -1111,6 +1211,8 @@ inline void removeEntries(FoamDict& d, TokenStream& ts)
         {
             d.uniformLists.erase(g);
             d.quotedValues.erase(g);
+            d.quotedLast.erase(g);
+            d.patternKeys.erase(g);
             d.signedValues.erase(g);
             d.listed.erase(g);
             d.pushed.erase(g);
@@ -1119,6 +1221,7 @@ inline void removeEntries(FoamDict& d, TokenStream& ts)
 }
 
 // Parse a dict body from the token cursor. `top` = file top level (read to EOF); else read to '}'.
+inline bool dictRepeatQuotingLast();
 inline FoamDict parseDictBody(TokenStream& ts, bool top)
 {
     FoamDict d;
@@ -1166,6 +1269,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
         {
             compileFoamRegex(ts.peek());
         }
+        const bool keyQuoted = ts.quotedAt(ts.position()) && ts.peek().find('/') == std::string::npos;
         const std::string key = ts.next();
         if (ts.eof()) break;
         if (ts.peek() == "{")
@@ -1180,8 +1284,19 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 // left a thermoType with nothing but `type`, and brae would refuse a case OpenFOAM runs.
                 FoamDict body = parseDictBody(ts, false);
                 // merged into a block of that name, recursively, else replacing a value of that name in its place
-                // (dictionary.C:641-670, :806-848)
+                // (dictionary.C:641-670, :806-848); a block merged into keeps its keyword
+                // a repeat keeps the keyword it was first written with, quoted or not (entryIO.C:314-315, :363-367)
+                const bool merged = std::any_of(d.subs.begin(), d.subs.end(), [&](const auto& b) { return b.first == key; });
+                const bool repeat = d.writes(key) && !dictRepeatQuotingLast();
                 d.putBlock(key, std::move(body));
+                if (keyQuoted && !repeat)
+                {
+                    d.patternKeys.insert(key);
+                }
+                else if (!repeat && !merged)
+                {
+                    d.patternKeys.erase(key);
+                }
             }
         }
         else
@@ -1197,6 +1312,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             bool uniformList = false;
             const bool quotedValue = !ts.eof() && ts.quotedAt(ts.position());
             const char signValue = ts.eof() ? 0 : ts.signAt(ts.position());
+            bool lastQuoted = false;
             while (!ts.eof())
             {
                 const std::string& t = ts.peek();
@@ -1227,6 +1343,7 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 {
                     --parens;
                 }
+                lastQuoted = ts.quotedAt(ts.position());
                 vals.push_back(ts.next());
             }
             // an unclosed `(` has taken the rest of the file: OpenFOAM refuses the entry, and so does brae, by name, rather
@@ -1236,7 +1353,16 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                 throw std::runtime_error("brae: dictionary entry '" + key + "' opens a list `(` that is not closed");
             }
             if (!ts.eof() && ts.peek() == ";") ts.next();
-            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue, signValue);
+            const bool repeat = d.writes(key) && !dictRepeatQuotingLast();
+            d.putLeaf(key, std::move(vals), uniformList, false, quotedValue, signValue, lastQuoted);
+            if (keyQuoted && !repeat)
+            {
+                d.patternKeys.insert(key);
+            }
+            else if (!repeat)
+            {
+                d.patternKeys.erase(key);
+            }
         }
     }
     return d;
@@ -1504,12 +1630,41 @@ namespace dictEntries
 // false where one holds a directive, a `$`, a repeat or a form the reader does not follow
 inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& out);
 inline bool readOnce(const std::string& body, std::string& out);
+// ...under the #inputMode named (merge, overwrite, protect)
+inline bool readOnce(const std::string& body, std::string& out, const std::string& mode);
 }
 
 // CONTROL BRAE_CONTROL_DICT_SPLICE_RAW=1: a `$name;` keyword splices the dictionary's text as written, as before
 inline bool dictSpliceRaw()
 {
     return dictControl("BRAE_CONTROL_DICT_SPLICE_RAW", "a `$name;` keyword splices the dictionary's text as written");
+}
+
+// CONTROL BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN=1: a substituted block's `#remove` runs again where the keyword stands
+inline bool dictSpliceRemoveRerun()
+{
+    return dictControl("BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN", "a substituted block's `#remove` runs again where the "
+                       "keyword stands");
+}
+
+// CONTROL BRAE_CONTROL_DICT_REPEAT_QUOTING_LAST=1: a keyword written twice takes the later write's quoting, as before
+inline bool dictRepeatQuotingLast()
+{
+    return dictControl("BRAE_CONTROL_DICT_REPEAT_QUOTING_LAST", "a keyword written twice takes the later write's quoting");
+}
+
+// CONTROL BRAE_CONTROL_DICT_SPLICE_REMOVE_MERGED=1: a substituted block holding a `#remove` read under merge, whatever mode
+// the file sets
+inline bool dictSpliceRemoveMerged()
+{
+    return dictControl("BRAE_CONTROL_DICT_SPLICE_REMOVE_MERGED", "a substituted block holding a `#remove` is read under "
+                       "merge whatever the mode");
+}
+
+// CONTROL BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD=1: the first `$name` of an #eval body in a plain file read as a keyword
+inline bool dictEvalFirstKeyword()
+{
+    return dictControl("BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD", "the first `$name` of an #eval body is read as a keyword");
 }
 
 // CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1: a `;` after #default, #merge, #overwrite, #warn or #error spends it,
@@ -3311,6 +3466,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 }
                 // an #eval's braces are its value's, the entry read on to its `;`
                 const bool evalBody = evalHere && (lastWord == "#eval" || lastWord == "#");
+                // ...and in the other files its body holds no entry either: its first `$name` is a value, expanded in
+                // the dictionary as read so far (evalEntry.C:105, primitiveEntry.C:127-167)
+                const bool directiveBody = evalBody || (scopedValues && (lastWord == "#eval" || lastWord == "#")
+                                                        && !dictEvalFirstKeyword());
                 const std::string opening = useScope.empty() ? lastWord : scopeOf(useScope, useScope.size()) + '/' + lastWord;
                 openBlocks.emplace_back(opening, ++opened[opening]);
                 useScope.push_back(lastWord);
@@ -3320,7 +3479,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     pendingPattern.clear();
                     entryKey.clear();
                 }
-                atEntry = !evalBody;
+                atEntry = !directiveBody;
                 out += text[i++];
                 blockOpen.push_back(out.size());
                 blockKeyAt.push_back(lastWordAt);
@@ -4843,6 +5002,43 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                         body = once;
                     }
                 }
+                // a block's `#remove` ran where the block was read: the keyword adds the entries left, and runs no
+                // `#remove` where it stands (removeEntry.C:53-90, dictionary.C:415-444)
+                if (hit && keyword && !namesBlock && !dictSpliceRaw() && !dictSpliceRemoveRerun())
+                {
+                    const std::vector<std::string> w = tokenize(body);
+                    if (std::find(w.begin(), w.end(), "#remove") != w.end())
+                    {
+                        std::string once;
+                        if (body.find('$') != std::string::npos || !dictEntries::readOnce(body, once))
+                        {
+                            throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? scopedFile : refuseRepeatsIn)
+                                                     + ": `" + text.substr(i, j - i) + "` substitutes a dictionary "
+                                                     "holding a `#remove`. OpenFOAM runs it where that dictionary is "
+                                                     "read and adds the entries left (removeEntry.C:53-90, dictionary.C:"
+                                                     "415-444); brae could not read the dictionary first here. Refused.");
+                        }
+                        // its repeats resolved under the mode in force where it is written (entryIO.C:317-333,
+                        // inputMode.C:113-187), which brae reads as merge: refused where the file sets a mode that
+                        // would read it otherwise
+                        static const std::regex modeRe("(^|[\\s{};])#(inputMode|default|merge|overwrite|warn|error)\\b");
+                        std::string kept, replaced;
+                        if (!dictSpliceRemoveMerged() && std::regex_search(raw, modeRe)
+                            && (!dictEntries::readOnce(body, kept, "protect")
+                                || !dictEntries::readOnce(body, replaced, "overwrite")
+                                || kept != once || replaced != once))
+                        {
+                            throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? scopedFile : refuseRepeatsIn)
+                                                     + ": `" + text.substr(i, j - i) + "` substitutes a dictionary "
+                                                     "holding a `#remove` and a keyword written twice, in a file that "
+                                                     "sets an #inputMode or a one-entry mode. OpenFOAM resolves the "
+                                                     "repeat under the mode in force where the dictionary is written "
+                                                     "(entryIO.C:317-333, inputMode.C:113-187); brae would read it under "
+                                                     "merge. Refused.");
+                        }
+                        body = once;
+                    }
+                }
                 // the keys a keyword adds where it is read, which later values may name
                 if (scopedValues && hit && keyword && !namesBlock && pass == 0)
                 {
@@ -5651,6 +5847,12 @@ public:
     Reader(const std::string& text, const std::string& name, bool included, bool paths = false)
         : s_(text), name_(name), included_(included), paths_(paths), t_(tokens(text))
     {
+    }
+
+    // the mode the read starts in, as entry::globalInputMode stands where the text is (inputMode.C:113-135)
+    void startMode(Mode m)
+    {
+        mode_ = m;
     }
 
     // the text itself when nothing in it repeats or directs, else the entries written out once each
@@ -6721,10 +6923,16 @@ inline bool mergedBlocks(const std::vector<std::string>& bodies, std::string& ou
 // a dictionary's text as OpenFOAM holds it once read, one entry per keyword, written out (dictionary.C:641-670)
 inline bool readOnce(const std::string& body, std::string& out)
 {
+    return readOnce(body, out, "merge");
+}
+
+inline bool readOnce(const std::string& body, std::string& out, const std::string& mode)
+{
     static const std::string name = "a substituted dictionary";
     try
     {
         Reader r(body, name, false);
+        r.startMode(mode == "protect" ? Mode::protect : mode == "overwrite" ? Mode::overwrite : Mode::merge);
         const Node n = r.read();
         out.clear();
         Reader::write(n, out, 0);

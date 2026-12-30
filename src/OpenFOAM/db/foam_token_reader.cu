@@ -1594,15 +1594,47 @@ void TokenStream::expect(const std::string& t)
         throw std::runtime_error("brae::TokenStream: expected '" + t + "' got '" + got + "'");
 }
 
-label  TokenStream::nextLabel()  { return static_cast<label>(std::strtol(next().c_str(), nullptr, 10)); }
+// A token read whole as a label, else, when it starts as a number does, as OpenFOAM's int32 read takes it (foamReadLabel:
+// `1,` and `1/2` refused, `2.0` read as 2, `2.5` stopped on). Any other token reads as strtol reads it, as before.
+label TokenStream::nextLabel()
+{
+    const std::string t = next();
+    char* end = nullptr;
+    const long v = std::strtol(t.c_str(), &end, 10);
+    if (*end == '\0' || end == t.c_str() || foamNumberPrefixKept())
+    {
+        return static_cast<label>(v);
+    }
+    return static_cast<label>(foamReadLabel(t));
+}
 // OpenFOAM's tokenizer rounds a scalar within VSMALL (1e-300) of zero to zero as it reads it (foamRoundUnderflow,
 // foam_token_reader.cuh), so a case's 1e-300 is OpenFOAM's 0. MEASURED on the bc_rows atmNutkWallFunction arm nut_walls_unbounded (z0 uniform 1e-300):
 // OpenFOAM's wall nut is exactly -nu, log(Edash) infinite from z0 = 0, where brae's 1e-300 made log(Edash) 690 and the
 // wall nut -0.70 to -0.85 nu (simpleFoam p 7.8 off, Arrhenius 6711137); rounded, 7.7e-10 (6715584). CONTROL
 // BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT=1: the value as strtod reads it, as before (7.819e+00 again, 6715594)
+// A token that starts as a number and is not one number whole (`1,` in `(1, 0, 0)`, `1/2 0 0`) is refused by name: OpenFOAM's
+// tokenizer reads the number and then `,` or `/` as punctuation, which the next component's read stops on (Scalar.C:158-170,
+// VectorSpace.C:78-93). Last before the `;` it is read as the number, the rest of the entry left unread: what
+// Field::assign does with a uniform value (Field.C:214-231 checks no excess tokens). A dictionary's get<scalar> does
+// check, and stops on `Prt 0.85/1;` with "excess tokens" (dictionary.C:257-297); this read does not.
 scalar TokenStream::nextScalar()
 {
-    return static_cast<scalar>(foamRoundUnderflow(std::strtod(next().c_str(), nullptr)));
+    const std::string t = next();
+    char* end = nullptr;
+    const double v = std::strtod(t.c_str(), &end);
+    if (*end != '\0' && !(pos_ < toks_.size() && toks_[pos_] == ";"))
+    {
+        try
+        {
+            refuseNumberPrefix(t, "a scalar");
+        }
+        catch (const std::runtime_error& e)
+        {
+            throw std::runtime_error(std::string(e.what()) + " OpenFOAM's read of what follows stops, \"Wrong token type - "
+                                     "expected scalar value, found ... punctuation\" (Scalar.C:158-172).");
+        }
+    }
+    return static_cast<scalar>(foamRoundUnderflow(v));
 }
 
 // Binary format support

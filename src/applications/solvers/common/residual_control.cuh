@@ -54,11 +54,14 @@ public:
         {
             const std::string& key = lv.first;
             if (key.find_first_of("()|*?[].^$") == std::string::npos) continue;   // a plain word, already tried
+            bool match = false;
             try
             {
-                if (compileFoamRegex(key).match(field)) hit = dict_->scalarOr(key, scalar(-1));
+                match = compileFoamRegex(key).match(field);
             }
             catch (const std::exception&) { /* not a usable regex -> not a match, as OF treats it */ }
+            // read outside the try: a value OpenFOAM's get<scalar> stops on stops brae too (Scalar.C:158-172)
+            if (match) hit = dict_->scalarOr(key, scalar(-1));
         }
         return hit;
     }

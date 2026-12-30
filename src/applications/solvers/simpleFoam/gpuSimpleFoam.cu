@@ -32,6 +32,7 @@
 #include "solver_dispatch.cuh"   // dispatchSolver + execSibling: route to the solver / component that owns the work
 #include "brae_cli.cuh"        // brae --version | solvers | capabilities | check | run: the command line
 #include "simpleFoamV2.cuh"      // the rebuilt path + its envelope guard (BRAE_SIMPLEFOAM_V2)
+#include "simpleControl_cpp.cuh"  // applyToField: residualControl's names matched as OpenFOAM matches them
 #include "benchmark.cuh"         // brae benchmark [sample]: the standard workload, pulled from the template repo
 #include "turbulence_setup.cuh"   // readTurbulenceModel + readTurbulenceFields (shared with pimpleFoam)
 #include "sweep_cases.cuh"   // brae -cases c1 c2 ...: multi-GPU mesh/parameter study (orchestrator mode)
@@ -483,18 +484,19 @@ int main(int argc, char** argv)
                 return WallShearStressFO::make(foName, fd, wssCtx);
             });
         time.readFunctionObjects(controlDict, foTypes);
-        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: this driver counts iterations from its integer
-        // prefix, as it always has
+        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: `endTime 2e1;` is 20 and `endTime 20.7;` runs 21
+        // steps of 1 (Time::run, Time.C:785). CONTROL BRAE_CONTROL_STEADY_END_PREFIX=1: the iterations counted from its
+        // integer prefix, as before (2 and 20)
+        const bool endPrefix = std::getenv("BRAE_CONTROL_STEADY_END_PREFIX") != nullptr;
+        if (endPrefix)
+        {
+            std::printf("CONTROL BRAE_CONTROL_STEADY_END_PREFIX INJECTED: endTime read through its integer prefix; this "
+                        "run's numbers are deliberately wrong\n");
+        }
         controlDict.refuseBlockValue("endTime");
         const auto* endEntry  = controlDict.find("endTime");
-        const int   endTime   = endEntry && !endEntry->empty() ? std::stoi(endEntry->back()) : 1000;
-        // Steady simpleFoam's endTime is an INTEGER iteration count. A fractional endTime (e.g. 0.3, copy-pasted from
-        // a transient case) truncates to 0 -> the loop runs 0 iterations and would write the initial field as "the
-        // solution". Refuse endTime < 1.
-        if (endTime < 1)
-            throw std::runtime_error("controlDict endTime = " + std::to_string(endTime) + " (< 1). Steady simpleFoam"
-                " runs an integer iteration count; a fractional endTime truncates to 0 and would write the initial"
-                " field as the solution. Set endTime to the number of SIMPLE iterations.");
+        const scalar endTime  = !endEntry || endEntry->empty() ? scalar(1000)
+                              : endPrefix ? scalar(std::stoi(endEntry->back())) : controlDict.scalarOr("endTime", 1000);
         const int   precision = controlDict.intOr("writePrecision", 16);
 
         DeviceSimpleControls ctl;
@@ -610,7 +612,33 @@ int main(int argc, char** argv)
         }
         const FoamDict* resCtl = simple ? simple->subDict("residualControl") : nullptr;
         const bool hasRC = (resCtl != nullptr);
-        const scalar rcP = resCtl ? resCtl->scalarOr("p", -1) : -1, rcU = resCtl ? resCtl->scalarOr("U", -1) : -1;
+        // each name a wordRe DETECT, quoted or not (solutionControl.C:69, wordReI.H:286-290), a field's target the
+        // first entry in the file whose name matches it (applyToField, solutionControl.C:142-157). CONTROL
+        // BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP=1: each target looked up as a dictionary key, as before
+        static const bool rcLookup = std::getenv("BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP") != nullptr;
+        if (rcLookup)
+        {
+            std::printf("CONTROL BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP INJECTED: residualControl targets looked up as "
+                        "dictionary keys; this run's numbers are deliberately wrong\n");
+        }
+        std::vector<std::pair<std::string, scalar>> rcList;
+        if (resCtl && !rcLookup)
+        {
+            for (const auto& leaf : resCtl->leaves)
+            {
+                if (leaf.second.empty()) continue;
+                resCtl->queried.insert(leaf.first);
+                rcList.emplace_back(leaf.first, resCtl->scalarOr(leaf.first, -1));   // get<scalar> (solutionControl.C:73)
+            }
+        }
+        const auto rcTarget = [&](const std::string& f) -> scalar
+        {
+            if (!resCtl) return -1;
+            if (rcLookup) return resCtl->scalarOr(f, -1);
+            const label i = cpu::applyToField(rcList, f);
+            return i < 0 ? scalar(-1) : rcList[static_cast<std::size_t>(i)].second;
+        };
+        const scalar rcP = rcTarget("p"), rcU = rcTarget("U");
         // ...and the transported turbulence fields' targets, read HERE rather than at the convergence test.
         // The test reads a field's target only once p and U have passed, so a run that never got there --
         // the boxy5 UAV's 1000 iterations, targets 1e-6 -- ended with `SIMPLE/residualControl/nuTilda` in
@@ -627,7 +655,7 @@ int main(int argc, char** argv)
                 names.push_back("ReThetat");
                 names.push_back("gammaInt");
             }
-            for (const std::string& f : names) rcTurb[f] = resCtl->scalarOr(f, -1);
+            for (const std::string& f : names) rcTurb[f] = rcTarget(f);
         }
         // consistent / nNonOrthogonalCorrectors / bodyForce are read by readLinearSolverControls above.
 
@@ -639,7 +667,7 @@ int main(int argc, char** argv)
                     simType.c_str(),
                     modelTag.c_str(),
                     ctl.nu);
-        std::printf("  relax U=%.2g p=%.2g | tol p=%.1g U=%.1g | endTime=%d | residualControl=%s\n",
+        std::printf("  relax U=%.2g p=%.2g | tol p=%.1g U=%.1g | endTime=%g | residualControl=%s\n",
                     ctl.relaxU, ctl.relaxP, ctl.tolP, ctl.tolU, endTime, hasRC ? "on" : "off");
         std::printf("  schemes: bounded(U=%d,k=%d,eps=%d) linearUpwind(U)=%d nonOrth(corrected)=%d nonOrthLimit=%.3g consistent(SIMPLEC)=%d limitedLinear(k=%d,eps=%d) linearUpwind(k=%d,eps=%d)\n",
                     ctl.bounded, ctl.boundedK, ctl.boundedEps, ctl.linearUpwind, ctl.nonOrth, ctl.nonOrthLimit, ctl.consistent, ctl.limitedK, ctl.limitedEps, ctl.luK, ctl.luEps);
@@ -1388,7 +1416,7 @@ int main(int argc, char** argv)
                                            static_cast<double>(deltaT));
         if (nSteps < 1)
             throw std::runtime_error(
-                "controlDict endTime (" + std::to_string(endTime) + ") is not beyond the start time ("
+                "controlDict endTime (" + [&] { char b[40]; std::snprintf(b, sizeof b, "%g", double(endTime)); return std::string(b); }() + ") is not beyond the start time ("
                 + startStr + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         int iter = 0;
@@ -1691,7 +1719,7 @@ int main(int argc, char** argv)
                 for (const auto& e : turbulenceReport())
                 {
                     const auto it = rcTurb.find(e.field);
-                    const scalar target = (it != rcTurb.end()) ? it->second : resCtl->scalarOr(e.field, -1);
+                    const scalar target = (it != rcTurb.end()) ? it->second : rcTarget(e.field);
                     if (!ok(e.perf.initialResidual, target)) { converged = false; break; }
                 }
             // OF's `checked` safety: `residualControl { }`, or a dict naming only fields brae does not

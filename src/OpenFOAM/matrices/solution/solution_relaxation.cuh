@@ -41,13 +41,6 @@ struct RelaxFactor
 
 namespace relaxation {
 
-// a key OpenFOAM's tokenizer would have taken as a pattern: one carrying a regular-expression character (FoamDict keeps no
-// quote, so this is how the existing readers told `".*"` from `p`)
-inline bool patternKey(const std::string& k)
-{
-    return k.find_first_of("()|*?[]^$+\\{}") != std::string::npos || k.find('.') != std::string::npos;
-}
-
 // CONTROL BRAE_CONTROL_RELAX_BLOCK_UNREAD=1: a factor written as a block is not found, as before
 inline bool blockUnread()
 {
@@ -115,7 +108,7 @@ inline Entry entryFor(
     }
     const auto matches = [&](const std::string& k)
     {
-        if (!patternKey(k) || !eligible(k))
+        if (!d.isPatternKey(k) || !eligible(k))   // a quoted keyword (keyTypeI.H:198-209)
         {
             return false;
         }

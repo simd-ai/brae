@@ -38,9 +38,9 @@ BRAE_SIMPLEFOAM_V2=1 expect "no-transportModel(v2)" "has no transportModel entry
 setup; sed -i -E '/^\s*nu\b/d' "$CASE/constant/transportProperties"
 BRAE_SIMPLEFOAM_V2=1 expect "no-nu(v2)" "has no nu entry"
 
-# #18 endTime < 1 (fractional truncation footgun)
+# #18 endTime not beyond the start time: OpenFOAM's Time runs no iteration (Time.C:785), brae refuses
 setup; sed -i 's/endTime .*/endTime 0;/' "$CASE/system/controlDict"
-expect "endTime<1(#18)" "< 1)"
+expect "endTime<1(#18)" "is not beyond the start time"
 
 # #17 #calc directive
 setup; sed -i 's/endTime .*/endTime #calc "2*3";/' "$CASE/system/controlDict"
