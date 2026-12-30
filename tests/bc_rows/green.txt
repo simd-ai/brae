@@ -311,6 +311,7 @@ pimpleFoam/SpalartAllmarasDDES-shieldingLiteral	job 7506416 on 333e4f19: gate 2.
 pimpleFoam/SpalartAllmarasDDES-usefP2Switch	job 7477890 on 19150d7c: gate 2.008e-12 (p internal), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
 pimpleFoam/SpalartAllmarasIDDES-shieldingUnread	job 7506416 on 333e4f19: gate 5.087e-12 (p internal) (worst of 3 arms)
 pimpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+pimpleFoam/U-patchBlockThenValue	job 7634892 on f6f71da8: 1 refusal arm, brae stops and names it: "boundaryField/top written as a block and then as a value, which replaces the block"
 pimpleFoam/U-patchEntryReread	job 7633156 on e131eb00: gate 1.079e-11 (p internal)
 pimpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.541e-11 (p internal)
 pimpleFoam/U-patchGroupTypeClash	job 7633156 on e131eb00: 1 stop arm, brae stops with OpenFOAM's "Cannot find patchField entry for bottom"
@@ -318,6 +319,7 @@ pimpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 1.866e-12 (p inter
 pimpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
+pimpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
 pimpleFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.064e-11 (p internal) (worst of 2 arms), restart 1.050e-11
@@ -1500,6 +1502,7 @@ simpleFoam/U-evalClimb	job 7541718 on c05863c0: gate 7.893e-12 (p internal)
 simpleFoam/U-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/U-evalSign	job 7531018 on 69be6523: gate 7.893e-12 (p internal)
 simpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+simpleFoam/U-patchBlockThenValue	job 7634892 on f6f71da8: 1 refusal arm, brae stops and names it: "boundaryField/top written as a block and then as a value, which replaces the block"
 simpleFoam/U-patchEntryReread	job 7633156 on e131eb00: gate 1.142e-11 (p internal)
 simpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.057e-11 (p internal)
 simpleFoam/U-patchGroupTypeClash	job 7633156 on e131eb00: 1 stop arm, brae stops with OpenFOAM's "Cannot find patchField entry for bottom"
@@ -1507,6 +1510,7 @@ simpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 3.370e-12 (p inter
 simpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
+simpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.057e-11 (p internal) (worst of 4 arms)
 simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
