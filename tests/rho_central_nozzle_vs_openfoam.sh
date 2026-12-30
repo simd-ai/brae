@@ -79,6 +79,10 @@ passes=0
 . "$ROOT/tests/rho_central_gate_lib.sh"
 J=${BRAE_GATE_JOBS:-10}
 throttle() { while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do sleep 1; done; }
+# brae's runs go J at a time only on a shared CUDA MPS server: separate processes take turns on a GPU (a GPU round
+# trip 5 us alone, 251 us beside one other on a GH200), so without one they run one at a time
+BJ=1; [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ] && BJ=$J
+bthrottle() { if [ "$BJ" = 1 ]; then wait; else while [ "$(jobs -rp | wc -l)" -ge "$BJ" ]; do sleep 0.2; done; fi; }
 
 # ---- the cases ------------------------------------------------------------------------------------------------------
 stage()   # stage <dir> <kind>
@@ -117,8 +121,9 @@ wait
 for c in $CASES; do for r in "" _np2 _np4 _ulp; do grep -qx End "$W/of_$c$r/log" || fail "OpenFOAM${r:+ $r} did not finish $c"; done; done
 
 # ---- brae -------------------------------------------------------------------------------------------------------------
-for c in $CASES; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
-control() { copy "$W/$2" "$W/c$1_$2"; ctlrun "$W/c$1_$2" BRAE_CONTROL_RCF="$1"; }
+# each in its own case, BJ at a time; their exits are judged after all end, in this order
+for c in $CASES; do copy "$W/$c" "$W/b_$c"; bthrottle; braego "$W/b_$c" & done
+control() { copy "$W/$2" "$W/c$1_$2"; bthrottle; ctlrun "$W/c$1_$2" BRAE_CONTROL_RCF="$1" & }
 for c in reservoir reservoir_visc ladenburg; do control noDynamicHead "$c"; done
 for c in reservoir backflow ladenburg; do control nozzleFlowInverted "$c"; done
 for c in reservoir pulse ladenburg; do control waveNoRelax "$c"; control waveVolumeFlux "$c"; done
@@ -127,6 +132,8 @@ control residualUnfused reservoir_visc
 # the host reference arm refuses the nozzle boundaries
 copy "$W/reservoir" "$W/h_reservoir"
 (cd "$W/h_reservoir" && BRAE_RHOCENTRALFOAM_ARM=cpu "$BIN" -case . > log 2>&1 < /dev/null; echo $? > rc)
+wait
+for c in $CASES; do braerc "$W/b_$c"; done
 if [ "$(cat "$W/h_reservoir/rc")" != 0 ] && grep -q "host reference arm .* does not run totalPressure, totalTemperature or waveTransmissive" "$W/h_reservoir/log"
 then ok "the host reference arm refuses the nozzle boundaries by name: $(grep -o 'the host reference arm[^;]*' "$W/h_reservoir/log" | head -n 1)"
 else fail "host reference arm with nozzle boundaries: exit $(cat "$W/h_reservoir/rc")"; fi
@@ -138,7 +145,7 @@ for c in $CASES; do arm "$c (CUDA)" "$W/b_$c" "$W/of_$c" "$(spread "$c")" "$BOUN
 # the solves of the viscous cases
 for c in $VCASES; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -152,7 +159,7 @@ for c in $VCASES; do
     # OpenFOAM's own sensitivity of the stopping test (reported, bounds nothing): its perturbed runs against serial
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"
@@ -161,7 +168,7 @@ done
 # the loop residual's rounding (milestone I): with the products rounded apart (x86-64 OpenFOAM's form) the stopping test
 # parts from the reference's (OpenFOAM's aarch64 build fuses them) in more solves than brae's own does
 k=$(cmpdir "$W/cresidualUnfused_reservoir_visc")
-python3 "$STEPS" solves "$W/cresidualUnfused_reservoir_visc/log" "$W/of_reservoir_visc/log" > "$k/solves.cmp" 2>&1
+pyrun "$STEPS" solves "$W/cresidualUnfused_reservoir_visc/log" "$W/of_reservoir_visc/log" > "$k/solves.cmp" 2>&1
 read -r un _ <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
 read -r fu _ <<< "$(sed -n 's/^iterations //p' "$(cmpdir "$W/b_reservoir_visc")/solves.cmp")"
 read -r ns _ <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
@@ -180,10 +187,10 @@ for c in $CASES; do
         for q in "p ${pb:-nan} ${p2:-nan} ${p4:-nan}" "T ${Tb:-nan} ${T2:-nan} ${T4:-nan}" "U ${Ub:-nan} ${U2:-nan} ${U4:-nan}"; do
             read -r nm vb v2 v4 <<< "$q"
             [ "$vb" = none ] && continue   # no patch of this case writes a value of the field
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('$v2'), float('$v4')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('$v2'), float('$v4')))")")
             le "$vb" "$bd" || over="$over $t:$nm($vb>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('$vb')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('$vb')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$nm $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): the nozzle patches' values ($on) within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
@@ -222,13 +229,13 @@ inplane()   # inplane <case>
 {
     local c=$1 t vb v2 v4 bd over="" worst=-1 wl="" r
     for t in $(times "$W/of_$c"); do
-        vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
-        v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
-        v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" U:xy | awk '/^absdiff/ {print $4}')
-        bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+        vb=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" U:xy)")
+        v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" U:xy)")
+        v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" U:xy)")
+        bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
         le "${vb:-nan}" "$bd" || over="$over $t(${vb:-nan}>$bd)"
-        r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-        python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+        r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+        py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
     done
     if [ -z "$over" ]; then ok "$c (CUDA): U's in-plane components (x, y) within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
     else fail "$c (CUDA): U's in-plane components above the bound at$over"; fi

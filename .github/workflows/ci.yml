@@ -83,6 +83,14 @@ jobs:
           n=$(ctest --test-dir build-tests -N | sed -n 's/^Total Tests: //p')
           [ "${n:-0}" -gt 1 ] || { echo "::error::the test suite registered ${n:-no} tests"; exit 1; }
 
+      - name: Tests that need the private ofscan index (label ofscan)
+        # Exactly the four drift checks: a runner without the index runs -LE ofscan, so nothing else may carry the label.
+        run: |
+          want="manifest_interfoam_not_drifted manifest_rhocentralfoam_not_drifted manifest_rhosimplefoam_not_drifted manifest_simplefoam_not_drifted"
+          got=$(ctest --test-dir build-tests -N -L ofscan | sed -n 's/^ *Test *#[0-9]*: //p' | LC_ALL=C sort | xargs)
+          [ "$got" = "$want" ] || { echo "::error::ctest -L ofscan lists '${got:-nothing}', expected '$want'"; exit 1; }
+          echo "ofscan: $got"
+
       - name: Known-red check (self-test, no GPU)
         # tools/known_red_check.py is what the GB10 CI holds the six known-red rhoCentralFoam gates to (gpu-full.yml);
         # its self-test checks that registry and expectations agree and that it fails on every kind of departure

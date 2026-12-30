@@ -1,0 +1,59 @@
+# Sourced in place of OpenFOAM's etc/bashrc (OFBASHRC=tools/of_refs/bashrc), sourced without arguments as that one is.
+#
+# BRAE_OF_ENV_CACHE=<dir>: the environment OpenFOAM's bashrc makes, kept per input. Sourcing it takes 1.2 s on the
+#   GB10 (measured 2026-12-28) and a row gate sources it 30 to 40 times. The key is the real bashrc, every file under its
+#   etc/ and ~/.OpenFOAM by name, size and mtime, the positional parameters and the whole input environment: any
+#   difference sources it again. What is kept: the variables it removed, every exported variable after it, and the
+#   functions, aliases and unexported variables it defined. BRAE_OF_ENV_CHECK=1 sources it anyway and fails (status 97)
+#   on any difference from what was kept.
+# BRAE_OF_REFS_SHIMS=<dir>: tools/of_refs's shims first on PATH (tools/of_refs/ofrefs.py says what they do).
+_ofr_real=${BRAE_OF_REFS_REAL_BASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
+_ofr_rc=0
+_ofr_names() { sed -n 's/^declare -[^ ]* \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' | LC_ALL=C sort -u; }
+_ofr_vars() { compgen -v | grep -v -E '^(_ofr_|BASH|FUNCNAME$|PIPESTATUS$|LINENO$|RANDOM$|SECONDS$|SRANDOM$|EPOCH|_$|COLUMNS$|LINES$)' | LC_ALL=C sort; }
+if [ -n "$BRAE_OF_ENV_CACHE" ]; then
+    _ofr_key=$( { printf '%s\n' "$_ofr_real" "$*"
+                  find "${_ofr_real%/*}" "$HOME/.OpenFOAM" -printf '%p %s %T@\n' 2>/dev/null | LC_ALL=C sort
+                  export -p | grep -v '^declare -x BRAE_OF_ENV_CHECK='; } | sha256sum)
+    _ofr_file="$BRAE_OF_ENV_CACHE/${_ofr_key%% *}.sh"
+    if [ -f "$_ofr_file" ] && [ -z "$BRAE_OF_ENV_CHECK" ]; then
+        . "$_ofr_file"
+    else
+        _ofr_xb=$(export -p | _ofr_names)
+        _ofr_fb=$(declare -F | LC_ALL=C sort)
+        _ofr_ab=$(alias -p | LC_ALL=C sort)
+        _ofr_vb=$(_ofr_vars)
+        . "$_ofr_real"
+        _ofr_rc=$?
+        _ofr_new=$(
+            LC_ALL=C comm -23 <(printf '%s\n' "$_ofr_xb") <(export -p | _ofr_names) | sed '/^$/d; s/^/unset /'
+            export -p | grep -v -e '^declare -[a-zA-Z]*r' -e '^declare -x BRAE_OF_ENV_CHECK='
+            LC_ALL=C comm -13 <(printf '%s\n' "$_ofr_fb") <(declare -F | LC_ALL=C sort) | while read -r _ _ f; do declare -f "$f"; done
+            LC_ALL=C comm -13 <(printf '%s\n' "$_ofr_ab") <(alias -p | LC_ALL=C sort)
+            LC_ALL=C comm -13 <(printf '%s\n' "$_ofr_vb") <(_ofr_vars) \
+                | while read -r v; do declare -p "$v" 2>/dev/null | grep -v '^declare -[a-zA-Z]*[xr]'; done
+            echo "_ofr_rc=$_ofr_rc")
+        if [ -n "$BRAE_OF_ENV_CHECK" ] && [ -f "$_ofr_file" ]; then
+            if [ "$(grep -v '^_ofr_rc=' "$_ofr_file")" != "$(printf '%s\n' "$_ofr_new" | grep -v '^_ofr_rc=')" ]; then
+                echo "of_refs: BRAE_OF_ENV_CHECK: OpenFOAM's environment differs from the one kept in $_ofr_file" >&2
+                diff <(grep -v '^_ofr_rc=' "$_ofr_file") <(printf '%s\n' "$_ofr_new" | grep -v '^_ofr_rc=') | head -20 >&2
+                _ofr_rc=97
+            fi
+        elif mkdir -p "$BRAE_OF_ENV_CACHE" && _ofr_tmp=$(mktemp "$BRAE_OF_ENV_CACHE/.new.XXXXXX"); then
+            printf '%s\n' "$_ofr_new" > "$_ofr_tmp" && mv -f "$_ofr_tmp" "$_ofr_file"
+        fi
+    fi
+    unset _ofr_key _ofr_file _ofr_tmp _ofr_xb _ofr_fb _ofr_ab _ofr_vb _ofr_new
+else
+    . "$_ofr_real"
+    _ofr_rc=$?
+fi
+if [ -n "$BRAE_OF_REFS_SHIMS" ]; then
+    # first on PATH, wherever an earlier sourcing left it
+    _ofr_p=":$PATH:"; _ofr_p=${_ofr_p//:$BRAE_OF_REFS_SHIMS:/:}; _ofr_p=${_ofr_p#:}; _ofr_p=${_ofr_p%:}
+    export PATH="$BRAE_OF_REFS_SHIMS${_ofr_p:+:$_ofr_p}"
+    unset _ofr_p
+fi
+unset -f _ofr_names _ofr_vars
+unset _ofr_real
+eval "unset _ofr_rc; return $_ofr_rc" 2>/dev/null || true
