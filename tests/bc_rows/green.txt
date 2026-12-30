@@ -311,8 +311,10 @@ pimpleFoam/SpalartAllmarasDDES-shieldingLiteral	job 7506416 on 333e4f19: gate 2.
 pimpleFoam/SpalartAllmarasDDES-usefP2Switch	job 7477890 on 19150d7c: gate 2.008e-12 (p internal), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
 pimpleFoam/SpalartAllmarasIDDES-shieldingUnread	job 7506416 on 333e4f19: gate 5.087e-12 (p internal) (worst of 3 arms)
 pimpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+pimpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.541e-11 (p internal)
 pimpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 1.866e-12 (p internal), restart 1.866e-12
 pimpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
+pimpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
 pimpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
@@ -605,6 +607,7 @@ pimpleFoam/outletInlet-omegaSnGradLM	job 7236457 on d3dc70c3: gate 1.194e-11 (p 
 pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p internal)
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
+pimpleFoam/p-patchKeyGroupReread	job 7625606 on d5bd3d06: gate 1.229e-13 (p internal)
 pimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 3.258e-12 (p internal)
 pimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 9.153e-12 (p internal)
 pimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 9.423e-12 (p internal), restart 9.428e-12
@@ -1489,8 +1492,10 @@ simpleFoam/U-evalClimb	job 7541718 on c05863c0: gate 7.893e-12 (p internal)
 simpleFoam/U-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/U-evalSign	job 7531018 on 69be6523: gate 7.893e-12 (p internal)
 simpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+simpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.057e-11 (p internal)
 simpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 3.370e-12 (p internal), restart 3.370e-12
 simpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
+simpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
 simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 2 arms)
@@ -1727,8 +1732,10 @@ simpleFoam/fvSolution-select	job 7527566 on da6ad29b: 2 refusal arms name the se
 simpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (punctuation '-' and '+')
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-spliceRemove	job 7612153 on 7f2c44ab: gate 7.893e-12 (p internal) (worst of 2 arms)
-simpleFoam/fvSolution-spliceRemoveMode	job 7614638 on 6a9b6ffc: brae stops and says "substitutes a dictionary holding a `#remove` and a keyword written twice, in a file that sets an #inputMode"
-simpleFoam/fvSolution-spliceTwiceMode	job 7621039 on eeaa2225: brae stops and says "substitutes a dictionary that writes `U` as a value and then as a block, in a file that sets an #inputMode"
+simpleFoam/fvSolution-spliceRemoveMerge	job 7625606 on d5bd3d06: gate 8.342e-12 (p internal) (worst of 3 arms)
+simpleFoam/fvSolution-spliceRemoveMode	job 7625606 on d5bd3d06: 3 refusal arms, brae stops and says "substitutes a dictionary holding a `#remove` and a keyword written twice, under #inputMode protect, warn or error"
+simpleFoam/fvSolution-spliceTwiceMerge	job 7625606 on d5bd3d06: gate 3.053e-12 (p internal) (worst of 5 arms)
+simpleFoam/fvSolution-spliceTwiceMode	job 7625606 on d5bd3d06: 3 refusal arms, brae stops and says "substitutes a dictionary that writes `U` as a value and then as a block, written under #inputMode protect, warn or error"
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
@@ -1841,6 +1848,7 @@ simpleFoam/outletInlet-omegaSnGradLM	job 7236457 on d3dc70c3: gate 8.468e-12 (p 
 simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut outlet)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
+simpleFoam/p-patchKeyGroupReread	job 7625606 on d5bd3d06: gate 1.641e-13 (p internal)
 simpleFoam/partialSlip	job 6737824 on b3bbe180: gate 8.144e-12 (p internal)
 simpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 3.251e-09 (U internal)
 simpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.576e-11 (p internal), restart 1.578e-11
