@@ -45,6 +45,14 @@ passes give it, read and written alike (unit PATCHKEY).
   T-coupleGroupClash        the baffle's coupleGroup top, a patch's name, in both plate patches' inGroups: the group is
                             dropped, so OpenFOAM stops, "Patch plate_master should be in patchGroup top"
                             (coupleGroupIdentifier.C:52-66), and brae stops with it
+  U-patchValueThenBlock     a keyword written as a value and then as a block: the block takes the value's keyword, quoted
+                            or not (entryIO.C:300-315), and its place in the list (dictionary.C:653-666). `top 0;` then
+                            `"top"` and `wall`: the literal top. `lid 0;`, `wall` then `lid`, top in both groups: wall's,
+                            listed last (GeometricBoundaryField.C:240-268). `"top" 0;` then `top` and `wall`: the pattern,
+                            so the group entry. `top 0;` then `top`: top's. Wrong: the other entry each time, which brae
+                            read for the block's own quoting and place, or refused
+  U-patchBlockThenValue     `top` written as a block and then as a value, with `wall`: the value replaces the block
+                            (dictionary.C:653-666), so OpenFOAM gives top wall's entry, and brae refuses it by name
 
 The controls: BRAE_CONTROL_PATCH_KEY_CHARS=1 (a keyword with a regular-expression character is a pattern, quoted or not:
 patchKeyWord and patchKeyQuoted go red), BRAE_CONTROL_PATCH_WRITER_OWN_MATCH=1 (the writer's own match, the last group or
@@ -53,8 +61,9 @@ patchKeyRepeatQuoting), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 (a group named as 
 BRAE_CONTROL_PATCH_REREAD_BY_NAME=1 (an entry read again by the patch's name: patchKeyGroupReread, patchEntryReread,
 maxwellSlipGroup), BRAE_CONTROL_POINT_PATCH_BY_NAME=1 (a point field's entry by the patch's name: pointMotionUy's
 patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPattern), BRAE_CONTROL_PATCH_PATTERN_LISTED=1
-(patterns tried in the list's order: patchPatternReplaced), and BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
-stops, where brae then runs.
+(patterns tried in the list's order: patchPatternReplaced), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
+stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock)
+and BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs).
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -234,6 +243,24 @@ def b_couple_group_clash(fx, base):
     return [a], rows_tbaf.PLATE
 
 
+def b_value_then_block(fx, base):
+    """a value then a block for one keyword: the block under the value's keyword, in its place. Wrong: the other entry"""
+    noslip = 'type noSlip;'
+    order = keys_arm('literalValueGroupOrder', [('lid 0;\n    wall', MOVING), ('lid', noslip)], noslip)
+    order['boundary_edit'] = add_group('top', 'lid')
+    return [keys_arm('literalValueQuotedBlock', [('top 0;\n    "top"', MOVING), ('wall', noslip)], noslip), order,
+            keys_arm('quotedValueLiteralBlock', [('"top" 0;\n    top', MOVING), ('wall', noslip)], MOVING),
+            keys_arm('literalValueNamesPatch', [('top 0;\n    top', MOVING)], noslip)]
+
+
+def b_block_then_value(fx, base):
+    """top written as a block and then as a value: refused by name"""
+    a = rows.arm('blockThenValue', 'U', 'top', [('U', 'top', None), ('U', 'top', MOVING),
+                                                ('U', 'top 0;\n    wall', 'type noSlip;')], [])
+    a['refused'] = r'boundaryField/top written as a block and then as a value, which replaces the block\b'
+    return [a]
+
+
 TYPES = {
     'U-patchKeyWord': ('any', b_word_key, 'simpleFoam pimpleFoam', False),
     'U-patchKeyQuoted': ('any', b_quoted_key, 'simpleFoam pimpleFoam', False),
@@ -248,4 +275,6 @@ TYPES = {
     'p-patchPatternReplaced': ('any', b_pattern_replaced, 'simpleFoam pimpleFoam', False),
     'U-patchGroupTypeClash': ('any', b_group_type_clash, 'simpleFoam pimpleFoam', False),
     'T-coupleGroupClash': ('any', b_couple_group_clash, 'rhoSimpleFoam rhoCentralFoam', False),
+    'U-patchValueThenBlock': ('any', b_value_then_block, 'simpleFoam pimpleFoam', False),
+    'U-patchBlockThenValue': ('any', b_block_then_value, 'simpleFoam pimpleFoam', False),
 }
