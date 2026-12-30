@@ -659,11 +659,17 @@ class MpsFaultRerun(unittest.TestCase):
             os.symlink(sleep, exe)
             procs[name] = subprocess.Popen([exe, '60'])
         self.addCleanup(lambda: [p.kill() for p in procs.values()])
-        self.assertEqual(worker.kill_mps({}), [], 'no MPS: nothing')
-        self.assertEqual(worker.kill_mps({'CUDA_MPS_PIPE_DIRECTORY': 'x'}), [procs[worker.MPS_SERVER].pid])
+        # only these three: a machine running tests under MPS has a real server of the same user
+        proc = os.path.join(self.d, 'proc')
+        os.mkdir(proc)
+        for p in procs.values():
+            os.symlink('/proc/%d' % p.pid, os.path.join(proc, str(p.pid)))
+        mps = {'CUDA_MPS_PIPE_DIRECTORY': 'x'}
+        self.assertEqual(worker.kill_mps({}, proc=proc), [], 'no MPS: nothing')
+        self.assertEqual(worker.kill_mps(mps, proc=proc), [procs[worker.MPS_SERVER].pid])
         self.assertEqual(procs[worker.MPS_SERVER].wait(5), -sig.SIGKILL)
         self.assertIsNone(procs[worker.MPS_CONTROL].poll())
-        self.assertEqual(worker.kill_mps({'CUDA_MPS_PIPE_DIRECTORY': 'x'}, names=(worker.MPS_SERVER, worker.MPS_CONTROL)),
+        self.assertEqual(worker.kill_mps(mps, names=(worker.MPS_SERVER, worker.MPS_CONTROL), proc=proc),
                          [procs[worker.MPS_CONTROL].pid])
         self.assertIsNone(procs['other'].poll())
 
