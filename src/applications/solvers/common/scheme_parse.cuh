@@ -1964,22 +1964,28 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
             }
             // Each convection term and gradient the rules below read, resolved as OpenFOAM does and written back as one
             // literal statement in place of the keywords that answer it (quoted, pattern or `default`)
+            std::string energy;
+            {
+                std::ifstream thermo(caseDir + "/constant/thermophysicalProperties");
+                if (thermo)
+                {
+                    const FoamDict tp = readDict(caseDir + "/constant/thermophysicalProperties");
+                    const FoamDict* tt = tp.subDict("thermoType");
+                    energy = tt ? tt->wordOr("energy", "") : std::string();
+                }
+            }
+            // EEqn.H:6-12 reads h's terms or e's, never both: the other form's statements set none of the energy's flags
+            // CONTROL BRAE_CONTROL_SCHEME_OTHER_ENERGY_TERMS=1: either form's statements set them, the last one read winning
+            const bool otherEnergyTerms = schemeControlOn("BRAE_CONTROL_SCHEME_OTHER_ENERGY_TERMS",
+                                                          "the other energy form's convection terms and gradient set the energy's schemes");
+            const bool readsH = energy != "sensibleInternalEnergy" || otherEnergyTerms;
+            const bool readsE = energy != "sensibleEnthalpy" || otherEnergyTerms;
             if (!schemeKeysAsWritten())
             {
                 std::vector<std::string> divTerms = {"div(phi,U)"};
                 const auto tf = turbulenceDivFields(caseDir);
                 for (const std::string& f : {tf.first, tf.second})
                     if (!f.empty()) divTerms.push_back("div(phi," + f + ")");
-                std::string energy;
-                {
-                    std::ifstream thermo(caseDir + "/constant/thermophysicalProperties");
-                    if (thermo)
-                    {
-                        const FoamDict tp = readDict(caseDir + "/constant/thermophysicalProperties");
-                        const FoamDict* tt = tp.subDict("thermoType");
-                        energy = tt ? tt->wordOr("energy", "") : std::string();
-                    }
-                }
                 // EEqn.H:6-12: div(phi,he) and the kinetic term, K beside h and Ekp beside e
                 if (energy == "sensibleEnthalpy") divTerms.insert(divTerms.end(), {"div(phi,h)", "div(phi,K)"});
                 if (energy == "sensibleInternalEnergy") divTerms.insert(divTerms.end(), {"div(phi,e)", "div(phi,Ekp)"});
@@ -2475,7 +2481,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     const char* c = ln.c_str() + ln.find("cellLimited") + 11;
                     while (*c && !(std::isdigit((unsigned char)*c) || *c == '.')) ++c;
                     if (std::sscanf(c, "%lf", &kc) != 1) kc = 1.0;
-                    if (ln.find("grad(h)") != std::string::npos || ln.find("grad(e)") != std::string::npos)
+                    if ((readsH && ln.find("grad(h)") != std::string::npos) || (readsE && ln.find("grad(e)") != std::string::npos))
                         ctl.gradHeLimitK = kc;
                 }
                 // #14: brae computes gradients via Gauss linear only. These are valid ALTERNATIVE discretisations
@@ -2510,12 +2516,12 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     { const scalar g = luGradLimit(ln); if (g >= 0.0) ctl.gradEpsLULimitK = g; }
                     { const std::string n = luGradName(ln); if (!n.empty()) epsLUName = n; }
                 }
-                // Energy: OF names the field "h" for sensibleEnthalpy and "e" for sensibleInternalEnergy,
-                // and the kinetic term "K" or "Ekp" to match. Any of them sets the same flags.
-                // Energy: OF names the field "h" for sensibleEnthalpy and "e" for sensibleInternalEnergy.
+                // Energy: OF names the field "h" for sensibleEnthalpy and "e" for sensibleInternalEnergy, and the kinetic
+                // term "K" or "Ekp" to match. Both forms are checked; only the case's own form sets the flags.
                 if (inDiv && (ln.find("div(phi,h)") != std::string::npos || ln.find("div(phi,e)") != std::string::npos))
-                {
                     checkDiv(ln, divSchemeRule("h|e"));
+                if (inDiv && ((readsH && ln.find("div(phi,h)") != std::string::npos) || (readsE && ln.find("div(phi,e)") != std::string::npos)))
+                {
                     const scalar t = limitedTwoByk(ln);
                     if (t > 0.0) { ctl.limitedHe = true; ctl.twoBykHe = t; }
                     if (ln.find("linearUpwind") != std::string::npos) ctl.luHe = true;
@@ -2526,8 +2532,9 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 // The KINETIC term, named "K" alongside h and "Ekp" alongside e. Its own fvSchemes entry and
                 // its own slots -- see DeviceSimpleControls::luKin for why sharing the He slots was wrong.
                 if (inDiv && (ln.find("div(phi,K)") != std::string::npos || ln.find("div(phi,Ekp)") != std::string::npos))
-                {
                     checkDiv(ln, divSchemeRule("K|Ekp"));
+                if (inDiv && ((readsH && ln.find("div(phi,K)") != std::string::npos) || (readsE && ln.find("div(phi,Ekp)") != std::string::npos)))
+                {
                     ctl.foundKinScheme = true;
                     const scalar t = limitedTwoByk(ln);
                     if (t > 0.0) { ctl.limitedKin = true; ctl.twoBykKin = t; }
