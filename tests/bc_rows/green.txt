@@ -311,7 +311,9 @@ pimpleFoam/SpalartAllmarasDDES-shieldingLiteral	job 7506416 on 333e4f19: gate 2.
 pimpleFoam/SpalartAllmarasDDES-usefP2Switch	job 7477890 on 19150d7c: gate 2.008e-12 (p internal), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
 pimpleFoam/SpalartAllmarasIDDES-shieldingUnread	job 7506416 on 333e4f19: gate 5.087e-12 (p internal) (worst of 3 arms)
 pimpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+pimpleFoam/U-patchEntryReread	job 7630701 on f13ea6c5: gate 1.079e-11 (p internal)
 pimpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.541e-11 (p internal)
+pimpleFoam/U-patchGroupTypeClash	job 7630701 on f13ea6c5: 1 stop arm, brae stops with OpenFOAM's "Cannot find patchField entry for bottom"
 pimpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 1.866e-12 (p internal), restart 1.866e-12
 pimpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 1.698e-11 (p internal)
@@ -608,12 +610,14 @@ pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p inte
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
 pimpleFoam/p-patchKeyGroupReread	job 7625606 on d5bd3d06: gate 1.229e-13 (p internal)
+pimpleFoam/p-patchPatternReplaced	job 7630701 on f13ea6c5: gate 1.229e-13 (p internal)
 pimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 3.258e-12 (p internal)
 pimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 9.153e-12 (p internal)
 pimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 9.423e-12 (p internal), restart 9.428e-12
 pimpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.405e-12 (p internal), restart 1.414e-12
 pimpleFoam/plenumPressure_skew_tight	job 7186232 on c1281022: gate 1.196e-09 (U internal)
 pimpleFoam/plenumPressure_skew_tight_lam	job 7186232 on c1281022: gate 3.410e-10 (U internal)
+pimpleFoam/pointMotionUy-patchKeyGroup	job 7630701 on f13ea6c5: gate 3.822e-12 (p internal)
 pimpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 3.091e-12 (nut internal), restart 2.838e-12
 pimpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal), restart 2.910e-12
 pimpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 1.628e-12 (p internal)
@@ -793,6 +797,8 @@ pimpleFoam/uniformTotalPressure-p0TwoForms	job 7479368 on 68bb4e42: gate 3.626e-
 pimpleFoam/uniformTotalPressure-tableBounds	job 6892295 on 858c3670: gate 2.232e-12 (p internal), restart 2.227e-12
 pimpleFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.822e-12 (p internal)
 pimpleFoam/zeroGradient-inflowLM	job 7236634 on 955bf8a6: gate 6.914e-12 (p internal) (worst of 2 arms)
+rhoCentralFoam/T-coupleGroupClash	job 7630701 on f13ea6c5: 1 stop arm, brae stops with OpenFOAM's "Patch plate_master should be in patchGroup top"
+rhoCentralFoam/U-maxwellSlipGroup	job 7630701 on f13ea6c5: gate 3.019e-15 (p internal) (worst of 2 arms)
 rhoCentralFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.396e-13 (p internal) (worst of 2 arms), restart 1.399e-13
 rhoCentralFoam/activeBaffleVelocity	job 6826694 on 08e80fbc: gate 1.382e-13 (p internal), restart 1.589e-13
 rhoCentralFoam/activePressureForceBaffleVelocity	job 6826694 on 08e80fbc: gate 1.209e-13 (p internal), restart 1.066e-13
@@ -1084,6 +1090,7 @@ rhoSimpleFoam/MarshakRadiation	job 6895860 on ad8803a3: gate 2.193e-13 (k bottom
 rhoSimpleFoam/MarshakRadiationFixedTemperature	job 6895860 on ad8803a3: gate 4.290e-13 (U internal) (worst of 2 arms), restart 1.899e-13
 rhoSimpleFoam/RNGkEpsilonCoeffs-flat	job 6892276 on 917e923f: gate 3.927e-13 (epsilon bottom)
 rhoSimpleFoam/RNGkEpsilonCoeffs-wallKappaE	job 6892276 on 917e923f: gate 2.377e-13 (epsilon internal)
+rhoSimpleFoam/T-coupleGroupClash	job 7630701 on f13ea6c5: 1 stop arm, brae stops with OpenFOAM's "Patch plate_master should be in patchGroup top"
 rhoSimpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.642e-13 (nut outlet), restart 4.751e-13
 rhoSimpleFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.844e-13 (alphat outlet), restart 4.976e-13
 rhoSimpleFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 2.710e-12 (epsilon inlet)
@@ -1358,6 +1365,7 @@ rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (
 rhoSimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 5.601e-12 (U internal) (worst of 3 arms), restart 5.154e-12
 rhoSimpleFoam/outletMappedUniformInletHeatAddition	job 6785876 on 1dc54735: gate 2.136e-12 (k internal), restart 1.176e-10
 rhoSimpleFoam/outletMappedUniformInletHeatAddition-clip	job 6891473 on 69ab7d32: gate 2.344e-13 (U internal) (worst of 2 arms), restart 3.093e-13
+rhoSimpleFoam/p-totalPressureRhoPattern	job 7630701 on f13ea6c5: gate 1.407e-13 (k top)
 rhoSimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 2.892e-12 (p internal)
 rhoSimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 8.915e-11 (alphat internal)
 rhoSimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 2.035e-12 (nut inlet), restart 6.949e-11
@@ -1492,7 +1500,9 @@ simpleFoam/U-evalClimb	job 7541718 on c05863c0: gate 7.893e-12 (p internal)
 simpleFoam/U-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 3 arms)
 simpleFoam/U-evalSign	job 7531018 on 69be6523: gate 7.893e-12 (p internal)
 simpleFoam/U-numberPrefix	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected scalar value, found"
+simpleFoam/U-patchEntryReread	job 7630701 on f13ea6c5: gate 1.142e-11 (p internal)
 simpleFoam/U-patchGroupClash	job 7625606 on d5bd3d06: gate 1.057e-11 (p internal)
+simpleFoam/U-patchGroupTypeClash	job 7630701 on f13ea6c5: 1 stop arm, brae stops with OpenFOAM's "Cannot find patchField entry for bottom"
 simpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 3.370e-12 (p internal), restart 3.370e-12
 simpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 7.893e-12 (p internal)
@@ -1733,9 +1743,9 @@ simpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOA
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-spliceRemove	job 7612153 on 7f2c44ab: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-spliceRemoveMerge	job 7625606 on d5bd3d06: gate 8.342e-12 (p internal) (worst of 3 arms)
-simpleFoam/fvSolution-spliceRemoveMode	job 7625606 on d5bd3d06: 3 refusal arms, brae stops and says "substitutes a dictionary holding a `#remove` and a keyword written twice, under #inputMode protect, warn or error"
+simpleFoam/fvSolution-spliceRemoveMode	job 7630701 on f13ea6c5: 3 refusal arms, brae stops and names the mode in force: "substitutes a dictionary holding a `#remove` and a keyword written twice, under #inputMode protect" (warn, error)
 simpleFoam/fvSolution-spliceTwiceMerge	job 7625606 on d5bd3d06: gate 3.053e-12 (p internal) (worst of 5 arms)
-simpleFoam/fvSolution-spliceTwiceMode	job 7625606 on d5bd3d06: 3 refusal arms, brae stops and says "substitutes a dictionary that writes `U` as a value and then as a block, written under #inputMode protect, warn or error"
+simpleFoam/fvSolution-spliceTwiceMode	job 7630701 on f13ea6c5: 3 refusal arms, brae stops and names the mode in force: "substitutes a dictionary that writes `U` as a value and then as a block, written under #inputMode protect" (warn, error)
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
@@ -1849,6 +1859,7 @@ simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut ou
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
 simpleFoam/p-patchKeyGroupReread	job 7625606 on d5bd3d06: gate 1.641e-13 (p internal)
+simpleFoam/p-patchPatternReplaced	job 7630701 on f13ea6c5: gate 1.641e-13 (p internal)
 simpleFoam/partialSlip	job 6737824 on b3bbe180: gate 8.144e-12 (p internal)
 simpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 3.251e-09 (U internal)
 simpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.576e-11 (p internal), restart 1.578e-11
