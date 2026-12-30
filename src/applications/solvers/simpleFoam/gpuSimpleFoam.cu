@@ -483,18 +483,19 @@ int main(int argc, char** argv)
                 return WallShearStressFO::make(foName, fd, wssCtx);
             });
         time.readFunctionObjects(controlDict, foTypes);
-        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: this driver counts iterations from its integer
-        // prefix, as it always has
+        // a scalar to OpenFOAM's Time (TimeIO.C:346), not a label: `endTime 2e1;` is 20 and `endTime 20.7;` runs 21
+        // steps of 1 (Time::run, Time.C:785). CONTROL BRAE_CONTROL_STEADY_END_PREFIX=1: the iterations counted from its
+        // integer prefix, as before (2 and 20)
+        const bool endPrefix = std::getenv("BRAE_CONTROL_STEADY_END_PREFIX") != nullptr;
+        if (endPrefix)
+        {
+            std::printf("CONTROL BRAE_CONTROL_STEADY_END_PREFIX INJECTED: endTime read through its integer prefix; this "
+                        "run's numbers are deliberately wrong\n");
+        }
         controlDict.refuseBlockValue("endTime");
         const auto* endEntry  = controlDict.find("endTime");
-        const int   endTime   = endEntry && !endEntry->empty() ? std::stoi(endEntry->back()) : 1000;
-        // Steady simpleFoam's endTime is an INTEGER iteration count. A fractional endTime (e.g. 0.3, copy-pasted from
-        // a transient case) truncates to 0 -> the loop runs 0 iterations and would write the initial field as "the
-        // solution". Refuse endTime < 1.
-        if (endTime < 1)
-            throw std::runtime_error("controlDict endTime = " + std::to_string(endTime) + " (< 1). Steady simpleFoam"
-                " runs an integer iteration count; a fractional endTime truncates to 0 and would write the initial"
-                " field as the solution. Set endTime to the number of SIMPLE iterations.");
+        const scalar endTime  = !endEntry || endEntry->empty() ? scalar(1000)
+                              : endPrefix ? scalar(std::stoi(endEntry->back())) : controlDict.scalarOr("endTime", 1000);
         const int   precision = controlDict.intOr("writePrecision", 16);
 
         DeviceSimpleControls ctl;
@@ -639,7 +640,7 @@ int main(int argc, char** argv)
                     simType.c_str(),
                     modelTag.c_str(),
                     ctl.nu);
-        std::printf("  relax U=%.2g p=%.2g | tol p=%.1g U=%.1g | endTime=%d | residualControl=%s\n",
+        std::printf("  relax U=%.2g p=%.2g | tol p=%.1g U=%.1g | endTime=%g | residualControl=%s\n",
                     ctl.relaxU, ctl.relaxP, ctl.tolP, ctl.tolU, endTime, hasRC ? "on" : "off");
         std::printf("  schemes: bounded(U=%d,k=%d,eps=%d) linearUpwind(U)=%d nonOrth(corrected)=%d nonOrthLimit=%.3g consistent(SIMPLEC)=%d limitedLinear(k=%d,eps=%d) linearUpwind(k=%d,eps=%d)\n",
                     ctl.bounded, ctl.boundedK, ctl.boundedEps, ctl.linearUpwind, ctl.nonOrth, ctl.nonOrthLimit, ctl.consistent, ctl.limitedK, ctl.limitedEps, ctl.luK, ctl.luEps);
@@ -1388,7 +1389,7 @@ int main(int argc, char** argv)
                                            static_cast<double>(deltaT));
         if (nSteps < 1)
             throw std::runtime_error(
-                "controlDict endTime (" + std::to_string(endTime) + ") is not beyond the start time ("
+                "controlDict endTime (" + [&] { char b[40]; std::snprintf(b, sizeof b, "%g", double(endTime)); return std::string(b); }() + ") is not beyond the start time ("
                 + startStr + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         int iter = 0;

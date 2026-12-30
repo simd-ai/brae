@@ -1281,7 +1281,16 @@ int main(int argc, char** argv)
             }
         }
 
-        const int endTime = static_cast<int>(controlDict.scalarOr("endTime", 1000));
+        // a scalar (TimeIO.C:346): `endTime 20.7;` runs 21 steps of 1 (Time.C:785). CONTROL BRAE_CONTROL_STEADY_END_PREFIX=1:
+        // truncated to an integer, as before
+        const bool endPrefix = std::getenv("BRAE_CONTROL_STEADY_END_PREFIX") != nullptr;
+        if (endPrefix)
+        {
+            std::printf("CONTROL BRAE_CONTROL_STEADY_END_PREFIX INJECTED: endTime truncated to an integer; this run's "
+                        "numbers are deliberately wrong\n");
+        }
+        const scalar endTime = endPrefix ? scalar(static_cast<int>(controlDict.scalarOr("endTime", 1000)))
+                                         : controlDict.scalarOr("endTime", 1000);
 
         mark__("fields+controls read");
         tellSimpleSolverCase(false, false, t0, ctl, second);
@@ -2270,8 +2279,8 @@ int main(int argc, char** argv)
                                            static_cast<double>(wc.deltaT()));
         if (nSteps < 1)
             throw std::runtime_error(
-                "controlDict endTime (" + std::to_string(endTime) + ") is not beyond the start time ("
-                + startName + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
+                "controlDict endTime (" + [&] { char b[40]; std::snprintf(b, sizeof b, "%g", double(endTime)); return std::string(b); }()
+                + ") is not beyond the start time (" + startName + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         Time time(controlDict, &wc, static_cast<int>(nSteps), foTypes);
         // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
