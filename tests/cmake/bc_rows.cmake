@@ -40,6 +40,12 @@ foreach(_row ${_bc_rows})
                          LABELS "default-path;bc-row")
 endforeach()
 
+# A row replayed from recorded OpenFOAM runs still fails when brae's result is wrong (tests/of_refs_broken_brae.sh).
+add_test(NAME of_refs_broken_brae
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/of_refs_broken_brae.sh ${PROJECT_SOURCE_DIR} $<TARGET_FILE:brae>)
+set_tests_properties(of_refs_broken_brae PROPERTIES TIMEOUT 900 LABELS "default-path;bc-row"
+                     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # A row whose gate runs brae under one of the suite's case-solver variables (rows.py CASE_SOLVER: the user's decision D4,
 # 2026-12-14, approved them for validation where they alter neither a condition's semantics nor the update order). It is
 # not a default-path test: row_gate.py sets the row's own variable for brae and removes the other two, and prints the

@@ -152,7 +152,7 @@ rcopy "$W/rsRev" "$W/cL_rsRev"; ctlrun "$W/cL_rsRev" BRAE_CONTROL_RCF=laggedPhi
 bcase fs cP_fs;       braerun "$W/cP_fs" BRAE_CONTROL_RCF=noPurge
 
 # ---- premises: what the cases exercise, read off OpenFOAM's own output -------------------------------------------------
-pv() { python3 "$FIELDS" patchvalue "$1" "$2" "$3" "$4" 2> /dev/null | cut -d' ' -f2-; }
+pv() { cut -d' ' -f2- <<< "$(pyrun "$FIELDS" patchvalue "$1" "$2" "$3" "$4" 2> /dev/null)"; }
 cellU() { python3 -c "
 import sys; sys.path.insert(0, '$ROOT/tests'); import rho_central_fields as f
 print('%.17g' % f.internal('$1/U')[$2][0])" 2> /dev/null; }
@@ -181,17 +181,17 @@ if [ "$inl" = "3 0 0" ]; then ok "premise: OpenFOAM's fsIn17 inlet holds the inl
 # rev17: the left end is face 1 of `sides` (face 0 the right end), its cell 0
 l12=$(pv "$W/of_rev17/0.012" sides U 1 | cut -d' ' -f1); c12=$(cellU "$W/of_rev17/0.012" 0)
 l14=$(pv "$W/of_rev17/0.014" sides U 1 | cut -d' ' -f1); c14=$(cellU "$W/of_rev17/0.014" 0)
-if [ -n "$l12" ] && [ "$l12" = "$c12" ] && python3 -c "import sys; sys.exit(0 if float('$l12') < 0 else 1)" \
-   && [ "$l14" = 50 ] && python3 -c "import sys; sys.exit(0 if float('$c14') > 0 else 1)"
+if [ -n "$l12" ] && [ "$l12" = "$c12" ] && py "import sys; sys.exit(0 if float('$l12') < 0 else 1)" \
+   && [ "$l14" = 50 ] && py "import sys; sys.exit(0 if float('$c14') > 0 else 1)"
 then
     ok "premise: OpenFOAM's rev17 left end flows out at t = 0.012 (U_b = its cell's $l12) and in at 0.014 (U_b = the inletValue 50, its cell $c14): the switch changes branch between"
 else
     fail "premise: rev17 left end U_b ${l12:-?} (cell ${c12:-?}) at 0.012, ${l14:-?} (cell ${c14:-?}) at 0.014"
 fi
 for c in fs17 rev17 rsRev; do echo "     brae $c: $(sed -n 's/^diag inletOutlet //p' "$W/b_$c/log")"; done
-o=$(python3 "$FIELDS" shock "$W/of_fs17" 4 step 2> /dev/null); field() { sed -n "s/.* $2 \([^ ]*\).*/\1/p" <<< "$1"; }
-pit=$(field "$o" pitot); want=$(python3 "$FIELDS" theory step | sed -n 's/.* pitot \([^ ]*\).*/\1/p')
-if python3 -c "import sys; sys.exit(0 if abs(float('${pit:-nan}')/float('$want') - 1) <= 0.02 else 1)" 2> /dev/null
+o=$(pyrun "$FIELDS" shock "$W/of_fs17" 4 step 2> /dev/null); field() { sed -n "s/.* $2 \([^ ]*\).*/\1/p" <<< "$1"; }
+pit=$(field "$o" pitot); want=$(sed -n 's/.* pitot \([^ ]*\).*/\1/p' <<< "$(pyrun "$FIELDS" theory step)")
+if py "import sys; sys.exit(0 if abs(float('${pit:-nan}')/float('$want') - 1) <= 0.02 else 1)" 2> /dev/null
 then
     ok "premise: OpenFOAM's fs17 pitot pressure on the step's face $pit, Rayleigh's $want (within 2 %); bow-shock standoff $(field "$o" standoff_bottom)"
 else
@@ -230,7 +230,7 @@ arm "rsRev from OpenFOAM's t = 0.013 (host reference, every step)" "$W/h_rsRev" 
 for c in sodP sodPr; do
     dm=exact; [ "$c" = sodP ] && dm=bound
     for t in $(times "$W/of_$c"); do
-        v=$(python3 "$FIELDS" maxrel "$W/b_$c/$t" "$W/of_$c/$t" | awk '{print $2}')
+        v=$(awk '{print $2}' <<< "$(pyrun "$FIELDS" maxrel "$W/b_$c/$t" "$W/of_$c/$t")")
         if le "$v" 1e-6; then ok "$c (CUDA): U p T rho at the kept t = $t within 1e-6, the files' 6 digits ($v)"; else fail "$c: t = $t $v"; fi
     done
 done
@@ -242,18 +242,18 @@ patcharm()   # patcharm <name> <brae dir> <OF dir> <patch> "<refs>"
     k=$(cmpdir "$b")
     for t in $(times "$o")
     do
-        python3 "$FIELDS" patchdiff "$b/$t" "$o/$t" "$pa" > "$k/$t.patch" 2>&1
+        pyrun "$FIELDS" patchdiff "$b/$t" "$o/$t" "$pa" > "$k/$t.patch" 2>&1
         i=0
-        for r in $refs; do i=$((i + 1)); python3 "$FIELDS" patchdiff "$r/$t" "$o/$t" "$pa" > "$k/$t.patch.ref$i" 2>&1; done
+        for r in $refs; do i=$((i + 1)); pyrun "$FIELDS" patchdiff "$r/$t" "$o/$t" "$pa" > "$k/$t.patch.ref$i" 2>&1; done
         for f in U T rho
         do
             v=$(sed -n "s/^patchdiff $f [^ ]* \([^ ]*\) .*/\1/p" "$k/$t.patch")
             sp=0
             for i in $(seq 1 $(echo $refs | wc -w)); do sp=$(mx "$sp" "$(sed -n "s/^patchdiff $f [^ ]* \([^ ]*\) .*/\1/p" "$k/$t.patch.ref$i")"); done
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*float('${sp:-nan}'))")")
+            bd=$(mx "$BOUND" "$(py "print(10*float('${sp:-nan}'))")")
             le "$v" "$bd" || over="$over $t:$f($v>$bd)"
-            if python3 -c "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"; then
-                ratio=$(python3 -c "print('%.3f' % (float('$v')/float('$bd')))"); worst="$v at t = $t, $f (OpenFOAM's own $sp)"
+            if py "import sys; sys.exit(0 if float('${v:-nan}')/float('$bd') > float('$ratio') else 1)"; then
+                ratio=$(py "print('%.3f' % (float('$v')/float('$bd')))"); worst="$v at t = $t, $f (OpenFOAM's own $sp)"
             fi
         done
     done
@@ -270,12 +270,12 @@ patcharm "rsRev (CUDA)" "$W/b_rsRev" "$W/of_rsRev" sides "$(spread rsRev)"
 # ---- CPU against GPU (reported) ---------------------------------------------------------------------------------------
 for c in fs17e rsRev fs17 rev17; do
     t1=$(times "$W/b_$c" | awk '{print $1}'); tl=$(times "$W/b_$c" | awk '{print $NF}')
-    a1=$(python3 "$FIELDS" maxrel "$W/h_$c/$t1" "$W/b_$c/$t1"); al=$(python3 "$FIELDS" maxrel "$W/h_$c/$tl" "$W/b_$c/$tl")
+    a1=$(pyrun "$FIELDS" maxrel "$W/h_$c/$t1" "$W/b_$c/$t1"); al=$(pyrun "$FIELDS" maxrel "$W/h_$c/$tl" "$W/b_$c/$tl")
     echo "     CPU against GPU, $c: at t = $t1 ${a1#maxrel }, at t = $tl ${al#maxrel }"
 done
 
 # ---- shocks: brae's against OpenFOAM's, by the same measure ------------------------------------------------------------
-shockline() { python3 "$FIELDS" shock "$1" "$2" "$3" 2> /dev/null; }
+shockline() { pyrun "$FIELDS" shock "$1" "$2" "$3" 2> /dev/null; }
 for spec in "fs17 standoff_bottom" "fs17 standoff_corner" "fs17 top_x" "fs17 pitot" "fs standoff_bottom" "fs pitot"
 do
     read -r c m <<< "$spec"
@@ -284,11 +284,11 @@ do
         sp=0
         for r in $(spread fs17); do
             gr=$(field "$(shockline "$r" 4 step)" "$m")
-            sp=$(python3 -c "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
+            sp=$(py "print('%.3e' % max(float('$sp'), abs(float('${gr:-nan}') - float('${go:-nan}'))))")
         done
-        sb=$(python3 -c "print('%.3e' % max(1e-6, 10*float('$sp')))")
+        sb=$(py "print('%.3e' % max(1e-6, 10*float('$sp')))")
         arml=CUDA; [ "$a" = h ] && arml="host reference"
-        if python3 -c "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
+        if py "import sys; sys.exit(0 if abs(float('${gb:-nan}') - float('${go:-nan}')) <= float('$sb') else 1)" 2> /dev/null
         then
             ok "shock $c $m ($arml): brae $gb, OpenFOAM $go (OpenFOAM's own spread $sp): within $sb"
         else
@@ -300,7 +300,7 @@ done
 # ---- conservation and stability ---------------------------------------------------------------------------------------
 for d in b_fs b_fs17 h_fs17 b_fsIn17 b_rev17 h_rev17 b_rsRev; do balance "$d"; done
 tl=$(times "$W/b_fs17" | awk '{print $NF}'); tp=$(times "$W/b_fs17" | awk '{print $(NF-1)}')
-echo "     steadiness, fs17: max change of p from $tp to $tl, brae $(python3 "$FIELDS" stats "$W/b_fs17" "$tl" "$tp" | awk '{print $6}'), OpenFOAM $(python3 "$FIELDS" stats "$W/of_fs17" "$tl" "$tp" | awk '{print $6}')"
+echo "     steadiness, fs17: max change of p from $tp to $tl, brae $(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/b_fs17" "$tl" "$tp")"), OpenFOAM $(awk '{print $6}' <<< "$(pyrun "$FIELDS" stats "$W/of_fs17" "$tl" "$tp")")"
 
 # ---- controls --------------------------------------------------------------------------------------------------------
 red "inletOutletInverted, fs17" "$W/cI_fs17" "$W/of_fs17" "$(spread fs17)"

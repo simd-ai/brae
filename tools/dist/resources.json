@@ -1,0 +1,74 @@
+{
+ "why": {
+  "units": "CPUs a test keeps busy beyond its ctest PROCESSORS: its MPI ranks, and the OpenFOAM runs a gate starts at once (BRAE_GATE_JOBS defaults)",
+  "locks": "a fixed scratch path more than one test writes: those tests never run at once on one machine",
+  "mps_share": "locks more than one batch may hold at once on a machine whose tests share one MPS server (worker.py --lock-share), each measured first",
+  "no_mps": "a test that ends a GPU run on an illegal memory access on purpose: under MPS that error ends every client of the server, so it runs on a context of its own"
+ },
+ "units": {
+  "decompose_exchange_np2": 2,
+  "decompose_exchange_np4": 4,
+  "decompose_exchange_np8": 8,
+  "default_path_pimplefoam_pitzdaily": 4,
+  "default_path_rhocentralfoam_shocktube": 2,
+  "gpu_bind_np2": 2,
+  "gpu_bind_np4": 4,
+  "gpu_bind_np8": 8,
+  "gpu_decompose_np2": 2,
+  "gpu_decompose_np4": 4,
+  "gpu_decompose_np8": 8,
+  "interface_exchange_np2": 2,
+  "interface_exchange_np4": 4,
+  "interface_exchange_np8": 8,
+  "local_assembly_np2": 2,
+  "local_assembly_np4": 4,
+  "local_assembly_np8": 8,
+  "local_convection_np2": 2,
+  "local_convection_np4": 4,
+  "local_convection_np8": 8,
+  "local_mesh_np2": 2,
+  "local_mesh_np4": 4,
+  "local_mesh_np8": 8,
+  "pimple_adjusttimestep_vs_openfoam": 4,
+  "pimple_pressure_reference_developed": 4,
+  "pimple_residual_control": 4,
+  "proc_delta_np2": 2,
+  "proc_delta_np4": 4,
+  "proc_delta_np8": 8,
+  "proc_interp_np2": 2,
+  "proc_interp_np4": 4,
+  "proc_interp_np8": 8,
+  "processor_field_np2": 2,
+  "processor_field_np4": 4,
+  "processor_field_np8": 8,
+  "rho_central_3d_vs_openfoam": 10,
+  "rho_central_forwardstep_vs_openfoam": 4,
+  "rho_central_keys_vs_openfoam": 6,
+  "rho_central_lts_vs_openfoam": 10,
+  "rho_central_moving_vs_openfoam": 10,
+  "rho_central_nozzle_vs_openfoam": 10,
+  "rho_central_piov_vs_openfoam": 4,
+  "rho_central_restart_vs_openfoam": 8,
+  "rho_central_riemann_vs_openfoam": 10,
+  "rho_central_shocktube_vs_openfoam": 2,
+  "rho_central_turb_vs_openfoam": 10,
+  "rho_central_viscous_vs_openfoam": 10,
+  "rho_central_wedge_vs_openfoam": 4,
+  "tutorial_sweep_selftest": 2
+ },
+ "locks": {
+  "restart_vs_openfoam": [
+   "path:/tmp/brae_restart_vs_of"
+  ],
+  "total_bc_roundtrip_vs_openfoam": [
+   "path:/tmp/brae_restart_vs_of"
+  ]
+ },
+ "mps_share": {
+  "brae_bigmesh": 3
+ },
+ "no_mps": {
+  "interfoam_write_core_prev_corr_switch": "its control ends the GPU loop on an illegal memory access",
+  "interfoam_write_ami_bicg_graph_pair": "its control ends on an illegal memory access on sm_121"
+ }
+}

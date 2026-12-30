@@ -9,7 +9,7 @@ add_test(NAME manifest_rhosimplefoam_not_drifted
 # ofscan is a sibling checkout, not a build dependency (see tools/of_manifest.py's db()). A box that
 # lacks it cannot ask the drift question and must SKIP, not fail -- the GH200 reported a red here for
 # exactly that reason on 2026-09-15.
-set_tests_properties(manifest_rhosimplefoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(manifest_rhosimplefoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77 LABELS ofscan)
 
 # The simpleFoam twin existed only as a tool flag, and its manifest drifted for weeks: sixteen whole
 # entries and four long validation/note blocks were hand-added to the YAML while the tool's curated
@@ -18,7 +18,7 @@ set_tests_properties(manifest_rhosimplefoam_not_drifted PROPERTIES SKIP_RETURN_C
 add_test(NAME manifest_simplefoam_not_drifted
          COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py simpleFoam
                  --check ${PROJECT_SOURCE_DIR}/manifest/simpleFoam.yaml)
-set_tests_properties(manifest_simplefoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(manifest_simplefoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77 LABELS ofscan)
 
 # ...and the interFoam twin, added with the manifest itself rather than weeks later. The curated half of
 # that table is where each component's brae_reference/brae_target path lives, and those paths were WRONG
@@ -27,11 +27,45 @@ set_tests_properties(manifest_simplefoam_not_drifted PROPERTIES SKIP_RETURN_CODE
 add_test(NAME manifest_interfoam_not_drifted
          COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py interFoam
                  --check ${PROJECT_SOURCE_DIR}/manifest/interFoam.yaml)
-set_tests_properties(manifest_interfoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(manifest_interfoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77 LABELS ofscan)
 add_test(NAME manifest_rhocentralfoam_not_drifted
          COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py rhoCentralFoam
                  --check ${PROJECT_SOURCE_DIR}/manifest/rhoCentralFoam.yaml)
-set_tests_properties(manifest_rhocentralfoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(manifest_rhocentralfoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77 LABELS ofscan)
+
+# The curated half of each manifest against the script's table, without the private ofscan index: runs wherever
+# python3 and the OpenFOAM tree are. OFSCAN_ROOT points nowhere, so a regression that reaches db() fails, not skips.
+add_test(NAME manifest_simplefoam_curated
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py simpleFoam
+                 --check-curated ${PROJECT_SOURCE_DIR}/manifest/simpleFoam.yaml)
+set_tests_properties(manifest_simplefoam_curated PROPERTIES ENVIRONMENT "OFSCAN_ROOT=/nonexistent")
+add_test(NAME manifest_interfoam_curated
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py interFoam
+                 --check-curated ${PROJECT_SOURCE_DIR}/manifest/interFoam.yaml)
+set_tests_properties(manifest_interfoam_curated PROPERTIES ENVIRONMENT "OFSCAN_ROOT=/nonexistent")
+add_test(NAME manifest_rhosimplefoam_curated
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py rhoSimpleFoam
+                 --check-curated ${PROJECT_SOURCE_DIR}/manifest/rhoSimpleFoam.yaml)
+set_tests_properties(manifest_rhosimplefoam_curated PROPERTIES ENVIRONMENT "OFSCAN_ROOT=/nonexistent")
+add_test(NAME manifest_rhocentralfoam_curated
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py rhoCentralFoam
+                 --check-curated ${PROJECT_SOURCE_DIR}/manifest/rhoCentralFoam.yaml)
+set_tests_properties(manifest_rhocentralfoam_curated PROPERTIES ENVIRONMENT "OFSCAN_ROOT=/nonexistent")
+
+# tools/of_refs: a recorded OpenFOAM run is replayed only from a trusted manifest, and a corrupt, moved, swapped or
+# stale record fails or reruns, never replays. A stand-in program, no OpenFOAM or GPU; recording needs strace, so a
+# machine without it fails here rather than skipping.
+add_test(NAME of_refs_integrity
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_refs/test_ofrefs.py --require-tools)
+set_tests_properties(of_refs_integrity PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+# tools/dist: the coordinator accepts exactly one result per frozen test and reruns what a lost machine held; a worker
+# whose GPU stops answering reports its failures as errors and stops. Stand-in tests and machines, no GPU.
+add_test(NAME dist_coordinator_worker
+         COMMAND python3 -B -m unittest -q test_coord test_worker
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tools/dist)
+set_tests_properties(dist_coordinator_worker PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # tools/of_manifest.py takes its OpenFOAM tree from FOAM_ROOT, else WM_PROJECT_DIR, else the default install; a tree
 # that does not hold the curated paths must still stop the check (exit 2, PROVENANCE ERROR), not skip or pass.
 add_test(NAME manifest_root_missing_refused
@@ -274,6 +308,12 @@ set_tests_properties(solver_dispatch PROPERTIES TIMEOUT 120)
 add_test(NAME gate_record_selftest
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/gate_record_selftest.sh ${PROJECT_SOURCE_DIR}/tools/gate_record.py)
 set_tests_properties(gate_record_selftest PROPERTIES TIMEOUT 120)
+
+# py in tests/rho_central_gate_lib.sh, the rhoCentralFoam gates' arithmetic one-liners in one python, against python3 -c
+# on the same snippets: stdout, stderr and exit status, in $( ), ( ) and &, refused snippets, and once that python is gone.
+add_test(NAME rho_central_py_selftest
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_central_py_selftest.sh)
+set_tests_properties(rho_central_py_selftest PROPERTIES TIMEOUT 120)
 
 # tests/mpi_ranks_run.sh, which every _np<N> test runs through (tests/cmake/distributed.cmake): it must fail a run that
 # was not on N ranks, singletons included, and keep the launcher's own exit code.

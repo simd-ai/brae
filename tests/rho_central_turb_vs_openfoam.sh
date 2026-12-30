@@ -120,14 +120,14 @@ for c in $CASES; do
     over=""; worst=-1; wl=""
     for t in $(times "$W/of_$c"); do
         for f in k omega nut alphat; do
-            vb=$(python3 "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v2=$(python3 "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            v4=$(python3 "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            vu=$(python3 "$FIELDS" absdiff "$W/of_${c}_ulp/$t" "$W/of_$c/$t" "$f" | awk '/^absdiff/ {print $4}')
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            vb=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/b_$c/$t" "$W/of_$c/$t" "$f")")
+            v2=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np2/$t" "$W/of_$c/$t" "$f")")
+            v4=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_np4/$t" "$W/of_$c/$t" "$f")")
+            vu=$(awk '/^absdiff/ {print $4}' <<< "$(pyrun "$FIELDS" absdiff "$W/of_${c}_ulp/$t" "$W/of_$c/$t" "$f")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null \
                 && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4; one ulp up, diagnostic, $vu)"; }
         done
     done
@@ -155,10 +155,10 @@ for d in ('$W/b_$c', '$W/of_${c}_np2', '$W/of_${c}_np4'):
     oo = o if o.size == v.size else np.full(v.shape, o[0])
     out.append('%.3e' % (np.abs(v - oo).max()/s))
 print(' '.join(out))")"
-            bd=$(mx "$BOUND" "$(python3 -c "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
+            bd=$(mx "$BOUND" "$(py "print(10*max(float('${v2:-nan}'), float('${v4:-nan}')))")")
             le "${vb:-nan}" "$bd" || over="$over $t:$f(${vb:-nan}>$bd)"
-            r=$(python3 -c "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
-            python3 -c "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
+            r=$(py "print('%.3g' % (float('${vb:-nan}')/float('$bd')))")
+            py "import sys; sys.exit(0 if float('$r') > float('$worst') else 1)" 2> /dev/null && { worst=$r; wl="$f $vb at t = $t (OpenFOAM in two $v2, in four $v4)"; }
         done
     done
     if [ -z "$over" ]; then ok "$c (CUDA): nut alphat k omega on $pt within ten times OpenFOAM's own spread at every write time; closest ($worst of the bound): $wl"
@@ -170,7 +170,7 @@ twall plate_lts plate
 # the solves
 for c in $CASES; do
     k=$(cmpdir "$W/b_$c")
-    python3 "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
+    pyrun "$STEPS" solves "$W/b_$c/log" "$W/of_$c/log" > "$k/solves.cmp" 2>&1
     read -r nb no same <<< "$(sed -n 's/^solves //p' "$k/solves.cmp")"
     read -r iok ifirst <<< "$(sed -n 's/^iterations //p' "$k/solves.cmp")"
     read -r iw iws iwf imed <<< "$(sed -n 's/^initial //p' "$k/solves.cmp")"
@@ -183,7 +183,7 @@ for c in $CASES; do
     echo "     $c (CUDA): initial residuals against OpenFOAM serial's: median relative difference $imed, worst $iw (solve $iws, $iwf)"
     own=""
     for r in np2:"in two" np4:"in four" ulp:"one ulp up"; do
-        read -r _ rk rf <<< "$(python3 "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null | sed -n 's/^iterations /x /p')"
+        read -r _ rk rf <<< "$(sed -n 's/^iterations /x /p' <<< "$(pyrun "$STEPS" solves "$W/of_${c}_${r%%:*}/log" "$W/of_$c/log" 2>/dev/null)")"
         own="$own, ${r#*:} $(( nb - ${rk:-0} )) (first at solve ${rf:-?})"
     done
     echo "     $c: OpenFOAM's own runs against its serial, iteration counts that differ:${own#,}"
@@ -194,7 +194,7 @@ for c in $CASES; do
     t=$(times "$W/of_$c" | awk '{print $NF}')
     wall=""; [ "$c" != jet_sst ] && wall=plate
     read -r _ rmax rmed won wn <<< "$(python3 "$TURB" premise "$W/of_$c" "$t" $wall)"
-    if python3 -c "import sys; sys.exit(0 if float('${rmax:-0}') > 10 else 1)" && { [ -z "$wall" ] || [ "${won:-0}" -gt 0 ]; }
+    if py "import sys; sys.exit(0 if float('${rmax:-0}') > 10 else 1)" && { [ -z "$wall" ] || [ "${won:-0}" -gt 0 ]; }
     then ok "$c: premise, OpenFOAM's nut/nu at t = $t up to $rmax (median $rmed)${wall:+; the wall function active on $won of $wn plate faces}"
     else fail "$c: premise, OpenFOAM's nut/nu at t = $t up to ${rmax:-?}${wall:+, wall function on ${won:-?} of ${wn:-?} faces}"; fi
 done
@@ -203,8 +203,8 @@ done
 for c in $ECASES; do balance "b_$c" raw; vbalance "b_$c"; identity "b_$c"; done
 bad=""
 for t in $(times "$W/b_plate_lts"); do
-    read -r _ r0 p0 T0 nan _ <<< "$(python3 "$FIELDS" stats "$W/b_plate_lts" "$t")"
-    python3 -c "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
+    read -r _ r0 p0 T0 nan _ <<< "$(pyrun "$FIELDS" stats "$W/b_plate_lts" "$t")"
+    py "import sys; sys.exit(0 if float('$r0') > 0 and float('$p0') > 0 and float('$T0') > 0 and int('$nan') == 0 else 1)" 2> /dev/null || bad="$bad $t"
 done
 if [ -z "$bad" ]; then ok "b_plate_lts stable: rho, p, T positive and finite at all $(times "$W/b_plate_lts" | wc -w) write times"; else fail "b_plate_lts: non-positive or NaN at$bad"; fi
 

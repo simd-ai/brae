@@ -12,8 +12,9 @@
 #      harness's own, which say where things are and which no brae source reads (`grep -rnw <name> src/` finds
 #      none): BRAE_OF_TUTORIALS (where OpenFOAM's tutorials are, set on a machine whose install is elsewhere),
 #      BRAE_OF_CACHE (tests/of_oracle_cache.sh), BRAE_GATE_OUT and BRAE_GATE_JOBS, tools/ctest_cached.py's
-#      BRAE_TEST_CACHE, BRAE_TEST_CACHE_SALT and BRAE_CTEST, and BRAE_REFERENCE_BRAE (a brae built from an earlier tree,
-#      the memory gates' reference arm: tests/memory_*_identity.sh).
+#      BRAE_TEST_CACHE, BRAE_TEST_CACHE_SALT and BRAE_CTEST, BRAE_REFERENCE_BRAE (a brae built from an earlier tree,
+#      the memory gates' reference arm: tests/memory_*_identity.sh), and tools/of_refs's BRAE_OF_REFS* and
+#      BRAE_OF_ENV_* (OpenFOAM's side only) and BRAE_TEST_NAME.
 #   3. NAME=VALUE arguments are then set for the gate: the locator a gate reads to find its binary (BRAE_RCF_BIN, so
 #      that a gate defaulting to a solver executable runs the `brae` front door instead). No brae source reads it
 #      (`grep -rnw BRAE_RCF_BIN src/` finds nothing), so what brae itself does is unchanged by it.
@@ -31,6 +32,8 @@ do
 done
 KEEP=" BRAE_OF_TUTORIALS BRAE_OF_CACHE BRAE_GATE_OUT BRAE_GATE_JOBS BRAE_TEST_CACHE BRAE_TEST_CACHE_SALT BRAE_CTEST "
 KEEP="${KEEP}BRAE_REFERENCE_BRAE "
+KEEP="${KEEP}BRAE_OF_REFS BRAE_OF_REFS_STORE BRAE_OF_REFS_SHIMS BRAE_OF_REFS_LOG BRAE_OF_REFS_HASHES BRAE_OF_REFS_ROOT "
+KEEP="${KEEP}BRAE_OF_REFS_MANIFEST BRAE_OF_REFS_REAL_BASHRC BRAE_OF_ENV_CACHE BRAE_OF_ENV_CHECK BRAE_TEST_NAME "
 for v in $(compgen -e | grep '^BRAE_')
 do
     [[ $KEEP == *" $v "* ]] || unset "$v"
