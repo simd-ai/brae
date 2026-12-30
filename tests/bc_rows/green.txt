@@ -1717,12 +1717,13 @@ simpleFoam/fvSolution-scopedValueRefused	job 7359985 on 9e5331f3: 3 refusal arms
 simpleFoam/fvSolution-select	job 7527566 on da6ad29b: 2 refusal arms name the select (alt holding the entries and one more, alt holding other settings); under BRAE_SIMPLEFOAM_V2 2 refusal arms (job 7527562 on da6ad29b); OpenFOAM's sub-dictionary against the top level 1.120e-01 (job 7507995 on f08b471e)
 simpleFoam/fvSolution-signApart	job 7533263 on bec718eb: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (punctuation '-' and '+')
 simpleFoam/fvSolution-slashKeyword	job 7330637 on ffe05061: gate 1.250e-11 (p internal) (worst of 2 arms), 2 refusal arms, brae stops and names each form
+simpleFoam/fvSolution-spliceRemove	job 7612153 on 7f2c44ab: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedEntry	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-substitutedRead	job 7289964 on 76d4ab4d: gate 8.342e-12 (p internal) (worst of 11 arms)
 simpleFoam/fvSolution-substitutedRefused	job 7289964 on 76d4ab4d: 6 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-switchSignQuoted	job 7541718 on c05863c0: 1 refusal arm, brae quotes `- 1` as written
 simpleFoam/fvSolution-switchToken	job 7507403 on 562dd2c4: 3 stop arms, brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string, a `+`, a double)
-simpleFoam/fvSolution-unfollowedRefused	job 7289964 on 76d4ab4d: 17 refusal arms, brae stops and names each form
+simpleFoam/fvSolution-unfollowedRefused	job 7612153 on 7f2c44ab: 16 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-unquotedPattern	job 7611688 on d504b3ca: gate 7.893e-12 (p internal)
 simpleFoam/fvSolution-verbatimValue	job 7302608 on a3df2e3c: gate 3.976e-12 (p internal) (worst of 6 arms)
 simpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 3.329e-12 (p internal) (worst of 2 arms)
