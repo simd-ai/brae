@@ -1475,6 +1475,7 @@ inline FieldData<scalar> symmTensorComponent(const FieldData<symmTensor>& fd, in
                 "the constraint types; anything else would be read and then dropped.");
         PatchFieldData<scalar> q;
         q.name         = p.name;
+        q.pattern      = p.pattern;
         q.type         = p.type;
         q.hasValue     = p.hasValue;
         q.valueUniform = p.valueUniform;
