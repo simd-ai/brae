@@ -444,15 +444,8 @@ void DisplacementLaplacianFvMotionSolver::attach(
                 std::string(WHO) + "patch `" + p.name + "` is " + p.type + ". A coupled patch couples the "
                 "point field and the interpolation across it, which is not ported.");
         }
-        const FoamDict* d = bf->subDict(p.name);
-        if (!d)
-        {
-            for (const std::string& grp : p.inGroups)
-            {
-                d = bf->subDict(grp);
-                if (d) break;
-            }
-        }
+        // the entry OpenFOAM's passes give the patch (findPatchDict), patterns included
+        const FoamDict* d = findPatchDict(*bf, p);
         std::string type;
         if (d)
         {

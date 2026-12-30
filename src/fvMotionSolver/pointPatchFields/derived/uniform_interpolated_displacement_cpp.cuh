@@ -7,6 +7,7 @@
 // the point patches the read fields' boundary conditions are evaluated on), which the others do not.
 #include "displacement_point_patch_fields_cpp.cuh"
 #include "foam_dict.cuh"
+#include "patch_entry_lookup.cuh"   // findPatchDict: the entry the field read gives a patch
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -276,18 +277,14 @@ private:
         // empty leave them
         for (const PointPatchPoints& pp : patches_)
         {
-            const FoamDict* e = bf->subDict(pp.name);
-            if (!e)
+            // the entry OpenFOAM's passes give the patch (findPatchDict), patterns included
+            struct Named
             {
-                for (const std::string& grp : pp.inGroups)
-                {
-                    e = bf->subDict(grp);
-                    if (e)
-                    {
-                        break;
-                    }
-                }
-            }
+                std::string name;
+                std::string type;
+                std::vector<std::string> inGroups;
+            };
+            const FoamDict* e = findPatchDict(*bf, Named{pp.name, pp.polyType, pp.inGroups});
             if (!e)
             {
                 if (pp.polyType == "empty")
