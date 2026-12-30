@@ -1621,6 +1621,19 @@ inline bool dictSpliceRaw()
     return dictControl("BRAE_CONTROL_DICT_SPLICE_RAW", "a `$name;` keyword splices the dictionary's text as written");
 }
 
+// CONTROL BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN=1: a substituted block's `#remove` runs again where the keyword stands
+inline bool dictSpliceRemoveRerun()
+{
+    return dictControl("BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN", "a substituted block's `#remove` runs again where the "
+                       "keyword stands");
+}
+
+// CONTROL BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD=1: the first `$name` of an #eval body in a plain file read as a keyword
+inline bool dictEvalFirstKeyword()
+{
+    return dictControl("BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD", "the first `$name` of an #eval body is read as a keyword");
+}
+
 // CONTROL BRAE_CONTROL_DICT_ONE_ENTRY_SEMICOLON=1: a `;` after #default, #merge, #overwrite, #warn or #error spends it,
 // as before
 inline bool dictOneEntrySemicolon()
@@ -3420,6 +3433,10 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                 }
                 // an #eval's braces are its value's, the entry read on to its `;`
                 const bool evalBody = evalHere && (lastWord == "#eval" || lastWord == "#");
+                // ...and in the other files its body holds no entry either: its first `$name` is a value, expanded in
+                // the dictionary as read so far (evalEntry.C:105, primitiveEntry.C:127-167)
+                const bool directiveBody = evalBody || (scopedValues && (lastWord == "#eval" || lastWord == "#")
+                                                        && !dictEvalFirstKeyword());
                 const std::string opening = useScope.empty() ? lastWord : scopeOf(useScope, useScope.size()) + '/' + lastWord;
                 openBlocks.emplace_back(opening, ++opened[opening]);
                 useScope.push_back(lastWord);
@@ -3429,7 +3446,7 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     pendingPattern.clear();
                     entryKey.clear();
                 }
-                atEntry = !evalBody;
+                atEntry = !directiveBody;
                 out += text[i++];
                 blockOpen.push_back(out.size());
                 blockKeyAt.push_back(lastWordAt);
@@ -4949,6 +4966,25 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                     if (!twice.empty())
                     {
+                        body = once;
+                    }
+                }
+                // a block's `#remove` ran where the block was read: the keyword adds the entries left, and runs no
+                // `#remove` where it stands (removeEntry.C:53-90, dictionary.C:415-444)
+                if (hit && keyword && !namesBlock && !dictSpliceRaw() && !dictSpliceRemoveRerun())
+                {
+                    const std::vector<std::string> w = tokenize(body);
+                    if (std::find(w.begin(), w.end(), "#remove") != w.end())
+                    {
+                        std::string once;
+                        if (body.find('$') != std::string::npos || !dictEntries::readOnce(body, once))
+                        {
+                            throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? scopedFile : refuseRepeatsIn)
+                                                     + ": `" + text.substr(i, j - i) + "` substitutes a dictionary "
+                                                     "holding a `#remove`. OpenFOAM runs it where that dictionary is "
+                                                     "read and adds the entries left (removeEntry.C:53-90, dictionary.C:"
+                                                     "415-444); brae could not read the dictionary first here. Refused.");
+                        }
                         body = once;
                     }
                 }
