@@ -1614,8 +1614,9 @@ label TokenStream::nextLabel()
 // BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT=1: the value as strtod reads it, as before (7.819e+00 again, 6715594)
 // A token that starts as a number and is not one number whole (`1,` in `(1, 0, 0)`, `1/2 0 0`) is refused by name: OpenFOAM's
 // tokenizer reads the number and then `,` or `/` as punctuation, which the next component's read stops on (Scalar.C:158-170,
-// VectorSpace.C:78-93). Last before the `;`, as a uniform field's value, it is read as OpenFOAM reads it: the number,
-// the rest of the entry left unread (Field.C:214-231 checks no excess tokens).
+// VectorSpace.C:78-93). Last before the `;` it is read as the number, the rest of the entry left unread: what
+// Field::assign does with a uniform value (Field.C:214-231 checks no excess tokens). A dictionary's get<scalar> does
+// check, and stops on `Prt 0.85/1;` with "excess tokens" (dictionary.C:257-297); this read does not.
 scalar TokenStream::nextScalar()
 {
     const std::string t = next();

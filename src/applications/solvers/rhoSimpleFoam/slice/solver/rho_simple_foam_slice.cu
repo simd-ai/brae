@@ -526,7 +526,8 @@ int main(int argc, char** argv)
             }
         }
 
-        const int endTime = static_cast<int>(controlDict.scalarOr("endTime", 1000));
+        // a scalar to OpenFOAM's Time (TimeIO.C:346), counted in steps as Time::run does (Time.C:785)
+        const scalar endTime = controlDict.scalarOr("endTime", 1000);
 
         mark__("fields+controls read");
         DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
@@ -819,7 +820,7 @@ int main(int argc, char** argv)
                                            static_cast<double>(wc.deltaT()));
         if (nSteps < 1)
             throw std::runtime_error(
-                "controlDict endTime (" + std::to_string(endTime) + ") is not beyond the start time ("
+                "controlDict endTime (" + [&] { char b[40]; std::snprintf(b, sizeof b, "%g", double(endTime)); return std::string(b); }() + ") is not beyond the start time ("
                 + startName + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         Time time(controlDict, &wc, static_cast<int>(nSteps), foTypes);
