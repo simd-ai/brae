@@ -1,0 +1,59 @@
+name: runner-image
+
+# The x86-64 image that the CI scaler's rented machines run gpu-smoke and gpu-full-dist in, built from public sources
+# only (ci/runner-image) and pushed to GHCR. A rental pulls it by digest and uses it only when its brae.ci.context label
+# is the hash of the rental's own copy of the build context; otherwise it builds the image itself.
+on:
+  push:
+    branches: [develop]
+    paths: ['ci/runner-image/**', '.github/workflows/runner-image.yml']
+  pull_request:
+    paths: ['ci/runner-image/**', '.github/workflows/runner-image.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: runner-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Room for the image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build
+        run: |
+          # the scaler's image_cache_key: each file of the build context under its place in the rental's bundle
+          ctx=$(python3 -c 'import hashlib
+          h = hashlib.sha256()
+          for dest, name in (("image/Dockerfile", "Dockerfile"), ("image/brae-prejob.sh", "brae-prejob.sh")):
+              h.update(dest.encode() + b"\0" + open("ci/runner-image/" + name, "rb").read() + b"\0")
+          print(h.hexdigest())')
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER}/brae-ci-runner:ctx-${ctx:0:12}" >> "$GITHUB_ENV"
+          DOCKER_BUILDKIT=1 docker build --progress=plain --pull --label "brae.ci.context=$ctx" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              -t "ghcr.io/${GITHUB_REPOSITORY_OWNER}/brae-ci-runner:ctx-${ctx:0:12}" ci/runner-image
+          docker image ls
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          ref=$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$IMAGE")
+          echo "pushed $ref"
+          echo "Pushed \`$ref\` (tag ${IMAGE##*:})" >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
