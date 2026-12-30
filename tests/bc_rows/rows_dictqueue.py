@@ -13,8 +13,8 @@ name, and steady endTime (unit DICTQUEUE).
                             tokenizer, which the next component's read stops on (VectorSpace.C:78-93, Scalar.C:158-172):
                             brae stops with that message. Wrong: brae read each through strtod's prefix and ran
   transportProperties-spliceRemove  `$_b;` adds the entries of `_b` as read, its own `#remove` already run
-                            (removeEntry.C:53-90, dictionary.C:415-444): nu 2e-05 stays. Wrong: 1e-05, brae's default nu,
-                            which it read where the `#remove` ran again at the keyword and dropped the nu before it
+                            (removeEntry.C:53-90, dictionary.C:415-444): nu 2e-05 stays. Wrong: 1e-05. brae ran the
+                            `#remove` again at the keyword, dropped the nu before it and stopped, "no nu entry"
   transportProperties-evalSplice  `#eval{ $nuS }` after `$_b;` replaced nuS: the value read so far, 1e-05 (evalEntry.C:105,
                             primitiveEntry.C:127-167). Wrong: 2e-05, the write before the substitution, which brae read
                             for the body's first name, taken as a keyword
@@ -90,7 +90,7 @@ def b_u_number_prefix(fx, base):
 
 
 def b_transport_splice_remove(fx, base):
-    """`$_b;` whose `_b` holds `#remove nu`: nu 2e-05 stays. Wrong: 1e-05, brae's default for the nu it dropped"""
+    """`$_b;` whose `_b` holds `#remove nu`: nu 2e-05 stays. Wrong: 1e-05"""
     wrong = {'transportProperties': rows_dictscope.transport('nu 1e-05;\n')}
     cases = [('removeWord', 'nu 2e-05;\n_b { #remove nu; }\n$_b;\n'),
              ('removePattern', 'nu 2e-05;\n_b { x 1; #remove "n.*"; }\n$_b;\n'),
