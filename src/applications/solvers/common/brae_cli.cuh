@@ -47,22 +47,11 @@
 #include <unistd.h>
 #include <vector>
 
-#ifndef BRAE_VERSION_STRING
-#define BRAE_VERSION_STRING "unknown"
-#endif
-#ifndef BRAE_GIT_COMMIT
-#define BRAE_GIT_COMMIT "unknown"
-#endif
-#ifndef BRAE_COMMIT_ORIGIN
-#define BRAE_COMMIT_ORIGIN "none"
-#endif
-#ifndef BRAE_CUDA_ARCHS_STRING
-#define BRAE_CUDA_ARCHS_STRING "unknown"
-#endif
-// The commit in a section of its own, at a fixed size: a build at another commit with the same code loads the same bytes
-// everywhere else, and tools/ctest_cached.py leaves .brae_commit out of a binary's fingerprint
-__attribute__((section(".brae_commit"), used)) static const char kBraeCommit[64] = BRAE_GIT_COMMIT;
-__attribute__((section(".brae_commit"), used)) static const char kBraeCommitOrigin[16] = BRAE_COMMIT_ORIGIN;
+// brae_build_info.cpp: the release, the commit and where it came from, and the CUDA architectures, set at configure
+const char* braeVersionString();
+const char* braeGitCommit();
+const char* braeCommitOrigin();
+const char* braeCudaArchs();
 
 namespace brae {
 namespace cli {
@@ -167,15 +156,15 @@ inline int version()
     cudaDriverGetVersion(&drv);
     // where the commit came from (CMakeLists.txt): git at configure, the packer's BRAE_SOURCE_COMMIT in a source tarball, or
     // neither
-    const std::string origin = kBraeCommitOrigin;
+    const std::string origin = braeCommitOrigin();
     if (origin == "stamp")
-        std::printf("brae %s (commit %s, stamped in the source tree's BRAE_SOURCE_COMMIT)\n", BRAE_VERSION_STRING, kBraeCommit);
+        std::printf("brae %s (commit %s, stamped in the source tree's BRAE_SOURCE_COMMIT)\n", braeVersionString(), braeGitCommit());
     else if (origin == "none")
-        std::printf("brae %s (commit unknown: no git and no BRAE_SOURCE_COMMIT at configure)\n", BRAE_VERSION_STRING);
+        std::printf("brae %s (commit unknown: no git and no BRAE_SOURCE_COMMIT at configure)\n", braeVersionString());
     else
-        std::printf("brae %s (commit %s at configure)\n", BRAE_VERSION_STRING, kBraeCommit);
+        std::printf("brae %s (commit %s at configure)\n", braeVersionString(), braeGitCommit());
     std::printf("  CUDA runtime %d.%d, built for CUDA %d.%d, device code for architectures %s\n", rt / 1000, (rt % 1000) / 10,
-                CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10, BRAE_CUDA_ARCHS_STRING);
+                CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10, braeCudaArchs());
     if (drv > 0)
         std::printf("  CUDA driver supports up to %d.%d\n", drv / 1000, (drv % 1000) / 10);
     else
@@ -523,7 +512,7 @@ inline int capabilitiesCommand(int argc, char** argv)
     const std::vector<Capability> v = capabilities();
     if (hasFlag(argc, argv, 2, "--json"))
     {
-        std::printf("{\n  \"brae\": \"%s\",\n  \"commit\": \"%s\",\n  \"capabilities\": [\n", BRAE_VERSION_STRING, kBraeCommit);
+        std::printf("{\n  \"brae\": \"%s\",\n  \"commit\": \"%s\",\n  \"capabilities\": [\n", braeVersionString(), braeGitCommit());
         for (std::size_t i = 0; i < v.size(); ++i)
             std::printf("    {\"category\": \"%s\", \"name\": \"%s\", \"status\": \"%s\", \"solvers\": \"%s\", \"mode\": \"%s\", "
                         "\"note\": \"%s\", \"gate\": \"%s\"}%s\n",
@@ -535,7 +524,7 @@ inline int capabilitiesCommand(int argc, char** argv)
     }
     std::printf("brae %s capabilities: what this build accepts in a case, from the tables the code checks cases against.\n"
                 "status: validated (a named gate holds it against OpenFOAM) | implemented | experimental (opt-in, off by default) | "
-                "approximated (a near-equivalent, announced) | refused (named, not run)\n", BRAE_VERSION_STRING);
+                "approximated (a near-equivalent, announced) | refused (named, not run)\n", braeVersionString());
     std::string cat;
     for (const Capability& c : v)
     {
@@ -553,7 +542,7 @@ inline int capabilitiesCommand(int argc, char** argv)
 
 inline int solversCommand()
 {
-    std::printf("brae %s solvers (picked from the case's controlDict `application`):\n\n", BRAE_VERSION_STRING);
+    std::printf("brae %s solvers (picked from the case's controlDict `application`):\n\n", braeVersionString());
     std::printf("  %-16s %-20s %-10s %-14s %s\n", "application", "executable", "1 GPU", "multi-GPU", "what");
     const std::vector<Capability> m = mgpuCapabilities();
     for (const BraeSolver& s : braeSolvers())

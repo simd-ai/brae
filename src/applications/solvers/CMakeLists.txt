@@ -35,8 +35,11 @@ endif()
 # A list of architectures ("80;90", as CI builds) would split the definition at the ';' into two broken ones
 # (`/bin/sh: Unterminated quoted string`), so --version gets them comma-separated.
 string(REPLACE ";" "," BRAE_CUDA_ARCHS_LIST "${CMAKE_CUDA_ARCHITECTURES}")
-target_compile_definitions(brae PRIVATE BRAE_VERSION_STRING="${PROJECT_VERSION}" BRAE_GIT_COMMIT="${BRAE_GIT_COMMIT}"
+# In their own small unit: a -D on the solver's unit would make every commit recompile it past the compiler cache.
+add_library(brae_build_info OBJECT common/brae_build_info.cpp)
+target_compile_definitions(brae_build_info PRIVATE BRAE_VERSION_STRING="${PROJECT_VERSION}" BRAE_GIT_COMMIT="${BRAE_GIT_COMMIT}"
                            BRAE_COMMIT_ORIGIN="${BRAE_COMMIT_ORIGIN}" BRAE_CUDA_ARCHS_STRING="${BRAE_CUDA_ARCHS_LIST}")
+target_link_libraries(brae PRIVATE brae_build_info)
 
 # The single-GPU device-resident TRANSIENT solver app (PIMPLE): brae_pimpleFoam <caseDir>. Reuses DeviceSimpleSolver's
 # three composable phases via pimpleStep, with implicit fvm::ddt(U). v1 laminar.
