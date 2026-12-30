@@ -348,7 +348,7 @@ class Coordinator:
         for m in self.machines:
             if m.ident is None or m.lost or m.released:
                 continue
-            while len(m.inflight) < m.slots() + PREFETCH:
+            while len(m.inflight) < m.slots() + (self.a.prefetch if self.a.prefetch is not None else PREFETCH):
                 if self.make_batch(m) is None:
                     break
 
@@ -842,6 +842,8 @@ def main():
                     help='the same for a batch holding a test of --long-s or more (0: as --refs-min-gain)')
     ap.add_argument('--refs-collect', help='with --refs generate: DIR where the records the machines made are '
                                            'gathered, per kind (DIR/<kind>/store), for ofrefs.py publish')
+    ap.add_argument('--prefetch', type=int, help='batches a machine holds beyond its slots, so the records of the next '
+                                                'ones cross while its slots are busy (default %d)' % PREFETCH)
     ap.add_argument('--keep-machines', action='store_true',
                     help='leave the machines serving at the end (no STOP): a next run on the same pool follows')
     ap.add_argument('--drain', help='a file whose appearance ends the run early: no new batch, what is in flight '

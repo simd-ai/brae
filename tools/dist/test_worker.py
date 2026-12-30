@@ -43,6 +43,36 @@ class Worker(unittest.TestCase):
         self.assertEqual((bid, spec['tests']), ('b00002', ['a']))
         self.assertTrue(os.path.exists(claimed))
 
+    def queued_at(self, bid, spec, when, parts=()):
+        self.queue(bid, spec)
+        os.utime(os.path.join(self.d, 'queue', bid + '.json'), (when, when))
+        for k in parts:
+            open(os.path.join(self.d, 'queue', '%s.a%03d.tar' % (bid, k)), 'wb').close()
+
+    def test_a_batch_whose_records_are_here_goes_before_an_older_one_still_crossing(self):
+        self.queued_at('b00001', {'tests': ['a'], 'refs_parts': 2}, 100, parts=[0])     # one part of two so far
+        self.queued_at('b00002', {'tests': ['b'], 'refs_parts': 1}, 200, parts=[0])
+        self.queued_at('b00003', {'tests': ['c']}, 300)
+        got = [worker.claim(self.d, k)[0] for k in range(3)]
+        self.assertEqual(got, ['b00002', 'b00003', 'b00001'], 'ready ones oldest first, then the oldest still crossing')
+        self.assertIsNone(worker.claim(self.d, 3))
+
+    def test_a_batch_that_shares_a_pack_waits_for_that_pack_unless_it_was_taken(self):
+        self.queued_at('b00001', {'tests': ['a'], 'refs_parts': 2}, 100, parts=[0])
+        self.queued_at('b00002', {'tests': ['b'], 'refs_after': {'b00001': 2}}, 200)
+        self.queued_at('b00003', {'tests': ['c']}, 300)
+        self.queued_at('b00004', {'tests': ['d']}, 400)
+        self.assertEqual(worker.claim(self.d, 0)[0], 'b00003')
+        with worker.PACKS_LOCK:
+            worker.PACKS['b00001'] = True                        # another slot took it
+        try:
+            self.assertEqual(worker.claim(self.d, 1)[0], 'b00001')
+            self.assertEqual(worker.claim(self.d, 2)[0], 'b00002')
+            self.assertEqual(worker.claim(self.d, 3)[0], 'b00004')
+        finally:
+            with worker.PACKS_LOCK:
+                del worker.PACKS['b00001']
+
     def test_a_batch_that_raises_is_reported_and_the_slot_goes_on(self):
         self.queue('b00001', {'tests': ['boom'], 'units': 1})
         self.queue('b00002', {'tests': ['fine'], 'units': 1})

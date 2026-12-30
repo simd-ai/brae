@@ -513,14 +513,32 @@ class Machine:
             self.cv.notify_all()
 
 
+def records_here(d, p):
+    """every record part the queued batch p needs is here (its own pack, and the packs it shares, unless taken)"""
+    try:
+        spec = json.load(open(p))
+        packs = [(os.path.basename(p)[:-5], int(spec.get('refs_parts') or 0))]
+        packs += [(b, int(n)) for b, n in (spec.get('refs_after') or {}).items()]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    with PACKS_LOCK:
+        taken = set(PACKS)
+    return all(b in taken or all(os.path.exists(os.path.join(d, 'queue', '%s.a%03d.tar' % (b, k))) for k in range(n))
+               for b, n in packs)
+
+
 def claim(d, slot):
+    """the oldest queued batch whose records are all here, else the oldest: a slot does not wait for one pack to cross
+    while another batch is ready"""
     queued = []
     for p in glob.glob(os.path.join(d, 'queue', '*.json')):
         try:
             queued.append((os.path.getmtime(p), p))
         except OSError:
             continue                    # claimed meanwhile by another slot
-    for _, p in sorted(queued):
+    queued.sort()
+    ready = [x for x in queued if records_here(d, x[1])]
+    for _, p in ready + [x for x in queued if x not in ready]:
         bid = os.path.basename(p)[:-5]
         dst = os.path.join(d, 'claimed', '%s.%d.json' % (bid, slot))
         try:

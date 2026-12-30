@@ -238,6 +238,40 @@ class ReleaseIdle(unittest.TestCase):
 
 
 
+class Prefetch(unittest.TestCase):
+    """--prefetch N: a machine holds N batches beyond its slots (default 1), so the next ones' records cross early"""
+
+    def queued(self, extra):
+        names = ['t%d' % i for i in range(12)]
+        with tempfile.TemporaryDirectory(prefix='dist-prefetch-test-') as d:
+            path = os.path.join(d, 'frozen.json')
+            json.dump(frozen(*[(n, []) for n in names]), open(path, 'w'))
+            m = os.path.join(d, 'pool', 'm1')
+            os.makedirs(os.path.join(m, 'queue'))
+            os.makedirs(os.path.join(m, 'done'))
+            json.dump({'tests': names, 'slots': 2}, open(os.path.join(m, 'identity.json'), 'w'))
+            stop = threading.Event()
+
+            def beat():             # a machine that is up and never finishes a batch
+                while not stop.is_set():
+                    open(os.path.join(m, 'heartbeat'), 'w').write('%f' % time.time())
+                    time.sleep(0.05)
+            th = threading.Thread(target=beat, daemon=True)
+            th.start()
+            subprocess.run([sys.executable, COORD, '--tests', path, '--out', os.path.join(d, 'out'),
+                            '--pool', os.path.join(d, 'pool') + ':x86', '--deadline', '1.5', '--poll', '0.05']
+                           + extra, capture_output=True, text=True, timeout=60)
+            stop.set()
+            th.join(5)
+            return len([q for q in os.listdir(os.path.join(m, 'queue')) if q.endswith('.json')])
+
+    def test_default_one_beyond_the_slots(self):
+        self.assertEqual(self.queued([]), 3)
+
+    def test_prefetch_three(self):
+        self.assertEqual(self.queued(['--prefetch', '3']), 5)
+
+
 class NoMps(unittest.TestCase):
     """resources.json no_mps: the batch that holds such a test names it, for the worker to keep it off MPS"""
 
