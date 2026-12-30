@@ -1612,16 +1612,26 @@ label TokenStream::nextLabel()
 // OpenFOAM's wall nut is exactly -nu, log(Edash) infinite from z0 = 0, where brae's 1e-300 made log(Edash) 690 and the
 // wall nut -0.70 to -0.85 nu (simpleFoam p 7.8 off, Arrhenius 6711137); rounded, 7.7e-10 (6715584). CONTROL
 // BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT=1: the value as strtod reads it, as before (7.819e+00 again, 6715594)
-// A token that starts as a number and is not one number whole (`1,` in `(1, 0, 0)`, `1/2`) is refused by name: OpenFOAM's
-// tokenizer reads the number and then `,` or `/` as punctuation, which its scalar read stops on (Scalar.C:158-170).
+// A token that starts as a number and is not one number whole (`1,` in `(1, 0, 0)`, `1/2 0 0`) is refused by name: OpenFOAM's
+// tokenizer reads the number and then `,` or `/` as punctuation, which the next component's read stops on (Scalar.C:158-170,
+// VectorSpace.C:78-93). Last before the `;`, as a uniform field's value, it is read as OpenFOAM reads it: the number,
+// the rest of the entry left unread (Field.C:214-231 checks no excess tokens).
 scalar TokenStream::nextScalar()
 {
     const std::string t = next();
     char* end = nullptr;
     const double v = std::strtod(t.c_str(), &end);
-    if (*end != '\0')
+    if (*end != '\0' && !(pos_ < toks_.size() && toks_[pos_] == ";"))
     {
-        refuseNumberPrefix(t, "a scalar");
+        try
+        {
+            refuseNumberPrefix(t, "a scalar");
+        }
+        catch (const std::runtime_error& e)
+        {
+            throw std::runtime_error(std::string(e.what()) + " OpenFOAM's read of what follows stops, \"Wrong token type - "
+                                     "expected scalar value, found ... punctuation\" (Scalar.C:158-172).");
+        }
     }
     return static_cast<scalar>(foamRoundUnderflow(v));
 }
