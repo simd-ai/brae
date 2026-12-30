@@ -32,6 +32,7 @@
 #include "solver_dispatch.cuh"   // dispatchSolver + execSibling: route to the solver / component that owns the work
 #include "brae_cli.cuh"        // brae --version | solvers | capabilities | check | run: the command line
 #include "simpleFoamV2.cuh"      // the rebuilt path + its envelope guard (BRAE_SIMPLEFOAM_V2)
+#include "simpleControl_cpp.cuh"  // applyToField: residualControl's names matched as OpenFOAM matches them
 #include "benchmark.cuh"         // brae benchmark [sample]: the standard workload, pulled from the template repo
 #include "turbulence_setup.cuh"   // readTurbulenceModel + readTurbulenceFields (shared with pimpleFoam)
 #include "sweep_cases.cuh"   // brae -cases c1 c2 ...: multi-GPU mesh/parameter study (orchestrator mode)
@@ -611,7 +612,33 @@ int main(int argc, char** argv)
         }
         const FoamDict* resCtl = simple ? simple->subDict("residualControl") : nullptr;
         const bool hasRC = (resCtl != nullptr);
-        const scalar rcP = resCtl ? resCtl->scalarOr("p", -1) : -1, rcU = resCtl ? resCtl->scalarOr("U", -1) : -1;
+        // each name a wordRe DETECT, quoted or not (solutionControl.C:69, wordReI.H:286-290), a field's target the
+        // first entry in the file whose name matches it (applyToField, solutionControl.C:142-157). CONTROL
+        // BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP=1: each target looked up as a dictionary key, as before
+        static const bool rcLookup = std::getenv("BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP") != nullptr;
+        if (rcLookup)
+        {
+            std::printf("CONTROL BRAE_CONTROL_SIMPLE_RESIDUAL_LOOKUP INJECTED: residualControl targets looked up as "
+                        "dictionary keys; this run's numbers are deliberately wrong\n");
+        }
+        std::vector<std::pair<std::string, scalar>> rcList;
+        if (resCtl && !rcLookup)
+        {
+            for (const auto& leaf : resCtl->leaves)
+            {
+                if (leaf.second.empty()) continue;
+                resCtl->queried.insert(leaf.first);
+                rcList.emplace_back(leaf.first, resCtl->scalarOr(leaf.first, -1));   // get<scalar> (solutionControl.C:73)
+            }
+        }
+        const auto rcTarget = [&](const std::string& f) -> scalar
+        {
+            if (!resCtl) return -1;
+            if (rcLookup) return resCtl->scalarOr(f, -1);
+            const label i = cpu::applyToField(rcList, f);
+            return i < 0 ? scalar(-1) : rcList[static_cast<std::size_t>(i)].second;
+        };
+        const scalar rcP = rcTarget("p"), rcU = rcTarget("U");
         // ...and the transported turbulence fields' targets, read HERE rather than at the convergence test.
         // The test reads a field's target only once p and U have passed, so a run that never got there --
         // the boxy5 UAV's 1000 iterations, targets 1e-6 -- ended with `SIMPLE/residualControl/nuTilda` in
@@ -628,7 +655,7 @@ int main(int argc, char** argv)
                 names.push_back("ReThetat");
                 names.push_back("gammaInt");
             }
-            for (const std::string& f : names) rcTurb[f] = resCtl->scalarOr(f, -1);
+            for (const std::string& f : names) rcTurb[f] = rcTarget(f);
         }
         // consistent / nNonOrthogonalCorrectors / bodyForce are read by readLinearSolverControls above.
 
@@ -1692,7 +1719,7 @@ int main(int argc, char** argv)
                 for (const auto& e : turbulenceReport())
                 {
                     const auto it = rcTurb.find(e.field);
-                    const scalar target = (it != rcTurb.end()) ? it->second : resCtl->scalarOr(e.field, -1);
+                    const scalar target = (it != rcTurb.end()) ? it->second : rcTarget(e.field);
                     if (!ok(e.perf.initialResidual, target)) { converged = false; break; }
                 }
             // OF's `checked` safety: `residualControl { }`, or a dict naming only fields brae does not
