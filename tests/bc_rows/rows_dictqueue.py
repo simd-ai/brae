@@ -27,6 +27,10 @@ name, and steady endTime (unit DICTQUEUE).
                             substituted into equations relaxes U by 0.3, and under overwrite `equations { U 0.3; }
                             equations { ".*" 0.6; }` leaves the second alone (foamDictionary, entryIO.C:317-333,
                             inputMode.C:113-187). Wrong: brae read both under merge, U 0.6 and the two blocks merged
+  fvSolution-spliceTwiceMode  ...and where it writes a keyword as a value and then as a block: under `#inputMode protect`,
+                            `_defaults { U 0.3; U { a 1; } }` substituted into equations keeps U 0.3, under merge the
+                            block (foamDictionary, entryIO.C:317-333, inputMode.C:113-187): refused by name. Wrong: brae
+                            read it under merge, U the block
   transportProperties-repeatQuoting  a keyword written twice keeps the first write's keyword, quoted or not
                             (entryIO.C:314-315): `"n.*" 1e-05; n.* 2e-05;` is the pattern, nu 2e-05. Wrong: 1e-05. brae
                             took the second write's quoting, held no nu and stopped
@@ -39,7 +43,7 @@ name, and steady endTime (unit DICTQUEUE).
 The controls: BRAE_CONTROL_DICT_UNQUOTED_PATTERN=1 (a word keyword tried as a pattern), BRAE_CONTROL_DICT_QUOTED_NUMBER=1
 (a quoted number read as the number), BRAE_CONTROL_DICT_NUMBER_PREFIX=1 (a token read through its number prefix),
 BRAE_CONTROL_DICT_SPLICE_REMOVE_RERUN=1 (the `#remove` run again at the keyword), BRAE_CONTROL_DICT_SPLICE_REMOVE_MERGED=1
-(the substituted block read under merge), BRAE_CONTROL_DICT_REPEAT_QUOTING_LAST=1 (the later write's quoting), BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD=1
+(the substituted block read under merge), BRAE_CONTROL_DICT_SPLICE_TWICE_MERGED=1 (spliceTwiceMode's block alike), BRAE_CONTROL_DICT_REPEAT_QUOTING_LAST=1 (the later write's quoting), BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD=1
 (an #eval body's first name read as a keyword), BRAE_CONTROL_STEADY_END_PREFIX=1 (endTime counted from its integer
 prefix): each turns its rows red.
 rows.py reads TYPES here (unit_types).
@@ -142,6 +146,18 @@ def b_solution_splice_remove_mode(fx, base):
             rows_dictdup.refusal_arm('overwriteBlocks', {'fvSolution': overwrite}, said)]
 
 
+def b_solution_splice_twice_mode(fx, base):
+    """a substituted block writing U as a value and then as a block, under protect: refused by name"""
+    v = fixtures.solution(fx, None)
+    relax = [l for l in v.splitlines() if l.startswith('relaxationFactors')]
+    if len(relax) != 1:
+        raise SystemExit('rows_dictqueue: the fixture\'s fvSolution has %d relaxationFactors lines, not 1' % len(relax))
+    said = r'substitutes a dictionary that writes `U` as a value and then as a block, in a file that sets an #inputMode'
+    protect = v.replace(relax[0], '#inputMode protect\n_defaults { U 0.3; U { a 1; } }\n'
+                        + equations(relax[0], '$_defaults;'))
+    return [rows_dictdup.refusal_arm('protectValueBlock', {'fvSolution': protect}, said)]
+
+
 def b_transport_repeat_quoting(fx, base):
     """`"n.*" 1e-05; n.* 2e-05;`: the pattern, nu 2e-05. Wrong: 1e-05"""
     return [rows_dictscope.constant_arm('firstQuoted', 'U', {'transportProperties': rows_dictscope.transport(
@@ -191,6 +207,7 @@ TYPES = {
     'fvSolution-spliceRemove': ('any', b_solution_splice_remove, 'simpleFoam', False),
     'transportProperties-evalSplice': ('any', b_transport_eval_splice, 'simpleFoam pimpleFoam', False),
     'fvSolution-spliceRemoveMode': ('any', b_solution_splice_remove_mode, 'simpleFoam', False),
+    'fvSolution-spliceTwiceMode': ('any', b_solution_splice_twice_mode, 'simpleFoam', False),
     'transportProperties-repeatQuoting': ('any', b_transport_repeat_quoting, 'simpleFoam pimpleFoam', False),
     'fvSolution-quotedResidual': ('any', b_solution_quoted_residual, 'simpleFoam rhoSimpleFoam', False),
     'controlDict-endTimeScalar': ('any', b_control_end_scalar, 'simpleFoam', False),

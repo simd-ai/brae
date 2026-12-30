@@ -44,20 +44,9 @@ GeometricField<T> distributeField(
             ++pj;
             continue;
         }
-        const PatchFieldData<T>* d = nullptr;
-        for (const PatchFieldData<T>& b : gfd.boundary)   // literal
-            if (b.name == p.name)
-            {
-                d = &b;
-                break;
-            }
-        if (!d)
-            for (const PatchFieldData<T>& b : gfd.boundary)   // else regex ((?i) ok)
-                try
-                {
-                    if (compileFoamRegex(b.name).match(p.name)) d = &b;
-                }
-                catch (const std::exception&) {}
+        // the entry OpenFOAM's passes give the patch (findPatchEntry); an empty patch none names takes the default below
+        const PatchFieldData<T>* d = findPatchEntry(gfd.boundary, p);
+        if (d == &emptyPatchEntry<PatchFieldData<T>>()) d = nullptr;
         PatchFieldData<T> synth;                                                                    // constraint default
         if (!d && isConstraintPatchType(p.type))
         {

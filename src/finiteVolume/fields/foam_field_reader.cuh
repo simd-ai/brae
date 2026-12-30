@@ -139,6 +139,8 @@ struct PatchFieldData
 {
     std::string    name;
     std::string    type;
+    // the keyword was written quoted, so OpenFOAM reads it as a pattern (entryIO.C:57-68): findPatchEntry's passes
+    bool           pattern = false;
     bool           hasValue     = false;
     // kLowReWallFunction's own entries, OpenFOAM's defaults when absent (kLowReWallFunctionFvPatchScalarField.C:91-102)
     scalar         kLowReCeps2 = scalar(1.9);
@@ -1473,6 +1475,7 @@ inline FieldData<scalar> symmTensorComponent(const FieldData<symmTensor>& fd, in
                 "the constraint types; anything else would be read and then dropped.");
         PatchFieldData<scalar> q;
         q.name         = p.name;
+        q.pattern      = p.pattern;
         q.type         = p.type;
         q.hasValue     = p.hasValue;
         q.valueUniform = p.valueUniform;
@@ -4233,6 +4236,9 @@ inline FieldData<T> readField(const std::string& path)
             ts.expect("{");
             while (ts.peek() != "}")
             {
+                // a quoted keyword is a pattern; one holding a `/` is a scoped name instead (entryIO.C:295-305), as
+                // FoamDict reads it
+                const bool quoted = ts.quotedAt(ts.position()) && ts.peek().find('/') == std::string::npos;
                 const std::string pname = ts.next();
                 if (pname.size() > 1 && pname[0] == '#')
                 {
@@ -4250,6 +4256,7 @@ inline FieldData<T> readField(const std::string& path)
                 }
                 PatchFieldData<T> p;
                 p.name = pname;
+                p.pattern = quoted;
                 p.sourcePath = path;
                 const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);

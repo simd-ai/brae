@@ -1661,6 +1661,14 @@ inline bool dictSpliceRemoveMerged()
                        "merge whatever the mode");
 }
 
+// CONTROL BRAE_CONTROL_DICT_SPLICE_TWICE_MERGED=1: a substituted block that writes a keyword as a value and then as a
+// block read under merge, whatever mode the file sets
+inline bool dictSpliceTwiceMerged()
+{
+    return dictControl("BRAE_CONTROL_DICT_SPLICE_TWICE_MERGED", "a substituted block writing a keyword as a value and "
+                       "then as a block is read under merge whatever the mode");
+}
+
 // CONTROL BRAE_CONTROL_DICT_EVAL_FIRST_KEYWORD=1: the first `$name` of an #eval body in a plain file read as a keyword
 inline bool dictEvalFirstKeyword()
 {
@@ -4999,6 +5007,25 @@ inline std::string expandDictVariables(const std::string& rawIn, const std::stri
                     }
                     if (!twice.empty())
                     {
+                        // the repeat resolved under the mode in force where the dictionary is written (entryIO.C:317-
+                        // 333, inputMode.C:113-187), which brae reads as merge: refused where the file sets a mode that
+                        // would read it otherwise (protect keeps the value)
+                        static const std::regex modeRe("(^|[\\s{};])#(inputMode|default|merge|overwrite|warn|error)\\b");
+                        std::string kept, replaced;
+                        if (!dictSpliceTwiceMerged() && std::regex_search(raw, modeRe)
+                            && (!dictEntries::readOnce(body, kept, "protect")
+                                || !dictEntries::readOnce(body, replaced, "overwrite")
+                                || kept != once || replaced != once))
+                        {
+                            throw std::runtime_error("brae: " + (refuseRepeatsIn.empty() ? std::string("a dictionary")
+                                                                                         : refuseRepeatsIn)
+                                                     + ": `" + text.substr(i, j - i) + "` substitutes a dictionary that "
+                                                     "writes `" + twice + "` as a value and then as a block, in a file "
+                                                     "that sets an #inputMode or a one-entry mode. OpenFOAM resolves the "
+                                                     "repeat under the mode in force where the dictionary is written "
+                                                     "(entryIO.C:317-333, inputMode.C:113-187); brae would read it under "
+                                                     "merge. Refused.");
+                        }
                         body = once;
                     }
                 }

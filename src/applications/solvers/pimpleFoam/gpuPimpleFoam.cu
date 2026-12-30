@@ -1678,23 +1678,12 @@ try
         // flux where OpenFOAM carries +-5e-05 per face, and it is invisible from the outside: the patch
         // type in the written output is right, because the FIELD was right all along.
         //
-        // Same rule as FoamDict's lookup: a literal match wins, otherwise the LAST matching regex.
+        // The entry U's own read gives the patch (findPatchEntry, GeometricBoundaryField.C:206-308).
         const FieldData<vector> uFdM = readField<vector>(fieldDir + "/U");
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
-            const std::string* hit = nullptr;
-            for (const auto& b : uFdM.boundary)
-                if (b.name == fvp[pi].name) { hit = &b.type; break; }      // literal wins
-            if (!hit)
-                for (const auto& b : uFdM.boundary)
-                {
-                    try
-                    {
-                        if (compileFoamRegex(b.name).match(fvp[pi].name)) hit = &b.type;
-                    }
-                    catch (const std::exception&) {}                     // a name that is not a regex
-                }
-            if (hit && *hit == "movingWallVelocity") mwvPatch[pi] = 1;
+            const PatchFieldData<vector>* hit = findPatchEntry(uFdM.boundary, fvp[pi]);
+            if (hit && hit->type == "movingWallVelocity") mwvPatch[pi] = 1;
         }
         std::printf("  mesh motion: solidBody on cellZone '%s'\n", meshMotion.cellZone.c_str());
     }

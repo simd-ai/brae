@@ -10,6 +10,7 @@
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "sixdof_rigid_body_displacement_point_patch_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include "patch_entry_lookup.cuh"   // findPatchEntry: the entry each patch takes
 #include "function1_new.cuh"   // a dictionary jumpTable, written as its Function1 writes itself
 #include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
@@ -702,57 +703,28 @@ std::string dictScalarList(
     return out + " )";
 }
 
-// The patch's entry in the template's boundaryField, matched as the reader and writeVolField match it:
-// the exact name first, then a group or a regex, the LAST matching entry winning.
+// The patch's entry in the template's boundaryField, as the reader takes it (findPatchEntry: the literal name, a
+// literal group, then findDict's name and patterns, a keyword being a pattern when written quoted); null where
+// OpenFOAM gives an empty patch its own empty field
 const FoamDict* patchDict(
     const FoamDict& boundary,
     const FvPatch& p)
 {
+    struct Key
+    {
+        std::string     name;
+        std::string     type;
+        bool            pattern = false;
+        const FoamDict* dict = nullptr;
+    };
+    std::vector<Key> keys;
+    keys.reserve(boundary.subs.size());
     for (const auto& s : boundary.subs)
     {
-        if (s.first == p.name)
-        {
-            return &s.second;
-        }
+        keys.push_back({s.first, std::string(), boundary.isPatternKey(s.first), &s.second});
     }
-    const FoamDict* hit = nullptr;
-    for (const auto& s : boundary.subs)
-    {
-        bool match = false;
-        for (const std::string& g : p.inGroups)
-        {
-            if (s.first == g)
-            {
-                match = true;
-            }
-        }
-        if (!match)
-        {
-            try
-            {
-                const FoamRegex re = compileFoamRegex(s.first);
-                if (re.match(p.name))
-                {
-                    match = true;
-                }
-                for (const std::string& g : p.inGroups)
-                {
-                    if (re.match(g))
-                    {
-                        match = true;
-                    }
-                }
-            }
-            catch (const std::exception&)
-            {
-            }
-        }
-        if (match)
-        {
-            hit = &s.second;
-        }
-    }
-    return hit;
+    const Key* k = findPatchEntry(keys, p);
+    return k ? k->dict : nullptr;
 }
 
 [[noreturn]] void refuseWrite(
