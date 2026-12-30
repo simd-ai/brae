@@ -61,11 +61,12 @@ inline bool isPatternKeyword(const std::string& k)
 }
 
 // CONTROL BRAE_CONTROL_PATCH_KEY_CHARS=1: a boundaryField keyword is a pattern when it holds a regular-expression
-// character, quoted or not, as before
+// character, quoted or not, as before. Unset, empty or 0 leaves it off, as BRAE_CONTROL_PATCH_WRITER_OWN_MATCH
 inline bool patchKeyChars()
 {
     static const bool on = [] {
-        const bool c = std::getenv("BRAE_CONTROL_PATCH_KEY_CHARS") != nullptr;
+        const char* v = std::getenv("BRAE_CONTROL_PATCH_KEY_CHARS");
+        const bool c = v && *v && std::string(v) != "0";
         if (c)
         {
             std::printf("CONTROL BRAE_CONTROL_PATCH_KEY_CHARS INJECTED: a boundaryField keyword with a regular-expression "
