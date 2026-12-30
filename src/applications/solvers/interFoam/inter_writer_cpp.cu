@@ -5265,8 +5265,16 @@ void InterWriter::write(const InterWriteState& s)
                 {
                     os << "    " << p.name << "\n    {\n";
                     wordEntry(os, 8, "type", p.type);
-                    // the read groups, and a wall's own type added to them (wallPolyPatch.C:57, addGroup)
+                    // the read groups, and a wall's own type added to them (wallPolyPatch.C:57, addGroup): a group
+                    // that a patch's name drops from the lookups is written still (polyBoundaryMesh.C:93-103)
                     std::vector<std::string> groups = p.inGroups;
+                    for (const PatchInfo& q : m->patches())
+                    {
+                        if (q.name == p.name)
+                        {
+                            groups = q.inGroups;
+                        }
+                    }
                     if (p.type == "wall" && std::find(groups.begin(), groups.end(), "wall") == groups.end())
                     {
                         groups.push_back("wall");

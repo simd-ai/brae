@@ -789,6 +789,11 @@ inline int checkCommand(int argc, char** argv)
             ++k;
         }
         if (n == 0) throw std::runtime_error("constant/polyMesh/boundary lists no patch");
+        // a group named as a patch is no group to the lookups (lookupGroups, polyBoundaryMesh.C:93-103)
+        {
+            const std::vector<CheckPatch> read = meshPatches;
+            for (CheckPatch& cp : meshPatches) cp.inGroups = lookupGroups(read, cp);
+        }
         if (kinds.count("processor"))
             throw std::runtime_error("processor patches: a decomposed mesh needs the multi-GPU layer (brae-mgpu)");
         std::string list;
@@ -1009,7 +1014,7 @@ inline int checkCommand(int argc, char** argv)
                 ap.name = pi.name;
                 ap.type = pi.type;
                 ap.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
-                ap.inGroups = pi.inGroups;
+                ap.inGroups = lookupGroups(m.patches(), pi);
                 ap.start = pi.start;
                 ap.size = pi.size;
                 ap.faceCells.assign(m.owner().begin() + pi.start, m.owner().begin() + pi.start + pi.size);
