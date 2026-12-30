@@ -465,6 +465,10 @@ GSFusedComponent one dNormFactor
 # case control. gsLevelCoefsRefresh reads the entry sources (gsPermuteCoefK on fwdEntSrc/bwdEntSrc), so the
 # default `true` is what it asks for.
 GSLevelParts reads entSrc  # gsLevelCoefsRefresh reads the coefficient sources
+# gsSolveParts (device_amg_gauss_seidel.cu:31) asks the level set for a whole solve: gsLevelCoefsRefresh reads the
+# entry sources and the sweeps after it may read the neighbour cells, so both defaults `true` are what it needs.
+GSLevelParts parts entNbr  # the solve's sweeps may read the CSR's neighbour cells
+GSLevelParts parts entSrc  # gsLevelCoefsRefresh reads the coefficient sources
 
 # UNARMED, and named so rather than left to look armed: two cited refusals still have no arm.
 #   InterTurbulenceStepInput ti cn / rhoOO -- "BRAE_INTER_HOST_CLOSURE under CrankNicolson is not
