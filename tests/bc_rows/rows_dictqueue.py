@@ -158,13 +158,12 @@ def b_solution_splice_remove_mode(fx, base):
     """a substituted block's repeat under protect, warn and error: refused by name"""
     v = fixtures.solution(fx, None)
     relax = relax_line(v)
-    said = (r'substitutes a dictionary holding a `#remove` and a keyword written twice, under #inputMode protect, warn or '
-            r'error')
+    said = r'substitutes a dictionary holding a `#remove` and a keyword written twice, under #inputMode %s\b'
     arms = []
     for mode in ('protect', 'warn', 'error'):
         text = v.replace(relax, '#inputMode %s\n_defaults { U 0.3; U 0.6; #remove x; }\n' % mode
                          + equations(relax, '$_defaults;'))
-        arms.append(rows_dictdup.refusal_arm(mode + 'Repeat', {'fvSolution': text}, said))
+        arms.append(rows_dictdup.refusal_arm(mode + 'Repeat', {'fvSolution': text}, said % mode))
     return arms
 
 
@@ -188,13 +187,12 @@ def b_solution_splice_twice_mode(fx, base):
     """a substituted block writing U as a value and then as a block, under protect, warn and error: refused by name"""
     v = fixtures.solution(fx, None)
     relax = relax_line(v)
-    said = (r'substitutes a dictionary that writes `U` as a value and then as a block, written under #inputMode '
-            r'protect, warn or error')
+    said = r'substitutes a dictionary that writes `U` as a value and then as a block, written under #inputMode %s\b'
     arms = []
     for mode in ('protect', 'warn', 'error'):
         text = v.replace(relax, '#inputMode %s\n_defaults { U 0.3; U { a 1; } }\n' % mode
                          + equations(relax, '$_defaults;'))
-        arms.append(rows_dictdup.refusal_arm(mode + 'ValueBlock', {'fvSolution': text}, said))
+        arms.append(rows_dictdup.refusal_arm(mode + 'ValueBlock', {'fvSolution': text}, said % mode))
     return arms
 
 
