@@ -73,7 +73,8 @@ endforeach()
 foreach(_slow rhoCentralFoam_atmNutkWallFunction:900 rhoCentralFoam_atmNutkWallFunction_boundNut_sheared:900
               rhoCentralFoam_maxwellSlipU_variants:1800 pimpleFoam_uncoupledSixDoFRigidBodyDisplacement:1800
               rhoCentralFoam_nutURoughWallFunction_coeffs:1500 rhoCentralFoam_nutLowReWallFunction:2400
-              rhoCentralFoam_nutUSpaldingWallFunction_newton:3600)
+              rhoCentralFoam_nutUSpaldingWallFunction_newton:3600 rhoSimpleFoam_cyclicAMI_amiKeys:1800
+              rhoSimpleFoam_cyclicAMI_switchWords:1500)
     string(REPLACE ":" ";" _slow "${_slow}")
     list(GET _slow 0 _name)
     list(GET _slow 1 _limit)
