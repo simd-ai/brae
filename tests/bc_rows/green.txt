@@ -402,6 +402,7 @@ pimpleFoam/cyclicAMI-switchWords	job 7477890 on 19150d7c: gate 1.947e-11 (p inte
 pimpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 3.507e-11 (p internal)
 pimpleFoam/cyclicSlip	job 6737824 on b3bbe180: gate 4.194e-12 (p internal)
 pimpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 6.381e-11 (p internal)
+pimpleFoam/dictionaries-wordExcessTokens	job 7715471 on 06e8008f: 5 stop arms, brae stops with OpenFOAM's "Entry 'solver' has 1 excess tokens in stream" and the same for writeControl, transportModel, simulationType and a patch's type
 pimpleFoam/directionMixed	job 6746091 on f73ba727: gate 1.767e-12 (p internal)
 pimpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 3.474e-12 (p internal)
 pimpleFoam/dynamicMeshDict-omegaFunction1	job 7361071 on 933024f1: gate 1.317e-11 (p internal) (worst of 3 arms)
@@ -1628,6 +1629,7 @@ simpleFoam/cyclicAMI-switchWords	job 7477890 on 19150d7c: gate 6.794e-12 (p inte
 simpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 1.463e-10 (p ami_b)
 simpleFoam/cyclicSlip	job 6737824 on b3bbe180: gate 1.880e-10 (p internal)
 simpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 4.105e-12 (p internal)
+simpleFoam/dictionaries-wordExcessTokens	job 7715471 on 06e8008f: 5 stop arms, brae stops with OpenFOAM's "Entry 'solver' has 1 excess tokens in stream" and the same for writeControl, transportModel, simulationType and a patch's type
 simpleFoam/directionMixed	job 6746091 on f73ba727: gate 9.358e-12 (p internal)
 simpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 1.881e-12 (p internal)
 simpleFoam/empty	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
