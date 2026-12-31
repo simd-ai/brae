@@ -13,6 +13,7 @@
 #include "fv_patch.cuh"
 #include "near_wall_dist.cuh"
 #include "nut_wall_function.cuh"
+#include "patch_set.cuh"
 #include <string>
 #include <vector>
 
@@ -81,42 +82,15 @@ inline ForceResult wallForces(
                                                            : nearWallDist(m, g, patches);
     ForceResult R;
     label bndOff = 0;                                                           // cumulative boundary-face index (all patches)
+    // OF functionObjects::forces resolves its `patches` entry via polyBoundaryMesh::patchSet (forces.C:619): a name, a group
+    // or a regular expression over either, groups tried only for an entry that names no patch (patch_set.cuh)
+    const std::vector<FoamRegex> keys = patchSetKeys(wallPatches);
+    const std::vector<char> named =
+        patchSetFlags(patches, keys.size(), [&](std::size_t k, const std::string& s) { return keys[k].match(s); });
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         const FvPatch& wp = patches[pi];
-        // OF functionObjects::forces resolves its `patches` entry via polyBoundaryMesh::patchSet: each token matches
-        // by exact NAME, then by GROUP membership (inGroups), then as a REGEX, so `patches (motorBikeGroup)` or
-        // `("motorBike_.*")` selects the bike, not just an exactly-named patch. Reuse the same name->group->regex rule.
-        bool isWall = false;
-        for (const auto& nm : wallPatches)
-        {
-            if (wp.name == nm)   // exact patch name
-            {
-                isWall = true;
-                break;
-            }
-            bool grp = false;
-            for (const auto& gn : wp.inGroups)
-                if (gn == nm)
-                {
-                    grp = true;
-                    break;
-                }
-            if (grp)   // group membership
-            {
-                isWall = true;
-                break;
-            }
-            try   // regex
-            {
-                if (compileFoamWordRe(nm).match(wp.name))   // a wordRes entry (patchSet, wordRe.C:64-81)
-                {
-                    isWall = true;
-                    break;
-                }
-            }
-            catch (...) {}
-        }
+        const bool isWall = named[pi] != 0;
         if (!isWall || wp.size == 0)
         {
             bndOff += wp.size;
