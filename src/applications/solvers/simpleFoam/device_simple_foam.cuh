@@ -1440,18 +1440,28 @@ public:
             {
                 continue;
             }
-            for (const auto& b : pFd.boundary)
+            // the entry the patch's condition was built from (findPatchEntry: its name, a group, then a pattern,
+            // GeometricBoundaryField.C:206-308). CONTROL BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1: the entry written
+            // under the patch's own name only, as before
+            const PatchFieldData<scalar>* b = nullptr;
+            if (dictControl("BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME", "a totalPressure's thermo:rho is found by the "
+                            "patch's name only"))
             {
-                const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
-                                || b.type == "rotatingTotalPressure" || b.type == "fanPressure";
-                if (b.name == fp.name && total && b.flowRateRhoName == "thermo:rho")
-                {
-                    FaceRange r;
-                    r.start = start;
-                    r.count = fp.size;
-                    out.push_back(r);
-                    break;
-                }
+                for (const auto& e : pFd.boundary)
+                    if (e.name == fp.name && !b) b = &e;
+            }
+            else
+            {
+                b = findPatchEntry(pFd.boundary, fp);
+            }
+            const bool total = b && (b->type == "totalPressure" || b->type == "uniformTotalPressure"
+                                     || b->type == "rotatingTotalPressure" || b->type == "fanPressure");
+            if (total && b->flowRateRhoName == "thermo:rho")
+            {
+                FaceRange r;
+                r.start = start;
+                r.count = fp.size;
+                out.push_back(r);
             }
             start += fp.size;
         }

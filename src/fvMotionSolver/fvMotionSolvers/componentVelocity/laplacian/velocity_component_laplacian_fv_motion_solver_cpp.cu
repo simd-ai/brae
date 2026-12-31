@@ -49,18 +49,15 @@ scalar number(std::string t, const std::string& where)
     return v;
 }
 
-// the point field's boundaryField entry for a patch, by its name or one of its groups, as the field reader resolves it
+// the point field's boundaryField entry for a patch as the field reader resolves it (findPatchDict: the literal name,
+// the last literal group, then the patterns, GeometricBoundaryField.C:206-308)
 FoamDict patchDict(
     const std::string& path,
     const FvPatch& p)
 {
     const FoamDict d = readDict(path);
     const FoamDict* bf = d.subDict("boundaryField");
-    const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
-    for (std::size_t i = 0; bf && !e && i < p.inGroups.size(); ++i)
-    {
-        e = bf->subDict(p.inGroups[i]);
-    }
+    const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
     if (!e)
     {
         throw std::runtime_error(std::string(WHO) + path + " has no boundaryField entry for patch `" + p.name + "`.");
@@ -241,13 +238,9 @@ void VelocityComponentLaplacianFvMotionSolver::attach(
         pointMotionU_.assign(m.points().size(), pfd.internalUniformValue);
     }
 
+    // the entry OpenFOAM's passes give the patch (findPatchEntry), patterns included
     auto entryFor = [&](const FvPatch& p) -> const PatchFieldData<scalar>* {
-        for (const PatchFieldData<scalar>& e : pfd.boundary)
-            if (e.name == p.name) return &e;
-        for (const std::string& grp : p.inGroups)
-            for (const PatchFieldData<scalar>& e : pfd.boundary)
-                if (e.name == grp) return &e;
-        return nullptr;
+        return findPointPatchEntry(pfd.boundary, p);
     };
 
     pointPatches_.clear();

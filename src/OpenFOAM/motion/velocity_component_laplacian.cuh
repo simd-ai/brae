@@ -157,9 +157,8 @@ inline GeometricField<scalar> buildCellMotionField(const FieldData<scalar>& poin
     f.internal.assign(nCells, pointFd.internalUniform ? pointFd.internalUniformValue : scalar(0));
     for (const FvPatch& p : fvp)
     {
-        const PatchFieldData<scalar>* d = nullptr;
-        for (const PatchFieldData<scalar>& b : pointFd.boundary)
-            if (b.name == p.name) { d = &b; break; }
+        // the entry OpenFOAM's passes give the patch (findPatchEntry: name, group, patterns)
+        const PatchFieldData<scalar>* d = findPointPatchEntry(pointFd.boundary, p);
         const std::string type = d ? d->type : std::string("");
         if (p.type == "empty" || type == "empty")
         {
@@ -212,9 +211,7 @@ inline std::vector<std::pair<label, scalar>> pointMotionConstraints(
     std::vector<std::pair<label, scalar>> out;
     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
     {
-        const PatchFieldData<scalar>* d = nullptr;
-        for (const PatchFieldData<scalar>& b : pointFd.boundary)
-            if (b.name == fvp[pi].name) { d = &b; break; }
+        const PatchFieldData<scalar>* d = findPointPatchEntry(pointFd.boundary, fvp[pi]);
         if (!d) continue;
         // Only the value-holding point BCs constrain. slip/symmetry/wedge/empty are CONSTRAINT patches
         // and for a scalar they leave the value alone (pointConstraints has nothing to project).

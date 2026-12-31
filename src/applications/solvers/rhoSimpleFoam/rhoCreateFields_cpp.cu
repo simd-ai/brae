@@ -674,7 +674,8 @@ RhoSimpleFields createFields(
                     "group, then by regex; none matched. Refusing rather than inventing one.");
             const PatchFieldData<scalar>& tb = *tbp;
             PatchFieldData<scalar> b = tb;          // type and structure carried over
-            b.name = patches[pi].name;              // the PATCH's name, so buildField resolves it directly
+            b.name = patches[pi].name;              // the PATCH's name, so buildField resolves it directly,
+            b.pattern = false;                      // as the literal keyword it now is
             if (tb.type == "uniformFixedValue")
             {
                 // heBoundaryTypes dispatches on the CLASS (isA<fixedValueFvPatchScalarField>, basicThermo.C:

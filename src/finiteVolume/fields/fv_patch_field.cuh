@@ -11,6 +11,7 @@
 #include "foam_field_reader.cuh"
 #include "cf_pstream.cuh"
 #include "foam_dict.cuh"   // isCoupledInterfaceType
+#include "patch_entry_lookup.cuh"   // findPatchDict: a patch's entry read again, as its field read takes it
 #include "mapped_file_cpp.cuh"   // turbulentDigitalFilterInlet's mean and R
 #include "turbulent_digital_filter_inlet_cpp.cuh"
 #include "turbulent_dfsem_inlet_cpp.cuh"
@@ -8048,11 +8049,13 @@ struct FixedRhoScope
 };
 
 // THE PRESSURE FAMILY OF U11: the patch's own dictionary in the field file it was read from (PatchFieldData::sourcePath),
-// for a condition whose entries the shared reader does not keep, and a key of it taken literally (FoamDict::find falls
-// back to a regex key, and a written file's nonuniform lists can match one)
+// for a condition whose entries the shared reader does not keep, found as the field's read found it (findPatchDict: the
+// literal name, a literal group, then the patterns), and a key of it taken literally (FoamDict::find falls back to a regex
+// key, and a written file's nonuniform lists can match one)
+template <typename Patch>
 inline FoamDict patchEntryDict(
     const std::string& sourcePath,
-    const std::string& patchName,
+    const Patch& p,
     const std::string& who)
 {
     if (sourcePath.empty())
@@ -8061,7 +8064,7 @@ inline FoamDict patchEntryDict(
     }
     const FoamDict file = readDict(sourcePath);
     const FoamDict* bf = file.subDict("boundaryField");
-    const FoamDict* e = bf ? bf->subDict(patchName) : nullptr;
+    const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
     if (!e)
     {
         throw std::runtime_error(who + "no boundaryField entry in " + sourcePath);
@@ -10214,7 +10217,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         if (d.type == "dynamicAlphaContactAngle" || d.type == "timeVaryingAlphaContactAngle")
         {
             const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::string where = d.type + "FvPatchScalarField.C, no default";
             if (d.type == "dynamicAlphaContactAngle")
             {
@@ -10694,7 +10697,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         {
             const std::string who = "brae: uniformDensityHydrostaticPressure patch '" + p.name + "': ";
             const std::string where = "uniformDensityHydrostaticPressureFvPatchScalarField.C:60-64";
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const scalar rho = requiredScalarEntry(e, "rho", who, where);
             const scalar pRefValue = requiredScalarEntry(e, "pRefValue", who, where);
             const vector pRefPoint = requiredVectorEntry(e, "pRefPoint", who, where);
@@ -10767,7 +10770,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 throw std::runtime_error(who + "Required entry 'p0' missing (totalPressureFvPatchScalarField.C:67).");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             VectorFunction1 omega = VectorFunction1::read(e, "omega", who);
             const auto p0 = inletOrValue(d);
             if (d.hasValue)
@@ -10798,7 +10801,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          + d.type + "FvPatchScalarField.C, updateCoeffs). Refusing rather than hold the "
                                          "patch at a fixed value.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const auto num = [&](const char* k)
             {
                 return requiredScalarEntry(e, k, who, where);
@@ -11386,7 +11389,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             const bool pressureForce = d.type == "activePressureForceBaffleVelocity";
             const std::string where = pressureForce ? "activePressureForceBaffleVelocityFvPatchVectorField.C:88-126"
                                                     : "activeBaffleVelocityFvPatchVectorField.C:86-113";
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const auto word = [&](
                 const std::string& key,
                 bool required,
@@ -11633,7 +11636,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "it reads the mixture's rho and g at every update, which interFoam's "
                                          "p_rgh carries and this solver does not.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::vector<std::string> names = d.type == "prghTotalPressure"
                                                  ? std::vector<std::string>{"rho", "U", "phi"}
                                                  : (d.type == "prghPressure" ? std::vector<std::string>{"rho"}
@@ -11711,7 +11714,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "it reads the phase fraction and g at every update, which interFoam's "
                                          "p_rgh carries and this solver does not.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::string where = "phaseHydrostaticPressureFvPatchScalarField.C:66-69";
             const std::vector<std::string>* pf = literalEntry(e, "phaseFraction");
             if (pf && pf->size() != 1)
@@ -11756,7 +11759,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "Required entry 'value' missing: it is constructed as a fixedValue, "
                                          "whose `value` is mandatory (interstitialInletVelocityFvPatchVectorField.C:72).");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::vector<std::string>* iv = literalEntry(e, "inletVelocity");
             if (!iv && n > 0)
             {
@@ -12117,7 +12120,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12281,7 +12284,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12339,7 +12342,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12521,7 +12524,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12726,7 +12729,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12769,7 +12772,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12866,7 +12869,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -12917,7 +12920,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -13087,7 +13090,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             const FoamDict file = readDict(d.sourcePath);
             const FoamDict* bf = file.subDict("boundaryField");
-            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            const FoamDict* e = bf ? findPatchDict(*bf, p) : nullptr;
             if (!e)
             {
                 throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
@@ -13921,7 +13924,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             // the names its updateCoeffs would look up: none is read on this path, but a case naming other fields
             // states a condition this driver does not run (fixedRhoFvPatchScalarField.C:73-75)
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::vector<std::string>* pn = literalEntry(e, "p");
             const std::vector<std::string>* psin = literalEntry(e, "psi");
             if ((pn && !(pn->size() == 1 && pn->front() == "p"))
@@ -13964,7 +13967,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 throw std::runtime_error(who + thermalRefusal(d.type) + ". Refused.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             OutletMachNumberPressureCoeffs c;
             c.pBack = requiredScalarEntry(e, "pBack", who, where);
             const auto optional = [&](const char* k)
@@ -14015,7 +14018,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 throw std::runtime_error(who + thermalRefusal(d.type) + ". Refused.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             SupersonicFreestreamCoeffs c;
             c.UInf = requiredVectorEntry(e, "UInf", who, where);
             c.pInf = requiredScalarEntry(e, "pInf", who, where);
@@ -14460,7 +14463,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "which this solver does not do. Refusing rather than hold the patch at its cells' "
                                          "values.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             vector tau0{0, 0, 0};
             if (literalEntry(e, "tau"))
             {
@@ -14488,7 +14491,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "to the next (pressurePIDControlInletVelocityFvPatchVectorField.C:211-332), which "
                                          "this solver does not do. Refusing rather than hold the patch at its file value.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const auto word = [&](
                 const std::string& key,
                 const std::string& dflt,
@@ -14610,7 +14613,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "not do; rhoSimpleFoam and rhoCentralFoam carry it. Refusing rather than hold the "
                                          "patch at the values it was built with.");
             }
-            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const FoamDict e = patchEntryDict(d.sourcePath, p, who);
             const std::pair<const char*, const char*> names[] = {{"T", "T"}, {"rho", "rho"}, {"psi", "thermo:psi"},
                                                                  {"mu", "thermo:mu"}, {"tauMC", "tauMC"}};
             for (const auto& nm : names)

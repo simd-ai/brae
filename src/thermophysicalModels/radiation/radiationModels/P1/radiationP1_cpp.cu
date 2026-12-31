@@ -152,7 +152,7 @@ std::vector<MarshakPatch> readMarshakPatches(
             continue;
         }
         const std::string who = "brae: G patch '" + p.name + "' (" + d->type + "): ";
-        const FoamDict e = patchEntryDict(d->sourcePath, p.name, who);
+        const FoamDict e = patchEntryDict(d->sourcePath, p, who);
         if (d->type == "MarshakRadiation")
         {
             out[pi].kind = MarshakKind::marshak;

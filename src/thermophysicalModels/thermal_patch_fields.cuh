@@ -865,7 +865,7 @@ inline ThermalPatch readThermalPatch(
     const std::vector<scalar>& value)
 {
     const std::string who = "brae: T patch '" + p.name + "' (" + d.type + "): ";
-    const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+    const FoamDict e = patchEntryDict(d.sourcePath, p, who);
     ThermalPatch tp;
     tp.name = p.name;
     tp.type = d.type;

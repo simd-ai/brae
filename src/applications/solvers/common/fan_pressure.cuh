@@ -16,6 +16,7 @@
 #include "foam_dict.cuh"
 #include "function1_new.cuh"   // rpm and dm in every Function1 form (function1New)
 #include "fv_patch.cuh"
+#include "patch_entry_lookup.cuh"   // findPatchDict: the entry the field read gives the patch
 #include "device_simple_foam.cuh"
 #include <filesystem>
 #include <fstream>
@@ -183,7 +184,7 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
     for (const FvPatch& fp : patches)
     {
         if (isCoupledInterfaceType(fp.type)) continue;   // DeviceBoundary order skips these
-        const FoamDict* b = bf->subDict(fp.name);
+        const FoamDict* b = findPatchDict(*bf, fp);
         if (b && b->wordOr("type", "") == "fanPressure")
         {
             DeviceSimpleSolver::FanPressure e;
@@ -387,7 +388,7 @@ inline std::vector<DeviceSimpleSolver::FixedMean> collectFixedMean(
         if (!bf) continue;
         for (const FvPatch& fp : patches)
         {
-            const FoamDict* b = bf->subDict(fp.name);
+            const FoamDict* b = findPatchDict(*bf, fp);
             if (b && b->wordOr("type", "") == "fixedMean")
                 throw std::runtime_error(
                     "brae: patch " + fp.name + " of field " + f + " is `fixedMean`, which brae maintains "
@@ -404,7 +405,7 @@ inline std::vector<DeviceSimpleSolver::FixedMean> collectFixedMean(
     for (const FvPatch& fp : patches)
     {
         if (isCoupledInterfaceType(fp.type)) continue;   // DeviceBoundary order skips these
-        const FoamDict* b = bf->subDict(fp.name);
+        const FoamDict* b = findPatchDict(*bf, fp);
         if (b && b->wordOr("type", "") == "fixedMean")
         {
             DeviceSimpleSolver::FixedMean e;

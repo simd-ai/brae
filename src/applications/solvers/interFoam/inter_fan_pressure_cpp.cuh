@@ -219,10 +219,10 @@ inline std::vector<ClaimedFanPressure> claimFanPressure(
             continue;
         }
         const std::string who = "brae interFoam: p_rgh patch `" + patches[pi].name + "` is fanPressure";
-        const FoamDict* pd = bf ? bf->subDict(patches[pi].name) : nullptr;
+        const FoamDict* pd = bf ? findPatchDict(*bf, patches[pi]) : nullptr;
         if (!pd)
         {
-            throw std::runtime_error(who + " under a key brae cannot look up by the patch's name.");
+            throw std::runtime_error(who + " under a key brae cannot look up again.");
         }
         // fanPressureFvPatchScalarField.C:96, fanFlowDirectionNames_.get: required, `in` or `out`
         if (d->fanDirection != "in" && d->fanDirection != "out")

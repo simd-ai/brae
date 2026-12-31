@@ -6,6 +6,11 @@
 #include "cf_types.cuh"
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
+#include "foam_dict.cuh"   // isConstraintPatchType
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -146,6 +151,15 @@ void attachCyclicCoupling(
     const PrimitiveMesh& m,
     const FvGeometry& g);
 
+// The groups a patch is found by (polyBoundaryMesh::groupPatchIDs): the ones it lists, and the group of its own type
+// that its constructor adds, a constraint type's (polyPatch.C:100-103, :152-155) and a wall's (wallPolyPatch.C:56-57,
+// :72-73, which mappedWall's takes), less any that is also a patch's name, which OpenFOAM drops from its group lookups
+// whatever its origin, "Removed group '<name>' which clashes with patch" (polyBoundaryMesh.C:93-103); a literal keyword
+// that names a patch finds that patch alone (:796-800). The patch keeps the groups as read for its write.
+// CONTROL BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1: such a group kept, as before
+template <typename Info>
+std::vector<std::string> lookupGroups(const std::vector<Info>& all, const Info& p);
+
 // mirrorACMI: the caller is the OF-mirror interFoam host loop, which couples a coincident cyclicACMI
 // pair itself (cpu::cyclicACMI::setup); every other caller has the refusal below.
 // laminarACMI: the caller's case is laminar Stokes (laminarStokesCase), so the k/epsilon transport the
@@ -155,5 +169,50 @@ std::vector<FvPatch> buildPatches(
     const FvGeometry& g,
     bool mirrorACMI = false,
     bool laminarACMI = false);
+
+template <typename Info>
+std::vector<std::string> lookupGroups(const std::vector<Info>& all, const Info& p)
+{
+    static const bool kept = [] {
+        const char* v = std::getenv("BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT");
+        const bool c = v && *v && std::string(v) != "0";
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT INJECTED: a group named as a patch is kept; this "
+                        "run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    std::vector<std::string> out;
+    std::vector<std::string> listed = p.inGroups;
+    const bool typeGroup = isConstraintPatchType(p.type) || p.type == "wall" || p.type == "mappedWall";
+    const std::string own = isConstraintPatchType(p.type) || p.type == "wall" ? p.type : std::string("wall");
+    if (typeGroup && std::find(listed.begin(), listed.end(), own) == listed.end())
+    {
+        listed.push_back(own);
+    }
+    for (const std::string& g : listed)
+    {
+        bool clash = false;
+        for (const Info& q : all)
+        {
+            clash = clash || q.name == g;
+        }
+        if (!clash || kept)
+        {
+            out.push_back(g);
+            continue;
+        }
+        static std::set<std::string> said;
+        if (said.insert(g).second)
+        {
+            std::printf("brae: removed group '%s' which clashes with the patch of the same name, as OpenFOAM does\n",
+                        g.c_str());
+            std::fflush(stdout);
+        }
+    }
+    return out;
+}
 
 } // namespace brae

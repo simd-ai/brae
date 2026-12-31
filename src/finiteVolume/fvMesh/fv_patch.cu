@@ -142,7 +142,7 @@ std::vector<FvPatch> buildPatches(
         p.name     = pi.name;
         p.type     = pi.type;
         p.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
-        p.inGroups = pi.inGroups;
+        p.inGroups = lookupGroups(m.patches(), pi);
         p.start    = pi.start;
         p.size     = pi.size;
         p.faceCells.resize(pi.size);

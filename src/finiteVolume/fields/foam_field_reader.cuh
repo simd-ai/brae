@@ -4234,6 +4234,14 @@ inline FieldData<T> readField(const std::string& path)
         else if (t == "boundaryField")
         {
             ts.expect("{");
+            // the keywords written as values here, each with whether it was quoted, and every keyword where its first
+            // write lists it: a later write of a keyword replaces or merges into the entry in place (dictionary.C:641-666)
+            std::map<std::string, bool> values;
+            std::map<std::string, std::size_t> listed;
+            // CONTROL BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1: a block written for a keyword a value was written for keeps
+            // its own quoting and is listed where it is read
+            const bool valueBlockOwn = dictControl("BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN", "a block written after a value "
+                                                   "for its keyword keeps its own quoting and place");
             while (ts.peek() != "}")
             {
                 // a quoted keyword is a pattern; one holding a `/` is a scoped name instead (entryIO.C:295-305), as
@@ -4250,20 +4258,68 @@ inline FieldData<T> readField(const std::string& path)
                     // #include'd ABLConditions/initialConditions at that scope (e.g. "Uref 10.0;", referenced later
                     // via $z0 -- turbineSiting). OpenFOAM keeps these as dict variables; brae's $-expansion has already
                     // resolved the references, so skip the definition to its ';'. Real patches are always "name { ... }".
+                    // A value written for a keyword a block was written for replaces the block (dictionary.C:653-666),
+                    // which then names no patch: brae keeps the block, so it refuses
+                    if (std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                    [&](const PatchFieldData<T>& e) { return e.name == pname; }))
+                    {
+                        checks.refuse("boundaryField/" + pname + " written as a block and then as a value, which "
+                                      "replaces the block (dictionary.C:653-666)");
+                    }
+                    values.emplace(pname, quoted);
+                    listed.emplace(pname, listed.size());
                     skipToSemicolon(ts);
                     ts.expect(";");
                     continue;
                 }
+                // a block written for a keyword a value was written for replaces the value under the value's keyword,
+                // quoted or not, whatever the block's own quoting (entryIO.C:300-315, :363-368), and in the value's place
+                // in the list (dictionary.C:653-666): a literal one is listed there (below), where the group pass takes
+                // the last group entry in that order (GeometricBoundaryField.C:240-268), and a pattern is tried first,
+                // as the block's place here gives it (dictionary.C:661-666)
+                const auto value = values.find(pname);
                 PatchFieldData<T> p;
                 p.name = pname;
-                p.pattern = quoted;
+                p.pattern = value != values.end() && !valueBlockOwn ? value->second : quoted;
+                listed.emplace(pname, listed.size());
                 p.sourcePath = path;
                 const std::size_t from = ts.position();
                 readPatchEntry(ts, fd, path, p);
                 checks.patch(pname, ts, from);
-                fd.boundary.push_back(std::move(p));
+                // a keyword written again is the entry written first, which keeps its keyword, quoted or not
+                // (entryIO.C:313-315, dictionary.C:641-648): the repeat, the same entry (checks.patch), adds none of its
+                // own. CONTROL BRAE_CONTROL_FIELD_REPEAT_QUOTING_OWN=1: each write kept with its own quoting, as before
+                const bool again = std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                               [&](const PatchFieldData<T>& e) { return e.name == pname; });
+                if (!again || dictControl("BRAE_CONTROL_FIELD_REPEAT_QUOTING_OWN", "a boundaryField keyword written "
+                                          "twice keeps each write's quoting"))
+                {
+                    fd.boundary.push_back(std::move(p));
+                }
             }
             ts.expect("}");
+            // the literal keywords in the dictionary's order, each where its first write lists it; the patterns stay in
+            // the order the field's dictionary tries them (findPatchEntry)
+            if (!values.empty() && !valueBlockOwn)
+            {
+                std::vector<std::size_t> slots;
+                std::vector<PatchFieldData<T>> literal;
+                for (std::size_t i = 0; i < fd.boundary.size(); ++i)
+                {
+                    if (!fd.boundary[i].pattern)
+                    {
+                        slots.push_back(i);
+                        literal.push_back(std::move(fd.boundary[i]));
+                    }
+                }
+                std::stable_sort(literal.begin(), literal.end(),
+                                 [&](const PatchFieldData<T>& a, const PatchFieldData<T>& b)
+                                 { return listed.at(a.name) < listed.at(b.name); });
+                for (std::size_t k = 0; k < slots.size(); ++k)
+                {
+                    fd.boundary[slots[k]] = std::move(literal[k]);
+                }
+            }
         }
         // dimensions and other top-level entries are skipped token-by-token.
     }

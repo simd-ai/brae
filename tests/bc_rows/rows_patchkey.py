@@ -10,13 +10,69 @@ passes give it, read and written alike (unit PATCHKEY).
   U-patchKeyGroupWrite      `wall { fixedValue (0.2 0 0) }` then `"t.*" { zeroGradient }`: top takes the group entry, and
                             the restart's write carries it (GeometricBoundaryField.C:206-268). Wrong: top zeroGradient,
                             which brae's writer took, the last group or pattern entry
+  U-patchKeyRepeatQuoting   `"top" { fixedValue (0.5 0 0) }`, `top { fixedValue (0.5 0 0) }` then `wall { noSlip }`: the
+                            second write merges into the first and keeps its quoted keyword (entryIO.C:313-315), so no
+                            literal names top and the group entry does. Wrong: top fixedValue (0.5 0 0), which brae read
+                            for the second write's own literal keyword
+  U-patchGroupClash         bottom in groups wall and top, a patch's name: OpenFOAM drops the group, "Removed group 'top'
+                            which clashes with patch" (polyBoundaryMesh.C:93-103), and `top { fixedValue (0.5 0 0) }`
+                            names the patch top alone (:796-800), so bottom takes `"b.*" { noSlip }`. Wrong: bottom
+                            fixedValue (0.5 0 0), which brae read for the group
+  p-patchKeyGroupReread     the outlet in group outletGroup, p's `"outlet"` and `outletGroup` both fanPressure on different
+                            curves: the outlet takes the literal group entry (GeometricBoundaryField.C:206-268), and its
+                            curve with it. Wrong: the quoted entry's curve, which brae's fanPressure read took by the
+                            patch's name while the type came from the group
+  U-patchEntryReread        top's fixedShearStress under `"top"` and the group `wall` on different stresses: top takes the
+                            group entry (GeometricBoundaryField.C:206-268), and the condition's own read of its entry
+                            (patchEntryDict) its stress with it. Wrong: the quoted entry's stress
+  pointMotionUy-patchKeyGroup  the moving top's pointMotionUy under `"top"` and `wall` at different speeds: the point field
+                            takes the group entry as a field does (GeometricBoundaryField.C:206-268). Wrong: the quoted
+                            entry's speed, which the point-field readers took by the patch's name
+  U-maxwellSlipGroup        rhoCentralFoam's maxwellSlipU under `"top"` and `wall` with accommodationCoeff 0.5 and 1: the
+                            group's coefficient (GeometricBoundaryField.C:240-268); and the group entry alone, which brae
+                            refused. Wrong: the quoted entry's coefficient; noSlip
+  p-totalPressureRhoPattern rhoSimpleFoam's totalPressure with `rho thermo:rho` under `"inl.*"`: the condition reads
+                            thermo:rho (totalPressureFvPatchScalarField.C:172). Wrong: the registered rho, which brae took
+                            where the entry is not written under the patch's own name
+  p-patchPatternReplaced    p's `"out.*" 0;` then `".*"` and `"out.*"` both fanPressure on different curves: the block
+                            that replaces the value is the pattern the field's dictionary tries first (dictionary.C:653-666),
+                            so the outlet takes its curve. Wrong: `".*"`'s curve, the pattern listed last
+  U-patchGroupTypeClash     patches symmetry and bottom, both type symmetry, U with `symmetry { type symmetry; }` alone:
+                            the keyword names the patch symmetry, which it finds alone (polyBoundaryMesh.C:796-800),
+                            and the group symmetry bottom's type gives it clashes with that patch and is dropped (:93-103),
+                            so OpenFOAM stops, "Cannot find patchField entry for bottom" (GeometricBoundaryField.C:333),
+                            and brae stops with it
+  T-coupleGroupClash        the baffle's coupleGroup top, a patch's name, in both plate patches' inGroups: the group is
+                            dropped, so OpenFOAM stops, "Patch plate_master should be in patchGroup top"
+                            (coupleGroupIdentifier.C:52-66), and brae stops with it
+  U-patchValueThenBlock     a keyword written as a value and then as a block: the block takes the value's keyword, quoted
+                            or not (entryIO.C:300-315), and its place in the list (dictionary.C:653-666). `top 0;` then
+                            `"top"` and `wall`: the literal top. `lid 0;`, `wall` then `lid`, top in both groups: wall's,
+                            listed last (GeometricBoundaryField.C:240-268). `"top" 0;` then `top` and `wall`: the pattern,
+                            so the group entry. `top 0;` then `top`: top's. Wrong: the other entry each time, which brae
+                            read for the block's own quoting and place, or refused
+  U-patchBlockThenValue     `top` written as a block and then as a value, with `wall`: the value replaces the block
+                            (dictionary.C:653-666), so OpenFOAM gives top wall's entry, and brae refuses it by name
 
 The controls: BRAE_CONTROL_PATCH_KEY_CHARS=1 (a keyword with a regular-expression character is a pattern, quoted or not:
 patchKeyWord and patchKeyQuoted go red), BRAE_CONTROL_PATCH_WRITER_OWN_MATCH=1 (the writer's own match, the last group or
-pattern entry: patchKeyGroupWrite's restart goes red).
+pattern entry: patchKeyGroupWrite's restart goes red), BRAE_CONTROL_FIELD_REPEAT_QUOTING_OWN=1 (each write's own quoting:
+patchKeyRepeatQuoting), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 (a group named as a patch kept: patchGroupClash),
+BRAE_CONTROL_PATCH_REREAD_BY_NAME=1 (an entry read again by the patch's name: patchKeyGroupReread, patchEntryReread,
+maxwellSlipGroup), BRAE_CONTROL_POINT_PATCH_BY_NAME=1 (a point field's entry by the patch's name: pointMotionUy's
+patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPattern), BRAE_CONTROL_PATCH_PATTERN_LISTED=1
+(patterns tried in the list's order: patchPatternReplaced), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
+stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock)
+and BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs).
 rows.py reads TYPES here (unit_types).
 """
+import re
+
+import fixtures
 import rows
+import rows_point
+import rows_smisc
+import rows_tbaf
 
 
 def keys_arm(name, entries, wrong_top):
@@ -45,8 +101,180 @@ def b_group_write(fx, base):
                                     ('"t.*"', 'type zeroGradient;')], 'type zeroGradient;')]
 
 
+def b_repeat_quoting(fx, base):
+    """`"top"` then `top`, the same entry: top takes the group entry. Wrong: the literal's"""
+    return [keys_arm('firstQuoted', [('"top"', MOVING), ('top', MOVING), ('wall', 'type noSlip;')], MOVING)]
+
+
+def add_group(patch, group):
+    """the boundary file with `group` added to `patch`'s inGroups (written as blockMesh writes them, `N(a b)`)"""
+    def edit(text):
+        m = re.search(r'\n(\s*)%s\s*\n\s*\{(.*?)\}' % re.escape(patch), text, re.S)
+        if not m:
+            raise SystemExit('rows_patchkey: no patch %s in the boundary file' % patch)
+        body = m.group(2)
+        g = re.search(r'inGroups\s+\d*\s*\(([^)]*)\);', body)
+        if g:
+            names = g.group(1).split() + [group]
+            body = body[:g.start()] + 'inGroups        %d(%s);' % (len(names), ' '.join(names)) + body[g.end():]
+        else:
+            t = re.search(r'type\s+\w+;\n', body)
+            body = body[:t.end()] + m.group(1) + '    inGroups        1(%s);\n' % group + body[t.end():]
+        return text[:m.start(2)] + body + text[m.end(2):]
+    return edit
+
+
+def b_group_clash(fx, base):
+    """bottom in group top, a patch's name: the group is dropped, bottom takes `"b.*"`. Wrong: top's entry"""
+    a = rows.arm('groupDropped', 'U', 'bottom', [('U', 'top', MOVING), ('U', 'bottom', None), ('U', '"b.*"', 'type noSlip;')],
+                 [('U', '"b.*"', None), ('U', 'bottom', MOVING)])
+    a['boundary_edit'] = add_group('bottom', 'top')
+    return [a]
+
+
+def b_group_reread(fx, base):
+    """the outlet's fanPressure under `"outlet"` and `outletGroup`: the group's curve. Wrong: the quoted entry's"""
+    q = rows.u_speed(fx) * fixtures.H * fixtures.D
+    fan = 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 0; value uniform 0;'
+    quoted, group = fan % (2 * q, 0.5 * rows.u_speed(fx) ** 2), fan % (2 * q, 2 * rows.u_speed(fx) ** 2)
+    piov = 'type pressureInletOutletVelocity; value uniform (0 0 0);'
+    a = rows.arm('groupCurve', 'p', 'outlet', [('p', 'outlet', None), ('p', '"outlet"', quoted), ('p', 'outletGroup', group),
+                                               ('U', 'outlet', piov)],
+                 [('p', '"outlet"', None), ('p', 'outletGroup', None), ('p', 'outlet', quoted)])
+    a['boundary_edit'] = add_group('outlet', 'outletGroup')
+    return [a]
+
+
+def b_entry_reread(fx, base):
+    """top's fixedShearStress under `"top"` and `wall`: the group's stress. Wrong: the quoted entry's"""
+    tau = 0.1 * 0.5 * rows.u_speed(fx) ** 2
+    shear = 'type fixedShearStress; tau (%r 0 0); value uniform (0 0 0);'
+    quoted, group = shear % (3 * tau), shear % tau
+    return [rows.arm('groupStress', 'U', 'top', [('U', 'top', None), ('U', '"top"', quoted), ('U', 'wall', group)],
+                     [('U', '"top"', None), ('U', 'wall', None), ('U', 'top', quoted)])]
+
+
+def b_point_group(fx, base):
+    """the top's pointMotionUy under `"top"` and `wall`: the group's speed. Wrong: the quoted entry's"""
+    a = rows_point.wall_arm(fx, 'groupSpeed', 'type fixedValue; value uniform 0.25;', 'type fixedValue; value uniform 0.1;')
+    bottom = ('bottom', 'type fixedValue; value uniform 0;')
+    a['system'] = {'../0/pointMotionUy': rows_point.vcl_file([('"top"', 'type fixedValue; value uniform 0.1;'),
+                                                              ('wall', 'type fixedValue; value uniform 0.25;'), bottom])}
+    return [a], rows_point.channel(fx)
+
+
+def b_maxwell_group(fx, base):
+    """rhoCentralFoam's maxwellSlipU under `"top"` (0.5) and `wall` (1): the group's; the group alone. Wrong: the quoted
+    entry's; noSlip"""
+    slip = 'type maxwellSlipU; accommodationCoeff %r; Uwall uniform (0 0 0); thermalCreep off; curvature off; ' \
+           'value uniform (0 0 0);'
+    over = rows.arm('groupOverPattern', 'U', 'top', [('U', 'top', None), ('U', '"top"', slip % 0.5), ('U', 'wall', slip % 1.0)],
+                    [('U', '"top"', None), ('U', 'wall', None), ('U', 'top', slip % 0.5)])
+    alone = rows.arm('groupAlone', 'U', 'top', [('U', 'top', None), ('U', 'wall', slip % 1.0)],
+                     [('U', 'wall', None), ('U', 'top', 'type noSlip;')])
+    return rows.rarefied(base, fx, [over, alone])
+
+
+def b_total_rho_pattern(fx, base):
+    """totalPressure with `rho thermo:rho` under `"inl.*"`: thermo:rho. Wrong: the registered rho"""
+    out = []
+    for a in rows_smisc.with_thermo_rho(rows.b_total_pressure)(fx, base):
+        named = [x for x in a['edits'] if x[0] == 'p' and x[1] == 'inlet'][0][2]
+        a = dict(a)
+        a['name'] = 'patternRho'
+        a['edits'] = [x for x in a['edits'] if not (x[0] == 'p' and x[1] == 'inlet')] + [('p', 'inlet', None),
+                                                                                         ('p', '"inl.*"', named)]
+        a['wrong'] = [('p', '"inl.*"', None)] + list(a['wrong'])
+        out.append(a)
+    return out
+
+
+def b_pattern_replaced(fx, base):
+    """`"out.*" 0;`, `".*"` and `"out.*"` on different fan curves: the replacing block's curve. Wrong: `".*"`'s. The
+    fixture writes `key { entry }`, so the value is written in the key that precedes `".*"`'s block"""
+    q = rows.u_speed(fx) * fixtures.H * fixtures.D
+    fan = 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 0; value uniform 0;'
+    first, last = fan % (2 * q, 2 * rows.u_speed(fx) ** 2), fan % (2 * q, 0.5 * rows.u_speed(fx) ** 2)
+    piov = 'type pressureInletOutletVelocity; value uniform (0 0 0);'
+    a = rows.arm('replacedFirst', 'p', 'outlet', [('p', 'outlet', None), ('p', '"out.*" 0;\n    ".*"', last),
+                                                  ('p', '"out.*"', first), ('U', 'outlet', piov)],
+                 [('p', '"out.*" 0;\n    ".*"', None), ('p', '"out.*"', None), ('p', 'outlet', last)])
+    return [a]
+
+
+def symmetry_pair(text):
+    """the boundary file with top renamed symmetry, it and bottom of type symmetry, in the group symmetry alone"""
+    for old, new in (('top', 'symmetry'), ('bottom', 'bottom')):
+        m = re.search(r'\n(\s*)%s(\s*\n\s*\{)(.*?)\}' % old, text, re.S)
+        if not m:
+            raise SystemExit('rows_patchkey: no patch %s in the boundary file' % old)
+        body = re.sub(r'type\s+\w+;', 'type            symmetry;', m.group(3), count=1)
+        body = re.sub(r'\s*inGroups\s+\d*\s*\([^)]*\);', '', body)
+        t = re.search(r'type\s+\w+;\n', body)
+        body = body[:t.end()] + m.group(1) + '    inGroups        1(symmetry);\n' + body[t.end():]
+        text = text[:m.start()] + '\n' + m.group(1) + new + m.group(2) + body + '}' + text[m.end():]
+    return text
+
+
+def b_group_type_clash(fx, base):
+    """patches symmetry and bottom, type symmetry, U with `symmetry` alone: OpenFOAM stops and brae stops with it"""
+    edits = []
+    for f in sorted(base):
+        edits += [(f, 'top', None), (f, 'symmetry', 'type symmetry;'), (f, 'bottom', None if f == 'U' else 'type symmetry;')]
+    a = rows.arm('typeGroupDropped', 'U', 'bottom', edits, [])
+    a['boundary_edit'] = symmetry_pair
+    a['stop'] = (r'Cannot find patchField entry for bottom\b',
+                 'the keyword finds the patch symmetry alone and its group is dropped (polyBoundaryMesh.C:93-103, '
+                 ':796-800)')
+    return [a]
+
+
+def b_couple_group_clash(fx, base):
+    """the baffle's coupleGroup top in both plate patches' inGroups: OpenFOAM stops and brae stops with it"""
+    typ = 'compressible::thermalBaffle1D<hConstSolidThermoPhysics>'
+    own = rows_tbaf.tb1d(typ, rows_tbaf.solid_const(fx))
+    clash = own.replace('coupleGroup %s;' % rows_tbaf.GROUP, 'coupleGroup top;')
+    a = rows_tbaf.plate_arm(fx, base, 'T_plate_groupClash', 'wall', clash, rows_tbaf.ADIABATIC)
+    a['system'] = {'createBafflesDict': rows_tbaf.plate_dict(fx, base, 'wall', own)}
+    a['boundary_edit'] = lambda text: add_group(rows_tbaf.SLAVE, 'top')(add_group(rows_tbaf.MASTER, 'top')(text))
+    a['stop'] = (r'Patch plate_(master|slave) should be in patchGroup top\b',
+                 'the group top clashes with the patch and is dropped (polyBoundaryMesh.C:93-103, '
+                 'coupleGroupIdentifier.C:52-66)')
+    return [a], rows_tbaf.PLATE
+
+
+def b_value_then_block(fx, base):
+    """a value then a block for one keyword: the block under the value's keyword, in its place. Wrong: the other entry"""
+    noslip = 'type noSlip;'
+    order = keys_arm('literalValueGroupOrder', [('lid 0;\n    wall', MOVING), ('lid', noslip)], noslip)
+    order['boundary_edit'] = add_group('top', 'lid')
+    return [keys_arm('literalValueQuotedBlock', [('top 0;\n    "top"', MOVING), ('wall', noslip)], noslip), order,
+            keys_arm('quotedValueLiteralBlock', [('"top" 0;\n    top', MOVING), ('wall', noslip)], MOVING),
+            keys_arm('literalValueNamesPatch', [('top 0;\n    top', MOVING)], noslip)]
+
+
+def b_block_then_value(fx, base):
+    """top written as a block and then as a value: refused by name"""
+    a = rows.arm('blockThenValue', 'U', 'top', [('U', 'top', None), ('U', 'top', MOVING),
+                                                ('U', 'top 0;\n    wall', 'type noSlip;')], [])
+    a['refused'] = r'boundaryField/top written as a block and then as a value, which replaces the block\b'
+    return [a]
+
+
 TYPES = {
     'U-patchKeyWord': ('any', b_word_key, 'simpleFoam pimpleFoam', False),
     'U-patchKeyQuoted': ('any', b_quoted_key, 'simpleFoam pimpleFoam', False),
     'U-patchKeyGroupWrite': ('any', b_group_write, 'simpleFoam pimpleFoam', True),
+    'U-patchKeyRepeatQuoting': ('any', b_repeat_quoting, 'simpleFoam pimpleFoam', False),
+    'U-patchGroupClash': ('any', b_group_clash, 'simpleFoam pimpleFoam', False),
+    'p-patchKeyGroupReread': ('any', b_group_reread, 'simpleFoam pimpleFoam', False),
+    'U-patchEntryReread': ('any', b_entry_reread, 'simpleFoam pimpleFoam', False),
+    'pointMotionUy-patchKeyGroup': ('lam', b_point_group, 'pimpleFoam', False),
+    'U-maxwellSlipGroup': ('lam', b_maxwell_group, 'rhoCentralFoam', False),
+    'p-totalPressureRhoPattern': ('any', b_total_rho_pattern, 'rhoSimpleFoam', False),
+    'p-patchPatternReplaced': ('any', b_pattern_replaced, 'simpleFoam pimpleFoam', False),
+    'U-patchGroupTypeClash': ('any', b_group_type_clash, 'simpleFoam pimpleFoam', False),
+    'T-coupleGroupClash': ('any', b_couple_group_clash, 'rhoSimpleFoam rhoCentralFoam', False),
+    'U-patchValueThenBlock': ('any', b_value_then_block, 'simpleFoam pimpleFoam', False),
+    'U-patchBlockThenValue': ('any', b_block_then_value, 'simpleFoam pimpleFoam', False),
 }

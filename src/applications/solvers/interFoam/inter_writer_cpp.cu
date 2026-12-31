@@ -703,28 +703,13 @@ std::string dictScalarList(
     return out + " )";
 }
 
-// The patch's entry in the template's boundaryField, as the reader takes it (findPatchEntry: the literal name, a
-// literal group, then findDict's name and patterns, a keyword being a pattern when written quoted); null where
-// OpenFOAM gives an empty patch its own empty field
+// The patch's entry in the template's boundaryField, as the reader takes it (findPatchDict); null where OpenFOAM gives
+// an empty patch its own empty field
 const FoamDict* patchDict(
     const FoamDict& boundary,
     const FvPatch& p)
 {
-    struct Key
-    {
-        std::string     name;
-        std::string     type;
-        bool            pattern = false;
-        const FoamDict* dict = nullptr;
-    };
-    std::vector<Key> keys;
-    keys.reserve(boundary.subs.size());
-    for (const auto& s : boundary.subs)
-    {
-        keys.push_back({s.first, std::string(), boundary.isPatternKey(s.first), &s.second});
-    }
-    const Key* k = findPatchEntry(keys, p);
-    return k ? k->dict : nullptr;
+    return findPatchDict(boundary, p);
 }
 
 [[noreturn]] void refuseWrite(
@@ -5280,8 +5265,16 @@ void InterWriter::write(const InterWriteState& s)
                 {
                     os << "    " << p.name << "\n    {\n";
                     wordEntry(os, 8, "type", p.type);
-                    // the read groups, and a wall's own type added to them (wallPolyPatch.C:57, addGroup)
+                    // the read groups, and a wall's own type added to them (wallPolyPatch.C:57, addGroup): a group
+                    // that a patch's name drops from the lookups is written still (polyBoundaryMesh.C:93-103)
                     std::vector<std::string> groups = p.inGroups;
+                    for (const PatchInfo& q : m->patches())
+                    {
+                        if (q.name == p.name)
+                        {
+                            groups = q.inGroups;
+                        }
+                    }
                     if (p.type == "wall" && std::find(groups.begin(), groups.end(), "wall") == groups.end())
                     {
                         groups.push_back("wall");
