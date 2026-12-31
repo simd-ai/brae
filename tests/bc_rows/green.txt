@@ -325,6 +325,7 @@ pimpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 1.866e-12 (p inter
 pimpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
+pimpleFoam/U-patchRepeatMode	job 7701251 on f498da1a: gate 1.698e-11 (p internal) (worst of 3 arms), 1 refusal arm, 2 stop arms
 pimpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
@@ -387,6 +388,7 @@ pimpleFoam/codedFixedValue-codeKeys	job 6892295 on 858c3670: gate 6.333e-12 (p i
 pimpleFoam/codedMixed	job 6740512 on c95406fe: gate 1.122e-11 (p internal), restart 1.122e-11
 pimpleFoam/codedMixed-codeKeys	job 6892295 on 858c3670: gate 1.745e-11 (p internal) (worst of 3 arms), restart 1.745e-11
 pimpleFoam/controlDict-enabledSwitch	job 7477890 on 19150d7c: gate 1.698e-11 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "Expected true/false, on/off... found maybe"
+pimpleFoam/controlDict-excessTokens	job 7701251 on f498da1a: 1 stop arm, brae stops with OpenFOAM's "Entry 'writeInterval' has 1 excess tokens in stream"
 pimpleFoam/controlDict-writeCompressionWord	job 7477890 on 19150d7c: brae stops with OpenFOAM's "Wrong token type - expected word, found"
 pimpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 9.976e-12 (p internal)
 pimpleFoam/cyclic	job 6737824 on b3bbe180: gate 4.194e-12 (p internal)
@@ -498,6 +500,7 @@ pimpleFoam/fvSchemes-unusedDictionary	job 7477597 on 30827c9e: gate 1.698e-11 (p
 pimpleFoam/fvSchemes-unusedLaplacian	job 7507627 on 052c33ca: gate 2.630e-10 (nut internal)
 pimpleFoam/fvSolution-blockValue	job 7361071 on 933024f1: 2 arms, brae stops with OpenFOAM's "Attempt to return stream of primitives from a dictionary entry"
 pimpleFoam/fvSolution-directiveScope	job 7289964 on 76d4ab4d: gate 2.012e-12 (p internal) (worst of 2 arms)
+pimpleFoam/fvSolution-excessTokens	job 7701251 on f498da1a: 2 stop arms, brae stops with OpenFOAM's "Entry 'nNonOrthogonalCorrectors' has 1 excess tokens in stream" and "Entry 'momentumPredictor' has 1 excess tokens in stream"
 pimpleFoam/fvSolution-executableBlock	job 7289964 on 76d4ab4d: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/fvSolution-labelScalar	job 7541718 on c05863c0: gate 2.140e-11 (p internal), brae stops with OpenFOAM's "Expected integral (int32), found non-integral value"
 pimpleFoam/fvSolution-quotedLabel	job 7611688 on d504b3ca: brae stops with OpenFOAM's "Wrong token type - expected label (int32), found"
@@ -755,6 +758,7 @@ pimpleFoam/transportProperties-evalClimb	job 7541718 on c05863c0: gate 1.698e-11
 pimpleFoam/transportProperties-evalNested	job 7541718 on c05863c0: brae stops with OpenFOAM's "Parse error while scanning in expression"
 pimpleFoam/transportProperties-evalParen	job 7527774 on 6652b505: gate 1.698e-11 (p internal) (worst of 2 arms)
 pimpleFoam/transportProperties-evalSplice	job 7611688 on d504b3ca: gate 1.698e-11 (p internal) (worst of 2 arms)
+pimpleFoam/transportProperties-excessTokens	job 7701251 on f498da1a: 3 stop arms, brae stops with OpenFOAM's "Entry 'nu' has 1 excess tokens in stream" (two arms) and "Entry 'nu' has 9 excess tokens in stream"
 pimpleFoam/transportProperties-includeTag	job 7515988 on 47d9bf74: gate 1.698e-11 (p internal), brae stops with OpenFOAM's "Cannot open include file"
 pimpleFoam/transportProperties-keyPattern	job 7541718 on c05863c0: gate 8.736e-12 (p internal), brae stops with OpenFOAM's "Failed to compile regular expression 'n\d'"
 pimpleFoam/transportProperties-numberMalformed	job 7541718 on c05863c0: brae stops with OpenFOAM's "ill defined primitiveEntry", 1 refusal arm, brae names the word glued to `1e-05x`
@@ -1522,6 +1526,7 @@ simpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 3.370e-12 (p inter
 simpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
+simpleFoam/U-patchRepeatMode	job 7701251 on f498da1a: gate 1.057e-11 (p internal) (worst of 3 arms), 1 refusal arm, 2 stop arms
 simpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.057e-11 (p internal) (worst of 4 arms)
 simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 2 arms)
@@ -1590,6 +1595,7 @@ simpleFoam/controlDict-endTimeFraction	job 7611688 on d504b3ca: gate 2.407e-11 (
 simpleFoam/controlDict-endTimeScalar	job 7611688 on d504b3ca: gate 7.893e-12 (p internal)
 simpleFoam/controlDict-entryDirective	job 7330637 on ffe05061: gate 7.893e-12 (p internal) (worst of 6 arms), 1 refusal arm, brae stops and names it
 simpleFoam/controlDict-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal)
+simpleFoam/controlDict-excessTokens	job 7701251 on f498da1a: 1 stop arm, brae stops with OpenFOAM's "Entry 'writeInterval' has 1 excess tokens in stream"
 simpleFoam/controlDict-executableBlock	job 7330637 on ffe05061: gate 7.893e-12 (p internal)
 simpleFoam/controlDict-forwardRefused	job 7359984 on 9e5331f3: 3 refusal arms, brae stops and names each form
 simpleFoam/controlDict-inForce	job 7477597 on 30827c9e: gate 7.893e-12 (p internal) (worst of 4 arms)
@@ -1732,6 +1738,7 @@ simpleFoam/fvSolution-directiveRefused	job 7289964 on 76d4ab4d: 3 refusal arms, 
 simpleFoam/fvSolution-directiveScope	job 7289964 on 76d4ab4d: gate 1.358e-12 (p internal) (worst of 2 arms)
 simpleFoam/fvSolution-discardedMode	job 7302608 on a3df2e3c: gate 1.436e-11 (p internal) (worst of 4 arms), 4 refusal arms, brae stops and names each form
 simpleFoam/fvSolution-dollarMerge	job 7479368 on 68bb4e42: gate 2.115e-12 (p internal)
+simpleFoam/fvSolution-excessTokens	job 7701251 on f498da1a: 2 stop arms, brae stops with OpenFOAM's "Entry 'nNonOrthogonalCorrectors' has 1 excess tokens in stream" and "Entry 'momentumPredictor' has 1 excess tokens in stream"
 simpleFoam/fvSolution-executableBlock	job 7289964 on 76d4ab4d: gate 7.893e-12 (p internal) (worst of 5 arms)
 simpleFoam/fvSolution-finalTableGamg	job 7479368 on 68bb4e42: gate 9.506e-12 (nut outlet)
 simpleFoam/fvSolution-inlineExpressionRefused	job 7302608 on a3df2e3c: 3 refusal arms, brae stops and names each form
@@ -1972,6 +1979,7 @@ simpleFoam/transportProperties-evalClimb	job 7541718 on c05863c0: gate 7.893e-12
 simpleFoam/transportProperties-evalNested	job 7541718 on c05863c0: brae stops with OpenFOAM's "Parse error while scanning in expression"
 simpleFoam/transportProperties-evalParen	job 7527774 on 6652b505: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/transportProperties-evalSplice	job 7611688 on d504b3ca: gate 7.893e-12 (p internal) (worst of 2 arms)
+simpleFoam/transportProperties-excessTokens	job 7701251 on f498da1a: 3 stop arms, brae stops with OpenFOAM's "Entry 'nu' has 1 excess tokens in stream" (two arms) and "Entry 'nu' has 9 excess tokens in stream"
 simpleFoam/transportProperties-includeTag	job 7515988 on 47d9bf74: gate 7.893e-12 (p internal), brae stops with OpenFOAM's "Cannot open include file"
 simpleFoam/transportProperties-keyPattern	job 7541718 on c05863c0: gate 4.874e-12 (p internal), brae stops with OpenFOAM's "Failed to compile regular expression 'n\d'"
 simpleFoam/transportProperties-numberMalformed	job 7541718 on c05863c0: brae stops with OpenFOAM's "ill defined primitiveEntry", 1 refusal arm, brae names the word glued to `1e-05x`
