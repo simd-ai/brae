@@ -1,12 +1,12 @@
 # The GPU smoke tier: `ctest -L smoke` (.github/workflows/gpu-smoke.yml, `ctest --preset gpu-smoke`), run on pull
-# requests and on every push to main; the nightly and release tiers run the whole suite (gpu-full.yml).
+# requests and on every push to main; the full and release tiers run the whole suite (gpu-full.yml).
 #
 # THE RULE, measured: every test that passed in at most 5 s in the GB10's run of main 2b26cdd6 on 2026-11-20 (ctest -j4,
 # 805 tests run), with no `slow` or `known-red` label: 402 tests across every group in tests/cmake/, 617 s of test time
 # between them, so about three minutes at four at a time. Left out on purpose, though fast: the four manifest drift
 # checks and kepsilon_production_and_blend, whose fixes are their own pull requests; they run in every full tier.
 # A test joins or leaves this list by the same measurement. A label decides where a test runs, never whether it runs:
-# every test here, and every other, runs in the nightly and release tiers.
+# every test here, and every other, runs in the full and release tiers.
 #
 # One exception to the 5 s rule, decided 2026-11-21: pimple_pressure_reference_developed (about 22 s on the GB10) is the
 # pressure-reference gate, bounded by OpenFOAM's own decomposed spread, and runs here for that reason. The uniform-start
