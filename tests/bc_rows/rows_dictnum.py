@@ -19,11 +19,12 @@
                             dimensioned read, dimensionedType.C:73-111), and brae stops with that message: plain
                             `nu 1e-05 2e-05;`, dimensioned `nu [0 2 -1 0 0 0 0] 1e-05 2e-05;` and dimensionsAfter
                             `nu 1e-05 [0 2 -1 0 0 0 0];`, 9 tokens after the value to OpenFOAM's tokenizer. Wrong: brae
-                            read nu from the last number and ran (the third stopped on `0]`)
+                            read nu from the last token and ran (the third read `0]` as 0, and its run ended in NaN)
   fvSolution-excessTokens   the same for a label and a switch (getOrDefault, dictionaryTemplates.C:147-170;
                             solutionControl.C:46-49): `nNonOrthogonalCorrectors 0 1;` and `momentumPredictor yes no;`
                             in SIMPLE (PIMPLE). Wrong: brae read one corrector and the first word, and ran
-  controlDict-excessTokens  the same for `writeInterval 20 2;` (readIfPresent, TimeIO.C:286). Wrong: brae wrote every 2
+  controlDict-excessTokens  the same for `writeInterval 20 2;` (readIfPresent, TimeIO.C:286), written after meshing,
+                            which stops on it too. Wrong: brae read writeInterval 2, its last token, and ran
 
 The controls: BRAE_CONTROL_DICT_NUMBER_PREFIX=1 reads a number token through its longest number prefix, as strtod and
 std::stoi read it, and refuses no token for what follows its number (numberMalformed and labelScalar go red);
@@ -101,10 +102,12 @@ def b_solution_excess(fx, base):
 
 
 def b_control_excess(fx, base):
-    """writeInterval with a token after the value: OpenFOAM stops"""
+    """writeInterval with a token after the value, written after meshing (blockMesh reads it too): OpenFOAM stops"""
     c, _ = rows_dictdup.control_base(fx)
-    return [excess_stop('scalar', 'writeInterval', 1, 'readIfPresent stops on the token after the value (TimeIO.C:286)',
-                        system={'controlDict': rows_dictfix.one(c, 'writeInterval 20;\n', 'writeInterval 20 2;\n')})]
+    a = rows_dictfix.stop_arm('scalar', 'U', EXCESS % ('writeInterval', 1),
+                              'readIfPresent stops on the token after the value (TimeIO.C:286)',
+                              late={'controlDict': rows_dictfix.one(c, 'writeInterval 20;\n', 'writeInterval 20 2;\n')})
+    return [a]
 
 
 TYPES = {
