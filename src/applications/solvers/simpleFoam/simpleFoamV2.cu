@@ -495,8 +495,8 @@ std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, boo
     out.stop = ScalarStopRule{s->scalarOr("tolerance", 1e-6), s->scalarOr("relTol", 0.0),
                               s->intOr("maxIter", 1000), s->intOr("minIter", 0)};
     const std::string solver = s->wordOr("solver", "");
-    const std::string smoother = s->wordOr("smoother", "");
-    const std::string prec = s->wordOr("preconditioner", "");
+    const std::string smoother = s->wordHeadOr("smoother", "");
+    const std::string prec = s->wordHeadOr("preconditioner", "");
     out.gs = solver == "smoothSolver" && (smoother == "symGaussSeidel" || smoother == "GaussSeidel");
     out.gsSymmetric = smoother != "GaussSeidel";
     out.nSweeps = out.gs ? s->intOr("nSweeps", 1) : 1;
@@ -2553,8 +2553,8 @@ int runSimpleFoamV2(const std::string& caseDir)
             tolKE    = sk->scalarOr("tolerance", tolKE);
             relTolKE = sk->scalarOr("relTol", 0.0);
             gsKE     = (sk->wordOr("solver", "") == "smoothSolver" &&
-                        (sk->wordOr("smoother", "") == "symGaussSeidel" ||
-                         sk->wordOr("smoother", "") == "GaussSeidel"));
+                        (sk->wordHeadOr("smoother", "") == "symGaussSeidel" ||
+                         sk->wordHeadOr("smoother", "") == "GaussSeidel"));
             // nSweeps for the transported scalars. `subDict` resolves OpenFOAM's regex keys, so a case
             // writing `"(U|k|omega)"` is found by either name; the cross-check below therefore only
             // fires when the case really did give the two fields separate entries with different
@@ -2563,7 +2563,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             // as converged.
             const std::string firstFld  = saModel ? "nuTilda" : "k";
             const std::string secondFld = sstModel ? "omega" : "epsilon";
-            gsKESym = (sk->wordOr("smoother", "") != "GaussSeidel");
+            gsKESym = (sk->wordHeadOr("smoother", "") != "GaussSeidel");
             // THE SHARED RULE (solvers/common/linear_solver_setup.cuh, turbPreconFor). This driver used
             // to decide here: `preconditioner == "DILU"`, hatched on BRAE_DILU rather than the
             // BRAE_DILU_KE every other driver reads, and with no notion of the Neumann series -- so a V2
@@ -2587,7 +2587,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             if (!saModel)
                 if (const FoamDict* ss = solvers->subDict(secondFld))
                 {
-                    if (gsKE && (ss->wordOr("smoother", "") != "GaussSeidel") != gsKESym)
+                    if (gsKE && (ss->wordHeadOr("smoother", "") != "GaussSeidel") != gsKESym)
                         throw std::runtime_error(
                             "system/fvSolution names a `GaussSeidel` smoother on one of " + firstFld
                             + " / " + secondFld + " and `symGaussSeidel` on the other. Those are "
@@ -2665,13 +2665,13 @@ int runSimpleFoamV2(const std::string& caseDir)
             // else (PBiCG[Stab], GAMG, ...) keeps Jacobi-BiCGStab, announced below as the substitution
             // it is.
             const std::string usolv = su->wordOr("solver", "");
-            const std::string usm   = su->wordOr("smoother", "");
+            const std::string usm   = su->wordHeadOr("smoother", "");
             // fvSolution solvers/U/preconditioner. OpenFOAM's PBiCGStab is a preconditioned BiCGStab and
             // the tutorials ask for DILU; this driver ran Jacobi and announced it, while the compressible
             // mirror has honoured the entry since queue item 27 (it measured k at 5.4e-09 from OpenFOAM
             // under Jacobi against 8.4e-12 under DILU, on assembled systems agreeing to 1e-11 -- the gap
             // was the stopping point, not the discretisation). BRAE_DILU=0/1 overrides in both directions.
-            diluU = su->wordOr("preconditioner", "") == "DILU";
+            diluU = su->wordHeadOr("preconditioner", "") == "DILU";
             if (const char* e = std::getenv("BRAE_DILU")) diluU = std::atoi(e) != 0;
             in.uSymGaussSeidel = (usolv == "smoothSolver" &&
                                   (usm == "symGaussSeidel" || usm == "GaussSeidel"));
@@ -2679,7 +2679,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             in.uGaussSeidelSymmetric = (usm != "GaussSeidel");
             if (!in.uSymGaussSeidel && !usolv.empty())
             {
-                const std::string want = su->wordOr("preconditioner", "");
+                const std::string want = su->wordHeadOr("preconditioner", "");
                 if (usolv == "PBiCGStab" && diluU && (want.empty() || want == "DILU"))
                     std::printf("  U: PBiCGStab preconditioned with DILU, as system/fvSolution asks\n");
                 else

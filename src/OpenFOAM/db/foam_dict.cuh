@@ -909,8 +909,12 @@ struct FoamDict
         {
             return;
         }
-        // OpenFOAM's count: a bracket the tokenizer here glues to a number or word is a token of its own (ISstream.C:
-        // 711-790)
+        excessTokensStop(name, v, i);
+    }
+    // the stop for the tokens after v[i], the value's last: OpenFOAM's count, where a bracket the tokenizer here glues
+    // to a number or word is a token of its own (ISstream.C:711-790)
+    [[noreturn]] static void excessTokensStop(const std::string& name, const std::vector<std::string>& v, std::size_t i)
+    {
         std::size_t n = 0;
         for (std::size_t k = i + 1; k < v.size(); ++k)
         {
@@ -918,8 +922,84 @@ struct FoamDict
             n += 1 + (t.size() > 1 && t.front() == '[' ? 1 : 0) + (t.size() > 1 && t.back() == ']' ? 1 : 0);
         }
         throw std::runtime_error("brae: Entry '" + name + "' has " + std::to_string(n)
-                                 + " excess tokens in stream: OpenFOAM's read of it takes its value, `" + v[i]
+                                 + " excess tokens in stream: OpenFOAM's read of it takes its value, ending `" + v[i]
                                  + "`, and stops on what follows (dictionary.C:257-298), and brae stops with it.");
+    }
+    // CONTROL BRAE_CONTROL_DICT_WORD_EXCESS_TOKENS_READ=1: a word or a list read from an entry with tokens after its
+    // value, as before (a word from the first token, a list from every token)
+    static bool wordExcessTokensRead()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_WORD_EXCESS_TOKENS_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_WORD_EXCESS_TOKENS_READ INJECTED: a word or a list is read "
+                            "from an entry with tokens after its value; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+    // A list or vector read takes the value and stops on what follows, as the number read does (checkITstream from get,
+    // readEntry and the dimensioned read): after an optional word (a dimensioned name, a Function1's or a field's
+    // `uniform`) and dimension set, the value is a number or one list, its size before its `(` (ListIO.C:196-203). Any
+    // other form is left to the read as before. `stream`: an entry OpenFOAM reads from its stream with no check
+    void refuseListExcessTokens(const std::string& name, const std::vector<std::string>& v, bool stream) const
+    {
+        if (stream || wordExcessTokensRead())
+        {
+            return;
+        }
+        std::size_t i = 0;
+        if (i < v.size() && !v[i].empty() && !notWordToken(v[i]) && v[i][0] != '[' && v[i] != "(")
+        {
+            ++i;
+        }
+        if (i < v.size() && !v[i].empty() && v[i][0] == '[')
+        {
+            while (i < v.size() && (v[i].empty() || v[i].back() != ']'))
+            {
+                ++i;
+            }
+            ++i;
+        }
+        if (i + 1 < v.size() && isFoamNumberToken(v[i]) && v[i + 1] == "(")
+        {
+            ++i;
+        }
+        if (i >= v.size())
+        {
+            return;
+        }
+        std::size_t end = i;
+        if (v[i] == "(")
+        {
+            int depth = 0;
+            for (end = i; end < v.size(); ++end)
+            {
+                if (v[end] == "(")
+                {
+                    ++depth;
+                }
+                else if (v[end] == ")" && --depth == 0)
+                {
+                    break;
+                }
+            }
+            if (end >= v.size())
+            {
+                return;
+            }
+        }
+        else if (!isFoamNumberToken(v[i]))
+        {
+            return;
+        }
+        if (end + 1 < v.size())
+        {
+            excessTokensStop(name, v, end);
+        }
     }
     // Value extraction: scalar/int is the LAST value token (handles `key [dims] value`); word is first.
     scalar scalarOr(const std::string& name, scalar def) const
@@ -944,7 +1024,22 @@ struct FoamDict
         }
         return (v && !v->empty()) ? foamReadLabel(v->back()) : def;
     }
+    // a word read, get<word> and its kin (an Enum's, a fileName's, a wordRe's), stops on any token after the word
+    // (checkITstream, dictionary.C:257-298)
     std::string wordOr(const std::string& name, const std::string& def) const
+    {
+        const auto* v = find(name);
+        if (v && v->size() > 1 && !wordExcessTokensRead())
+        {
+            excessTokensStop(name, *v, 0);
+        }
+        return (v && !v->empty()) ? v->front() : def;
+    }
+    // the first word of an entry OpenFOAM reads from its stream, with no check of what follows: a smoother or a
+    // preconditioner written as a word (`e.stream() >> name`, lduMatrixSmoother.C:51-59, lduMatrixPreconditioner.C:
+    // 77-86; written as a dictionary, its word is read with wordOr), a motion diffusivity's type (motionDiffusivity.C:
+    // 51-57), and controlDict's application, which no solver reads
+    std::string wordHeadOr(const std::string& name, const std::string& def) const
     {
         const auto* v = find(name);
         return (v && !v->empty()) ? v->front() : def;
@@ -1165,11 +1260,12 @@ struct FoamDict
     }
     // List entries (e.g. liftDir (0 1 0); patches (upperWall lowerWall);). Parens are stripped; scalars are the
     // numeric tokens, words are the non-empty bare tokens. Returns def when the key is absent/empty.
-    std::vector<scalar> scalarListOr(const std::string& name, const std::vector<scalar>& def) const
+    std::vector<scalar> scalarListOr(const std::string& name, const std::vector<scalar>& def, bool stream = false) const
     {
         refuseBlockValue(name);
         const auto* t = find(name);
         if (!t) return def;
+        refuseListExcessTokens(name, *t, stream);
         std::string joined;
         for (const auto& s : listBody(*t))
         {
@@ -1185,11 +1281,13 @@ struct FoamDict
     // a quoted word holds them as OpenFOAM's word does (word::valid, wordI.H), `"(left|right)wall"` a pattern, `"(U)"`
     // no field U.
     // CONTROL BRAE_CONTROL_WORDLIST_PARENS_STRIPPED=1: every parenthesis stripped from each word, as before
-    std::vector<std::string> wordListOr(const std::string& name, const std::vector<std::string>& def) const
+    std::vector<std::string> wordListOr(const std::string& name, const std::vector<std::string>& def,
+                                        bool stream = false) const
     {
         refuseBlockValue(name);
         const auto* t = find(name);
         if (!t) return def;
+        refuseListExcessTokens(name, *t, stream);
         static const bool stripped = [] {
             const char* v = std::getenv("BRAE_CONTROL_WORDLIST_PARENS_STRIPPED");
             const bool c = v && *v && std::string(v) != "0";

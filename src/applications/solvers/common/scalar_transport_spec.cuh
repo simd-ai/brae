@@ -84,7 +84,7 @@ inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution,
         if (c.nSweeps < 1)
             throw std::runtime_error("brae: scalarTransport '" + field + "' asks smoothSolver nSweeps " +
                                      std::to_string(c.nSweeps) + ", the fixed-sweep branch, which brae has not ported.");
-        const std::string sm = s->wordOr("smoother", "");
+        const std::string sm = s->wordHeadOr("smoother", "");
         if (sm != "symGaussSeidel" && sm != "GaussSeidel")
             throw std::runtime_error("brae: scalarTransport '" + field + "' asks smoothSolver smoother '" + sm +
                                      "', which brae has not ported (symGaussSeidel, GaussSeidel).");
@@ -95,7 +95,7 @@ inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution,
         throw std::runtime_error("brae: scalarTransport '" + field + "' asks solver '" + solver +
                                  "', which brae has not ported for a scalar (PBiCGStab, PBiCG, smoothSolver).");
     else
-        c.preconditioner = s->wordOr("preconditioner", "");
+        c.preconditioner = s->wordHeadOr("preconditioner", "");
     // scalarTransport.C:253-254: relaxEquation(schemesField_, relaxCoeff), the name or the equations' `default`, in the
     // sub-dictionary or the flat form (equationRelaxation, solution.C:379-418); unanswered, relaxCoeff stays 0 and
     // sEqn.relax(0) relaxes nothing. This read the name in `equations` alone. CONTROL BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1:

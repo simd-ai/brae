@@ -256,7 +256,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
 {
     refuseSelectedDictionaries(caseDir);
     SolverDecision out;
-    const std::string application = controlDict.wordOr("application", "");
+    const std::string application = controlDict.wordHeadOr("application", "");
     setExecutableEnvironment(application);
     const std::string ddt = readDdtSchemeWord(caseDir + "/system/fvSchemes");
     const bool transientCase = !ddt.empty() && ddt != "steadyState";

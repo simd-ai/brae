@@ -1688,7 +1688,7 @@ inline InterpolatedNames interpolatedSchemeNames(const std::string& caseDir)
     if (std::ifstream(caseDir + "/system/controlDict"))
     {
         control = readDict(caseDir + "/system/controlDict");
-        app = control.wordOr("application", "");
+        app = control.wordHeadOr("application", "");
     }
     // CONTROL BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED=1: every name the solver can look up, whatever the case sets
     const bool ungated = schemeControlOn("BRAE_CONTROL_SCHEME_INTERP_NAMES_UNGATED",

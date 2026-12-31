@@ -360,7 +360,7 @@ int main(int argc, char** argv)
         else
         {
             setExecutableFromControlDict(caseDir + "/system/controlDict");
-            setExecutableEnvironment(readDict(caseDir + "/system/controlDict").wordOr("application", ""));
+            setExecutableEnvironment(readDict(caseDir + "/system/controlDict").wordHeadOr("application", ""));
         }
 
         // The REBUILT simpleFoam (UEqn.cu + pEqn.cu + simpleFoam.cu), selected with BRAE_SIMPLEFOAM_V2=1.

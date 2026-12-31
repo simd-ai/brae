@@ -747,7 +747,7 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
         if (solver != "smoothSolver")
             refuse(std::string("fvSolution solvers has `") + solver + "` for " + fld + "; this stage ports "
                    "smoothSolver (with GaussSeidel or symGaussSeidel), in OpenFOAM's sequential sweep order.");
-        c.smoother = sd->wordOr("smoother", "");
+        c.smoother = sd->wordHeadOr("smoother", "");
         if (c.smoother != "GaussSeidel" && c.smoother != "symGaussSeidel")
             refuse(std::string("fvSolution smoother `") + c.smoother + "` for " + fld + "; this stage ports "
                    "GaussSeidel and symGaussSeidel.");
@@ -858,7 +858,7 @@ Case readRhoCentralCase(const std::string& caseDir)
 
     // ---- controlDict: the clock (Time::setControls, readTimeControls.H) -----------------------------------------
     const FoamDict controlDict = readDict(caseDir + "/system/controlDict");
-    const std::string app = controlDict.wordOr("application", "rhoCentralFoam");
+    const std::string app = controlDict.wordHeadOr("application", "rhoCentralFoam");
     if (app != "rhoCentralFoam")
         refuse("controlDict names application `" + app + "`; this executable runs rhoCentralFoam cases.");
     if (!(controlDict.scalarOr("deltaT", 0) > 0)) refuse("controlDict deltaT must be positive.");
