@@ -21,7 +21,8 @@ the channel's one-cell depth.
                             cyclic pitch (theta1c), a series profile, a profile table read from a file, fields without
                             U, a flapping blade (flapCoeffs beta0) and geometryMode auto. Without U: `(k)`, and
                             `("(U)")`, a word OpenFOAM reads with its parentheses (wordIO.C:51-66, wordI.H:59-69), so no
-                            field U (rotorDiskSource.C:539), where brae read U and applied the rotor
+                            field U (rotorDiskSource.C:539): it runs, 1.3e+01 (p) off its run on `(U)`, where brae read U
+                            and applied the rotor
   fvOptions-rotorDiskRho    the rotor on rhoSimpleFoam, whose driver does not apply its force where OpenFOAM's
                             compressible addSup does (rotorDiskSource.C:505-532): refused by name
 

@@ -92,8 +92,9 @@ def b_start(fx, base):
 
 def b_properties(fx, base):
     """k4's zone written as OpenFOAM reads it: `active y`, omega as a Function1 dictionary; refused: no origin, and
-    nonRotatingPatches `("(in|out)let")`, a pattern OpenFOAM matches (MRFZone.C:561, :581-582, polyBoundaryMesh.C:751-815)
-    and brae, which takes plain patch names, names as written; stopped: a cellZone the mesh does not have
+    nonRotatingPatches `("(in|out)let")`, a pattern OpenFOAM matches (MRFZone.C:561, :581-582, polyBoundaryMesh.C:751-815):
+    its run on it is its run on `(inlet outlet)` to the last digit, 1.0 (U) off none. brae, which takes plain patch names,
+    names it as written; stopped: a cellZone the mesh does not have
     (MRFZone.C:583-590)"""
     both = ['inlet', 'outlet']
     gone = zone_arm('cellZone_all', WHOLE, mrf_properties(both, zone='all'))
