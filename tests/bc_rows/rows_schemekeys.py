@@ -98,6 +98,12 @@ form is the scheme a lookup that missed the key would take.
   ddtCorrOffWords, ddtCorrLabel
                      PIMPLE `ddtCorr none` and `ddtCorr f`, Switch's off; `ddtCorr 2`, a label read as on; wrong:
                      ddtCorr on, and off
+  nuTildaUnderK      kOmegaSST with a div(phi,nuTilda) linearUpwind entry beside k's upwind: only Spalart-Allmaras
+                     looks it up (SpalartAllmarasBase.C:469), so k keeps upwind (kOmegaSSTBase.C:603); wrong: k
+                     linearUpwind
+  kUnderSpalartAllmaras
+                     Spalart-Allmaras with the fixture's div(phi,k) made linearUpwind beside nuTilda's upwind: no k
+                     equation reads it, so nuTilda keeps upwind; wrong: nuTilda linearUpwind
 """
 import fixtures
 import rows
@@ -903,6 +909,32 @@ def b_ddtcorr_label(fx, base):
     return [switch_arm('ddtCorr_label', '2', 'no', fx)]
 
 
+def b_nutilda_under_k(fx, base):
+    """a div(phi,nuTilda) linearUpwind entry under kOmegaSST, which never looks it up. Wrong: k linearUpwind"""
+    b = bounded(fx)
+    s = schemes(fx)
+    k = '    div(phi,k) %sGauss upwind;\n' % b
+    right = sub(s, k, k + '    div(phi,nuTilda) %sGauss linearUpwind grad(nuTilda);\n' % b)
+    wrong = sub(s, k, '    div(phi,k) %sGauss linearUpwind grad(k);\n' % b)
+    return [arm('nuTilda_underK', right, wrong)]
+
+
+def b_k_under_sa(fx, base):
+    """Spalart-Allmaras with div(phi,k) linearUpwind, an entry no equation of the model reads. Wrong: nuTilda
+    linearUpwind"""
+    extra = rows_norm.sa_extra(fx)
+    s = extra['system']['fvSchemes']
+    k = '    div(phi,k) bounded Gauss upwind;\n'
+    nt = '    div(phi,nuTilda) bounded Gauss upwind;\n'
+    right = sub(s, k, '    div(phi,k) bounded Gauss linearUpwind grad(k);\n')
+    wrong = sub(s, nt, '    div(phi,nuTilda) bounded Gauss linearUpwind grad(nuTilda);\n')
+    a = arm('k_underSA', right, wrong)
+    a['system']['fvSolution'] = sub(fixtures.solution(fx, None), '"(U|k|omega|epsilon)(|Final)"',
+                                    '"(U|k|omega|epsilon|nuTilda)(|Final)"')
+    a['edits'] = list(rows_norm.SA_WALLS)
+    return [a], extra
+
+
 # each row on the solvers whose lookup missed its form, measured on the stack's base
 INCOMP = 'simpleFoam pimpleFoam rhoSimpleFoam'
 ALL4 = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
@@ -979,4 +1011,6 @@ TYPES = {
     'schemeKey-cnRange': ('lam', b_cn_range, 'pimpleFoam', False),
     'schemeKey-ddtCorrOffWords': ('lam', b_ddtcorr_off_words, 'pimpleFoam', False),
     'schemeKey-ddtCorrLabel': ('lam', b_ddtcorr_label, 'pimpleFoam', False),
+    'schemeKey-nuTildaUnderK': ('ras', b_nutilda_under_k, INCOMP, False),
+    'schemeKey-kUnderSpalartAllmaras': ('ras', b_k_under_sa, 'simpleFoam pimpleFoam', False),
 }
