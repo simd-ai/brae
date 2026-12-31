@@ -191,8 +191,43 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
     s->densityField_ = densityField;
     s->bodyClock_ = SixDoFStepClock::fromCase(caseDir, startDir);
 
-    // motionDiffusivity::New(mesh, coeffDict().lookup("diffusivity"))
-    const std::vector<std::string> diffusivity = coeffs.wordListOr("diffusivity", {});
+    // motionDiffusivity::New(mesh, coeffDict().lookup("diffusivity")): the type word, then inverseDistance's patches as
+    // wordRes (inverseDistanceDiffusivity.C:54-61). A bare parenthesis is a token of its own, so only those are the list's
+    // and a quoted pattern keeps its own, `"(left|right)wall"`.
+    // CONTROL BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED=1: every parenthesis stripped from each word (`left|rightwall`), as
+    // before
+    static const bool parensStripped = [] {
+        const char* v = std::getenv("BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED");
+        const bool c = v && *v && std::string(v) != "0";
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED INJECTED: the diffusivity's words lose their "
+                        "parentheses; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    std::vector<std::string> diffusivity;
+    if (parensStripped)
+    {
+        diffusivity = coeffs.wordListOr("diffusivity", {});
+    }
+    else if (coeffs.found("diffusivity"))
+    {
+        coeffs.refuseBlockValue("diffusivity");
+        const std::vector<std::string> toks = FoamDict::listBody(*coeffs.find("diffusivity"));
+        for (std::size_t i = 0; i < toks.size(); ++i)
+        {
+            const std::string& t = toks[i];
+            // a list's own syntax: its parentheses, and the size of `N(...)` (ListIO.C:196-203); no word is all digits
+            const bool size = !t.empty() && t.find_first_not_of("0123456789") == std::string::npos && i + 1 < toks.size()
+                && toks[i + 1] == "(";
+            if (t != "(" && t != ")" && !size)
+            {
+                diffusivity.push_back(t);
+            }
+        }
+    }
     if (diffusivity.empty())
     {
         throw std::runtime_error(

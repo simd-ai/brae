@@ -32,6 +32,7 @@
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "object_registry.cuh"
+#include "patch_set.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -320,31 +321,22 @@ inline std::string systemFrom(
 }
 
 // polyBoundaryMesh::patchSet(wordRes, useGroups): an entry written in quotes is a regular expression, a bare word a literal
-// name; either selects a patch by its name or by a group it is in. brae's dictionary tokens carry no quotes (the tokenizer
-// strips them) and split every bare parenthesis, so a token holding a regular expression's characters or a parenthesis can
-// only have been quoted, and is taken as one. The one reading that differs from OpenFOAM's: a BARE word holding such
-// characters (`wall.*` unquoted), which OpenFOAM takes as a literal name, is taken here as an expression
+// name; an entry selects the patches it names, and only one that names none is tried against the groups (patchSetFlags).
+// brae's dictionary tokens carry no quotes (the tokenizer strips them) and split every bare parenthesis, so a token holding
+// a regular expression's characters or a parenthesis can only have been quoted, and is taken as one. The one reading that
+// differs from OpenFOAM's: a BARE word holding such characters (`wall.*` unquoted), which OpenFOAM takes as a literal name,
+// is taken here as an expression
 struct PatchMatcher
 {
-    std::vector<std::string> literals;
-    std::vector<FoamRegex> patterns;
+    std::vector<FoamRegex> keys;
     std::vector<std::string> written;
 
-    bool matchOne(const std::string& s) const
-    {
-        for (const std::string& l : literals)
-            if (s == l) return true;
-        for (const FoamRegex& r : patterns)
-            if (r.match(s)) return true;
-        return false;
-    }
+    bool empty() const { return keys.empty(); }
 
-    bool selects(const FvPatch& p) const
+    // one flag per patch, in the mesh's order: what the entries select over every patch, coupled and empty ones included
+    std::vector<char> selected(const std::vector<FvPatch>& patches) const
     {
-        if (matchOne(p.name)) return true;
-        for (const std::string& g : p.inGroups)
-            if (matchOne(g)) return true;
-        return false;
+        return patchSetFlags(patches, keys.size(), [&](std::size_t k, const std::string& s) { return keys[k].match(s); });
     }
 };
 
@@ -368,13 +360,7 @@ inline std::string patchMatcherFrom(
         {
             return std::string("patches: ") + e.what();
         }
-        if (re.ctrl != FoamRegex::LITERAL)
-        {
-            m.patterns.push_back(re);
-            m.written.push_back(tok);
-            continue;
-        }
-        m.literals.push_back(tok);
+        m.keys.push_back(re);
         m.written.push_back(tok);
     }
     return "";
@@ -667,10 +653,12 @@ private:
         std::vector<scalar> Sf, Cf;
         std::vector<std::string> picked;
         label offset = 0;
-        for (const FvPatch& p : *fvp)
+        const std::vector<char> sel = patches_.selected(*fvp);
+        for (std::size_t pi = 0; pi < fvp->size(); ++pi)
         {
+            const FvPatch& p = (*fvp)[pi];
             if (isCoupledInterfaceType(p.type)) continue;
-            if (p.type != "empty" && p.size > 0 && patches_.selects(p))
+            if (p.type != "empty" && p.size > 0 && sel[pi])
             {
                 for (label i = 0; i < p.size; ++i)
                 {

@@ -358,7 +358,7 @@ private:
             {
                 return why;
             }
-            named_ = !matcher_.literals.empty() || !matcher_.patterns.empty();
+            named_ = !matcher_.empty();
         }
         writeFields_ = d.switchOr("writeFields", true);
         // functionObject::read: useNamePrefix (default false) names the field <name>:wallShearStress
@@ -402,6 +402,7 @@ private:
         std::vector<std::string> nonWall;
         std::vector<std::string> picked;
         label off = 0;
+        const std::vector<char> sel = named_ ? matcher_.selected(*patches_) : std::vector<char>(patches_->size(), 0);
         for (std::size_t pi = 0; pi < patches_->size(); ++pi)
         {
             const FvPatch& p = (*patches_)[pi];
@@ -409,7 +410,7 @@ private:
             {
                 continue;
             }
-            const bool named = named_ && matcher_.selects(p);
+            const bool named = named_ && sel[pi];
             if (named && !isWall(p))
             {
                 nonWall.push_back(p.name);

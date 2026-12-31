@@ -19,6 +19,12 @@
 #   pistonSecondOrder, flapSecondOrder
 #                the piston and the flap with `secondOrder yes` staged into the paddle's entry, which no
 #                tutorial turns on
+#   pistonPattern
+#                the piston with `inverseDistance ("(leftwall|wall)")`: an entry that names the paddle and is
+#                also the name of the walls' group. OpenFOAM takes the paddle alone, groups being tried only
+#                for an entry that names no patch (polyBoundaryMesh.C:1067-1105)
+#   pistonParens the piston with `inverseDistance ("(left|right)wall")`: a quoted pattern whose parentheses are
+#                its own, so OpenFOAM measures from both walls
 #
 # MEASURED, worst of the seven: all 204 GAMG solves take OpenFOAM's iteration count; the points are
 # OpenFOAM's to 2.9e-16 of the extent, cellDisplacement and pointDisplacement to 1.3e-14 of the largest
@@ -51,7 +57,9 @@
 # entry, which moveDynamicMesh never selects; nor the device.
 #
 # THE CONTROL: brae reading `inverseDistance (rightwall)` against OpenFOAM's leftwall must FAIL, and the
-# script asserts that it does. THE REFUSALS: ten arms, each an input brae must name rather than run.
+# script asserts that it does; so must pistonPattern under BRAE_CONTROL_PATCHSET_PER_PATCH=1, the entry
+# taking the paddle and every wall of its group, and pistonParens under
+# BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED=1, the pattern read as `left|rightwall` (rightwall alone). THE REFUSALS: ten arms, each an input brae must name rather than run.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BUILD:-$ROOT/build}/test_displacement_laplacian_vs_openfoam"
@@ -138,8 +146,12 @@ gate()
 
 # the waveMaker's second-order correction, which no tutorial turns on: staged into the paddle's entry
 SECOND="import re; p='0/pointDisplacement'; s=open(p).read(); s2=re.sub(r'(motionType\s+\w+;)', r'\1 secondOrder yes;', s, count=1); assert s2!=s; open(p,'w').write(s2)"
+# the diffusivity's patch named by a pattern that is also the walls' group name
+PATTERN="import re; p='constant/dynamicMeshDict'; s=open(p).read(); s2=re.sub(r'inverseDistance\s*\(\s*leftwall\s*\)', 'inverseDistance (\"(leftwall|wall)\")', s, count=1); assert s2!=s; open(p,'w').write(s2)"
+# a quoted pattern with parentheses of its own
+PARENS="import re; p='constant/dynamicMeshDict'; s=open(p).read(); s2=re.sub(r'inverseDistance\s*\(\s*leftwall\s*\)', 'inverseDistance (\"(left|right)wall\")', s, count=1); assert s2!=s; open(p,'w').write(s2)"
 
-PROFILES=${BRAE_DL_PROFILES:-"piston flap solitary multiFlap multiPiston pistonSecondOrder flapSecondOrder"}
+PROFILES=${BRAE_DL_PROFILES:-"piston flap solitary multiFlap multiPiston pistonSecondOrder flapSecondOrder pistonPattern pistonParens"}
 rc=0
 for p in $PROFILES; do
     case "$p" in
@@ -150,6 +162,8 @@ for p in $PROFILES; do
         multiPiston) stage multiPiston waveMakerMultiPaddlePiston 0.1 4 || rc=1 ;;
         pistonSecondOrder) stage pistonSecondOrder waveMakerPiston 0.05 20 "$SECOND" || rc=1 ;;
         flapSecondOrder)   stage flapSecondOrder   waveMakerFlap   0.05 20 "$SECOND" || rc=1 ;;
+        pistonPattern)     stage pistonPattern     waveMakerPiston 0.05 20 "$PATTERN" || rc=1 ;;
+        pistonParens)      stage pistonParens      waveMakerPiston 0.05 20 "$PARENS" || rc=1 ;;
     esac
 done
 [ $rc = 0 ] || { echo "displacement_laplacian_vs_openfoam: staging failed"; exit 1; }
@@ -179,6 +193,31 @@ PYEOF
         echo "$out" | grep "worst over the run" | sed 's/^/      /'
     else
         echo "FAIL: CONTROL: the diffusivity's patch made no difference the gate could see"
+        rc=1
+    fi
+fi
+
+# THE CONTROL: pistonPattern's entry taking the paddle and every wall of the group it also names
+if echo " $PROFILES " | grep -q " pistonPattern "; then
+    out=$(BRAE_CONTROL_PATCHSET_PER_PATCH=1 gate pistonPattern 0.05 20)
+    if echo "$out" | grep -q "CONTROL BRAE_CONTROL_PATCHSET_PER_PATCH" && echo "$out" | grep -q "FAIL: the points are OpenFOAM's" \
+        && echo "$out" | grep -q "FAIL: cellDisplacement is OpenFOAM's"; then
+        echo "ok:   CONTROL: with the pattern taking every wall too, brae's points and cellDisplacement are NOT OpenFOAM's"
+        echo "$out" | grep "worst over the run" | sed 's/^/      /'
+    else
+        echo "FAIL: CONTROL: the pattern's group made no difference the gate could see"
+        rc=1
+    fi
+fi
+# THE CONTROL: pistonParens' pattern losing its parentheses
+if echo " $PROFILES " | grep -q " pistonParens "; then
+    out=$(BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED=1 gate pistonParens 0.05 20)
+    if echo "$out" | grep -q "CONTROL BRAE_CONTROL_DIFFUSIVITY_PARENS_STRIPPED" && echo "$out" | grep -q "FAIL: the points are OpenFOAM's" \
+        && echo "$out" | grep -q "FAIL: cellDisplacement is OpenFOAM's"; then
+        echo "ok:   CONTROL: with the pattern read as left|rightwall, brae's points and cellDisplacement are NOT OpenFOAM's"
+        echo "$out" | grep "worst over the run" | sed 's/^/      /'
+    else
+        echo "FAIL: CONTROL: the pattern's parentheses made no difference the gate could see"
         rc=1
     fi
 fi
