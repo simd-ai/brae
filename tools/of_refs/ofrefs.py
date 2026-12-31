@@ -67,6 +67,8 @@ EXIT_CORRUPT = 4
 ENV_PREFIXES = ('WM_', 'FOAM_', 'MPI_', 'OMPI_', 'OPAL_', 'PMIX_', 'HWLOC_', 'OMP_', 'LC_', 'APPTAINERENV_',
                 'SINGULARITYENV_')
 ENV_NAMES = ('LANG', 'LANGUAGE', 'TZ', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BRAE_TIME_PIN')
+# what brae's OpenFOAM-side programs (tools/) read; test_ofrefs fails if one reads a BRAE_* not listed here
+ENV_TOOL_NAMES = ('BRAE_K_PASSES', 'BRAE_DUMP_ITER', 'BRAE_DUMP_STAGE_ITER', 'BRAE_TRACE_BC_STEPS')
 # paths whose reads say nothing about a run's result (the kernel's views, MPI's session files, user and host lookups)
 IGNORED_PREFIXES = ('/proc/', '/sys/', '/dev/', '/run/', '/var/run/', '/tmp/ompi', '/tmp/openmpi', '/tmp/pmix',
                     '/etc/passwd', '/etc/group', '/etc/nsswitch.conf', '/etc/hosts', '/etc/resolv.conf',
@@ -569,7 +571,7 @@ def read_manifest(path):
 def env_key(places, extra_names=()):
     out = {}
     for k, v in os.environ.items():
-        if k.startswith(ENV_PREFIXES) or k in ENV_NAMES or k in extra_names:
+        if k.startswith(ENV_PREFIXES) or k in ENV_NAMES or k in ENV_TOOL_NAMES or k in extra_names:
             if k.startswith('OMPI_COMM_WORLD') or k.startswith('OMPI_MCA_ess') or k.startswith('PMIX_RANK'):
                 continue
             if k == 'LD_PRELOAD':
