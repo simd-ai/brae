@@ -680,6 +680,15 @@ struct FieldData
     T                             internalUniformValue{};
     std::vector<T>                internalField;   // when nonuniform
     std::vector<PatchFieldData<T>> boundary;
+    // the boundaryField keywords left as values, which name no patch field: whether each was quoted (a pattern), and how
+    // many pattern entries of `boundary` came before its last write, the place the patterns are tried in
+    struct Value
+    {
+        std::string name;
+        bool        pattern = false;
+        std::size_t patternsBefore = 0;
+    };
+    std::vector<Value> boundaryValues;
 };
 
 // Read "uniform <v>" or "nonuniform List<...> N ( ... )".
@@ -4202,14 +4211,13 @@ struct FieldEntryChecks
         repeats.push_back("boundaryField/" + name);
     }
     // a boundaryField keyword written again, which entry::New resolves under the #inputMode in force (entryIO.C:309-372).
-    // True where protect keeps the entry written first and drops the repeat (:317-336), as brae then does; protect keeping
-    // a value under a block's keyword is refused by name: OpenFOAM reads no patch field from it and the value hides the
-    // patterns from that patch (GeometricBoundaryField.C:206-300, dictionarySearch.C:272-278), which brae's lookup does
-    // not follow. error stops OpenFOAM, "duplicate entry" (:339-344); under warn the repeat's add fails
+    // True where protect keeps the entry written first and drops the repeat (:317-336), as brae then does: a value kept
+    // under a block's keyword names no patch field and hides the patterns from that patch (findPatchEntry). error stops
+    // OpenFOAM, "duplicate entry" (:339-344); under warn the repeat's add fails
     // (dictionary.C:700-707) and ends boundaryField's read, the rest read as the file's own entries up to its `}`, which
     // stops OpenFOAM (entryIO.C:152-158): brae stops with each. False under merge and overwrite, which the reader follows.
     // CONTROL BRAE_CONTROL_FIELD_REPEAT_MODE_MERGE=1: every repeat read as under merge, as before
-    bool repeatDropped(const std::string& name, bool valueKept) const
+    bool repeatDropped(const std::string& name) const
     {
         if (global == "merge" || global == "overwrite"
             || dictControl("BRAE_CONTROL_FIELD_REPEAT_MODE_MERGE", "a boundaryField keyword written again is read as "
@@ -4229,13 +4237,6 @@ struct FieldEntryChecks
                                      "of boundaryField, the rest read as the file's own entries up to boundaryField's "
                                      "`}`, which stops it, \"Unexpected '}' while reading dictionary entry\" "
                                      "(entryIO.C:152-158), and brae stops with it.");
-        }
-        if (valueKept)
-        {
-            throw std::runtime_error(head + ", first as a value and then as a block: protect keeps the value "
-                                     "(entryIO.C:317-336), from which OpenFOAM reads no patch field, and which hides the "
-                                     "patterns from the patch of that name (GeometricBoundaryField.C:206-300, "
-                                     "dictionarySearch.C:272-278). brae's lookup does not follow that. Refused.");
         }
         return true;
     }
@@ -4286,6 +4287,12 @@ inline FieldData<T> readField(const std::string& path)
             // write lists it: a later write of a keyword replaces or merges into the entry in place (dictionary.C:641-666)
             std::map<std::string, bool> values;
             std::map<std::string, std::size_t> listed;
+            // a pattern written again goes first among the patterns, as one written new does (dictionary.C:653-666)
+            std::map<std::string, std::size_t> valueAt;
+            const auto patternsNow = [&] {
+                return static_cast<std::size_t>(std::count_if(fd.boundary.begin(), fd.boundary.end(),
+                                                              [](const PatchFieldData<T>& e) { return e.pattern; }));
+            };
             // CONTROL BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1: a block written for a keyword a value was written for keeps
             // its own quoting and is listed where it is read
             const bool valueBlockOwn = dictControl("BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN", "a block written after a value "
@@ -4310,7 +4317,7 @@ inline FieldData<T> readField(const std::string& path)
                     // which then names no patch: brae keeps the block, so it refuses
                     const bool block = std::any_of(fd.boundary.begin(), fd.boundary.end(),
                                                    [&](const PatchFieldData<T>& e) { return e.name == pname; });
-                    if ((block || values.count(pname) > 0) && checks.repeatDropped(pname, false))
+                    if ((block || values.count(pname) > 0) && checks.repeatDropped(pname))
                     {
                         skipToSemicolon(ts);   // the entry written first kept, this value read and dropped
                         ts.expect(";");
@@ -4323,6 +4330,7 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     values.emplace(pname, quoted);
                     listed.emplace(pname, listed.size());
+                    valueAt[pname] = patternsNow();
                     skipToSemicolon(ts);
                     ts.expect(";");
                     continue;
@@ -4335,7 +4343,7 @@ inline FieldData<T> readField(const std::string& path)
                 const auto value = values.find(pname);
                 if ((value != values.end() || std::any_of(fd.boundary.begin(), fd.boundary.end(),
                                                           [&](const PatchFieldData<T>& e) { return e.name == pname; }))
-                    && checks.repeatDropped(pname, value != values.end()))
+                    && checks.repeatDropped(pname))
                 {
                     skipToSemicolon(ts);   // the block written first kept, this one read and dropped
                     continue;
@@ -4360,6 +4368,14 @@ inline FieldData<T> readField(const std::string& path)
                 }
             }
             ts.expect("}");
+            for (const auto& [name, pattern] : values)
+            {
+                if (std::none_of(fd.boundary.begin(), fd.boundary.end(),
+                                 [&](const PatchFieldData<T>& e) { return e.name == name; }))
+                {
+                    fd.boundaryValues.push_back({name, pattern, valueAt.at(name)});
+                }
+            }
             // the literal keywords in the dictionary's order, each where its first write lists it; the patterns stay in
             // the order the field's dictionary tries them (findPatchEntry)
             if (!values.empty() && !valueBlockOwn)

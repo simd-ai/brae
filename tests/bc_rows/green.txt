@@ -325,7 +325,8 @@ pimpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 1.866e-12 (p inter
 pimpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 1.698e-11 (p internal)
 pimpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 1.698e-11 (p internal)
-pimpleFoam/U-patchRepeatMode	job 7701251 on f498da1a: gate 1.698e-11 (p internal) (worst of 3 arms), 1 refusal arm, 2 stop arms
+pimpleFoam/U-patchRepeatMode	job 7709548 on 523ebcfd: gate 1.698e-11 (p internal) (worst of 4 arms), 2 stop arms
+pimpleFoam/U-patchValueHidesPattern	job 7709548 on 523ebcfd: gate 1.698e-11 (p internal) (worst of 3 arms), 8 stop arms, brae stops with OpenFOAM's "Cannot find patchField entry for top"
 pimpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.698e-11 (p internal) (worst of 4 arms)
 pimpleFoam/U-useImplicitQuoted	job 7512980 on 731ba272: brae stops with OpenFOAM's "Wrong token - expected bool/switch, found" (a string)
 pimpleFoam/U-useImplicitSwitch	job 7477890 on 19150d7c: 2 arms, brae stops with OpenFOAM's "Implicit option is not allowed for type: vector" and "Expected true/false, on/off... found maybe"
@@ -1530,7 +1531,8 @@ simpleFoam/U-patchKeyGroupWrite	job 7621039 on eeaa2225: gate 3.370e-12 (p inter
 simpleFoam/U-patchKeyQuoted	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyRepeatQuoting	job 7625606 on d5bd3d06: gate 7.893e-12 (p internal)
 simpleFoam/U-patchKeyWord	job 7621039 on eeaa2225: gate 7.893e-12 (p internal)
-simpleFoam/U-patchRepeatMode	job 7701251 on f498da1a: gate 1.057e-11 (p internal) (worst of 3 arms), 1 refusal arm, 2 stop arms
+simpleFoam/U-patchRepeatMode	job 7709548 on 523ebcfd: gate 1.057e-11 (p internal) (worst of 4 arms), 2 stop arms
+simpleFoam/U-patchValueHidesPattern	job 7709548 on 523ebcfd: gate 1.057e-11 (p internal) (worst of 3 arms), 8 stop arms, brae stops with OpenFOAM's "Cannot find patchField entry for top"
 simpleFoam/U-patchValueThenBlock	job 7634892 on f6f71da8: gate 1.057e-11 (p internal) (worst of 4 arms)
 simpleFoam/U-scopedSplice	job 7512427 on 87fe6846: gate 7.893e-12 (p internal) (worst of 2 arms)
 simpleFoam/U-signApart	job 7533263 on bec718eb: gate 7.893e-12 (p internal) (worst of 2 arms)

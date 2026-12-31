@@ -54,12 +54,54 @@ public:
 // the patch's name. Null when nothing applies. Public because a solver that needs to know a patch's TYPE -- not only
 // the object the factory builds for it -- has to resolve the same way, or a `"(left|right)"` keyword names no patch it
 // recognises.
+//
+// A keyword left written as a value names no patch field, but the third pass's findDict finds it all the same: the
+// keyword written as the patch's name, quoted or not, before any pattern, and a pattern value where it stands among the
+// patterns (dictionarySearch.C:264-299). findDict then returns null and the patch is left unset (GeometricBoundaryField.C:
+// 270-308), which stops OpenFOAM. hiddenBy names that value. CONTROL BRAE_CONTROL_PATCH_VALUE_UNHIDDEN=1: the values
+// passed over, the patterns tried as if they were not written, as before
+template <typename T>
+const typename FieldData<T>::Value* hiddenBy(const FieldData<T>& fd, const FvPatch& p)
+{
+    if (fd.boundaryValues.empty() || p.type == "empty" || literalPatchEntry(fd.boundary, p)
+        || dictControl("BRAE_CONTROL_PATCH_VALUE_UNHIDDEN", "a boundaryField keyword written as a value is passed over "
+                       "by the patch lookup"))
+    {
+        return nullptr;
+    }
+    for (const auto& v : fd.boundaryValues)
+        if (v.name == p.name) return &v;
+    std::size_t k = 0, last = 0;   // the patterns up to and including the last that matches the patch
+    for (const PatchFieldData<T>& b : fd.boundary)
+    {
+        if (!b.pattern) continue;
+        ++k;
+        if (b.name == p.name) return nullptr;   // written as the name: the hashed lookup finds it first
+        try
+        {
+            if (compileFoamRegex(b.name).match(p.name)) last = k;
+        }
+        catch (const std::exception&) {}
+    }
+    const typename FieldData<T>::Value* hit = nullptr;
+    for (const auto& v : fd.boundaryValues)
+    {
+        if (!v.pattern || v.patternsBefore < last || (hit && hit->patternsBefore >= v.patternsBefore)) continue;
+        try
+        {
+            if (compileFoamRegex(v.name).match(p.name)) hit = &v;
+        }
+        catch (const std::exception&) {}
+    }
+    return hit;
+}
+
 template <typename T>
 const PatchFieldData<T>* findPatchEntry(
     const FieldData<T>& fd,
     const FvPatch& p)
 {
-    return findPatchEntry(fd.boundary, p);
+    return hiddenBy(fd, p) ? nullptr : findPatchEntry(fd.boundary, p);
 }
 
 // The mesh patch types that have a patch field of their own name (OpenFOAM's finiteVolume constraint patch fields,
@@ -120,6 +162,15 @@ GeometricField<T> buildField(
             synth.name = p.name;
             synth.type = "empty";
             d = &synth;
+        }
+        if (const auto* v = hiddenBy(fd, p))
+        {
+            throw std::runtime_error("brae: boundaryField/" + v->name + (fd.boundary.empty() || fd.boundary.front()
+                                     .sourcePath.empty() ? std::string() : " in " + fd.boundary.front().sourcePath)
+                                     + " is a value, which names no patch field and hides the patterns from patch "
+                                     + p.name + " (dictionarySearch.C:264-299): OpenFOAM stops, \"Cannot find "
+                                     "patchField entry for " + p.name + "\" (GeometricBoundaryField.C:313-337), and brae "
+                                     "stops with it.");
         }
         if (!d)
         {

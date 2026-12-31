@@ -59,14 +59,28 @@ passes give it, read and written alike (unit PATCHKEY).
                             merge takes. protectBlockValue: `top { fixedValue (0.5 0 0) }` then `top 0;` and `wall`:
                             the block kept. Wrong: wall's noSlip, the value having replaced it under merge. Both were
                             refused by brae. protectValueBlock: `top 0;` then `top { fixedValue (0.5 0 0) }` and `wall`:
-                            protect keeps the value, from which OpenFOAM reads no patch field, and brae refuses it by
-                            name (it ran the block). errorValueBlock: the same under error: OpenFOAM stops, "duplicate
+                            protect keeps the value, from which OpenFOAM reads no patch field, so top takes the group
+                            entry. Wrong: the block, which merge takes (brae ran it, then refused it). errorValueBlock: the same under error: OpenFOAM stops, "duplicate
                             entry: top" (:339-344), and brae stops with it. warnValueBlock: the same under warn: the
                             repeat's add fails (dictionary.C:700-707) and ends boundaryField's read, and its `}` stops
                             OpenFOAM, "Unexpected '}' while reading dictionary entry" (entryIO.C:152-158), and brae stops
                             with it (both ran the block). overwriteValueBlock: the same under overwrite: the block
                             replaces the value as under merge (:348-372). Wrong: wall's noSlip (a guard: develop reads it
                             so)
+  U-patchValueHidesPattern  a keyword written as a value names no patch field, but the third pass's findDict finds it:
+                            written as the patch's name, quoted or not, before any pattern, and a pattern where it
+                            stands among the patterns (dictionarySearch.C:264-299), so findDict returns null, top is
+                            left unset and OpenFOAM stops, "Cannot find patchField entry for top"
+                            (GeometricBoundaryField.C:270-337), and brae stops with it: valuePattern `top 0;` then
+                            `".*" { fixedValue (0.5 0 0) }`, quotedValuePattern `"top" 0;` (a pattern, in the hashed
+                            lookup all the same, dictionary.C:101-106), patternValueAfter `".*"` then `"t.*" 0;`,
+                            protectValueBlockPattern `top 0;`, `top { noSlip }` and `".*"` under protect, which keeps
+                            the value (entryIO.C:317-336), and valuePattern under protect, warn, error and overwrite,
+                            where nothing is written twice. Wrong: brae took `".*"`'s fixedValue and ran. The first two
+                            passes still win: valueGroupPattern `top 0;`, `wall { noSlip }` and `".*"` (the group pass,
+                            :240-268), valueBlockPattern `top 0;`, `top { noSlip }` and `".*"` (the block replaces the
+                            value, dictionary.C:653-666), and patternValueBefore `"t.*" 0;` then `".*"`, the later
+                            pattern tried first. Wrong: `".*"`'s fixedValue for the first two, noSlip for the third
   U-mappedPatchGroup        the inlet a mappedPatch whose boundary entry lists no inGroups, U with `mappedPatch` and then
                             `".*"` at half the inflow: the constructor puts the patch in the group of its type
                             (mappedPolyPatch.C:59), so it takes the group entry before any pattern
@@ -104,6 +118,7 @@ patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPatte
 stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock),
 BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs),
 BRAE_CONTROL_FIELD_REPEAT_MODE_MERGE=1 (every repeat read as under merge: patchRepeatMode goes red),
+BRAE_CONTROL_PATCH_VALUE_UNHIDDEN=1 (a value passed over by the patch lookup: patchValueHidesPattern goes red),
 BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1 (the group of the type a patch runs as: mappedPatchGroup, mappedWallGroup,
 cyclicSlipGroup and cyclicSlipGroupEntry go red) and BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1 (the two
 mappedWallVariableThickness rows: brae reads it as a plain patch and stops on another message, its wall function on a
@@ -307,8 +322,8 @@ def b_block_then_value(fx, base):
 
 
 def b_repeat_mode(fx, base):
-    """top written twice under protect, error, warn and overwrite: protect keeps the first block, a value kept refused
-    by name, error and warn stop OpenFOAM and brae with its message, overwrite as merge"""
+    """top written twice under protect, error, warn and overwrite: protect keeps the first, error and warn stop OpenFOAM
+    and brae with its message, overwrite as merge"""
     noslip = 'type noSlip;'
 
     def under(a, mode):
@@ -322,8 +337,7 @@ def b_repeat_mode(fx, base):
 
     first = 'top\n    {\n        %s\n    }\n    top' % noslip
     value_block = [('top 0;\n    top', MOVING), ('wall', noslip)]
-    kept = under(keys_arm('protectValueBlock', value_block, noslip), 'protect')
-    kept['refused'] = r'boundaryField/top written twice under #inputMode protect, first as a value and then as a block\b'
+    kept = under(keys_arm('protectValueBlock', value_block, MOVING), 'protect')
     return [under(keys_arm('protectBlockBlock', [(first, MOVING)], MOVING), 'protect'),
             under(keys_arm('protectBlockValue', [('top', MOVING), ('top 0;\n    wall', noslip)], noslip), 'protect'),
             kept,
@@ -333,6 +347,34 @@ def b_repeat_mode(fx, base):
                  "the repeat's failed add ends boundaryField's read under #inputMode warn, and its `}` stops OpenFOAM "
                  "(entryIO.C:152-158)"),
             under(keys_arm('overwriteValueBlock', value_block, noslip), 'overwrite')]
+
+
+HIDDEN = r'Cannot find patchField entry for top\b'
+
+
+def b_value_hides_pattern(fx, base):
+    """a value under top's name, or a later pattern value, hides the patterns from top: OpenFOAM and brae stop. A group
+    or a literal block still names top, and an earlier pattern value is tried after a later pattern"""
+    noslip = 'type noSlip;'
+    what = "findDict finds the value, top is left unset (dictionarySearch.C:264-299, GeometricBoundaryField.C:270-337)"
+
+    def stop(a, mode=None):
+        if mode:
+            a['internal'] = {'U': '%s;\n#inputMode %s\n_mode 0' % (base['U']['internal'], mode)}
+        a['stop'] = (HIDDEN, what)
+        return a
+
+    value_pattern = [('top 0;\n    ".*"', MOVING)]
+    return ([stop(keys_arm('valuePattern', value_pattern, MOVING)),
+             stop(keys_arm('quotedValuePattern', [('"top" 0;\n    ".*"', MOVING)], MOVING)),
+             stop(keys_arm('patternValueAfter', [('".*"', MOVING), ('"t.*" 0;\n    "none.*"', noslip)], MOVING)),
+             stop(keys_arm('protectValueBlockPattern', [('top 0;\n    top', noslip), ('".*"', MOVING)], MOVING),
+                  'protect')]
+            + [stop(keys_arm('valuePattern' + m.capitalize(), value_pattern, MOVING), m)
+               for m in ('protect', 'warn', 'error', 'overwrite')]
+            + [keys_arm('valueGroupPattern', [('top 0;\n    wall', noslip), ('".*"', MOVING)], MOVING),
+               keys_arm('valueBlockPattern', [('top 0;\n    top', noslip), ('".*"', MOVING)], MOVING),
+               keys_arm('patternValueBefore', [('"t.*" 0;\n    ".*"', MOVING)], noslip)])
 
 
 # the top's sampling as a mappedWall reads it: the first cell's centre below each face (mappedPatchBase.C:309, :1405)
@@ -442,6 +484,7 @@ TYPES = {
     'U-patchValueThenBlock': ('any', b_value_then_block, 'simpleFoam pimpleFoam', False),
     'U-patchBlockThenValue': ('any', b_block_then_value, 'simpleFoam pimpleFoam', False),
     'U-patchRepeatMode': ('any', b_repeat_mode, 'simpleFoam pimpleFoam', False),
+    'U-patchValueHidesPattern': ('any', b_value_hides_pattern, 'simpleFoam pimpleFoam', False),
     'U-mappedPatchGroup': ('any', b_mapped_patch_group, 'simpleFoam pimpleFoam', False),
     'U-mappedWallGroup': ('any', b_mapped_wall_group, 'simpleFoam pimpleFoam', False),
     'U-mappedWallVariableThickness': ('any', b_variable_thickness_wall, 'simpleFoam pimpleFoam', False),
