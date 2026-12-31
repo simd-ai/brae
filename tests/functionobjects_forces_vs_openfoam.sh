@@ -14,11 +14,16 @@
 #   fcB   forceCoeffs on one literal patch, an axisAngle coordinate system, a subset of coefficients
 #   fA    forces on a literal patch list, CofR
 #   fB    forces on a regular expression, origin and e1/e2 axes of their own
+#   fP    forces on a regular expression that names one wall and is also the name of the walls' group, `wall`: OpenFOAM
+#         takes the wall it names alone, groups being tried only for an entry that names no patch (polyBoundaryMesh.C:1067-1105)
+#   fG    forces on a regular expression that names no patch and matches the group `wall`: both walls
 # BOUND   every column of the row at 3 within 1e-12 of OpenFOAM's, relative to the largest magnitude in that row (a component
 #         that is zero in 2-D is held to the row's scale); every header line byte for byte OpenFOAM's
 # CONTROLS (must be red, sst):
 #   BRAE_CONTROL_FORCES_GRAD_CELL    the wall gradient without gaussGrad's boundary correction (the viscous force)
 #   BRAE_CONTROL_FORCES_GLOBAL_AXES  the global components whatever the axes
+#   BRAE_CONTROL_PATCHSET_PER_PATCH  each patch tried on its own, by its name or its groups (fP takes both walls)
+# PREMISE: OpenFOAM's fP row differs from its fG row, so fP can tell one wall from both
 # PRINT (ke, kc): the end-of-run "forces (walls, rhoInf=1)" line simpleFoam prints, its pressure, viscous and total, against
 #   OpenFOAM's fA (both walls, rhoInf 1, pRef 0) on brae's fields at 3, each vector within 1e-5 of its largest component:
 #   the line carries six significant digits (%.5e), so 5e-6 is its rounding. kc's coefficients move OpenFOAM's own viscous
@@ -59,14 +64,14 @@ say()
 cat > "$W/fo.py" << 'PY'
 import math, os, re, sys
 
-WALLS = {'sst': ('(upper|lower)Wall', 'lowerWall', 'upperWall lowerWall', 'lower.*'),
-         'ke': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*'),
-         'kc': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*'),
-         'cav': ('(movingWall|fixedWalls)', 'fixedWalls', 'movingWall fixedWalls', 'moving.*')}
+WALLS = {'sst': ('(upper|lower)Wall', 'lowerWall', 'upperWall lowerWall', 'lower.*', '(lowerWall|wall)'),
+         'ke': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*', '(upperWall|wall)'),
+         'kc': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*', '(upperWall|wall)'),
+         'cav': ('(movingWall|fixedWalls)', 'fixedWalls', 'movingWall fixedWalls', 'moving.*', '(movingWall|wall)')}
 
 
 def objects(case):
-    rx, one, lits, rx2 = WALLS[case]
+    rx, one, lits, rx2, amb = WALLS[case]
     if case == 'cav':
         drag, lift = '(0.8 0.36 0.48)', '(-0.36 0.928 -0.096)'
         cofr, origin = '(0.03 0.07 0.04)', '(0.05 0.05 0.05)'
@@ -135,7 +140,27 @@ def objects(case):
         e2              (-0.6 0.8 0);
         log             false;
     }
-""" % (rx, cofr, drag, lift, one, lits, rx2, origin)
+    fP
+    {
+        type            forces;
+        libs            (forces);
+        patches         ("%s");
+        rho             rhoInf;
+        rhoInf          1;
+        CofR            %s;
+        log             false;
+    }
+    fG
+    {
+        type            forces;
+        libs            (forces);
+        patches         ("wal.*");
+        rho             rhoInf;
+        rhoInf          1;
+        CofR            %s;
+        log             false;
+    }
+""" % (rx, cofr, drag, lift, one, lits, rx2, origin, amb, cofr, cofr)
 
 
 def lifecycle():
@@ -298,6 +323,15 @@ elif what == 'print':
         scale = max(abs(y) for y in ref[k:k + 3]) or 1.0
         e = max(e, max(abs(x - y) for x, y in zip(pr[k:k + 3], ref[k:k + 3])) / scale)
     print('%.3e %s' % (e, 'within' if e <= bound else 'beyond'))
+elif what == 'differ':
+    # OpenFOAM's row t of two objects' force.dat: how far apart, relative to the larger row's largest component
+    a = rows(os.path.join(sys.argv[2], os.listdir(sys.argv[2])[0], 'force.dat'))[1].get(sys.argv[4])
+    b = rows(os.path.join(sys.argv[3], os.listdir(sys.argv[3])[0], 'force.dat'))[1].get(sys.argv[4])
+    if a is None or b is None or len(a) != len(b):
+        print('nan')
+        sys.exit(0)
+    scale = max(abs(y) for y in a + b) or 1.0
+    print('%.3e' % (max(abs(x - y) for x, y in zip(a, b)) / scale))
 elif what == 'times':
     a, b = times(sys.argv[2]), times(sys.argv[3])
     keys = sorted(set(a) | set(b))
@@ -336,13 +370,17 @@ do
     read -r worst n rest <<< "$($FO compare "$W/$c" "$W/$c-of" 3 $BOUND)"
     if [ -z "$rest" ] && [ "$n" -gt 0 ]
     then
-        say "$c: forces/forceCoeffs at 3, $n columns of 4 objects' files: worst $worst of the row scale (bound $BOUND), headers OpenFOAM's" ok
+        say "$c: forces/forceCoeffs at 3, $n columns of 6 objects' files: worst $worst of the row scale (bound $BOUND), headers OpenFOAM's" ok
     else
         say "$c: $n columns, worst $worst: $rest" FAIL
     fi
-    # premise: brae ran the objects every step (rows 1 2 3), and OpenFOAM's postProcess wrote all six files
+    # premise: brae ran the objects every step (rows 1 2 3), and OpenFOAM's postProcess wrote all ten files
     nfiles=$(find "$W/$c-of/postProcessing" -type f | wc -l)
-    [ "$nfiles" = 6 ] && say "$c: premise: OpenFOAM wrote the 6 files (coefficient x2, force and moment x2)" ok || say "$c: premise: OpenFOAM wrote $nfiles files, not 6" FAIL
+    [ "$nfiles" = 10 ] && say "$c: premise: OpenFOAM wrote the 10 files (coefficient x2, force and moment x4)" ok || say "$c: premise: OpenFOAM wrote $nfiles files, not 10" FAIL
+    e=$($FO differ "$W/$c-of/postProcessing/fP" "$W/$c-of/postProcessing/fG" 3)
+    python3 -c "import sys; sys.exit(0 if float('$e') > 1e-6 else 1)" 2>/dev/null \
+        && say "$c: premise: OpenFOAM's fP (one wall) and fG (both) differ, by $e of the row scale" ok \
+        || say "$c: premise: OpenFOAM's fP and fG rows do not differ ($e): fP cannot tell one wall from both" FAIL
     r=$(grep -v '^#' "$W/$c/postProcessing/fcA/0/coefficient.dat" | awk '{printf "%s ", $1}')
     [ "$r" = "1 2 3 " ] && say "$c: premise: brae's fcA rows at 1 2 3 (every step)" ok || say "$c: premise: brae's fcA rows at [$r]" FAIL
     if [ "$c" = ke ] || [ "$c" = kc ]
@@ -362,7 +400,7 @@ read -r e verdict <<< "$($FO print "$W/ctlp" "$W/kc-of" 3 $PRINT_BOUND)"
 [ "$verdict" = beyond ] && say "control BRAE_CONTROL_FORCES_PRINT_HOST_NUT: red, $e of a vector's largest" ok \
                         || say "control BRAE_CONTROL_FORCES_PRINT_HOST_NUT: NOT red ($e): the check cannot see it" FAIL
 echo "== controls (must be red): sst"
-for ctl in BRAE_CONTROL_FORCES_GRAD_CELL BRAE_CONTROL_FORCES_GLOBAL_AXES
+for ctl in BRAE_CONTROL_FORCES_GRAD_CELL BRAE_CONTROL_FORCES_GLOBAL_AXES BRAE_CONTROL_PATCHSET_PER_PATCH
 do
     rm -rf "$W/ctl"
     cp -r "$W/sst" "$W/ctl"

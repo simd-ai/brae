@@ -12,6 +12,9 @@
 #   wA    every wall (no patches entry), its .dat file at writePrecision 16
 #   wB    useNamePrefix yes (the field wB:wallShearStress), patches naming one wall and, on the 2-D cases, the inlet (not a wall:
 #         left out and said, as OpenFOAM warns)
+#   wP    useNamePrefix yes, patches a regular expression that names one wall and is also the name of the walls' group, `wall`:
+#         OpenFOAM takes the wall it names alone, groups being tried only for an entry that names no patch
+#         (polyBoundaryMesh.C:1067-1105), so the other wall stays zero
 # BOUND   every value within 1e-12 of the largest magnitude on its patch (the forces gate's bound, the same boundary fields); the
 #         patches brae and OpenFOAM leave zero exactly zero; the .dat min and max within 1e-12 of the row's scale
 # CHECKS
@@ -23,6 +26,8 @@
 # CONTROLS (must be red, sst):
 #   BRAE_CONTROL_FORCES_GRAD_CELL   the wall gradient without gaussGrad's boundary correction (the boundary fields forces shares)
 #   BRAE_CONTROL_WSS_NU_ONLY        nu alone in devReff, the turbulent viscosity left out
+#   BRAE_CONTROL_PATCHSET_PER_PATCH each patch tried on its own, by its name or its groups (wP takes every wall)
+# PREMISE: OpenFOAM's wP field is not its wA field (every wall), so wP can tell one wall from all
 # LIFECYCLE (sst, 3 iterations, the solver writing at 3; OpenFOAM's own run gives the times): wC with the default controls (every
 #   step): the field in every time directory OpenFOAM writes it in, and rows at the same times
 # REFUSAL (sst): region fluid: named NOT run, no field and no file
@@ -62,6 +67,7 @@ import os, re, sys
 NUM = re.compile(r'(?<![\w.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?![\w.])')
 FLT = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
 ONE = {'sst': ('lowerWall', 'inlet'), 'ke': ('upperWall', 'inlet'), 'cav': ('"moving.*"', None), 'pim': ('lowerWall', 'inlet')}
+AMB = {'sst': '"(lowerWall|wall)"', 'ke': '"(upperWall|wall)"', 'cav': '"(movingWall|wall)"', 'pim': '"(lowerWall|wall)"'}
 
 
 def objects(case, kind):
@@ -75,7 +81,9 @@ def objects(case, kind):
     return ('    wA\n    {\n        type            wallShearStress;\n        libs            (fieldFunctionObjects);\n'
             '        writeControl    writeTime;\n        writePrecision  16;\n    }\n'
             '    wB\n    {\n        type            wallShearStress;\n        libs            (fieldFunctionObjects);\n'
-            '        writeControl    writeTime;\n        useNamePrefix   yes;\n        patches         (%s);\n    }\n' % pats)
+            '        writeControl    writeTime;\n        useNamePrefix   yes;\n        patches         (%s);\n    }\n'
+            '    wP\n    {\n        type            wallShearStress;\n        libs            (fieldFunctionObjects);\n'
+            '        writeControl    writeTime;\n        useNamePrefix   yes;\n        patches         (%s);\n    }\n' % (pats, AMB[case]))
 
 
 def setkeys(p, keys):
@@ -242,6 +250,22 @@ if what == 'stage':
 elif what == 'field':
     worst, n, bad = cmp_field(sys.argv[2], sys.argv[3], float(sys.argv[4]))
     print('%.3e %d %s' % (worst, n, ' | '.join(bad[:3])))
+elif what == 'values':
+    # two fields' values alone, patch by patch: the largest difference relative to the larger field's largest magnitude
+    fa, fb = field(sys.argv[2])[0], field(sys.argv[3])[0]
+    vals = [c for f in (fa, fb) for t, v in f.values() if isinstance(v, list) for x in v for c in x]
+    scale = max([abs(c) for c in vals] or [0.0]) or 1.0
+    e = 0.0
+    for p in fa:
+        va, vb = fa[p][1], fb.get(p, (None, None))[1]
+        if not isinstance(va, list) or not isinstance(vb, list):
+            continue
+        if len(va) == 1 and len(vb) > 1:
+            va = va * len(vb)
+        if len(vb) == 1 and len(va) > 1:
+            vb = vb * len(va)
+        e = max([e] + [abs(a - b) for x, y in zip(va, vb) for a, b in zip(x, y)])
+    print('%.3e' % (e / scale))
 elif what == 'dat':
     worst, n, bad = cmp_dat(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
     print('%.3e %d %s' % (worst, n, ' | '.join(bad[:3])))
@@ -291,7 +315,7 @@ do
     [ "$(cat "$W/$c/rc")" = 0 ] || { say "$c: brae ran" FAIL; tail -n 3 "$W/$c/log"; continue; }
     oracle "$W/$c" "$W/$c-of" $solver $t
     [ "$(cat "$W/$c-of/rc.post")" = 0 ] || { say "$c: OpenFOAM's postProcess ran" FAIL; grep -m3 -A3 "FOAM FATAL" "$W/$c-of/log.post"; continue; }
-    for f in wallShearStress wB:wallShearStress
+    for f in wallShearStress wB:wallShearStress wP:wallShearStress
     do
         read -r worst n rest <<< "$($PYW field "$W/$c/$t/$f" "$W/$c-of/$t/$f" $BOUND)"
         if [ -z "$rest" ] && [ "$n" -gt 0 ]
@@ -308,6 +332,10 @@ do
     nz=$(grep -c -E '^\((-?[1-9]|-?0\.0*[1-9])' "$W/$c-of/$t/wallShearStress")
     [ "$nz" -gt 0 ] && say "$c: premise: OpenFOAM's field has $nz face values with a nonzero first component" ok \
         || say "$c: premise: OpenFOAM's field has no nonzero value: nothing to compare" FAIL
+    e=$($PYW values "$W/$c-of/$t/wP:wallShearStress" "$W/$c-of/$t/wallShearStress")
+    python3 -c "import sys; sys.exit(0 if float('$e') > 1e-6 else 1)" 2>/dev/null \
+        && say "$c: premise: OpenFOAM's wP (one wall) is not its wA (every wall), $e of the field's scale apart" ok \
+        || say "$c: premise: OpenFOAM's wP is its wA ($e): wP cannot tell one wall from all" FAIL
     if [ $c != cav ]
     then
         grep -F "functions/wB/patches" "$W/$c/log" | grep -qF "inlet" && grep -q "Requested wall shear stress on" "$W/$c-of/log.post" \
@@ -333,6 +361,14 @@ do
     read -r worst n rest <<< "$($PYW field "$W/ctl/3/wallShearStress" "$W/sst-of/3/wallShearStress" $BOUND)"
     [ -n "$rest" ] && say "control $ctl: red, worst $worst of the patch scale" ok || say "control $ctl: NOT red (worst $worst): the gate cannot see it" FAIL
 done
+ctl=BRAE_CONTROL_PATCHSET_PER_PATCH
+rm -rf "$W/ctl"
+cp -r "$W/sst" "$W/ctl"
+rm -rf "$W/ctl/postProcessing" "$W/ctl/1" "$W/ctl/2" "$W/ctl/3"
+run_brae "$W/ctl" "$ctl=1"
+grep -q "CONTROL $ctl" "$W/ctl/log" || say "control $ctl: injected (its line in the log)" FAIL
+read -r worst n rest <<< "$($PYW field "$W/ctl/3/wP:wallShearStress" "$W/sst-of/3/wP:wallShearStress" $BOUND)"
+[ -n "$rest" ] && say "control $ctl: red on wP, worst $worst of the patch scale" ok || say "control $ctl: NOT red on wP (worst $worst): the gate cannot see it" FAIL
 echo "== lifecycle: the default controls (every step), brae's writes at OpenFOAM's times (sst, 3 iterations, written at 3)"
 $PYW stage "$ROOT/validation/pitzDailySST" "$W/life" sst lifecycle
 cp -r "$W/life" "$W/life-of"
