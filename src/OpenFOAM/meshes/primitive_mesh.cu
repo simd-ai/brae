@@ -24,8 +24,8 @@ static void readCyclicAlias(PatchInfo& pi)
     }
 }
 
-// A mappedWall with a thickness per face (mappedVariableThicknessWallPolyPatch.H:53-67, .C:116): to OpenFOAM a wall for
-// the wall distance and wall functions, which brae keys on type `wall`.
+// A mappedWall with a thickness per face (mappedVariableThicknessWallPolyPatch.H:53-67, .C:116), its fvPatch in
+// libregionModels: a wall for the wall distance and wall functions, which brae keys on type `wall`.
 // CONTROL BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1: run as a plain patch, as before
 static void refuseVariableThicknessWall(const PatchInfo& pi)
 {
@@ -49,9 +49,11 @@ static void refuseVariableThicknessWall(const PatchInfo& pi)
         return;
     }
     throw std::runtime_error("brae: patch '" + pi.name + "' is type mappedWallVariableThickness, which brae does not "
-                             "run. OpenFOAM reads it as a mappedWall with a thickness per face "
-                             "(mappedVariableThicknessWallPolyPatch.H:53-67), a wall to its wall distance and wall "
-                             "functions, which brae keys on type wall. Refused rather than run as a plain patch.");
+                             "run. OpenFOAM's solver stops on it, \"Unknown fvPatch type mappedWallVariableThickness\" "
+                             "(fvPatchNew.C:42-52), unless the case loads libregionModels; then it is a mappedWall with "
+                             "a thickness per face (mappedVariableThicknessWallPolyPatch.H:53-67), a wall to its wall "
+                             "distance and wall functions, which brae keys on type wall. Refused rather than run as a "
+                             "plain patch.");
 }
 
 // The AMI keys of a patch entry, as the file gives them (key, its value; `surface` with its dictionary's `type`)
