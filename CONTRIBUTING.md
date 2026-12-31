@@ -26,7 +26,7 @@ If you keep those two in mind, the rest is detail.
   `-DBRAE_BUILD_TESTS=ON` the build makes the solvers alone and `ctest` finds one test, `brae_tests_not_built`, which fails.
 - The hosted build-check (`ci.yml`) compiles and installs everything brae ships, for sm_80, sm_90 and sm_121, on
   every PR. On a PR from a branch of this repository a real GB10 then runs the `smoke` tier, about ten minutes with
-  the build (`gpu-smoke.yml`, skipped when the change is documentation only); the whole suite runs there nightly
+  the build (`gpu-smoke.yml`, skipped when the change is documentation only); the whole suite runs there by hand
   and, uncached, before a release (`gpu-full.yml`). A PR from a fork gets the GPU tier once a maintainer has pushed
   it to a branch here. `docs/ci/branch-rules.md` has the table. Say in the PR how you validated on a GPU.
 - **Every test runs the case's own linear solvers** (`BRAE_PRESSURE_CASE_SOLVER`, `BRAE_TURBULENCE_CASE_SOLVER` and

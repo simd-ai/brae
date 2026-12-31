@@ -35,7 +35,6 @@ GitHub by being merged: the commands at the end apply the settings that are stil
 | Pull request from a branch of simd-ai/brae | runs | runs, unless the change is documentation only | no |
 | Pull request from a fork | runs | **fails on a hosted runner without checking anything out**; a maintainer pushes the change to a branch here, whose pull request runs it | no |
 | Push to main or develop (a merge) | runs | runs, unless the change is documentation only | no |
-| Nightly, 01:00 UTC | no | no | runs, cached |
 | Manual dispatch | no | yes | yes; `no_cache` runs every test |
 | Tag `v*` (release.yml) | runs | no | runs, uncached |
 

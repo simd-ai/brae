@@ -4,7 +4,7 @@ name: ci
 # GPU: compiles and installs everything brae ships -- brae, brae_pimpleFoam, brae_rhoSimpleFoam, brae_interFoam,
 # brae_rhoCentralFoam and brae-agent -- once per supported CUDA architecture, and configures the whole test suite
 # (no build) so a broken registration fails here too. This is the untrusted-PR-safe tier; ctest runs on the
-# self-hosted GB10 (gpu-smoke.yml before a merge and on main, gpu-full.yml nightly and before a release).
+# self-hosted GB10 (gpu-smoke.yml before a merge and on main, gpu-full.yml by hand and before a release).
 #
 # One job per architecture: sm_80 (Ampere, cluster intrinsics guarded out), sm_90 (Hopper, the cluster path) and
 # sm_121 (GB10). A job each keeps a runner's memory to one architecture's compiles and runs the three side by side.
