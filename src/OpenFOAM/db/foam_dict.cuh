@@ -1181,14 +1181,34 @@ struct FoamDict
         for (std::sregex_iterator it(joined.begin(), joined.end(), re), e; it != e; ++it) v.push_back(foamReadScalar(it->str()));
         return v.empty() ? def : v;
     }
+    // A word keeps its parentheses: the tokenizer makes a bare one a token of its own, so only the list's are dropped, and
+    // a quoted word holds them as OpenFOAM's word does (word::valid, wordI.H), `"(left|right)wall"` a pattern, `"(U)"`
+    // no field U.
+    // CONTROL BRAE_CONTROL_WORDLIST_PARENS_STRIPPED=1: every parenthesis stripped from each word, as before
     std::vector<std::string> wordListOr(const std::string& name, const std::vector<std::string>& def) const
     {
         refuseBlockValue(name);
         const auto* t = find(name);
         if (!t) return def;
+        static const bool stripped = [] {
+            const char* v = std::getenv("BRAE_CONTROL_WORDLIST_PARENS_STRIPPED");
+            const bool c = v && *v && std::string(v) != "0";
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_WORDLIST_PARENS_STRIPPED INJECTED: a list's words lose their "
+                            "parentheses; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
         std::vector<std::string> out;
         for (const auto& s : listBody(*t))
         {
+            if (!stripped)
+            {
+                if (s != "(" && s != ")" && !s.empty()) out.push_back(s);
+                continue;
+            }
             std::string w;
             for (char ch : s) if (ch != '(' && ch != ')') w += ch;
             if (!w.empty()) out.push_back(w);

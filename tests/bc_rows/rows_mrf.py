@@ -1,5 +1,6 @@
 """MRF on simpleFoam: faces as setMRFFaces sorts them (MRFZone.C:48-193), the frame velocity (:499-526) and the read
-(:543-596). Control: BRAE_CONTROL_MRF_LEGACY_FACES=1 turns every running arm red. rows.py reads TYPES."""
+(:543-596). Control: BRAE_CONTROL_MRF_LEGACY_FACES=1 turns every running arm red; BRAE_CONTROL_WORDLIST_PARENS_STRIPPED=1
+names the quoted pattern without its parentheses (nr_quotedPattern). rows.py reads TYPES."""
 import fixtures
 import rows
 
@@ -90,8 +91,11 @@ def b_start(fx, base):
 
 
 def b_properties(fx, base):
-    """k4's zone written as OpenFOAM reads it: `active y`, omega as a Function1 dictionary; refused: no origin; stopped: a
-    cellZone the mesh does not have (MRFZone.C:583-590)"""
+    """k4's zone written as OpenFOAM reads it: `active y`, omega as a Function1 dictionary; refused: no origin, and
+    nonRotatingPatches `("(in|out)let")`, a pattern OpenFOAM matches (MRFZone.C:561, :581-582, polyBoundaryMesh.C:751-815):
+    its run on it is its run on `(inlet outlet)` to the last digit, 1.0 (U) off none. brae, which takes plain patch names,
+    names it as written; stopped: a cellZone the mesh does not have
+    (MRFZone.C:583-590)"""
     both = ['inlet', 'outlet']
     gone = zone_arm('cellZone_all', WHOLE, mrf_properties(both, zone='all'))
     gone['stop'] = (r'cannot find MRF cellZone all', 'the MRF cellZone is not in the mesh')
@@ -101,6 +105,8 @@ def b_properties(fx, base):
                      mrf_properties(both, omega='0;')),
             refused_arm('origin_missing', WHOLE, mrf_properties(both, origin=False),
                         r'zone `rotor` has no `origin` of three components'),
+            refused_arm('nr_quotedPattern', WHOLE, mrf_properties(['"(in|out)let"']),
+                        r'nonRotatingPatches names `\(in\|out\)let`, which is not a patch of this mesh'),
             gone], {'mesh_utils': ['topoSet'], 'steps': 200}
 
 

@@ -1505,7 +1505,7 @@ rhoSimpleFoam/wallHeatTransfer	job 6783729 on c42c7be6: gate 2.925e-12 (p intern
 rhoSimpleFoam/wallHeatTransfer-useImplicit	job 6893220 on ba50bd17: gate 2.296e-13 (U internal)
 rhoSimpleFoam/wedge	job 6737824 on b3bbe180: gate 2.930e-12 (p internal)
 rhoSimpleFoam/zeroGradient	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
-simpleFoam/MRFProperties	job 7486426 on 6c4bc234: gate 1.095e-11 (p internal) (worst of 2 arms); 1 refusal arm names the missing origin, brae stops where OpenFOAM stops on the missing cellZone; under BRAE_SIMPLEFOAM_V2 gate 1.095e-11 (p internal) (worst of 2 arms), 2 refusal arms
+simpleFoam/MRFProperties	job 7708620 on 82b5574b: gate 1.095e-11 (p internal) (worst of 2 arms); 2 refusal arms name the missing origin and the quoted pattern as written, brae stops where OpenFOAM stops on the missing cellZone; under BRAE_SIMPLEFOAM_V2 gate 1.095e-11 (p internal) (worst of 2 arms), 3 refusal arms
 simpleFoam/MRFZone	job 7486426 on 6c4bc234: gate 6.525e-11 (p internal) (worst of 5 arms); 3 refusal arms name the unheld frame velocity and the cyclic in the zone; under BRAE_SIMPLEFOAM_V2 gate 6.521e-11 (p internal) (worst of 5 arms), 3 refusal arms
 simpleFoam/MRFZone-start	job 7486426 on 6c4bc234: gate 9.480e-11 (p internal) (worst of 4 arms); under BRAE_SIMPLEFOAM_V2 gate 9.422e-11 (p internal) (worst of 4 arms)
 simpleFoam/RNGkEpsilonCoeffs-flat	job 6891030 on 57187676: gate 1.519e-11 (p internal)
@@ -1707,7 +1707,7 @@ simpleFoam/fvOptions-injectionRateSuSpDict	job 7479368 on 68bb4e42: gate 2.358e-
 simpleFoam/fvOptions-limitSelection	job 7509091 on 9801499a: 1 refusal arm names the cellSet, brae stops where OpenFOAM stops on 2 (no selectionMode, a zone the mesh does not have); OpenFOAM against every cell limited 3.717e+00 (job 7507995 on f08b471e)
 simpleFoam/fvOptions-mvfWindow	job 7517611 on 31fcd56e: gate 2.422e-11 (p internal) (worst of 2 arms); the gradient file written where OpenFOAM writes it, none while the window holds the force off
 simpleFoam/fvOptions-porosity	job 7519687 on 142c4c76: gate 3.269e-11 (k top) (worst of 6 arms); under BRAE_SIMPLEFOAM_V2 gate 7.038e-12 (p internal) (worst of 3 arms), 3 refusal arms name fixedCoeff; OpenFOAM against the source dropped 9.904e-01 or more on the fixedCoeff arms
-simpleFoam/fvOptions-rotorDiskForms	job 7516671 on 8adb2c46: 7 refusal arms, brae stops and names each form
+simpleFoam/fvOptions-rotorDiskForms	job 7708620 on 82b5574b: 8 refusal arms, brae stops and names each form
 simpleFoam/fvOptions-rotorDiskProfiles	job 7515988 on 47d9bf74: gate 6.631e-12 (p internal), brae stops with OpenFOAM's "Profile profileC could not be found in profile list"
 simpleFoam/fvOptions-rotorDiskRequired	job 7515988 on 47d9bf74: 9 arms, brae stops with OpenFOAM's message on each
 simpleFoam/fvOptions-rotorProfiles	job 7527560 on da6ad29b: gate 2.656e-12 (p internal), brae stops where OpenFOAM stops on a profile the list does not have; OpenFOAM against both sections on the first 1.549e-01

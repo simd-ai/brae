@@ -208,15 +208,17 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
         return c;
     }();
     std::vector<std::string> diffusivity;
-    if (parensStripped)
-    {
-        diffusivity = coeffs.wordListOr("diffusivity", {});
-    }
-    else if (coeffs.found("diffusivity"))
+    if (coeffs.found("diffusivity"))
     {
         coeffs.refuseBlockValue("diffusivity");
         const std::vector<std::string> toks = FoamDict::listBody(*coeffs.find("diffusivity"));
-        for (std::size_t i = 0; i < toks.size(); ++i)
+        for (std::size_t i = 0; parensStripped && i < toks.size(); ++i)
+        {
+            std::string w;
+            for (char ch : toks[i]) if (ch != '(' && ch != ')') w += ch;
+            if (!w.empty()) diffusivity.push_back(w);
+        }
+        for (std::size_t i = 0; !parensStripped && i < toks.size(); ++i)
         {
             const std::string& t = toks[i];
             // a list's own syntax: its parentheses, and the size of `N(...)` (ListIO.C:196-203); no word is all digits

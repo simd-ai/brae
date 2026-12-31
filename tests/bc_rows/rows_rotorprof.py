@@ -19,13 +19,17 @@ the channel's one-cell depth.
 
   fvOptions-rotorDiskForms  forms OpenFOAM runs and brae does not, refused by name: trimModel targetCoeffTrim, a
                             cyclic pitch (theta1c), a series profile, a profile table read from a file, fields without
-                            U, a flapping blade (flapCoeffs beta0) and geometryMode auto
+                            U, a flapping blade (flapCoeffs beta0) and geometryMode auto. Without U: `(k)`, and
+                            `("(U)")`, a word OpenFOAM reads with its parentheses (wordIO.C:51-66, wordI.H:59-69), so no
+                            field U (rotorDiskSource.C:539): it runs, 1.3e+01 (p) off its run on `(U)`, where brae read U
+                            and applied the rotor
   fvOptions-rotorDiskRho    the rotor on rhoSimpleFoam, whose driver does not apply its force where OpenFOAM's
                             compressible addSup does (rotorDiskSource.C:505-532): refused by name
 
 The controls: BRAE_CONTROL_ROTORDISK_FIRST_PROFILE=1 runs every section on the first profile, as before (the profiles
 row goes red); BRAE_CONTROL_ROTORDISK_DEFAULTS=1 defaults the required entries and drops an empty blade or profile
-without a word, as before (the required row goes red; rotorDiskRho runs without the rotor).
+without a word, as before (the required row goes red; rotorDiskRho runs without the rotor);
+BRAE_CONTROL_WORDLIST_PARENS_STRIPPED=1 reads `("(U)")` as U, as before (fieldsQuotedParens runs).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -124,6 +128,7 @@ def b_forms(fx, base):
             refusal('seriesProfile', r'profile profileB: a series profile', profiles=series),
             refusal('profileFile', r'profile profileB reads its table from a file', profiles=tabled),
             refusal('fieldsWithoutU', r'fields does not name U', edit={'fields': '(k)'}),
+            refusal('fieldsQuotedParens', r'fields does not name U', edit={'fields': '("(U)")'}),
             refusal('flapping', r'flapCoeffs beta0 is not 0, a coning or flapping blade',
                     edit={'flapCoeffs': '{ beta0 2; beta1c 0; beta2s 0; }'}),
             refusal('geometryAuto', r'geometryMode auto: brae takes the origin, axis and refDirection as specified',
