@@ -222,8 +222,8 @@ inline FoamRegex compileFoamWordRe(const std::string& text)
 }
 
 // Constraint patch types: their boundary field is determined by the mesh patch type itself (OF auto-selects the
-// matching constraint fvPatchField), so a field file may omit them, exactly what #includeEtc setConstraintTypes
-// provides as defaults. cf synthesises the entry from the patch type when no boundaryField entry is present.
+// matching constraint fvPatchField), and #includeEtc setConstraintTypes gives each an entry by group. A patch no entry
+// names stops buildField, as it stops OpenFOAM, except an empty one (GeometricBoundaryField.C:279-337).
 inline bool isConstraintPatchType(const std::string& t)
 {
     return t == "empty" || t == "symmetryPlane" || t == "symmetry" || t == "wedge" || t == "cyclic"
