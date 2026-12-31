@@ -16,7 +16,8 @@ ofbashrc=${OFBASHRC:-$src/tools/of_refs/bashrc}
 shims=${BRAE_OF_REFS_SHIMS:-}
 if [ -z "$shims" ]; then
     shims=$w/shims
-    bash -c 'source "$1" > /dev/null 2>&1; python3 "$2/tools/of_refs/ofrefs.py" shims "$3"' _ \
+    # OpenFOAM's bashrc sources each file it is given, so it must see no arguments (it would source itself)
+    bash -c 'b=$1 s=$2 d=$3; set --; source "$b" > /dev/null 2>&1; python3 "$s/tools/of_refs/ofrefs.py" shims "$d"' _ \
         "${BRAE_OF_REFS_REAL_BASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}" "$src" "$shims" > /dev/null \
         || fail "tools/of_refs could not make its shims"
 fi
