@@ -67,8 +67,9 @@ passes give it, read and written alike (unit PATCHKEY).
                             reads back): its fvPatch is in libregionModels, which the solver does not link, so OpenFOAM
                             stops, "Unknown fvPatch type mappedWallVariableThickness" (fvPatchNew.C:42-52), and brae
                             stops with it
-  U-mappedWallVariableThicknessLib  the same top, the case loading libregionModels: OpenFOAM runs it as the mappedWall it
-                            derives from, and brae refuses it by name
+  U-mappedWallVariableThicknessLib  the same top, the case loading libregionModels: the fvPatch's deltaCoeffs need a
+                            thermalBaffle region model (mappedVariableThicknessWallFvPatch.C:56-60), which the case has not,
+                            so OpenFOAM stops, "failed lookup of thermalBaffleProperties", and brae stops with it
   U-cyclicSlipGroup         the walls a cyclicSlip pair (and a nonuniformTransformCyclic pair), every field with
                             `cyclic { type cyclic; }` alone: the patch's group is its own type (polyPatch.C:100-103), not
                             cyclic, so OpenFOAM stops, "Cannot find patchField entry for top" (GeometricBoundaryField.C:333),
@@ -86,10 +87,12 @@ BRAE_CONTROL_PATCH_REREAD_BY_NAME=1 (an entry read again by the patch's name: pa
 maxwellSlipGroup), BRAE_CONTROL_POINT_PATCH_BY_NAME=1 (a point field's entry by the patch's name: pointMotionUy's
 patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPattern), BRAE_CONTROL_PATCH_PATTERN_LISTED=1
 (patterns tried in the list's order: patchPatternReplaced), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
-stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock)
+stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock),
 BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs),
-BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1 (the group of the type a patch runs as: mappedPatchGroup, mappedWallGroup and
-cyclicSlipGroup and cyclicSlipGroupEntry go red) and BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1 (both mappedWallVariableThickness rows: brae then reads it as a plain patch).
+BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1 (the group of the type a patch runs as: mappedPatchGroup, mappedWallGroup,
+cyclicSlipGroup and cyclicSlipGroupEntry go red) and BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1 (the two
+mappedWallVariableThickness rows: brae reads it as a plain patch and stops on another message, its wall function on a
+patch not of type wall).
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -341,10 +344,11 @@ def b_variable_thickness_wall(fx, base):
 
 
 def b_variable_thickness_lib(fx, base):
-    """the top a mappedWallVariableThickness, libregionModels loaded: refused by name"""
+    """the top a mappedWallVariableThickness, libregionModels loaded, no thermalBaffle model: OpenFOAM stops and brae
+    stops with it"""
     a = rows.arm('variableThicknessLib', 'U', 'top', [], [], {'top': 'mappedWall; ' + TOP_SAMPLE})
     a['boundary_edit'] = variable_thickness
-    a['refused'] = r"patch 'top' is type mappedWallVariableThickness, which brae does not run\b"
+    a['stop'] = (r'failed lookup of thermalBaffleProperties\b', 'its fvPatch needs a thermalBaffle region model')
     return [a], {'libs': ['regionModels']}
 
 
