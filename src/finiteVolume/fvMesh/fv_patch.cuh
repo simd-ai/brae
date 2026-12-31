@@ -151,12 +151,44 @@ void attachCyclicCoupling(
     const PrimitiveMesh& m,
     const FvGeometry& g);
 
-// The groups a patch is found by (polyBoundaryMesh::groupPatchIDs): the ones it lists, and the group of its own type
-// that its constructor adds, a constraint type's (polyPatch.C:100-103, :152-155) and a wall's (wallPolyPatch.C:56-57,
-// :72-73, which mappedWall's takes), less any that is also a patch's name, which OpenFOAM drops from its group lookups
+// The groups OpenFOAM adds for a boundary file's type: a constraint type's own, one with a point patch field of its name
+// (polyPatch.C:100-103, :262-270), so none for a cyclicPeriodicAMI; `wall` (wallPolyPatch.C:57) for a wall and the two
+// mappedWall types, then `mappedPatch` (mappedPolyPatch.C:59, mappedWallPolyPatch.C:65) for those and a mappedPatch
+inline std::vector<std::string> patchTypeGroups(const std::string& meshType)
+{
+    static const char* const constraints[] = {
+        "cyclic", "cyclicACMI", "cyclicAMI", "cyclicSlip", "empty", "nonuniformTransformCyclic", "overset", "processor",
+        "processorCyclic", "symmetry", "symmetryPlane", "wedge",
+    };
+    for (const char* c : constraints)
+    {
+        if (meshType == c)
+        {
+            return {meshType};
+        }
+    }
+    if (meshType == "wall")
+    {
+        return {"wall"};
+    }
+    if (meshType == "mappedPatch")
+    {
+        return {"mappedPatch"};
+    }
+    if (meshType == "mappedWall" || meshType == "mappedWallVariableThickness")
+    {
+        return {"wall", "mappedPatch"};
+    }
+    return {};
+}
+
+// The groups a patch is found by (polyBoundaryMesh::groupPatchIDs): the ones it lists, and those its boundary file's
+// type adds (patchTypeGroups), less any that is also a patch's name, which OpenFOAM drops from its group lookups
 // whatever its origin, "Removed group '<name>' which clashes with patch" (polyBoundaryMesh.C:93-103); a literal keyword
 // that names a patch finds that patch alone (:796-800). The patch keeps the groups as read for its write.
-// CONTROL BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1: such a group kept, as before
+// CONTROL BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1: such a group kept, as before.
+// CONTROL BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1: the group of the type the patch runs as (a cyclicSlip's cyclic, a
+// mappedWall's wall alone, a mappedPatch's none), as before
 template <typename Info>
 std::vector<std::string> lookupGroups(const std::vector<Info>& all, const Info& p);
 
@@ -184,13 +216,38 @@ std::vector<std::string> lookupGroups(const std::vector<Info>& all, const Info& 
         }
         return c;
     }();
+    static const bool runType = [] {
+        const char* v = std::getenv("BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE");
+        const bool c = v && *v && std::string(v) != "0";
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE INJECTED: a patch takes the group of the type "
+                        "it runs as; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
     std::vector<std::string> out;
     std::vector<std::string> listed = p.inGroups;
-    const bool typeGroup = isConstraintPatchType(p.type) || p.type == "wall" || p.type == "mappedWall";
-    const std::string own = isConstraintPatchType(p.type) || p.type == "wall" ? p.type : std::string("wall");
-    if (typeGroup && std::find(listed.begin(), listed.end(), own) == listed.end())
+    std::vector<std::string> own = patchTypeGroups(p.meshType.empty() ? p.type : p.meshType);
+    if (runType)
     {
-        listed.push_back(own);
+        own.clear();
+        if (isConstraintPatchType(p.type) || p.type == "wall")
+        {
+            own.push_back(p.type);
+        }
+        else if (p.type == "mappedWall")
+        {
+            own.push_back("wall");
+        }
+    }
+    for (const std::string& g : own)
+    {
+        if (std::find(listed.begin(), listed.end(), g) == listed.end())
+        {
+            listed.push_back(g);
+        }
     }
     for (const std::string& g : listed)
     {

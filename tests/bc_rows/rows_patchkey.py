@@ -53,6 +53,20 @@ passes give it, read and written alike (unit PATCHKEY).
                             read for the block's own quoting and place, or refused
   U-patchBlockThenValue     `top` written as a block and then as a value, with `wall`: the value replaces the block
                             (dictionary.C:653-666), so OpenFOAM gives top wall's entry, and brae refuses it by name
+  U-mappedPatchGroup        the inlet a mappedPatch, U with `mappedPatch` and then `".*"` at half the inflow: the
+                            patch is in the group of its type (mappedPolyPatch.C:59), so it takes the group entry before
+                            any pattern (GeometricBoundaryField.C:240-268). Wrong: `".*"`'s half inflow, which brae read
+                            with the patch in no group
+  U-mappedWallGroup         the top a mappedWall, U with `wall { noSlip }` and then `mappedPatch` moving: the patch is in
+                            both groups (wallPolyPatch.C:57, mappedWallPolyPatch.C:65) and takes the entry listed last
+                            (GeometricBoundaryField.C:240-268). Wrong: noSlip, which brae read with the patch in `wall`
+                            alone
+  U-mappedWallVariableThickness  the top a mappedWallVariableThickness: OpenFOAM runs it as the wall it derives from
+                            (mappedVariableThicknessWallPolyPatch.H:53-67), and brae refuses it by name
+  U-cyclicSlipGroup         the walls a cyclicSlip pair (and a nonuniformTransformCyclic pair), every field with
+                            `cyclic { type cyclic; }` alone: the patch's group is its own type (polyPatch.C:100-103), not
+                            cyclic, so OpenFOAM stops, "Cannot find patchField entry for top" (GeometricBoundaryField.C:333),
+                            and brae stops with it, where it took the cyclic entry and stopped on another message
 
 The controls: BRAE_CONTROL_PATCH_KEY_CHARS=1 (a keyword with a regular-expression character is a pattern, quoted or not:
 patchKeyWord and patchKeyQuoted go red), BRAE_CONTROL_PATCH_WRITER_OWN_MATCH=1 (the writer's own match, the last group or
@@ -63,13 +77,16 @@ maxwellSlipGroup), BRAE_CONTROL_POINT_PATCH_BY_NAME=1 (a point field's entry by 
 patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPattern), BRAE_CONTROL_PATCH_PATTERN_LISTED=1
 (patterns tried in the list's order: patchPatternReplaced), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
 stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock)
-and BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs).
+BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs),
+BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1 (the group of the type a patch runs as: mappedPatchGroup, mappedWallGroup and
+cyclicSlipGroup go red) and BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1 (mappedWallVariableThickness, where brae then runs).
 rows.py reads TYPES here (unit_types).
 """
 import re
 
 import fixtures
 import rows
+import rows_map
 import rows_point
 import rows_smisc
 import rows_tbaf
@@ -261,6 +278,51 @@ def b_block_then_value(fx, base):
     return [a]
 
 
+# the top's sampling as a mappedWall reads it: the first cell's centre below each face (mappedPatchBase.C:309, :1405)
+TOP_SAMPLE = 'sampleMode nearestCell; offset (0 %r 0)' % (-0.5 * fixtures.H / fixtures.NY)
+
+
+def b_mapped_patch_group(fx, base):
+    """the inlet a mappedPatch, U under `mappedPatch` and `".*"`: the group's. Wrong: the pattern's half inflow"""
+    inflow = base['U']['patches']['inlet']
+    half = 'type fixedValue; value uniform (%r 0 0);' % (0.5 * rows.u_speed(fx))
+    return [rows.arm('mappedPatchGroup', 'U', 'inlet', [('U', 'inlet', None), ('U', 'mappedPatch', inflow),
+                                                        ('U', '".*"', half)],
+                     [('U', 'mappedPatch', None), ('U', '".*"', None), ('U', 'inlet', half)],
+                     {'inlet': rows_map.cell_patch()})]
+
+
+def b_mapped_wall_group(fx, base):
+    """the top a mappedWall, U under `wall` and then `mappedPatch`: the last's. Wrong: noSlip, the wall group's"""
+    a = keys_arm('mappedWallGroup', [('wall', 'type noSlip;'), ('mappedPatch', MOVING)], 'type noSlip;')
+    a['patch_types'] = {'top': 'mappedWall; ' + TOP_SAMPLE}
+    return [a]
+
+
+def b_variable_thickness_wall(fx, base):
+    """the top a mappedWallVariableThickness: refused by name"""
+    a = rows.arm('variableThickness', 'U', 'top', [], [],
+                 {'top': 'mappedWallVariableThickness; %s; thickness uniform 0.01' % TOP_SAMPLE})
+    a['refused'] = r"patch 'top' is type mappedWallVariableThickness, which brae does not run\b"
+    return [a]
+
+
+def b_cyclic_slip_group(fx, base):
+    """the walls a cyclicSlip (or nonuniformTransformCyclic) pair, every field `cyclic` alone: OpenFOAM stops and brae
+    stops with it"""
+    out = []
+    for typ in ('cyclicSlip', 'nonuniformTransformCyclic'):
+        edits = []
+        for f in sorted(base):
+            edits += [(f, 'top', None), (f, 'bottom', None), (f, 'cyclic', 'type cyclic;')]
+        a = rows.arm(typ + 'Group', 'U', 'top', edits, [],
+                     {'top': '%s; neighbourPatch bottom' % typ, 'bottom': '%s; neighbourPatch top' % typ})
+        a['stop'] = (r'Cannot find patchField entry for top\b',
+                     'the patch is in the group %s, not cyclic (polyPatch.C:100-103)' % typ)
+        out.append(a)
+    return out
+
+
 TYPES = {
     'U-patchKeyWord': ('any', b_word_key, 'simpleFoam pimpleFoam', False),
     'U-patchKeyQuoted': ('any', b_quoted_key, 'simpleFoam pimpleFoam', False),
@@ -277,4 +339,8 @@ TYPES = {
     'T-coupleGroupClash': ('any', b_couple_group_clash, 'rhoSimpleFoam rhoCentralFoam', False),
     'U-patchValueThenBlock': ('any', b_value_then_block, 'simpleFoam pimpleFoam', False),
     'U-patchBlockThenValue': ('any', b_block_then_value, 'simpleFoam pimpleFoam', False),
+    'U-mappedPatchGroup': ('any', b_mapped_patch_group, 'simpleFoam pimpleFoam', False),
+    'U-mappedWallGroup': ('any', b_mapped_wall_group, 'simpleFoam pimpleFoam', False),
+    'U-mappedWallVariableThickness': ('any', b_variable_thickness_wall, 'simpleFoam pimpleFoam', False),
+    'U-cyclicSlipGroup': ('any', b_cyclic_slip_group, 'simpleFoam pimpleFoam', False),
 }
