@@ -53,16 +53,18 @@ passes give it, read and written alike (unit PATCHKEY).
                             read for the block's own quoting and place, or refused
   U-patchBlockThenValue     `top` written as a block and then as a value, with `wall`: the value replaces the block
                             (dictionary.C:653-666), so OpenFOAM gives top wall's entry, and brae refuses it by name
-  U-mappedPatchGroup        the inlet a mappedPatch, U with `mappedPatch` and then `".*"` at half the inflow: the
-                            patch is in the group of its type (mappedPolyPatch.C:59), so it takes the group entry before
-                            any pattern (GeometricBoundaryField.C:240-268). Wrong: `".*"`'s half inflow, which brae read
-                            with the patch in no group
-  U-mappedWallGroup         the top a mappedWall, U with `wall { noSlip }` and then `mappedPatch` moving: the patch is in
-                            both groups (wallPolyPatch.C:57, mappedWallPolyPatch.C:65) and takes the entry listed last
-                            (GeometricBoundaryField.C:240-268). Wrong: noSlip, which brae read with the patch in `wall`
-                            alone
-  U-mappedWallVariableThickness  the top a mappedWallVariableThickness: OpenFOAM runs it as the wall it derives from
-                            (mappedVariableThicknessWallPolyPatch.H:53-67), and brae refuses it by name
+  U-mappedPatchGroup        the inlet a mappedPatch whose boundary entry lists no inGroups, U with `mappedPatch` and then
+                            `".*"` at half the inflow: the constructor puts the patch in the group of its type
+                            (mappedPolyPatch.C:59), so it takes the group entry before any pattern
+                            (GeometricBoundaryField.C:240-268). Wrong: `".*"`'s half inflow, which brae read with the
+                            patch in no group
+  U-mappedWallGroup         the top a mappedWall whose boundary entry lists no inGroups, U with `wall { noSlip }` and then
+                            `mappedPatch` moving: the patch is in both groups (wallPolyPatch.C:57, mappedWallPolyPatch.C:65)
+                            and takes the entry listed last (GeometricBoundaryField.C:240-268). Wrong: noSlip, which brae
+                            read with the patch in `wall` alone
+  U-mappedWallVariableThickness  the top a mappedWallVariableThickness (meshed as a mappedWall and retyped, since its
+                            write leaves out the type, mappedVariableThicknessWallPolyPatch.C:163-166, which blockMesh
+                            reads back): OpenFOAM runs it as the mappedWall it derives from, and brae refuses it by name
   U-cyclicSlipGroup         the walls a cyclicSlip pair (and a nonuniformTransformCyclic pair), every field with
                             `cyclic { type cyclic; }` alone: the patch's group is its own type (polyPatch.C:100-103), not
                             cyclic, so OpenFOAM stops, "Cannot find patchField entry for top" (GeometricBoundaryField.C:333),
@@ -282,27 +284,50 @@ def b_block_then_value(fx, base):
 TOP_SAMPLE = 'sampleMode nearestCell; offset (0 %r 0)' % (-0.5 * fixtures.H / fixtures.NY)
 
 
+def drop_groups(patch):
+    """the boundary file with `patch`'s inGroups left out"""
+    def edit(text):
+        m = re.search(r'\n(\s*)%s\s*\n\s*\{(.*?)\}' % re.escape(patch), text, re.S)
+        if not m:
+            raise SystemExit('rows_patchkey: no patch %s in the boundary file' % patch)
+        body = re.sub(r'\n\s*inGroups\s+\d*\s*\([^)]*\);', '', m.group(2))
+        return text[:m.start(2)] + body + text[m.end(2):]
+    return edit
+
+
 def b_mapped_patch_group(fx, base):
-    """the inlet a mappedPatch, U under `mappedPatch` and `".*"`: the group's. Wrong: the pattern's half inflow"""
+    """the inlet a mappedPatch listing no groups, U under `mappedPatch` and `".*"`: the group's. Wrong: the pattern's
+    half inflow"""
     inflow = base['U']['patches']['inlet']
     half = 'type fixedValue; value uniform (%r 0 0);' % (0.5 * rows.u_speed(fx))
-    return [rows.arm('mappedPatchGroup', 'U', 'inlet', [('U', 'inlet', None), ('U', 'mappedPatch', inflow),
-                                                        ('U', '".*"', half)],
-                     [('U', 'mappedPatch', None), ('U', '".*"', None), ('U', 'inlet', half)],
-                     {'inlet': rows_map.cell_patch()})]
+    a = rows.arm('mappedPatchGroup', 'U', 'inlet', [('U', 'inlet', None), ('U', 'mappedPatch', inflow), ('U', '".*"', half)],
+                 [('U', 'mappedPatch', None), ('U', '".*"', None), ('U', 'inlet', half)], {'inlet': rows_map.cell_patch()})
+    a['boundary_edit'] = drop_groups('inlet')
+    return [a]
 
 
 def b_mapped_wall_group(fx, base):
     """the top a mappedWall, U under `wall` and then `mappedPatch`: the last's. Wrong: noSlip, the wall group's"""
     a = keys_arm('mappedWallGroup', [('wall', 'type noSlip;'), ('mappedPatch', MOVING)], 'type noSlip;')
     a['patch_types'] = {'top': 'mappedWall; ' + TOP_SAMPLE}
+    a['boundary_edit'] = drop_groups('top')
     return [a]
+
+
+def variable_thickness(text):
+    """the boundary file with the mappedWall top retyped mappedWallVariableThickness, its thickness 0.01"""
+    m = re.search(r'\n(\s*)top\s*\n\s*\{(.*?)\}', text, re.S)
+    if not m or not re.search(r'type\s+mappedWall;', m.group(2)):
+        raise SystemExit('rows_patchkey: no mappedWall top in the boundary file')
+    body = re.sub(r'type\s+mappedWall;', 'type            mappedWallVariableThickness;', m.group(2), count=1)
+    body += '    thickness       uniform 0.01;\n' + m.group(1)
+    return text[:m.start(2)] + body + text[m.end(2):]
 
 
 def b_variable_thickness_wall(fx, base):
     """the top a mappedWallVariableThickness: refused by name"""
-    a = rows.arm('variableThickness', 'U', 'top', [], [],
-                 {'top': 'mappedWallVariableThickness; %s; thickness uniform 0.01' % TOP_SAMPLE})
+    a = rows.arm('variableThickness', 'U', 'top', [], [], {'top': 'mappedWall; ' + TOP_SAMPLE})
+    a['boundary_edit'] = variable_thickness
     a['refused'] = r"patch 'top' is type mappedWallVariableThickness, which brae does not run\b"
     return [a]
 
