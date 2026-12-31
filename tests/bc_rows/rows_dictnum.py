@@ -25,11 +25,20 @@
                             in SIMPLE (PIMPLE). Wrong: brae read one corrector and the first word, and ran
   controlDict-excessTokens  the same for `writeInterval 20 2;` (readIfPresent, TimeIO.C:286), written after meshing,
                             which stops on it too. Wrong: brae read writeInterval 2, its last token, and ran
+  dictionaries-wordExcessTokens  the same for a word: `solver GAMG junk;` (get<word>, lduMatrixSolver.C:148),
+                            `writeControl runTime junk;` written after meshing (an Enum's read, entry.C:110-165),
+                            `transportModel Newtonian junk;` (viscosityModelNew.C:43), `simulationType <type> junk;`
+                            (TurbulenceModel.C:104) and the inlet's `type fixedValue junk;` (fvPatchFieldNew.C:103).
+                            Wrong: brae read the first word and ran (a patch's type stopped on the tokenizer's own
+                            message). A smoother or a preconditioner
+                            written as a word is read from the stream with no check (lduMatrixSmoother.C:51-59,
+                            lduMatrixPreconditioner.C:77-86), and brae reads it so too
 
 The controls: BRAE_CONTROL_DICT_NUMBER_PREFIX=1 reads a number token through its longest number prefix, as strtod and
 std::stoi read it, and refuses no token for what follows its number (numberMalformed and labelScalar go red);
 BRAE_CONTROL_DICT_EXCESS_TOKENS_READ=1 reads a number from an entry's last token and a switch from its first, the rest
-unchecked (the three excessTokens rows go red).
+unchecked (the three excessTokens rows go red); BRAE_CONTROL_DICT_WORD_EXCESS_TOKENS_READ=1 reads a word from an entry's
+first token and a list from every token (wordExcessTokens goes red).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -110,10 +119,37 @@ def b_control_excess(fx, base):
     return [a]
 
 
+def b_word_excess(fx, base):
+    """solver, writeControl, transportModel and simulationType with a token after the word: OpenFOAM stops"""
+    v = fixtures.solution(fx, None)
+    c, _ = rows_dictdup.control_base(fx)
+    turb = fixtures.constant_files(fx)['turbulenceProperties']
+    sim = 'simulationType laminar;' if fx['closure'] == 'laminar' else 'simulationType RAS;'
+    transport = rows_dictscope.transport('nu 1e-05;\n')
+    inlet = base['U']['patches']['inlet']
+    patch_type = rows.arm('type', 'U', None, [('U', 'inlet', rows_dictfix.one(inlet, 'type fixedValue;',
+                                                                            'type fixedValue junk;'))], [])
+    patch_type['stop'] = (EXCESS % ('type', 1), 'fvPatchField::New reads get<word> (fvPatchFieldNew.C:103)')
+    return [excess_stop('solver', 'solver', 1, 'lduMatrix::solver::New reads get<word> (lduMatrixSolver.C:148)',
+                        system={'fvSolution': rows_dictfix.one(v, 'solver GAMG;', 'solver GAMG junk;')}),
+            rows_dictfix.stop_arm('writeControl', 'U', EXCESS % ('writeControl', 1),
+                                  "the Enum's read takes the word and checks the stream (Enum.C:224-236, entry.C:"
+                                  "110-165)",
+                                  late={'controlDict': rows_dictfix.one(c, 'writeControl runTime;',
+                                                                        'writeControl runTime junk;')}),
+            excess_stop('transportModel', 'transportModel', 1, 'viscosityModel::New reads get<word>',
+                        constant={'transportProperties': rows_dictfix.one(transport, 'transportModel Newtonian;',
+                                                                          'transportModel Newtonian junk;')}),
+            excess_stop('simulationType', 'simulationType', 1, 'turbulenceModel::New reads get<word>',
+                        constant={'turbulenceProperties': rows_dictfix.one(turb, sim, sim[:-1] + ' junk;')}),
+            patch_type]
+
+
 TYPES = {
     'transportProperties-numberMalformed': ('any', b_transport_number_malformed, 'simpleFoam pimpleFoam', False),
     'fvSolution-labelScalar': ('lam', b_solution_label_scalar, 'pimpleFoam', False),
     'transportProperties-excessTokens': ('any', b_transport_excess, 'simpleFoam pimpleFoam', False),
     'fvSolution-excessTokens': ('any', b_solution_excess, 'simpleFoam pimpleFoam', False),
     'controlDict-excessTokens': ('any', b_control_excess, 'simpleFoam pimpleFoam', False),
+    'dictionaries-wordExcessTokens': ('any', b_word_excess, 'simpleFoam pimpleFoam', False),
 }

@@ -876,8 +876,10 @@ try
                 }
                 const std::string solver = s->wordOr("solver", "");
                 const FoamDict* pd = s->subDict("preconditioner");
-                const std::string prec = pd ? pd->wordOr("preconditioner", "") : s->wordOr("preconditioner", "");
-                const std::string smoother = s->wordOr("smoother", "");
+                // a dictionary's preconditioner word is read and checked, a bare word from its stream
+                // (lduMatrixPreconditioner.C:77-86)
+                const std::string prec = pd ? pd->wordOr("preconditioner", "") : s->wordHeadOr("preconditioner", "");
+                const std::string smoother = s->wordHeadOr("smoother", "");
                 if (solver == "PCG" && prec == "diagonal")
                 {
                     return std::string();

@@ -102,10 +102,10 @@ inline VelocityComponentLaplacianMotion readVelocityComponentLaplacian(const Foa
     // OF motionDiffusivity::New: the first word selects the model. `uniform` is 1 everywhere;
     // `directional (dx dy dz)` makes the face diffusivity n & cmptMultiply(D, n) -- a mesh that resists
     // deformation differently along each axis (directionalDiffusivity.C:correct()).
-    const std::string dw = d.wordOr("diffusivity", "uniform");
+    const std::string dw = d.wordHeadOr("diffusivity", "uniform");
     if (dw == "directional")
     {
-        const std::vector<scalar> v = d.scalarListOr("diffusivity", {});
+        const std::vector<scalar> v = d.scalarListOr("diffusivity", {}, true);
         if (v.size() < 3)
             throw std::runtime_error("brae: `diffusivity directional` needs three components (dx dy dz).");
         mm.diffusivity = vector{v[v.size()-3], v[v.size()-2], v[v.size()-1]};

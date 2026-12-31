@@ -822,7 +822,7 @@ GamgControls readGamgControls(
     };
 
     GamgControls c;
-    c.smoother = d.wordOr("smoother", "");
+    c.smoother = d.wordHeadOr("smoother", "");
     c.tolerance = tol;
     c.relTol = relTol;
     c.maxIter = maxIter;

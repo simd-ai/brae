@@ -122,7 +122,7 @@ std::unique_ptr<VelocityLaplacianFvMotionSolver> VelocityLaplacianFvMotionSolver
     }
 
     // motionDiffusivity::New(fvMesh_, coeffDict().lookup("diffusivity")): uniform, or directional (Dx Dy Dz)
-    const std::vector<std::string> diffusivity = coeffs.wordListOr("diffusivity", {});
+    const std::vector<std::string> diffusivity = coeffs.wordListOr("diffusivity", {}, true);
     if (diffusivity.empty())
     {
         throw std::runtime_error(std::string(WHO) + "no `diffusivity`. OpenFOAM reads it with a mandatory lookup.");
@@ -172,7 +172,7 @@ std::unique_ptr<VelocityLaplacianFvMotionSolver> VelocityLaplacianFvMotionSolver
                        "solution::solverDict reads it with a mandatory lookup.";
             }
             const std::string solver = d->wordOr("solver", "");
-            const std::string pre = d->wordOr("preconditioner", "");
+            const std::string pre = d->wordHeadOr("preconditioner", "");
             if (solver != "PCG" || pre != "DIC")
             {
                 return std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver +

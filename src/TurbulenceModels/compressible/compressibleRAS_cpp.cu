@@ -107,7 +107,7 @@ SolveCtl solveCtl(const FoamDict& fv, const std::string& field)
     refuseSolverNormNone(e, field, "this RAS closure");
     if (e->wordOr("solver", "") != "smoothSolver")
         refuse("fvSolution solver for " + field + " is `" + e->wordOr("solver", "") + "`; ported: smoothSolver.");
-    const std::string sm = e->wordOr("smoother", "");
+    const std::string sm = e->wordHeadOr("smoother", "");
     if (sm != "GaussSeidel" && sm != "symGaussSeidel")
         refuse("fvSolution smoother for " + field + " is `" + sm + "`; ported: GaussSeidel, symGaussSeidel.");
     SolveCtl c;

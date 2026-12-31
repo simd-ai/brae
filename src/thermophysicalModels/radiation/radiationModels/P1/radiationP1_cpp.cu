@@ -115,8 +115,8 @@ void readGSolver(
     }
     refuseSolverNormNone(s, "G", "brae's P1 radiation model");
     n.solver = s->wordOr("solver", "");
-    n.preconditioner = s->wordOr("preconditioner", "");
-    n.smoother = s->wordOr("smoother", "");
+    n.preconditioner = s->wordHeadOr("preconditioner", "");
+    n.smoother = s->wordHeadOr("smoother", "");
     n.tolerance = s->scalarOr("tolerance", n.tolerance);
     n.relTol = s->scalarOr("relTol", n.relTol);
     n.maxIter = s->intOr("maxIter", n.maxIter);

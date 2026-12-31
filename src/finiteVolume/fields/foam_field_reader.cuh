@@ -1992,6 +1992,24 @@ inline void resolveFunction1Forms(
 // conditions brae ports read, then the checks that need the whole entry. Its own function so that a sub-dictionary
 // holding a whole condition -- freestream's `freestreamBC` (freestreamFvPatchField.C:75-77, fvPatchField::New on
 // dict.subDict("freestreamBC")) -- is read by the same code as a patch's own entry.
+// the `;` after a patch's `type` or `patchType` word: OpenFOAM's get<word> stops on any token before it with its own
+// message (checkITstream, dictionary.C:257-298; fvPatchFieldNew.C). The word read's control
+// (BRAE_CONTROL_DICT_WORD_EXCESS_TOKENS_READ) leaves the tokenizer's own stop on them
+inline void patchWordEnd(TokenStream& ts, const std::string& key, const std::string& word)
+{
+    if (ts.peek() == ";" || FoamDict::wordExcessTokensRead())
+    {
+        ts.expect(";");
+        return;
+    }
+    std::vector<std::string> v{word};
+    while (!ts.eof() && ts.peek() != ";" && ts.peek() != "}")
+    {
+        v.push_back(ts.next());
+    }
+    FoamDict::excessTokensStop(key, v, 0);
+}
+
 template <typename T>
 inline void readPatchEntry(
     TokenStream& ts,
@@ -2016,7 +2034,7 @@ inline void readPatchEntry(
         {
             p.type = ts.next();
             p.fileType = p.type;
-            ts.expect(";");
+            patchWordEnd(ts, key, p.type);
             if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
         }
         // swirlFanVelocity's own entries and fixedJump's vector `jump` (readSwirlFanEntry), taken before the
@@ -3693,7 +3711,7 @@ inline void readPatchEntry(
         else if (key == "patchType")
         {
             p.patchType = ts.next();
-            ts.expect(";");
+            patchWordEnd(ts, key, p.patchType);
         }
         // kLowReWallFunction's coefficients (dict.getOrDefault, kLowReWallFunctionFvPatchScalarField.C:91-102).
         // `C` is a common name, so it is taken only on that type; a non-number falls to the unhandled skip

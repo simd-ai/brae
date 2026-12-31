@@ -1750,7 +1750,7 @@ InterFields buildInterFields(const std::string&          caseDir,
         {
             InterFields::PressureLinearSolve s;
             s.solver = d.wordOr("solver", "");
-            s.preconditioner = d.wordOr("preconditioner", "");
+            s.preconditioner = d.wordHeadOr("preconditioner", "");
             s.tol = d.scalarOr("tolerance", scalar(1e-6));
             s.relTol = d.scalarOr("relTol", scalar(0));
             s.maxIter = d.intOr("maxIter", 1000);

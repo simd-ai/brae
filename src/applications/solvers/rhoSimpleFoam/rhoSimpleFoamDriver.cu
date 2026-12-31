@@ -509,7 +509,7 @@ int runMirrorCuda(const std::string& caseDir)
     // saves; the lever is a faster apply, not the default. tests/transonic_p_dilu.sh holds both arms.
     const FoamDict* solversDict = fvSolution.subDict("solvers");
     const FoamDict* pEntry = solversDict ? solversDict->subDict("p") : nullptr;
-    const bool caseAsksDiluP = pEntry && pEntry->wordOr("preconditioner", "") == "DILU";
+    const bool caseAsksDiluP = pEntry && pEntry->wordHeadOr("preconditioner", "") == "DILU";
     const bool diluP = hin.transonic && caseAsksDiluP
                     && std::getenv("BRAE_DILU_P") && std::string(std::getenv("BRAE_DILU_P")) == "1";
 
@@ -733,7 +733,7 @@ int runMirrorCuda(const std::string& caseDir)
             auto announce = [&](const std::string& f, int deg)
             {
                 const FoamDict* e = solversDict ? solversDict->subDict(f) : nullptr;
-                if (!e || e->wordOr("preconditioner", "") != "DILU") return;
+                if (!e || e->wordHeadOr("preconditioner", "") != "DILU") return;
                 noticeApproximated("solvers/" + f + " preconditioner",
                                    "case asks 'DILU', brae preconditions with a degree-" + std::to_string(deg)
                                  + " truncated Neumann series -- the same linear system and tolerance, a different "
@@ -786,8 +786,8 @@ int runMirrorCuda(const std::string& caseDir)
         // `equivalent`.
         const FoamDict* uEntry = solversDict ? solversDict->subDict("U") : nullptr;
         const std::string want = uEntry ? uEntry->wordOr("solver", "") : "";
-        const std::string smoo = uEntry ? uEntry->wordOr("smoother", "") : "";
-        const std::string prec = uEntry ? uEntry->wordOr("preconditioner", "") : "";
+        const std::string smoo = uEntry ? uEntry->wordHeadOr("smoother", "") : "";
+        const std::string prec = uEntry ? uEntry->wordHeadOr("preconditioner", "") : "";
         const bool asksGaussSeidel = want == "smoothSolver"
                                   && (smoo == "GaussSeidel" || smoo == "symGaussSeidel");
         if (asksGaussSeidel)
@@ -987,7 +987,7 @@ int runMirrorCuda(const std::string& caseDir)
         auto announce = [&](const std::string& f)
         {
             const FoamDict* e = solversDict ? solversDict->subDict(f) : nullptr;
-            const std::string smoo = e ? e->wordOr("smoother", "") : "";
+            const std::string smoo = e ? e->wordHeadOr("smoother", "") : "";
             noticeApproximated("solvers/" + f + " smoother",
                                "case asks '" + smoo + "' in OpenFOAM's index order; brae sweeps in COLOUR "
                                "order -- same stop rule, a different iterate after n sweeps (the momentum's "

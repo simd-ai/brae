@@ -253,7 +253,7 @@ inline TurbPreconChoice turbPreconFor(const FoamDict* solvers,
     TurbPreconChoice c;
     if (gs) return c;                                  // a smoothSolver carries no preconditioner
     const FoamDict* sd = solvers ? solvers->subDict(field) : nullptr;
-    const std::string prec = sd ? sd->wordOr("preconditioner", "") : std::string();
+    const std::string prec = sd ? sd->wordHeadOr("preconditioner", "") : std::string();
     if (prec == "DILU") c.dilu = true;
     if (const char* e = std::getenv("BRAE_DILU_KE")) c.dilu = (std::atoi(e) != 0);
     if (c.dilu) return c;
@@ -350,7 +350,7 @@ inline void readLinearSolverControls(
         const bool wires = (f == "U" || f == "k" || f == secondName || f == "nuTilda")
                         || (runsAs.diluOnEnergy && !heName.empty() && f == heName);
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
-        bool on = wires && s && s->wordOr("preconditioner", "") == "DILU";
+        bool on = wires && s && s->wordHeadOr("preconditioner", "") == "DILU";
         const char* e = nullptr;
         if (f == "U") e = std::getenv("BRAE_DILU");
         else if (f == "k" || f == secondName || f == "nuTilda") e = std::getenv("BRAE_DILU_KE");
@@ -368,7 +368,7 @@ inline void readLinearSolverControls(
     {
         if (gs) return std::string("diagonal");            // unused: a smoothSolver has no preconditioner
         const FoamDict* sd = solvers ? solvers->subDict(f) : nullptr;
-        const bool named = sd && !sd->wordOr("preconditioner", "").empty();
+        const bool named = sd && !sd->wordHeadOr("preconditioner", "").empty();
         const TurbPreconChoice c = turbPreconFor(solvers, fvSolution, f, gs, algorithmDict == "PIMPLE");
         if (c.polyDeg > 1)
         {
@@ -413,8 +413,8 @@ inline void readLinearSolverControls(
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
         if (!s) return;
         const std::string want = s->wordOr("solver", "");
-        const std::string smoo = s->wordOr("smoother", "");
-        const std::string prec = s->wordOr("preconditioner", "");
+        const std::string smoo = s->wordHeadOr("smoother", "");
+        const std::string prec = s->wordHeadOr("preconditioner", "");
         if (!want.empty() && !gs && want != braeSolver)
         {
             // The usual case: same system, same tolerance, so the CONVERGED answer is the same and only
@@ -468,7 +468,7 @@ inline void readLinearSolverControls(
     {
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
         if (!s || s->wordOr("solver", "") != "smoothSolver") return false;
-        const std::string sm = s->wordOr("smoother", "");
+        const std::string sm = s->wordHeadOr("smoother", "");
         return sm == "symGaussSeidel" || sm == "GaussSeidel";
     };
     // ...and WHICH of the two OF smoothers it named. They are different algorithms, not settings:
@@ -478,7 +478,7 @@ inline void readLinearSolverControls(
     auto gsIsSymmetric = [&](const std::string& f)
     {
         const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
-        return !(s && s->wordOr("smoother", "") == "GaussSeidel");
+        return !(s && s->wordHeadOr("smoother", "") == "GaussSeidel");
     };
 
     // fvSolution solvers/<field>/nSweeps (smoothSolver.C:78, default 1, NO clamp). Read for every field
@@ -635,8 +635,9 @@ inline void readLinearSolverControls(
                 {
                     noticeApproximated("solvers/" + f + " solver",
                                        "case asks '" + want
-                                           + (ss->wordOr("smoother", "").empty() ? std::string()
-                                                                                 : "(" + ss->wordOr("smoother", "") + ")")
+                                           + (ss->wordHeadOr("smoother", "").empty()
+                                                  ? std::string()
+                                                  : "(" + ss->wordHeadOr("smoother", "") + ")")
                                            + "', brae solves each sigma component with its scalar-transport BiCGStab, "
                                              "stopped by the entry's tolerance, relTol, maxIter and minIter");
                 }
@@ -665,7 +666,7 @@ inline void readLinearSolverControls(
     // DILU on the momentum equations, when the case asks for it and brae is on the BiCGStab path.
     {
         const FoamDict* su = solvers ? solvers->subDict("U") : nullptr;
-        ctl.diluU = !ctl.gsU && su && su->wordOr("preconditioner", "") == "DILU";
+        ctl.diluU = !ctl.gsU && su && su->wordHeadOr("preconditioner", "") == "DILU";
         if (const char* e = std::getenv("BRAE_DILU"))   // attribution escape hatch, both directions
             ctl.diluU = (std::atoi(e) != 0) && !ctl.gsU;
     }
@@ -674,7 +675,7 @@ inline void readLinearSolverControls(
     if (!heName.empty())
     {
         const FoamDict* sh = solvers ? solvers->subDict(heName) : nullptr;
-        ctl.diluHe = sh && sh->wordOr("preconditioner", "") == "DILU";
+        ctl.diluHe = sh && sh->wordHeadOr("preconditioner", "") == "DILU";
     }
     // p is never the case's choice: this driver runs what SolverRunsAs says whatever the dict asks.
     noticeSolverChoice("p", runsAs.pSolver, runsAs.pPrecon, false);   // p never takes the smoothSolver path
@@ -883,7 +884,7 @@ inline void readLinearSolverControls(
                 t.gsSymmetric = gsIsSymmetric(f);
                 t.norm = readSolverNorm(s, f);
                 const std::string solver = s->wordOr("solver", "");
-                const std::string prec = s->wordOr("preconditioner", "");
+                const std::string prec = s->wordHeadOr("preconditioner", "");
                 // the Krylov path's preconditioner is k's and omega's (turbPrecon), DILU or the diagonal
                 const bool krylov = solver == "PBiCGStab" && prec == (ctl.diluKE ? "DILU" : "diagonal");
                 if (t.gs)
@@ -901,7 +902,7 @@ inline void readLinearSolverControls(
                 }
                 else if (!krylov)
                 {
-                    const std::string smoother = s->wordOr("smoother", "");
+                    const std::string smoother = s->wordHeadOr("smoother", "");
                     t.refused = "solvers/" + f + " asks `solver " + solver
                               + (smoother.empty() ? std::string() : "; smoother " + smoother)
                               + (prec.empty() ? std::string() : "; preconditioner " + prec)
@@ -1241,7 +1242,7 @@ inline EnergySolverControls readEnergySolverControls(
     e.norm = readSolverNorm(s, solvers->subDict(primary) ? primary : fallback);
     if (s->wordOr("solver", "") == "smoothSolver")
     {
-        const std::string sm = s->wordOr("smoother", "");
+        const std::string sm = s->wordHeadOr("smoother", "");
         e.useGS = (sm == "symGaussSeidel" || sm == "GaussSeidel");
     }
     // E2/E3: same reporting as the momentum/turbulence fields. The energy entry is usually a REGEX in the
@@ -1250,8 +1251,8 @@ inline EnergySolverControls readEnergySolverControls(
     // and never looked at the preconditioner in it.
     {
         const std::string want = s->wordOr("solver", "");
-        const std::string smoo = s->wordOr("smoother", "");
-        const std::string prec = s->wordOr("preconditioner", "");
+        const std::string smoo = s->wordHeadOr("smoother", "");
+        const std::string prec = s->wordHeadOr("preconditioner", "");
         const std::string field = std::string("solvers/") + primary;
         // The same OpenFOAM vocabulary as readLinearSolverControls above: this reader's callers (the
         // legacy compressible drivers) run a diagonal-preconditioned BiCGStab on the energy field, which
