@@ -24,6 +24,38 @@ static void readCyclicAlias(PatchInfo& pi)
     }
 }
 
+// A mappedWall with a thickness per face, a thermalBaffle region model's wall (mappedVariableThicknessWallFvPatch.C:56-60),
+// which brae does not port; run as a plain patch it is no wall to the wall distance and wall functions.
+// CONTROL BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1: run as a plain patch, as before
+static void refuseVariableThicknessWall(const PatchInfo& pi)
+{
+    if (pi.meshType != "mappedWallVariableThickness")
+    {
+        return;
+    }
+    static const bool run = [] {
+        const char* v = std::getenv("BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN");
+        const bool c = v && *v && std::string(v) != "0";
+        if (c)
+        {
+            std::printf("CONTROL BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN INJECTED: a mappedWallVariableThickness runs "
+                        "as a plain patch; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        return c;
+    }();
+    if (run)
+    {
+        return;
+    }
+    throw std::runtime_error("brae: patch '" + pi.name + "' is type mappedWallVariableThickness, which brae does not "
+                             "run: a mappedWall with a thickness per face (mappedVariableThicknessWallPolyPatch.H:53-67), "
+                             "the wall of a thermalBaffle region model, which brae does not port. OpenFOAM's solver stops "
+                             "on it too: \"Unknown fvPatch type mappedWallVariableThickness\" (fvPatchNew.C:42-52), or "
+                             "with libregionModels loaded and no such model, \"failed lookup of thermalBaffleProperties\" "
+                             "(mappedVariableThicknessWallFvPatch.C:56-60).");
+}
+
 // The AMI keys of a patch entry, as the file gives them (key, its value; `surface` with its dictionary's `type`)
 // whether the value was a quoted string, which no Switch reads (Switch.C:227-246), and a sign written apart from it
 struct AmiKey
@@ -479,6 +511,10 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
         }
     }
     std::fclose(f);
+    for (std::size_t i = 0; ok && i < patches_.size(); ++i)
+    {
+        refuseVariableThicknessWall(patches_[i]);
+    }
     return ok;
 }
 
@@ -1051,6 +1087,7 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                     "different case.");
         }
         readCyclicAlias(pi);
+        refuseVariableThicknessWall(pi);
         patches_.push_back(std::move(pi));
     }
     ts.expect(")");

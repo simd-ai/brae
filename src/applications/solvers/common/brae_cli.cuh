@@ -711,6 +711,7 @@ inline int checkCommand(int argc, char** argv)
         std::string              name;
         std::string              type;
         std::vector<std::string> inGroups;
+        std::string              meshType;  // empty: `type`, the boundary file's own (lookupGroups)
     };
     std::vector<CheckPatch> meshPatches;
     checkStep(r, "mesh", [&]() {

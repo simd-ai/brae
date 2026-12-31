@@ -53,6 +53,31 @@ passes give it, read and written alike (unit PATCHKEY).
                             read for the block's own quoting and place, or refused
   U-patchBlockThenValue     `top` written as a block and then as a value, with `wall`: the value replaces the block
                             (dictionary.C:653-666), so OpenFOAM gives top wall's entry, and brae refuses it by name
+  U-mappedPatchGroup        the inlet a mappedPatch whose boundary entry lists no inGroups, U with `mappedPatch` and then
+                            `".*"` at half the inflow: the constructor puts the patch in the group of its type
+                            (mappedPolyPatch.C:59), so it takes the group entry before any pattern
+                            (GeometricBoundaryField.C:240-268). Wrong: `".*"`'s half inflow, which brae read with the
+                            patch in no group
+  U-mappedWallGroup         the top a mappedWall whose boundary entry lists no inGroups, U with `wall { noSlip }` and then
+                            `mappedPatch` moving: the patch is in both groups (wallPolyPatch.C:57, mappedWallPolyPatch.C:65)
+                            and takes the entry listed last (GeometricBoundaryField.C:240-268). Wrong: noSlip, which brae
+                            read with the patch in `wall` alone
+  U-mappedWallVariableThickness  the top a mappedWallVariableThickness (meshed as a mappedWall and retyped, since its
+                            write leaves out the type, mappedVariableThicknessWallPolyPatch.C:163-166, which blockMesh
+                            reads back): its fvPatch is in libregionModels, which the solver does not link, so OpenFOAM
+                            stops, "Unknown fvPatch type mappedWallVariableThickness" (fvPatchNew.C:42-52), and brae
+                            stops with it
+  U-mappedWallVariableThicknessLib  the same top, the case loading libregionModels: the fvPatch's deltaCoeffs need a
+                            thermalBaffle region model (mappedVariableThicknessWallFvPatch.C:56-60), which the case has not,
+                            so OpenFOAM stops, "failed lookup of thermalBaffleProperties", and brae stops with it
+  U-cyclicSlipGroup         the walls a cyclicSlip pair (and a nonuniformTransformCyclic pair), every field with
+                            `cyclic { type cyclic; }` alone: the patch's group is its own type (polyPatch.C:100-103), not
+                            cyclic, so OpenFOAM stops, "Cannot find patchField entry for top" (GeometricBoundaryField.C:333),
+                            and brae stops with it, where it took the cyclic entry and stopped on another message
+  U-cyclicSlipGroupEntry    the walls a cyclicSlip pair whose boundary entries list no inGroups, every field with
+                            `cyclicSlip { type cyclicSlip; }` alone: the constructor puts each in the group cyclicSlip
+                            (polyPatch.C:100-103), so OpenFOAM runs the pair (rows.py's cyclicSlip arm). Wrong: the pair
+                            cut, each side a slip; brae stopped on the missing entry with the patches in group cyclic
 
 The controls: BRAE_CONTROL_PATCH_KEY_CHARS=1 (a keyword with a regular-expression character is a pattern, quoted or not:
 patchKeyWord and patchKeyQuoted go red), BRAE_CONTROL_PATCH_WRITER_OWN_MATCH=1 (the writer's own match, the last group or
@@ -62,14 +87,19 @@ BRAE_CONTROL_PATCH_REREAD_BY_NAME=1 (an entry read again by the patch's name: pa
 maxwellSlipGroup), BRAE_CONTROL_POINT_PATCH_BY_NAME=1 (a point field's entry by the patch's name: pointMotionUy's
 patchKeyGroup), BRAE_CONTROL_TOTAL_PRESSURE_RHO_BY_NAME=1 (totalPressureRhoPattern), BRAE_CONTROL_PATCH_PATTERN_LISTED=1
 (patterns tried in the list's order: patchPatternReplaced), BRAE_CONTROL_PATCH_GROUP_CLASH_KEPT=1 for the two clash
-stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock)
-and BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs).
+stops, where brae then runs, BRAE_CONTROL_FIELD_VALUE_BLOCK_OWN=1 (the block's own quoting and place: patchValueThenBlock),
+BRAE_CONTROL_FIELD_ENTRIES_UNREFUSED=1 (patchBlockThenValue, where brae then runs),
+BRAE_CONTROL_PATCH_TYPE_GROUPS_RUN_TYPE=1 (the group of the type a patch runs as: mappedPatchGroup, mappedWallGroup,
+cyclicSlipGroup and cyclicSlipGroupEntry go red) and BRAE_CONTROL_VARIABLE_THICKNESS_WALL_RUN=1 (the two
+mappedWallVariableThickness rows: brae reads it as a plain patch and stops on another message, its wall function on a
+patch not of type wall).
 rows.py reads TYPES here (unit_types).
 """
 import re
 
 import fixtures
 import rows
+import rows_map
 import rows_point
 import rows_smisc
 import rows_tbaf
@@ -261,6 +291,96 @@ def b_block_then_value(fx, base):
     return [a]
 
 
+# the top's sampling as a mappedWall reads it: the first cell's centre below each face (mappedPatchBase.C:309, :1405)
+TOP_SAMPLE = 'sampleMode nearestCell; offset (0 %r 0)' % (-0.5 * fixtures.H / fixtures.NY)
+
+
+def drop_groups(patch):
+    """the boundary file with `patch`'s inGroups left out"""
+    def edit(text):
+        m = re.search(r'\n(\s*)%s\s*\n\s*\{(.*?)\}' % re.escape(patch), text, re.S)
+        if not m:
+            raise SystemExit('rows_patchkey: no patch %s in the boundary file' % patch)
+        body = re.sub(r'\n\s*inGroups\s+\d*\s*\([^)]*\);', '', m.group(2))
+        return text[:m.start(2)] + body + text[m.end(2):]
+    return edit
+
+
+def b_mapped_patch_group(fx, base):
+    """the inlet a mappedPatch listing no groups, U under `mappedPatch` and `".*"`: the group's. Wrong: the pattern's
+    half inflow"""
+    inflow = base['U']['patches']['inlet']
+    half = 'type fixedValue; value uniform (%r 0 0);' % (0.5 * rows.u_speed(fx))
+    a = rows.arm('mappedPatchGroup', 'U', 'inlet', [('U', 'inlet', None), ('U', 'mappedPatch', inflow), ('U', '".*"', half)],
+                 [('U', 'mappedPatch', None), ('U', '".*"', None), ('U', 'inlet', half)], {'inlet': rows_map.cell_patch()})
+    a['boundary_edit'] = drop_groups('inlet')
+    return [a]
+
+
+def b_mapped_wall_group(fx, base):
+    """the top a mappedWall, U under `wall` and then `mappedPatch`: the last's. Wrong: noSlip, the wall group's"""
+    a = keys_arm('mappedWallGroup', [('wall', 'type noSlip;'), ('mappedPatch', MOVING)], 'type noSlip;')
+    a['patch_types'] = {'top': 'mappedWall; ' + TOP_SAMPLE}
+    a['boundary_edit'] = drop_groups('top')
+    return [a]
+
+
+def variable_thickness(text):
+    """the boundary file with the mappedWall top retyped mappedWallVariableThickness, its thickness 0.01"""
+    m = re.search(r'\n(\s*)top\s*\n\s*\{(.*?)\}', text, re.S)
+    if not m or not re.search(r'type\s+mappedWall;', m.group(2)):
+        raise SystemExit('rows_patchkey: no mappedWall top in the boundary file')
+    body = re.sub(r'type\s+mappedWall;', 'type            mappedWallVariableThickness;', m.group(2), count=1)
+    body += '    thickness       uniform 0.01;\n' + m.group(1)
+    return text[:m.start(2)] + body + text[m.end(2):]
+
+
+def b_variable_thickness_wall(fx, base):
+    """the top a mappedWallVariableThickness, its library not loaded: OpenFOAM stops and brae stops with it"""
+    a = rows.arm('variableThickness', 'U', 'top', [], [], {'top': 'mappedWall; ' + TOP_SAMPLE})
+    a['boundary_edit'] = variable_thickness
+    a['stop'] = (r'Unknown fvPatch type mappedWallVariableThickness\b', 'its fvPatch is in libregionModels')
+    return [a]
+
+
+def b_variable_thickness_lib(fx, base):
+    """the top a mappedWallVariableThickness, libregionModels loaded, no thermalBaffle model: OpenFOAM stops and brae
+    stops with it"""
+    a = rows.arm('variableThicknessLib', 'U', 'top', [], [], {'top': 'mappedWall; ' + TOP_SAMPLE})
+    a['boundary_edit'] = variable_thickness
+    a['stop'] = (r'failed lookup of thermalBaffleProperties\b', 'its fvPatch needs a thermalBaffle region model')
+    return [a], {'libs': ['regionModels']}
+
+
+def b_cyclic_slip_group(fx, base):
+    """the walls a cyclicSlip (or nonuniformTransformCyclic) pair, every field `cyclic` alone: OpenFOAM stops and brae
+    stops with it"""
+    out = []
+    for typ in ('cyclicSlip', 'nonuniformTransformCyclic'):
+        edits = []
+        for f in sorted(base):
+            edits += [(f, 'top', None), (f, 'bottom', None), (f, 'cyclic', 'type cyclic;')]
+        a = rows.arm(typ + 'Group', 'U', 'top', edits, [],
+                     {'top': '%s; neighbourPatch bottom' % typ, 'bottom': '%s; neighbourPatch top' % typ})
+        a['stop'] = (r'Cannot find patchField entry for top\b',
+                     'the patch is in the group %s, not cyclic (polyPatch.C:100-103)' % typ)
+        out.append(a)
+    return out
+
+
+def b_cyclic_slip_entry(fx, base):
+    """rows.py's cyclicSlip pair listing no groups, every field `cyclicSlip` by group. Wrong: the pair cut"""
+    out = []
+    for a in rows.b_cyclic_like('cyclicSlip')(fx, base):
+        a = dict(a, name='cyclicSlipGroupEntry')
+        a['edits'] = [e for e in a['edits'] if e[1] not in ('top', 'bottom')] \
+            + [(f, p, None) for f in sorted(base) for p in ('top', 'bottom')] \
+            + [(f, 'cyclicSlip', 'type cyclicSlip;') for f in sorted(base)]
+        a['boundary_edit'] = lambda text: drop_groups('bottom')(drop_groups('top')(text))
+        out.append(a)
+    return out
+
+
 TYPES = {
     'U-patchKeyWord': ('any', b_word_key, 'simpleFoam pimpleFoam', False),
     'U-patchKeyQuoted': ('any', b_quoted_key, 'simpleFoam pimpleFoam', False),
@@ -277,4 +397,10 @@ TYPES = {
     'T-coupleGroupClash': ('any', b_couple_group_clash, 'rhoSimpleFoam rhoCentralFoam', False),
     'U-patchValueThenBlock': ('any', b_value_then_block, 'simpleFoam pimpleFoam', False),
     'U-patchBlockThenValue': ('any', b_block_then_value, 'simpleFoam pimpleFoam', False),
+    'U-mappedPatchGroup': ('any', b_mapped_patch_group, 'simpleFoam pimpleFoam', False),
+    'U-mappedWallGroup': ('any', b_mapped_wall_group, 'simpleFoam pimpleFoam', False),
+    'U-mappedWallVariableThickness': ('any', b_variable_thickness_wall, 'simpleFoam pimpleFoam', False),
+    'U-mappedWallVariableThicknessLib': ('any', b_variable_thickness_lib, 'simpleFoam pimpleFoam', False),
+    'U-cyclicSlipGroup': ('any', b_cyclic_slip_group, 'simpleFoam pimpleFoam', False),
+    'U-cyclicSlipGroupEntry': ('lam', b_cyclic_slip_entry, 'simpleFoam pimpleFoam', False),
 }
