@@ -45,10 +45,10 @@ GeometricField<T> distributeField(
             continue;
         }
         // the entry OpenFOAM's passes give the patch (findPatchEntry); an empty patch none names takes the default below
-        const PatchFieldData<T>* d = findPatchEntry(gfd.boundary, p);
+        const PatchFieldData<T>* d = findPatchEntry(gfd, p);
         if (d == &emptyPatchEntry<PatchFieldData<T>>()) d = nullptr;
         PatchFieldData<T> synth;                                                                    // constraint default
-        if (!d && isConstraintPatchType(p.type))
+        if (!d && isConstraintPatchType(p.type) && !hiddenBy(gfd, p))
         {
             synth.name = p.name;
             synth.type = p.type;
