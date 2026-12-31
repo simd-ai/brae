@@ -11,6 +11,7 @@ Description
 #include "argList.H"
 #include "Time.H"
 #include "IOdictionary.H"
+#include "IFstream.H"
 #include "evalFunction1.H"
 
 using namespace Foam;
