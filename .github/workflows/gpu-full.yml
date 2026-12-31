@@ -1,19 +1,16 @@
 name: gpu-full
 
 # Tiers 3 and 4 of the CI (docs/ci/branch-rules.md): the whole ctest suite on the self-hosted GB10 (Grace-Blackwell,
-# sm_121), `slow` included. Nightly on main and by hand, leaving out what already passed on the same inputs; before
+# sm_121), `slow` included. By hand, leaving out what already passed on the same inputs; before
 # a release (release.yml calls it with no_cache) every test runs, whatever passed before. Then the known-red gates,
 # which must fail exactly as registered. Pull requests and pushes to main run the short tier (gpu-smoke.yml).
 #
 # Measured: the GB10's run of main 2b26cdd6 on 2026-11-20 (gpu-test.yml, the same selection, -j4) ran 805 tests
 # in 2 h 41 min with 105 held from earlier runs; 33,096 s of test time in all.
 #
-# SECURITY: a self-hosted runner must never execute untrusted code, so this runs ONLY on the schedule (which
-# GitHub runs on the default branch), on manual dispatch and from release.yml (a pushed tag), never on a pull
-# request.
+# SECURITY: a self-hosted runner must never execute untrusted code, so this runs ONLY on manual dispatch and from
+# release.yml (a pushed tag), never on a pull request.
 on:
-  schedule:
-    - cron: '0 1 * * *'   # 01:00 UTC, 02:00 on the GB10's clock (CET), when nobody is working on it
   workflow_dispatch:
     inputs:
       no_cache:
@@ -42,8 +39,8 @@ jobs:
     runs-on: [self-hosted, ARM64]        # matches the GB10 runner (self-hosted, Linux, ARM64)
     # A stated limit, not GitHub's default 360 min, which a full uncached run reaches: 805 tests took 2 h 41 min on
     # 2026-11-20, and a run whose OpenFOAM oracles all pile onto two cores (below) went past six hours.
-    # An uncached run (release.yml, or dispatched with no_cache) selects every test: on 2026-12-25 the nightly on main
-    # ef346a74 was cut at 720 min at test 1,847 of 2,249, so a release run gets 24 h. The nightly keeps 12 h.
+    # An uncached run (release.yml, or dispatched with no_cache) selects every test: on 2026-12-25 a scheduled run on
+    # main ef346a74 was cut at 720 min at test 1,847 of 2,249, so a release run gets 24 h. A cached run keeps 12 h.
     timeout-minutes: ${{ inputs.no_cache && 1440 || 720 }}
     env:
       # OpenFOAM's oracle runs are `mpirun -np 2`, and Open MPI binds each rank to a core by default: concurrent gates
