@@ -222,8 +222,8 @@ inline FoamRegex compileFoamWordRe(const std::string& text)
 }
 
 // Constraint patch types: their boundary field is determined by the mesh patch type itself (OF auto-selects the
-// matching constraint fvPatchField), so a field file may omit them, exactly what #includeEtc setConstraintTypes
-// provides as defaults. cf synthesises the entry from the patch type when no boundaryField entry is present.
+// matching constraint fvPatchField), and #includeEtc setConstraintTypes gives each an entry by group. A patch no entry
+// names stops buildField, as it stops OpenFOAM, except an empty one (GeometricBoundaryField.C:279-337).
 inline bool isConstraintPatchType(const std::string& t)
 {
     return t == "empty" || t == "symmetryPlane" || t == "symmetry" || t == "wedge" || t == "cyclic"
@@ -862,6 +862,65 @@ struct FoamDict
             }
         }
     }
+    // CONTROL BRAE_CONTROL_DICT_EXCESS_TOKENS_READ=1: a number or a switch read from an entry with tokens after its value,
+    // as before (a number from the last token, a switch from the first)
+    static bool excessTokensRead()
+    {
+        static const bool on = [] {
+            const bool c = std::getenv("BRAE_CONTROL_DICT_EXCESS_TOKENS_READ") != nullptr;
+            if (c)
+            {
+                std::printf("CONTROL BRAE_CONTROL_DICT_EXCESS_TOKENS_READ INJECTED: a number or a switch is read from an "
+                            "entry with tokens after its value; this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            return c;
+        }();
+        return on;
+    }
+    // OpenFOAM's typed read takes the value and stops on any token left after it (dictionary::checkITstream,
+    // dictionary.C:257-298, from get, getOrDefault and readEntry, dictionaryTemplates.C:106-476, and from a dimensioned
+    // read, dimensionedType.C:73-111). A number stands after an optional word, a dimensioned name, and an optional
+    // dimension set (dimensionedType.C:35-70); a switch is the first token. An entry whose value is no number is left
+    // to the read as before
+    void refuseExcessTokens(const std::string& name, const std::vector<std::string>& v, bool number) const
+    {
+        std::size_t i = 0;
+        if (number)
+        {
+            if (i < v.size() && !v[i].empty() && !notWordToken(v[i]) && v[i][0] != '[' && v[i] != "(")
+            {
+                ++i;
+            }
+            if (i < v.size() && !v[i].empty() && v[i][0] == '[')
+            {
+                while (i < v.size() && (v[i].empty() || v[i].back() != ']'))
+                {
+                    ++i;
+                }
+                ++i;
+            }
+            if (i >= v.size() || !isFoamNumberToken(v[i]))
+            {
+                return;
+            }
+        }
+        if (i + 1 >= v.size() || excessTokensRead())
+        {
+            return;
+        }
+        // OpenFOAM's count: a bracket the tokenizer here glues to a number or word is a token of its own (ISstream.C:
+        // 711-790)
+        std::size_t n = 0;
+        for (std::size_t k = i + 1; k < v.size(); ++k)
+        {
+            const std::string& t = v[k];
+            n += 1 + (t.size() > 1 && t.front() == '[' ? 1 : 0) + (t.size() > 1 && t.back() == ']' ? 1 : 0);
+        }
+        throw std::runtime_error("brae: Entry '" + name + "' has " + std::to_string(n)
+                                 + " excess tokens in stream: OpenFOAM's read of it takes its value, `" + v[i]
+                                 + "`, and stops on what follows (dictionary.C:257-298), and brae stops with it.");
+    }
     // Value extraction: scalar/int is the LAST value token (handles `key [dims] value`); word is first.
     scalar scalarOr(const std::string& name, scalar def) const
     {
@@ -869,6 +928,7 @@ struct FoamDict
         const auto* v = find(name);
         if (v && !v->empty())
         {
+            refuseExcessTokens(name, *v, true);
             refuseQuotedNumber(name, v, "Wrong token type - expected scalar value, found ... ");   // Scalar.C:158-172
         }
         return (v && !v->empty()) ? foamReadScalar(v->back()) : def;
@@ -879,6 +939,7 @@ struct FoamDict
         const auto* v = find(name);
         if (v && !v->empty())
         {
+            refuseExcessTokens(name, *v, true);
             refuseQuotedNumber(name, v, "Wrong token type - expected label (int32), found ... ");   // int32IO.C:157-170
         }
         return (v && !v->empty()) ? foamReadLabel(v->back()) : def;
@@ -898,6 +959,7 @@ struct FoamDict
         refuseBlockValue(name);
         const auto* v = find(name);
         if (!v || v->empty()) return def;
+        refuseExcessTokens(name, *v, false);
         return switchToken(v->front(), name, leafQuoted(v), leafSign(v));
     }
     // the sign `v`, a leaf of this dictionary, was written with apart from its first number, or 0

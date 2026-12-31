@@ -14,8 +14,22 @@
                             non-integral value" (int32IO.C:132-140), and brae stops with that message. Wrong: brae read 2
                             and ran
 
-The control: BRAE_CONTROL_DICT_NUMBER_PREFIX=1 reads a number token through its longest number prefix, as strtod and
-std::stoi read it, and refuses no token for what follows its number (both rows go red).
+  transportProperties-excessTokens  a typed read takes its value and stops on any token after it, "Entry 'nu' has N
+                            excess tokens in stream" (dictionary::checkITstream, dictionary.C:257-298, from the
+                            dimensioned read, dimensionedType.C:73-111), and brae stops with that message: plain
+                            `nu 1e-05 2e-05;`, dimensioned `nu [0 2 -1 0 0 0 0] 1e-05 2e-05;` and dimensionsAfter
+                            `nu 1e-05 [0 2 -1 0 0 0 0];`, 9 tokens after the value to OpenFOAM's tokenizer. Wrong: brae
+                            read nu from the last token and ran (the third read `0]` as 0, and its run ended in NaN)
+  fvSolution-excessTokens   the same for a label and a switch (getOrDefault, dictionaryTemplates.C:147-170;
+                            solutionControl.C:46-49): `nNonOrthogonalCorrectors 0 1;` and `momentumPredictor yes no;`
+                            in SIMPLE (PIMPLE). Wrong: brae read one corrector and the first word, and ran
+  controlDict-excessTokens  the same for `writeInterval 20 2;` (readIfPresent, TimeIO.C:286), written after meshing,
+                            which stops on it too. Wrong: brae read writeInterval 2, its last token, and ran
+
+The controls: BRAE_CONTROL_DICT_NUMBER_PREFIX=1 reads a number token through its longest number prefix, as strtod and
+std::stoi read it, and refuses no token for what follows its number (numberMalformed and labelScalar go red);
+BRAE_CONTROL_DICT_EXCESS_TOKENS_READ=1 reads a number from an entry's last token and a switch from its first, the rest
+unchecked (the three excessTokens rows go red).
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
@@ -55,7 +69,51 @@ def b_solution_label_scalar(fx, base):
     return [a, b]
 
 
+EXCESS = r"Entry '%s' has %d excess tokens in stream"
+
+
+def excess_stop(name, key, n, what, constant=None, system=None):
+    """an arm whose `key` holds `n` tokens after its value: OpenFOAM stops (dictionary.C:257-298), brae with its message"""
+    a = rows_dictfix.stop_arm(name, 'U', EXCESS % (key, n), what, system=system)
+    if constant:
+        a['constant'] = constant
+    return a
+
+
+def b_transport_excess(fx, base):
+    """nu with tokens after its value, plain, dimensioned and before its dimensions: OpenFOAM stops"""
+    what = 'the dimensioned read of nu stops on the tokens after its value (dimensionedType.C:73-111)'
+    return [excess_stop(name, 'nu', n, what, constant={'transportProperties': rows_dictscope.transport(text)})
+            for name, n, text in (('plain', 1, 'nu 1e-05 2e-05;\n'),
+                                  ('dimensioned', 1, 'nu [0 2 -1 0 0 0 0] 1e-05 2e-05;\n'),
+                                  ('dimensionsAfter', 9, 'nu 1e-05 [0 2 -1 0 0 0 0];\n'))]
+
+
+def b_solution_excess(fx, base):
+    """nNonOrthogonalCorrectors and momentumPredictor with a token after the value: OpenFOAM stops"""
+    v = fixtures.solution(fx, None)
+    old = 'nNonOrthogonalCorrectors 0;'
+    return [excess_stop('label', 'nNonOrthogonalCorrectors', 1,
+                        'getOrDefault<label> stops on the token after the value (solutionControl.C:46-47)',
+                        system={'fvSolution': rows_dictfix.one(v, old, 'nNonOrthogonalCorrectors 0 1;')}),
+            excess_stop('switch', 'momentumPredictor', 1,
+                        'getOrDefault<bool> stops on the token after the value (solutionControl.C:48-49)',
+                        system={'fvSolution': rows_dictfix.one(v, old, old + ' momentumPredictor yes no;')})]
+
+
+def b_control_excess(fx, base):
+    """writeInterval with a token after the value, written after meshing (blockMesh reads it too): OpenFOAM stops"""
+    c, _ = rows_dictdup.control_base(fx)
+    a = rows_dictfix.stop_arm('scalar', 'U', EXCESS % ('writeInterval', 1),
+                              'readIfPresent stops on the token after the value (TimeIO.C:286)',
+                              late={'controlDict': rows_dictfix.one(c, 'writeInterval 20;\n', 'writeInterval 20 2;\n')})
+    return [a]
+
+
 TYPES = {
     'transportProperties-numberMalformed': ('any', b_transport_number_malformed, 'simpleFoam pimpleFoam', False),
     'fvSolution-labelScalar': ('lam', b_solution_label_scalar, 'pimpleFoam', False),
+    'transportProperties-excessTokens': ('any', b_transport_excess, 'simpleFoam pimpleFoam', False),
+    'fvSolution-excessTokens': ('any', b_solution_excess, 'simpleFoam pimpleFoam', False),
+    'controlDict-excessTokens': ('any', b_control_excess, 'simpleFoam pimpleFoam', False),
 }
