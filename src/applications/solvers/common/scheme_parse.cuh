@@ -1883,6 +1883,14 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
         fvSchemeEntryNamed(fvSchemesStatementsOf(fvSchemesBlocksMerged(merged, block)), name, true, block);
     };
     const std::string secondField = rasSecondField(caseDir);
+    // The closure's own convection term sets the k slots: Spalart-Allmaras looks up div(phi,nuTilda)
+    // (SpalartAllmarasBase.C:469), the k models div(phi,k) (kEpsilon.C:276, kOmegaSSTBase.C:603); the other's entry is
+    // never read. CONTROL BRAE_CONTROL_SCHEME_OTHER_CLOSURE_TERMS=1: either entry sets them, as before
+    const bool otherClosureTerms = schemeControlOn("BRAE_CONTROL_SCHEME_OTHER_CLOSURE_TERMS",
+                                                   "div(phi,k) and div(phi,nuTilda) both set the k slots, whatever the model");
+    const bool saClosure = turbulenceDivFields(caseDir).first == "nuTilda";
+    const bool readsK = !saClosure || otherClosureTerms;
+    const bool readsNuTilda = saClosure || otherClosureTerms;
 
             std::string schemesText = readFileExpanded(caseDir + "/system/fvSchemes");   // $var expanded ($turbulence)
             // Statements are ';'-terminated and each one belongs to a SUB-DICTIONARY. Both halves matter.
@@ -2493,7 +2501,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 if (inGrad && !warnedCellMD && ln.find("cellMDLimited") != std::string::npos)
                 { warnedCellMD = true; std::fprintf(stderr, "brae WARNING: grad limiter 'cellMDLimited' is not applied (runs unlimited)\n"); }
                 if (std::getenv("BRAE_SCHEME_DEBUG") && ln.find("div(phi,") != std::string::npos) std::fprintf(stderr, "[scheme] %s\n", ln.c_str());
-                if (inDiv && ln.find("div(phi,k)") != std::string::npos)
+                if (inDiv && readsK && ln.find("div(phi,k)") != std::string::npos)
                 {
                     checkDiv(ln, divSchemeRule("k"));
                     const scalar t = limitedTwoByk(ln);
@@ -2543,7 +2551,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     const scalar g = luGradLimit(ln);
                     if (g >= 0.0) ctl.gradKinLimitK = g;
                 }
-                if (inDiv && ln.find("div(phi,nuTilda)") != std::string::npos)   // SA: nuTilda uses the k-slot scheme flags
+                if (inDiv && readsNuTilda && ln.find("div(phi,nuTilda)") != std::string::npos)   // SA: nuTilda uses the k-slot scheme flags
                 {
                     checkDiv(ln, divSchemeRule("nuTilda"));
                     const scalar t = limitedTwoByk(ln);
@@ -2870,9 +2878,8 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 ctl.gradKLULeastSq = false;
                 ctl.gradEpsLULeastSq = false;
             }
-            // No explicit div(phi,K|Ekp): OF would fall through to the divSchemes `default`. brae keeps its
-            // previous behaviour (the energy scheme) rather than inventing one, but says so, because that is
-            // an assumption and not what the file asked for.
+            // No div(phi,K|Ekp) resolved here: only under the as-written controls, which leave `default` unresolved.
+            // rhoSimpleFoam refuses a case with no entry and no default by name, where OpenFOAM stops (gpuRhoSimpleFoam.cu).
             if (!ctl.foundKinScheme)
             {
                 ctl.boundedKin = ctl.boundedHe;

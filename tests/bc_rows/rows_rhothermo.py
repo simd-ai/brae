@@ -5,8 +5,12 @@
                         looks each up by that name (schemesLookupDetail.C:76-89). e_hNames: sensibleInternalEnergy with
                         div(phi,h) and div(phi,K) in place of div(phi,e) and div(phi,Ekp); h_eNames: sensibleEnthalpy
                         (fvSolution's h entries) with the fixture's e entries. OpenFOAM v2412 measured there: it stops at
-                        Time = 1, "Entry 'div(phi,e)' not found in dictionary system/fvSchemes/divSchemes", and on
+                        Time = 1, "Entry 'div(phi,e)' not found in dictionary \"system/fvSchemes/divSchemes\"", and on
                         'div(phi,h)'. brae must refuse each by name at start-up
+  energyKineticName     stop, on the laminar rho fixture: the kinetic term under the other form's name, div(phi,K) beside
+                        div(phi,e) (e_K), div(phi,Ekp) beside div(phi,h) (h_Ekp). OpenFOAM stops at Time = 1, "Entry
+                        'div(phi,Ekp)' not found in dictionary \"system/fvSchemes/divSchemes\"" (dictionary.C:363-366),
+                        and on 'div(phi,K)'. brae must stop with that text
   energyDivSchemeQuoted gate: the same names as quoted keys, "div(phi,e)" and "div(phi,Ekp)" (e_quoted), "div(phi,h)"
                         and "div(phi,K)" (h_quoted). A quoted key is hashed by its own text as well as kept as a pattern
                         (dictionary.C:684-693), and csearch looks the name up in that table first
@@ -57,6 +61,26 @@ def b_negative_start_t(fx, base):
     a['stop'] = (NEGATIVE_T0, "species::thermo::T's negative initial temperature, from T_b at the thermo's construction")
     a['stop_time'] = True
     return [a]
+
+
+def kinetic_stop(name, key, fx):
+    return ('Entry \'%s\' not found in dictionary "system/fvSchemes/divSchemes"' % key.replace('(', r'\(').replace(')', r'\)'),
+            'the %s energy equation looking up %s' % (name, key))
+
+
+def b_energy_kinetic_names(fx, base):
+    """the kinetic term under the other energy form's name: OpenFOAM stops at Time = 1 on the missing entry, brae must
+    stop with its message"""
+    s = fixtures.schemes(fx, None)
+    a = rows.arm('e_K', 'T', None, [], [])
+    a['system'] = {'fvSchemes': s.replace('div(phi,Ekp)', 'div(phi,K)')}
+    a['stop'] = kinetic_stop('e', 'div(phi,Ekp)', fx)
+    tp, sol = h_form(fx)
+    b = rows.arm('h_Ekp', 'T', None, [], [])
+    b['constant'] = {'thermophysicalProperties': tp}
+    b['system'] = {'fvSolution': sol, 'fvSchemes': s.replace('div(phi,e)', 'div(phi,h)')}
+    b['stop'] = kinetic_stop('h', 'div(phi,K)', fx)
+    return [a, b]
 
 
 def h_form(fx):
@@ -114,6 +138,7 @@ def b_negative_start_t_liquid(fx, base):
 TYPES = {
     'energyDivSchemeName': ('lam', b_energy_names, 'rhoSimpleFoam', False),
     'energyDivSchemeQuoted': ('lam', b_energy_quoted, 'rhoSimpleFoam', False),
+    'energyKineticName': ('lam', b_energy_kinetic_names, 'rhoSimpleFoam', False),
     'calculated-T': ('lam', b_calculated_t('calculated'), 'rhoSimpleFoam', False),
     'extrapolatedCalculated-T': ('lam', b_calculated_t('extrapolatedCalculated'), 'rhoSimpleFoam', False),
     'fixedGradient-negativeTStop': ('any', b_negative_start_t, 'rhoSimpleFoam', False),

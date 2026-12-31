@@ -1037,8 +1037,10 @@ int main(int argc, char** argv)
                 if (v.empty() || v == "none")
                     throw std::runtime_error("brae: rhoSimpleFoam: fvSchemes divSchemes has no '" + std::string(key)
                                              + "' entry, which the " + form + " energy equation looks up (EEqn.H); "
-                                             "OpenFOAM stops at Time = 1 on this case. The other energy form's "
-                                             "entries do not stand in for it.");
+                                             "OpenFOAM stops at Time = 1 on this case, \"Entry '" + std::string(key)
+                                             + "' not found in dictionary \"system/fvSchemes/divSchemes\"\" "
+                                             "(dictionary.C:363-366). The other energy form's entries do not stand "
+                                             "in for it.");
             }
         }
 
