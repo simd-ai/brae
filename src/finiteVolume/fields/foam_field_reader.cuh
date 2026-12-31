@@ -4095,6 +4095,9 @@ struct FieldEntryChecks
     std::string mode;                                           // a directive under which a repeat reads otherwise
     std::vector<std::string> repeats;                           // keywords written more than once
     std::map<std::string, std::pair<std::size_t, std::size_t>> patches;   // each patch entry's tokens, first written
+    // entry::globalInputMode where the reader stands, as the last #inputMode set it: merge for `merge`, `default` or a
+    // name it does not know (inputMode.C:101-135)
+    std::string global = "merge";
 
     static bool unrefused()
     {
@@ -4160,6 +4163,7 @@ struct FieldEntryChecks
             {
                 mode = t + " " + m;
             }
+            global = m == "overwrite" || m == "protect" || m == "warn" || m == "error" ? m : std::string("merge");
         }
         else if (t == "#default" || t == "#overwrite" || t == "#warn" || t == "#error")
         {
@@ -4197,6 +4201,44 @@ struct FieldEntryChecks
         }
         repeats.push_back("boundaryField/" + name);
     }
+    // a boundaryField keyword written again, which entry::New resolves under the #inputMode in force (entryIO.C:309-372).
+    // True where protect keeps the entry written first and drops the repeat (:317-336), as brae then does; protect keeping
+    // a value under a block's keyword is refused by name: OpenFOAM reads no patch field from it and the value hides the
+    // patterns from that patch (GeometricBoundaryField.C:206-300, dictionarySearch.C:272-278), which brae's lookup does
+    // not follow. error stops OpenFOAM, "duplicate entry" (:339-344); under warn the repeat's add fails
+    // (dictionary.C:700-707) and ends boundaryField's read, the rest read as the file's own entries up to its `}`, which
+    // stops OpenFOAM (entryIO.C:152-158): brae stops with each. False under merge and overwrite, which the reader follows.
+    // CONTROL BRAE_CONTROL_FIELD_REPEAT_MODE_MERGE=1: every repeat read as under merge, as before
+    bool repeatDropped(const std::string& name, bool valueKept) const
+    {
+        if (global == "merge" || global == "overwrite"
+            || dictControl("BRAE_CONTROL_FIELD_REPEAT_MODE_MERGE", "a boundaryField keyword written again is read as "
+                                                                   "under #inputMode merge, whatever the mode"))
+        {
+            return false;
+        }
+        const std::string head = "brae: " + path + ": boundaryField/" + name + " written twice under #inputMode " + global;
+        if (global == "error")
+        {
+            throw std::runtime_error(head + ": OpenFOAM stops on the repeat, \"duplicate entry: " + name
+                                     + "\" (entryIO.C:339-344), and brae stops with it.");
+        }
+        if (global == "warn")
+        {
+            throw std::runtime_error(head + ": OpenFOAM's add of the repeat fails (dictionary.C:700-707) and ends its read "
+                                     "of boundaryField, the rest read as the file's own entries up to boundaryField's "
+                                     "`}`, which stops it, \"Unexpected '}' while reading dictionary entry\" "
+                                     "(entryIO.C:152-158), and brae stops with it.");
+        }
+        if (valueKept)
+        {
+            throw std::runtime_error(head + ", first as a value and then as a block: protect keeps the value "
+                                     "(entryIO.C:317-336), from which OpenFOAM reads no patch field, and which hides the "
+                                     "patterns from the patch of that name (GeometricBoundaryField.C:206-300, "
+                                     "dictionarySearch.C:272-278). brae's lookup does not follow that. Refused.");
+        }
+        return true;
+    }
     void finish() const
     {
         if (!mode.empty() && !repeats.empty())
@@ -4213,6 +4255,7 @@ inline FieldData<T> readField(const std::string& path)
     FieldData<T> fd;
     FieldEntryChecks checks{path, {}, {}, {}};
     bool internalRead = false;
+    bool boundaryRead = false;
 
     while (!ts.eof())
     {
@@ -4233,6 +4276,11 @@ inline FieldData<T> readField(const std::string& path)
         }
         else if (t == "boundaryField")
         {
+            if (boundaryRead)
+            {
+                checks.repeats.push_back(t);
+            }
+            boundaryRead = true;
             ts.expect("{");
             // the keywords written as values here, each with whether it was quoted, and every keyword where its first
             // write lists it: a later write of a keyword replaces or merges into the entry in place (dictionary.C:641-666)
@@ -4260,8 +4308,15 @@ inline FieldData<T> readField(const std::string& path)
                     // resolved the references, so skip the definition to its ';'. Real patches are always "name { ... }".
                     // A value written for a keyword a block was written for replaces the block (dictionary.C:653-666),
                     // which then names no patch: brae keeps the block, so it refuses
-                    if (std::any_of(fd.boundary.begin(), fd.boundary.end(),
-                                    [&](const PatchFieldData<T>& e) { return e.name == pname; }))
+                    const bool block = std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                                   [&](const PatchFieldData<T>& e) { return e.name == pname; });
+                    if ((block || values.count(pname) > 0) && checks.repeatDropped(pname, false))
+                    {
+                        skipToSemicolon(ts);   // the entry written first kept, this value read and dropped
+                        ts.expect(";");
+                        continue;
+                    }
+                    if (block)
                     {
                         checks.refuse("boundaryField/" + pname + " written as a block and then as a value, which "
                                       "replaces the block (dictionary.C:653-666)");
@@ -4278,6 +4333,13 @@ inline FieldData<T> readField(const std::string& path)
                 // the last group entry in that order (GeometricBoundaryField.C:240-268), and a pattern is tried first,
                 // as the block's place here gives it (dictionary.C:661-666)
                 const auto value = values.find(pname);
+                if ((value != values.end() || std::any_of(fd.boundary.begin(), fd.boundary.end(),
+                                                          [&](const PatchFieldData<T>& e) { return e.name == pname; }))
+                    && checks.repeatDropped(pname, value != values.end()))
+                {
+                    skipToSemicolon(ts);   // the block written first kept, this one read and dropped
+                    continue;
+                }
                 PatchFieldData<T> p;
                 p.name = pname;
                 p.pattern = value != values.end() && !valueBlockOwn ? value->second : quoted;
