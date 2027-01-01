@@ -9733,6 +9733,19 @@ SimplecSnGrad simplecSnGrad(
             }
             DeviceBuffer<scalar> fBnd;
             deviceMatrixFluxBoundary(dbP_, dIC, dBC, dp_, fBnd);
+            // before the first p solve an inletOutlet or outletInlet patch has its constructor's valueFraction 0 and refGrad 0
+            // (inletOutletFvPatchField.C:78-79, outletInletFvPatchField.C:78-79): OpenFOAM's snGrad there is refGrad
+            // (mixedFvPatchField.C:255-263), so the first iteration's SIMPLEC flux is 0 on those faces, where the device's
+            // seed would take (refValue - p_c)*deltaCoeffs
+            if (pHeldStart_ && !pIoStartFaces_.empty() && fBnd.size() == static_cast<std::size_t>(dbP_.n))
+            {
+                std::vector<scalar> fb = fBnd.host();
+                for (const label j : pIoStartFaces_)
+                {
+                    fb[static_cast<std::size_t>(j)] = 0;
+                }
+                fBnd.copyFrom(fb);
+            }
             deviceAxpy(1.0, fBnd, phiHb);
             // ...AND ON THE COUPLED INTERFACE FACES, which neither call above reaches:
             // deviceMatrixFluxInternal walks the internal faces and deviceMatrixFluxBoundary the
@@ -19755,6 +19768,14 @@ SimplecSnGrad simplecSnGrad(
             pHeldStartMask_.copyFrom(startMask);
             pHeldStart_ = true;
             pHeldValid_ = true;
+            pIoStartFaces_.clear();
+            for (std::size_t j = 0; j < ioStart.size(); ++j)
+            {
+                if (ioStart[j])
+                {
+                    pIoStartFaces_.push_back(static_cast<label>(j));
+                }
+            }
         }
     }
 

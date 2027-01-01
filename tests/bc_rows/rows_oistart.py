@@ -46,7 +46,12 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       cells', the start the device's evaluate gives
   outletInlet-pStartRelaxed, inletOutlet-pStartRelaxed  the two with p relaxed 0.3 (rows_ffeprelax.py's relaxation), so
                       p.relax() blends with the kept value (GeometricField.C:1089-1095) and the face carries it on.
-                      Restarted at step 10: each code reads its own write, the held face its blend
+                      Restarted at step 10: each code reads its own write, the held face its blend. The fixture runs
+                      SIMPLEC, whose first fvc::snGrad(p) (simpleFoam pEqn.H:14) comes before the first p assembly's
+                      updateCoeffs, so it reads the constructor's valueFraction 0 and refGrad 0
+                      (outletInletFvPatchField.C:78-79, mixedFvPatchField.C:255-263): 0 on those faces. Measured before
+                      that was ported, with the start held: outletInlet's restart 5.124e-03 (p internal), inletOutlet's
+                      2.979e+04 (p top)
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
