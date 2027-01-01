@@ -13,9 +13,9 @@ fixedFluxPressure's gradient is zero on the fixture's noSlip walls, where this o
                                           face that turns leaves that iteration at prevIter + 0.3 x (its evaluate -
                                           prevIter), not at its evaluate. The start is the file's on every face, so
                                           outletInlet's kept file value (outletInletFvPatchField.C:66-84) cannot differ
-                                          from brae's start. Wrong: fixedValue 0 on every face. No restart arm: at a
-                                          restart OpenFOAM keeps the written value until the first evaluate, which brae
-                                          does not seed
+                                          from brae's start. Wrong: fixedValue 0 on every face. No restart arm here: a
+                                          start whose `value` is not its evaluate, and its restart, are rows_oistart.py's
+                                          outletInlet-pStartRelaxed
 
 rows.py reads TYPES here (unit_types).
 """

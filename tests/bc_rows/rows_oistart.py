@@ -34,6 +34,19 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-kFar    (kOmegaSST) k's outlet outletInlet at 100 times its inlet value, every outlet face outflow. Arm
                       k_outlet: `value` at the inlet value. Arm k_outlet_novalue: no `value`, so the cells'. The stored
                       start is that value, not the outletValue, until the k equation's switch. Wrong: zeroGradient
+  outletInlet-pStart  p's outlet outletInlet at the fixture's level 0, `value` 0.05 u^2, every outlet face outflow. The
+                      constructor keeps that value until p's first evaluate, the first p solve's
+                      (outletInletFvPatchField.C:81-84, no evaluate in its copy constructors :86-106): the first momentum
+                      predictor's grad(p) and the first prevIter read it. Wrong: `value` at the outletValue, the start the
+                      device's evaluate gives. Not pimpleFoam: its fixture cannot tell the start from the wrong form after
+                      its 20 steps (2.991e-08 on p, 3.892e-08 relaxed)
+  inletOutlet-pStart  p's top wall inletOutlet, `value` 0.05 u^2: phi is 0 on the wall, so the face is zeroGradient there
+                      (1 - pos0(phi), inletOutletFvPatchField.C:124), and the same constructor rule keeps the value
+                      (inletOutletFvPatchField.C:81-84). The outlet's fixedValue sets the level. Wrong: no `value`, so the
+                      cells', the start the device's evaluate gives
+  outletInlet-pStartRelaxed, inletOutlet-pStartRelaxed  the two with p relaxed 0.3 (rows_ffeprelax.py's relaxation), so
+                      p.relax() blends with the kept value (GeometricField.C:1089-1095) and the face carries it on.
+                      Restarted at step 10: each code reads its own write, the held face its blend
   interFoam runs kStart and omegaSnGrad, which fail with its closure's outletInlet faces fixed at the outletValue from
                       the start or F1's snGrad read from the stored value. Not kStartKE, epsilonStart: they pass either
                       way. rhoSimpleFoam runs omegaSnGrad
@@ -42,6 +55,7 @@ rows.py reads TYPES here (unit_types).
 """
 import fixtures
 import rows
+import rows_ffeprelax
 import rows_wfcoeff
 
 
@@ -121,6 +135,29 @@ def b_k_far(fx, base):
             rows.arm('k_outlet_novalue', 'k', 'outlet', [('k', 'outlet', oi)], wrong)]
 
 
+def b_outlet_inlet_pstart(fx, base):
+    """p's outlet outletInlet at the fixture's level 0, starting at 0.05 u^2. Wrong: the start at the outletValue"""
+    oi = 'type outletInlet; outletValue uniform 0;'
+    v = 0.05 * rows.u_speed(fx) ** 2
+    return [rows.arm('p_outlet', 'p', 'outlet', [('p', 'outlet', oi + ' value uniform %r;' % v)],
+                     [('p', 'outlet', oi + ' value uniform 0;')])]
+
+
+def b_inlet_outlet_pstart(fx, base):
+    """p's top wall inletOutlet, starting at 0.05 u^2. Wrong: no `value`, so the cells'"""
+    top = rows.wall(fx)
+    io = 'type inletOutlet; inletValue uniform 0;'
+    v = 0.05 * rows.u_speed(fx) ** 2
+    return [rows.arm('p_' + top, 'p', top, [('p', top, io + ' value uniform %r;' % v)], [('p', top, io)])]
+
+
+def p_relaxed(builder):
+    def b(fx, base):
+        return builder(fx, base), {'solution': rows_ffeprelax.relaxed(fx)}
+    b.__doc__ = builder.__doc__ + '. p relaxed 0.3'
+    return b
+
+
 def under(model, builder):
     def b(fx, base):
         return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
@@ -143,4 +180,8 @@ TYPES = {
     'outletInlet-kStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
                                             False),
+    'outletInlet-pStart': ('any', b_outlet_inlet_pstart, 'simpleFoam', False),
+    'outletInlet-pStartRelaxed': ('any', p_relaxed(b_outlet_inlet_pstart), 'simpleFoam', True),
+    'inletOutlet-pStart': ('any', b_inlet_outlet_pstart, 'simpleFoam pimpleFoam', False),
+    'inletOutlet-pStartRelaxed': ('any', p_relaxed(b_inlet_outlet_pstart), 'simpleFoam pimpleFoam', True),
 }
