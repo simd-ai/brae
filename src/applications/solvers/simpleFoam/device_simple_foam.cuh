@@ -2737,6 +2737,9 @@ private:
     // ...and, from the file to the first p solve, the fixedFluxPressure faces alone that hold the file's value
     DeviceBuffer<label>  pHeldStartMask_;
     bool pHeldStart_ = false;
+    // ...and, among them, p's inletOutlet and outletInlet faces: until the first p solve they keep the constructor's
+    // valueFraction 0 and refGrad 0, so SIMPLEC's fvc::snGrad(p) is 0 there
+    std::vector<label> pIoStartFaces_;
     // pb's held faces set to what they hold, while they hold it (a no-op otherwise)
     void heldPressureFaces(DeviceBuffer<scalar>& pb) const;
     DeviceBuffer<scalar> pbPrev_;

@@ -9733,6 +9733,19 @@ SimplecSnGrad simplecSnGrad(
             }
             DeviceBuffer<scalar> fBnd;
             deviceMatrixFluxBoundary(dbP_, dIC, dBC, dp_, fBnd);
+            // before the first p solve an inletOutlet or outletInlet patch has its constructor's valueFraction 0 and refGrad 0
+            // (inletOutletFvPatchField.C:78-79, outletInletFvPatchField.C:78-79): OpenFOAM's snGrad there is refGrad
+            // (mixedFvPatchField.C:255-263), so the first iteration's SIMPLEC flux is 0 on those faces, where the device's
+            // seed would take (refValue - p_c)*deltaCoeffs
+            if (pHeldStart_ && !pIoStartFaces_.empty() && fBnd.size() == static_cast<std::size_t>(dbP_.n))
+            {
+                std::vector<scalar> fb = fBnd.host();
+                for (const label j : pIoStartFaces_)
+                {
+                    fb[static_cast<std::size_t>(j)] = 0;
+                }
+                fBnd.copyFrom(fb);
+            }
             deviceAxpy(1.0, fBnd, phiHb);
             // ...AND ON THE COUPLED INTERFACE FACES, which neither call above reaches:
             // deviceMatrixFluxInternal walks the internal faces and deviceMatrixFluxBoundary the
@@ -19652,8 +19665,9 @@ SimplecSnGrad simplecSnGrad(
             return;
         }
         std::vector<label> mask(static_cast<std::size_t>(dbP_.n), 0);
+        std::vector<label> ioStart(static_cast<std::size_t>(dbP_.n), 0);
         std::vector<scalar> start;
-        bool anyHeld = false, anyStart = false;
+        bool anyHeld = false, anyStart = false, ffpStart = false;
         // p relaxed in some iteration of the run: only then can a held face differ from its evaluate
         const bool relaxed = ctl_.relaxP < 1 || ctl_.relaxPFinal < 1;
         label off = 0;
@@ -19680,9 +19694,23 @@ SimplecSnGrad simplecSnGrad(
                     mask[static_cast<std::size_t>(off) + i] = 1;
                 }
                 anyHeld = true;
-                if (snGrad && relaxed && pd.hasValue && pd.hasGradient)
+                // an inletOutlet or outletInlet patch keeps its `value`, or its cells' without one, until p's first evaluate, the first
+                // solve's (inletOutletFvPatchField.C:81-84, outletInletFvPatchField.C:81-84): the first momentum predictor's grad(p)
+                // and the first prevIter read it
+                const bool ioHeld = !snGrad;
+                if ((snGrad && relaxed && pd.hasValue && pd.hasGradient) || ioHeld)
                 {
-                    const std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+                    std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+                    if (ioHeld && !pd.hasValue)
+                    {
+                        const std::vector<scalar> cells = dp_.host();
+                        const std::vector<label> fc = dbP_.faceCell.host();
+                        v.assign(n, scalar(0));
+                        for (std::size_t i = 0; i < n; ++i)
+                        {
+                            v[i] = cells[static_cast<std::size_t>(fc[static_cast<std::size_t>(off) + i])];
+                        }
+                    }
                     if (v.size() != n)
                     {
                         throw std::runtime_error("brae: p's `value` on patch '" + pd.name + "' gives "
@@ -19698,8 +19726,10 @@ SimplecSnGrad simplecSnGrad(
                     for (std::size_t i = 0; i < n; ++i)
                     {
                         start[static_cast<std::size_t>(off) + i] = v[i];
+                        ioStart[static_cast<std::size_t>(off) + i] = ioHeld ? 1 : 0;
                     }
                     anyStart = true;
+                    ffpStart = ffpStart || !ioHeld;
                 }
                 break;
             }
@@ -19716,12 +19746,13 @@ SimplecSnGrad simplecSnGrad(
         pHeldMask_.copyFrom(mask);
         if (anyStart)
         {
-            // only the fixedFluxPressure faces that read a value differ from their evaluate here
+            // only the fixedFluxPressure faces that read a value, and the inletOutlet and outletInlet faces, differ from their
+            // evaluate here
             std::vector<label> startMask(mask.size(), 0);
             const std::vector<label> sg = dbP_.snGradMask.host();
             for (std::size_t j = 0; j < mask.size(); ++j)
             {
-                startMask[j] = (mask[j] && j < sg.size() && sg[j]) ? 1 : 0;
+                startMask[j] = (mask[j] && ((ffpStart && j < sg.size() && sg[j]) || ioStart[j])) ? 1 : 0;
             }
             DeviceBuffer<scalar> pb;
             deviceBCValue(dbP_, dp_, pb);
@@ -19737,6 +19768,14 @@ SimplecSnGrad simplecSnGrad(
             pHeldStartMask_.copyFrom(startMask);
             pHeldStart_ = true;
             pHeldValid_ = true;
+            pIoStartFaces_.clear();
+            for (std::size_t j = 0; j < ioStart.size(); ++j)
+            {
+                if (ioStart[j])
+                {
+                    pIoStartFaces_.push_back(static_cast<label>(j));
+                }
+            }
         }
     }
 
